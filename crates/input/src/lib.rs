@@ -1,5 +1,6 @@
 //! One ordered tdv1 input stream per authenticated desktop connection.
 //! Drop all command senders on disconnect, even if queued input remains.
+mod drag;
 mod geometry;
 mod keyboard;
 mod native;
@@ -27,6 +28,8 @@ pub struct Settings {
     /// Where the peer sits, as seen from this desktop.
     pub side: Side,
     pub along: i32,
+    pub resistance_px: u16,
+    pub hotkey: &'static str,
     pub speed: u16,
     pub scroll_speed: u16,
     pub reverse_scroll: bool,
@@ -121,8 +124,7 @@ struct Worker {
     emergency: bool,
     secure_desktop: bool,
     drag_files: bool,
-    native_drag: Option<String>,
-    incoming_drag: Option<String>,
+    incoming_drag: Option<drag::Incoming>,
 }
 
 enum Wake {
@@ -159,7 +161,6 @@ pub fn run(
         emergency: false,
         secure_desktop: false,
         drag_files: false,
-        native_drag: None,
         incoming_drag: None,
     };
     let result = worker.listen(&commands);
@@ -178,10 +179,13 @@ impl Worker {
             if let Err(error) = self.tick() {
                 self.failed(error)?;
             }
-            let timeout = self
+            let mut timeout = self
                 .route
                 .as_ref()
                 .map_or(Duration::from_millis(250), Route::wait);
+            if let Some(until) = self.incoming_drag.as_ref().and_then(|d| d.waiting) {
+                timeout = timeout.min(until.saturating_duration_since(Instant::now()));
+            }
             let wake = if let Some(helper) = &self.helper {
                 flume::Selector::new()
                     .recv(commands, |c| c.map_or(Wake::Closed, Wake::Command))
@@ -197,6 +201,12 @@ impl Worker {
             };
             if self.disconnected(commands) {
                 break;
+            }
+            // A delayed wake (e.g. after sleep) may carry an already late
+            // accept, keepalive or native dragStarted. Expire before dispatch.
+            if let Err(error) = self.expire_route().and_then(|()| self.tick_drag()) {
+                self.failed(error)?;
+                continue;
             }
             let result = match wake {
                 None => continue,
@@ -215,10 +225,7 @@ impl Worker {
                         self.drag_files = on;
                         self.configure()
                     }
-                    Command::ArmDrag { wire_id, command } => {
-                        self.incoming_drag = Some(wire_id);
-                        self.drag_command(command)
-                    }
+                    Command::ArmDrag { wire_id, command } => self.arm_drag(wire_id, command),
                     Command::DragHelper(m) => self.drag_command(m),
                 },
             };
@@ -252,7 +259,7 @@ impl Worker {
             // A native edge may have grabbed the pointer just before this
             // command, with its event still in transit on stdout. The config
             // acknowledgement fences those stale edges.
-            self.cancel_drag();
+            self.cancel_drag()?;
             self.native(json!({"cmd":"capture", "on":false}))?;
             self.native(json!({"cmd":"releaseAll"}))?;
             self.configure()?;
@@ -302,6 +309,7 @@ impl Worker {
         }
         if self.route.as_ref().is_some_and(|r| {
             old.keyboard != next.keyboard
+                || old.hotkey != next.hotkey
                 || old.swap_ctrl_cmd != next.swap_ctrl_cmd
                 || match r.mode {
                     Mode::Driving => !next.drive || changed_layout,
@@ -334,6 +342,9 @@ impl Worker {
             self.send(json!({"t":"kvm.layout", "pcSide":next.side, "along":next.along}))?;
         }
         self.configure()?;
+        if old.resistance_px != next.resistance_px {
+            self.arm_return()?;
+        }
         if !starting {
             self.policy()?;
         }
@@ -353,8 +364,8 @@ impl Worker {
         helper.configure(json!({
             "cmd":"kvmConfig", "side":layout.side, "zones":self.monitors.zones(layout),
             "driveOther":drive, "keyboard":self.settings.keyboard && self.peer.keyboard,
-            "hotkey":"AltRight", "emergencyKeys":"Control+Alt+Command+Escape",
-            "resistancePx":120, "deadmanMs":1500, "doubleTapMs":400,
+            "hotkey":self.settings.hotkey, "emergencyKeys":"Control+Alt+Command+Escape",
+            "resistancePx":self.settings.resistance_px, "deadmanMs":1500, "doubleTapMs":400,
             "cooldownMs":250, "dwellMs":150, "takeBack":self.settings.take_back, "gestures":false,
             "stayFullscreen":self.settings.stay_fullscreen,
             "crossingModifier":"", "dragFiles":self.drag_files,
@@ -389,15 +400,7 @@ impl Worker {
 
     fn native_message(&mut self, message: Value) -> Result<()> {
         match message["event"].as_str() {
-            Some(name) if name.starts_with("drag") => {
-                if matches!(name, "dragEnded" | "dragDone" | "dragState")
-                    && self.native_drag.as_deref() == message["drag"].as_str()
-                {
-                    self.native_drag = None;
-                    self.incoming_drag = None;
-                }
-                self.drag_event(Event::DragHelper(message))
-            }
+            Some(name) if name.starts_with("drag") => self.native_drag_event(message),
             Some("emergency") => {
                 self.emergency = true;
                 self.stop();
@@ -408,6 +411,9 @@ impl Worker {
                 self.secure_desktop = message["on"] == true;
                 if self.secure_desktop {
                     self.home(true, None)?;
+                    if self.incoming_drag.is_some() {
+                        self.cancel_drag()?;
+                    }
                     self.status("已收回键鼠，请在本机处理锁屏或管理员提示");
                 }
                 self.configure()?;
@@ -441,52 +447,10 @@ impl Worker {
         }
     }
 
-    fn drag_command(&mut self, mut message: Value) -> Result<()> {
-        if self.helper.is_none() {
-            if message["cmd"] == "dragStart" {
-                self.notify(Event::DragCancel);
-            }
-            return Ok(());
-        }
-        match message["cmd"].as_str() {
-            Some("dragStart") => {
-                // A worker preparing files may finish after the pointer left.
-                let driven = self.route.as_ref().is_some_and(|r| r.mode == Mode::Driven);
-                if !self.ready()
-                    || (!driven && message["home"] != true && message.get("into").is_none())
-                {
-                    self.notify(Event::DragCancel);
-                    return Ok(());
-                }
-                self.native_drag = message["drag"].as_str().map(str::to_owned);
-            }
-            Some("dragLocal") if self.ready() => {}
-            Some("dragCancel") => {
-                self.native_drag = None;
-                self.incoming_drag = None;
-            }
-            Some("dragDrop" | "dragFile" | "dragWritten") => {}
-            _ => return Ok(()),
-        }
-        // Request IDs are reserved for this worker's RPCs.
-        if let Some(object) = message.as_object_mut() {
-            object.remove("id");
-        }
-        self.native(message)
-    }
-
     fn drag_event(&self, event: Event) -> Result<()> {
         self.events
             .send_timeout(event, QUEUE_WAIT)
             .map_err(|_| anyhow::anyhow!("拖放事件队列不可用"))
-    }
-
-    fn cancel_drag(&mut self) {
-        self.incoming_drag = None;
-        if let Some(id) = self.native_drag.take() {
-            let _ = self.native(json!({"cmd":"dragCancel", "drag":id}));
-        }
-        self.notify(Event::DragCancel);
     }
 
     fn stop(&mut self) {
@@ -496,8 +460,9 @@ impl Worker {
         }
         if self.route.is_some() {
             let _ = self.home(true, None);
-        } else if self.helper.is_some() {
-            self.cancel_drag();
+        }
+        if self.helper.is_some() {
+            let _ = self.cancel_drag();
         }
         self.helper = None; // Drop closes stdin, waits for cleanup, then reaps.
         self.secure_desktop = false;

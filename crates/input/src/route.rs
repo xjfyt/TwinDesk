@@ -1,6 +1,6 @@
 //! Route ownership and the ordered relative-input stream. A native edge has
 //! already captured locally. Buffer until the peer accepts, then send in order.
-use super::{Event, Mode, Peer, Worker, geometry::Layout, keyboard::Keys};
+use super::{Event, Mode, Peer, Worker, drag::local_paths, geometry::Layout, keyboard::Keys};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -31,6 +31,8 @@ pub(super) struct Route {
     queued: Vec<Value>,
     // Only an edge reported by our own helper can supply these paths.
     held_drag: Option<(String, Vec<PathBuf>)>,
+    left_down: bool,
+    drag_escape: bool,
     wheel: [f64; 2],
     wheel_lines: bool,
 }
@@ -55,6 +57,8 @@ impl Route {
             flush_at: None,
             queued: Vec::new(),
             held_drag: None,
+            left_down: false,
+            drag_escape: false,
             wheel: [0.; 2],
             wheel_lines: false,
         }
@@ -82,15 +86,17 @@ impl Route {
         if moving && let Some(last) = self.queued.last_mut().filter(|m| m["t"] == "k.mm") {
             // Only consecutive moves combine. A click or key is a fence.
             for axis in ["dx", "dy"] {
-                last[axis] =
-                    json!(last[axis].as_f64().unwrap_or(0.) + event[axis].as_f64().unwrap_or(0.));
+                last[axis] = json!(
+                    (last[axis].as_f64().unwrap_or(0.) + event[axis].as_f64().unwrap_or(0.))
+                        .clamp(-65536., 65536.)
+                );
             }
             return Ok(());
         }
         ensure!(self.queued.len() < 128, "等待对端确认时键鼠输入过多");
         event["route"] = json!(self.id);
         self.queued.push(event);
-        if !self.pending {
+        if self.mode == Mode::Driving && !self.pending {
             self.flush_at = Some(if moving {
                 Instant::now() + MOVE_INTERVAL
             } else {
@@ -98,6 +104,10 @@ impl Route {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn discard_drag_input(&mut self) {
+        self.queued.clear();
     }
 }
 
@@ -171,12 +181,10 @@ impl Worker {
         self.route.as_ref().map_or(Mode::Home, |r| r.mode)
     }
 
-    pub(super) fn tick_route(&mut self) -> Result<()> {
-        let Some(route) = self.route.as_mut() else {
-            return Ok(());
-        };
-        let now = Instant::now();
-        if route.last_rx.elapsed() >= route.timeout() {
+    pub(super) fn expire_route(&mut self) -> Result<()> {
+        if let Some(route) = &self.route
+            && route.last_rx.elapsed() >= route.timeout()
+        {
             let message = if route.pending {
                 "对端未确认，已收回键鼠"
             } else {
@@ -184,8 +192,16 @@ impl Worker {
             };
             self.home(true, None)?;
             self.status(message);
-            return Ok(());
         }
+        Ok(())
+    }
+
+    pub(super) fn tick_route(&mut self) -> Result<()> {
+        self.expire_route()?;
+        let Some(route) = self.route.as_mut() else {
+            return Ok(());
+        };
+        let now = Instant::now();
         if now >= route.next_beat {
             route.next_beat = now + BEAT;
             let driven = route.mode == Mode::Driven;
@@ -230,6 +246,7 @@ impl Worker {
             .as_u64()
             .filter(|n| (1..=9_007_199_254_740_991).contains(n));
         let current = self.route.as_ref().is_some_and(|r| Some(r.id) == id);
+        let legacy = m.get("route").is_none() && self.route.as_ref().is_some_and(|r| !r.heartbeat);
         match kind {
             "kvm.layout" => {
                 if let Some(layout) = Layout::from_wire(&m["pcSide"], &m["along"]) {
@@ -249,7 +266,7 @@ impl Worker {
                 }
             }
             "kvm.policy" | "kvm.link" => self.peer_policy(m)?,
-            "kvm.caps" if current || m.get("route").is_none() => self.locks(m)?,
+            "kvm.caps" if current || legacy => self.locks(m)?,
             "kvm.take" => {
                 if let Some(id) = id {
                     self.take(id, m)?;
@@ -267,14 +284,22 @@ impl Worker {
                 });
             }
             "kvm.home" if current && self.mode() == Mode::Driving => {
+                let returning = offset(m).is_some()
+                    && self
+                        .route
+                        .as_ref()
+                        .is_some_and(|r| !r.pending && r.left_down);
                 let back = self
                     .route
                     .as_mut()
+                    .filter(|r| !r.pending)
                     .and_then(|r| r.held_drag.take())
                     .filter(|(id, _)| self.drag_files && m["drag"]["back"] == *id);
                 self.home(false, offset(m))?;
-                if let Some((_, paths)) = back {
-                    self.native(json!({"cmd":"dragLocal", "drag":"back", "paths":paths}))?;
+                if let Some((tag, paths)) = back {
+                    self.native(json!({"cmd":"dragLocal", "drag":tag, "paths":paths}))?;
+                } else if returning {
+                    self.expect_drag(m)?;
                 }
             }
             "kvm.release" => {
@@ -305,7 +330,7 @@ impl Worker {
                     r.last_rx = Instant::now();
                 }
             }
-            _ if kind.starts_with("k.") && (current || m.get("route").is_none()) => {
+            _ if kind.starts_with("k.") && (current || legacy) => {
                 self.inject(m)?;
             }
             _ => {}
@@ -350,17 +375,35 @@ impl Worker {
                 {
                     let released = event["t"] == "k.mu" && event["b"] == 0;
                     let escape = event["t"] == "k.kd" && event["code"] == "Escape";
+                    // Consume both halves locally. Otherwise drag.cancel can
+                    // beat k.kd to the peer and Esc reaches the foreground app.
+                    if event["code"] == "Escape" && (r.drag_escape || r.held_drag.is_some()) {
+                        r.drag_escape = escape;
+                        if escape && r.held_drag.take().is_some() {
+                            self.drag_event(Event::DragCancel)?;
+                        }
+                        return Ok(());
+                    }
+                    if released || escape {
+                        r.left_down = false;
+                    } else if event["t"] == "k.md" && event["b"] == 0 {
+                        r.left_down = true;
+                    }
                     r.enqueue(event)?;
-                    if (released || escape) && r.held_drag.take().is_some() {
-                        self.drag_event(if released {
-                            Event::DragDrop
-                        } else {
-                            Event::DragCancel
-                        })?;
+                    if released && r.held_drag.take().is_some() {
+                        self.drag_event(Event::DragDrop)?;
                     }
                 }
             }
-            "return" if self.mode() == Mode::Driven => self.home(true, offset(m))?,
+            "return" if self.mode() == Mode::Driven => {
+                let paths =
+                    if self.drag_files && offset(m).is_some() && self.incoming_drag.is_none() {
+                        local_paths(m)
+                    } else {
+                        Vec::new()
+                    };
+                self.home_with_files(true, offset(m), paths)?;
+            }
             "local" if self.mode() == Mode::Driven => self.home(true, None)?,
             "adminWindow" | "letGo" if self.mode() == Mode::Driven => {
                 self.home(true, None)?;
@@ -407,22 +450,14 @@ impl Worker {
             "heartbeat":true, "crossingModifierV1":keyboard,
             "crossingFlags":if keyboard { bits(&m["crossingFlags"]) } else { 0 },
         });
-        let paths: Vec<PathBuf> = m["drag"]["paths"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if !paths.is_empty() {
-            take["drag"] = json!({"count":paths.len()});
-        }
+        let paths = local_paths(m);
         let mut route = Route::new(Mode::Driving, id, layout, keyboard);
         let drag = (!paths.is_empty()).then(|| uuid::Uuid::new_v4().to_string());
         if let Some(tag) = &drag {
+            take["drag"] = json!({"count":paths.len(), "id":tag});
             route.held_drag = Some((tag.clone(), paths.clone()));
         }
+        self.clear_drag()?;
         self.route = Some(route);
         self.native(json!({"cmd":"emergencyActive", "on":true}))?;
         self.refresh_keyboard()?;
@@ -430,8 +465,7 @@ impl Worker {
         if let Some(tag) = drag {
             self.drag_event(Event::DragStart(tag, paths))?;
         }
-        self.notify(Event::Mode(Mode::Driving));
-        Ok(())
+        self.drag_event(Event::Mode(Mode::Driving))
     }
 
     fn accept(&mut self, m: &Value) -> Result<()> {
@@ -479,6 +513,7 @@ impl Worker {
         if self.mode() == Mode::Driven {
             self.home(false, None)?;
         }
+        self.clear_drag()?;
         let fallback = self
             .monitors
             .incoming
@@ -512,7 +547,10 @@ impl Worker {
             "t":"kvm.accept", "route":id, "keyboard":keyboard,
             "crossingModifierV1":modifiers, "heartbeat":m["heartbeat"] == true
         }))?;
-        self.notify(Event::Mode(Mode::Driven));
+        self.drag_event(Event::Mode(Mode::Driven))?;
+        if mouse {
+            self.expect_drag(m)?;
+        }
         Ok(())
     }
 
@@ -527,7 +565,7 @@ impl Worker {
         }
         self.native(json!({
             "cmd":"armReturn", "on":true, "side":r.layout.side,
-            "zones":zones, "resistancePx":120, "requireModifier":r.modifiers
+            "zones":zones, "resistancePx":self.settings.resistance_px, "requireModifier":r.modifiers
         }))
     }
 
@@ -535,10 +573,46 @@ impl Worker {
         let Some(route) = self.route.as_mut().filter(|r| r.mode == Mode::Driven) else {
             return Ok(());
         };
-        let Some(mut event) = checked_event(m, route) else {
+        let Some(event) = checked_event(m, route) else {
             return Ok(());
         };
-        route.last_rx = Instant::now();
+        if !route.heartbeat {
+            // A backlogged stream of mouse moves cannot renew a negotiated
+            // route lease. 3.3.5 instead uses input and session ping/pong.
+            route.last_rx = Instant::now();
+        }
+        if event["code"] == "Escape" && (route.drag_escape || self.incoming_drag.is_some()) {
+            route.drag_escape = event["t"] == "k.kd";
+            if route.drag_escape && self.incoming_drag.is_some() {
+                self.cancel_drag()?;
+            }
+            return Ok(());
+        }
+        if self
+            .incoming_drag
+            .as_ref()
+            .is_some_and(|d| d.waiting.is_some())
+        {
+            // A fast button-up may beat the manifest, or the Mac panel's
+            // mouseDown. Keep it behind the moves that chose the drop target.
+            return route.enqueue(event);
+        }
+        self.inject_event(event)
+    }
+
+    pub(super) fn flush_drag(&mut self) -> Result<()> {
+        if let Some(route) = self.route.as_mut().filter(|r| r.mode == Mode::Driven) {
+            for event in std::mem::take(&mut route.queued) {
+                self.inject_event(event)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn inject_event(&mut self, mut event: Value) -> Result<()> {
+        let Some(route) = self.route.as_mut() else {
+            return Ok(());
+        };
         if event["t"] == "k.mm" || event["t"] == "k.wh" {
             let wheel = event["t"] == "k.wh";
             let lines = event["mode"] == "line";
@@ -561,7 +635,7 @@ impl Worker {
                 let mut delta = event[*key].as_f64().unwrap_or_default() * factor;
                 // The macOS injector consumes whole wheel units; Windows
                 // accumulates sub-notch deltas inside its native injector.
-                if cfg!(target_os = "macos") && wheel && speed != 100 {
+                if cfg!(target_os = "macos") && wheel {
                     delta += route.wheel[i];
                     route.wheel[i] = delta.fract();
                     delta = delta.trunc();
@@ -576,27 +650,28 @@ impl Worker {
             return self.native(json!({"cmd":"crossingFlags", "flags":event["flags"]}));
         }
         let dropped = event["t"] == "k.mu" && event["b"] == 0;
-        let escape = event["t"] == "k.kd" && event["code"] == "Escape";
         self.native(json!({"cmd":"inject", "ev":event}))?;
-        if escape && self.native_drag.is_some() {
-            self.cancel_drag();
-        }
-        if dropped {
-            self.native_drag = None;
-            self.incoming_drag = None;
+        if dropped && self.incoming_drag.take().is_some() {
             self.drag_event(Event::DragDrop)?;
         }
         Ok(())
     }
 
     pub(super) fn home(&mut self, tell_peer: bool, point: Option<f64>) -> Result<()> {
+        self.home_with_files(tell_peer, point, Vec::new())
+    }
+
+    fn home_with_files(
+        &mut self,
+        tell_peer: bool,
+        point: Option<f64>,
+        paths: Vec<PathBuf>,
+    ) -> Result<()> {
         let Some(r) = self.route.take() else {
             return Ok(());
         };
-        let back = self
-            .incoming_drag
-            .take()
-            .filter(|_| self.native_drag.is_some());
+        let back = self.incoming_drag.as_ref().and_then(|d| d.wire_id.as_ref());
+        let outgoing = (!paths.is_empty()).then(|| uuid::Uuid::new_v4().to_string());
         let mut capture = json!({"cmd":"capture", "on":false});
         let message = if r.mode == Mode::Driving {
             if let Some(point) = point {
@@ -613,12 +688,17 @@ impl Worker {
                 home["offset"] = json!(self.monitors.to_peer(r.layout, point));
                 if let Some(id) = back {
                     home["drag"] = json!({"back":id});
+                } else if let Some(tag) = &outgoing {
+                    home["drag"] = json!({"count":paths.len(), "id":tag});
                 }
             }
             home
         };
         // Try *all* releases even if one pipe/queue has already failed.
-        let mut result = self.native(capture);
+        // Cancel OLE before releasing injected buttons: an up can otherwise
+        // turn a return, timeout or disconnect into a drop.
+        let mut result = self.clear_drag();
+        result = result.and(self.native(capture));
         for command in [
             json!({"cmd":"armReturn", "on":false}),
             json!({"cmd":"releaseAll"}),
@@ -629,13 +709,14 @@ impl Worker {
         if tell_peer {
             result = result.and(self.send(message));
         }
+        if result.is_ok()
+            && let Some(tag) = outgoing
+        {
+            result = self.drag_event(Event::DragStart(tag, paths));
+        }
         // Mode(Home) cancels only held drags. A released file promise may
         // still be streaming after the pointer has returned.
-        if let Some(tag) = self.native_drag.take() {
-            result = result.and(self.native(json!({"cmd":"dragCancel","drag":tag})));
-        }
-        self.notify(Event::Mode(Mode::Home));
-        result
+        result.and(self.drag_event(Event::Mode(Mode::Home)))
     }
 }
 

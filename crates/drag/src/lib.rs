@@ -16,7 +16,10 @@ use flume::{Receiver, Sender};
 use receive::Receiving;
 use send::Sending;
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use twindesk_core::Mode;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,9 +42,14 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Event {
     Status(String),
-    Arm { wire_id: String, command: Value },
+    Arm {
+        wire_id: String,
+        command: Value,
+    },
     Helper(Value),
     Policy(bool),
+    /// Forget any outstanding file IDs for this incoming manifest only.
+    Retired(String),
 }
 
 struct Ports {
@@ -76,9 +84,18 @@ struct Worker {
     settings: Settings,
     peer_accepts: bool,
     mode: Mode,
-    released_before_start: bool,
+    expected: Option<Expected>,
     tx: Option<Sending>,
     rx: Option<Receiving>,
+}
+
+// Local input grants one drag at the crossing. Its event and the wire
+// manifest travel through different queues and can arrive in either order.
+struct Expected {
+    tag: uuid::Uuid,
+    count: usize,
+    wire_id: Option<String>,
+    since: Instant,
 }
 
 enum Wake {
@@ -97,13 +114,16 @@ pub fn run(
         settings,
         peer_accepts: false,
         mode: Mode::Home,
-        released_before_start: false,
+        expected: None,
         tx: None,
         rx: None,
     };
     worker.policy(true)?;
     while !commands.is_disconnected() && !worker.ports.outgoing.is_disconnected() {
         let wake = worker.wait(&commands);
+        if commands.is_disconnected() || worker.ports.outgoing.is_disconnected() {
+            break;
+        }
         let result = match wake {
             Some(Wake::Command(Err(_))) => break,
             Some(Wake::Command(Ok(command))) => worker.command(command),
@@ -153,6 +173,9 @@ impl Worker {
         match command {
             Command::Settings(settings) => {
                 self.settings = settings;
+                if !settings.receive {
+                    self.clear_expected();
+                }
                 if (!settings.send && self.tx.is_some()) || (!settings.receive && self.rx.is_some())
                 {
                     self.cancel();
@@ -160,30 +183,39 @@ impl Worker {
                 self.policy(true)?;
             }
             Command::Mode(mode) => {
-                if self.mode != mode {
-                    self.released_before_start = false;
+                if self.mode == mode {
+                    return Ok(());
                 }
+                // An early manifest may race Home -> Driven (take) or
+                // Driving -> Home (new files brought back by the driver).
+                let entering = matches!(
+                    (self.mode, mode),
+                    (Mode::Home, Mode::Driven) | (Mode::Driving, Mode::Home)
+                );
+                self.clear_expected();
                 self.mode = mode;
-                if let Some(rx) = &mut self.rx {
-                    if mode == Mode::Driven {
-                        rx.arm(&self.ports)?;
-                    } else if !rx.released() {
-                        self.cancel();
-                    }
+                if self
+                    .rx
+                    .as_ref()
+                    .is_some_and(|rx| !rx.released() && (rx.armed() || !entering))
+                {
+                    self.cancel();
                 }
                 if mode != Mode::Driving && self.tx.as_ref().is_some_and(|tx| !tx.released) {
                     self.cancel();
                 }
             }
             Command::Start(tag, paths) => {
-                if !self.settings.send || !self.peer_accepts || self.mode == Mode::Driven {
+                if !self.settings.send || !self.peer_accepts {
                     self.ports.status("对方或本机未启用跨屏文件拖放");
                 } else if self.tx.is_some() || self.rx.is_some() {
                     self.ports.status("上一次文件拖放尚未完成");
                 } else {
-                    // Start is trusted local input, sent immediately after
-                    // kvm.take, possibly just before Mode(Driving).
-                    self.tx = Some(Sending::start(tag, paths)?);
+                    // A local return edge starts a new transfer just before
+                    // Mode(Home). The other machine now owns the release.
+                    let mut tx = Sending::start(tag, paths)?;
+                    tx.released = self.mode == Mode::Driven;
+                    self.tx = Some(tx);
                     self.ports.status("正在发送拖放文件");
                 }
             }
@@ -192,14 +224,29 @@ impl Worker {
                     rx.release();
                 } else if let Some(tx) = &mut self.tx {
                     tx.released = true;
-                } else if self.mode == Mode::Driven {
-                    // A slow directory walk may finish after the button-up.
-                    // Don't manufacture a new held button in that case.
-                    self.released_before_start = true;
                 }
             }
             Command::Cancel => self.cancel(),
             Command::Wire(msg) => self.wire(msg)?,
+            Command::Helper(msg) if msg["event"] == "dragExpected" => {
+                // Only the local input worker emits this, never Command::Wire.
+                if self.settings.receive
+                    && self.mode != Mode::Driving
+                    && self.tx.is_none()
+                    && !self.rx.as_ref().is_some_and(Receiving::armed)
+                {
+                    self.expected = Some(Expected {
+                        tag: msg["tag"].as_str().context("缺少本机拖放编号")?.parse()?,
+                        count: msg["count"].as_u64().context("缺少拖放项目数")? as usize,
+                        wire_id: msg["wireId"].as_str().map(str::to_owned),
+                        since: Instant::now(),
+                    });
+                    self.arm()?;
+                } else {
+                    self.ports
+                        .helper(json!({"cmd":"dragCancel","drag":msg["tag"]}))?;
+                }
+            }
             Command::Helper(msg) => {
                 if let Some(rx) = self.rx.as_mut().filter(|rx| msg["drag"] == rx.tag) {
                     if rx.event(&msg, &self.ports)? {
@@ -222,9 +269,31 @@ impl Worker {
                 }
                 self.policy(false)?;
             }
-            Some("drag.start") => self.incoming(msg)?,
+            Some("drag.start") => {
+                let Some(id) = msg["drag"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 64)
+                    .map(str::to_owned)
+                else {
+                    return Ok(());
+                };
+                if self.rx.as_ref().is_some_and(|rx| rx.drag == id) {
+                    return Ok(());
+                }
+                let result = self.incoming(&id, msg);
+                if self.rx.as_ref().is_none_or(|rx| rx.drag != id) {
+                    self.ports.event(Event::Retired(id))?;
+                }
+                result?;
+            }
             Some("drag.cancel") => {
-                if self.rx.as_ref().is_some_and(|rx| msg["drag"] == rx.drag) {
+                if self.rx.as_ref().is_some_and(|rx| msg["drag"] == rx.drag)
+                    || self
+                        .expected
+                        .as_ref()
+                        .and_then(|e| e.wire_id.as_ref())
+                        .is_some_and(|id| msg["drag"] == *id)
+                {
                     self.cancel();
                 }
             }
@@ -273,25 +342,13 @@ impl Worker {
         Ok(())
     }
 
-    fn incoming(&mut self, msg: Value) -> Result<()> {
-        let Some(id) = msg["drag"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-        else {
-            return Ok(());
-        };
-        if !self.settings.receive
-            || self.mode == Mode::Driving
-            || self.released_before_start
-            || self.tx.is_some()
-            || self.rx.is_some()
-        {
+    fn incoming(&mut self, id: &str, msg: Value) -> Result<()> {
+        if !self.settings.receive || self.tx.is_some() || self.rx.is_some() {
             self.ports
                 .wire(json!({"t":"drag.end", "drag":id, "result":"cancelled"}))?;
             return Ok(());
         }
-        let id = id.to_owned();
-        let rx = match Receiving::new(id.clone(), msg) {
+        let rx = match Receiving::new(id.to_owned(), msg) {
             Ok(rx) => rx,
             Err(e) => {
                 self.ports
@@ -299,11 +356,24 @@ impl Worker {
                 return Err(e);
             }
         };
-        let rx = self.rx.insert(rx);
-        if self.mode == Mode::Driven {
-            rx.arm(&self.ports)?;
-        }
+        self.rx = Some(rx);
+        self.arm()?;
         self.ports.status("正在接收拖放文件");
+        Ok(())
+    }
+
+    fn arm(&mut self) -> Result<()> {
+        if let Some(rx) = &mut self.rx
+            && let Some(expected) = &self.expected
+        {
+            ensure!(
+                expected.since.elapsed() < Duration::from_secs(3)
+                    && expected.wire_id.as_ref().is_none_or(|id| id == &rx.drag),
+                "拖放与当前跨屏操作不符"
+            );
+            rx.arm(expected.tag.to_string(), expected.count, &self.ports)?;
+            self.expected = None;
+        }
         Ok(())
     }
 
@@ -335,17 +405,28 @@ impl Worker {
     }
 
     fn cancel(&mut self) {
-        if self.tx.is_some() || self.rx.is_some() {
+        if self.tx.is_some() || self.rx.is_some() || self.expected.is_some() {
             self.abort("cancelled");
             self.ports.status("文件拖放已取消");
         }
     }
 
+    fn clear_expected(&mut self) {
+        if let Some(expected) = self.expected.take() {
+            // Release the input queue even if manifest validation failed
+            // before we could start the native session.
+            let _ = self
+                .ports
+                .helper(json!({"cmd":"dragCancel", "drag":expected.tag.to_string()}));
+        }
+    }
+
     fn abort(&mut self, result: &str) {
+        self.clear_expected();
         if let Some(tx) = self.tx.take() {
-            if tx.announced {
-                let _ = self.ports.wire(json!({"t":"drag.cancel", "drag":tx.drag}));
-            }
+            // A Rust receiver may already be waiting for this ID from the
+            // crossing, even if the directory walk failed before drag.start.
+            let _ = self.ports.wire(json!({"t":"drag.cancel", "drag":tx.drag}));
             if let Some(id) = tx.current {
                 let _ = self.ports.wire(json!({"t":"file.cancel", "id":id}));
             }

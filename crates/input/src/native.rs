@@ -45,6 +45,7 @@ impl Helper {
             .with_context(|| format!("无法启动键鼠助手：{}", path.display()))?;
         let (tx, input) = flume::bounded(256);
         let (output, messages) = flume::bounded(512);
+        let (ended, drag_ends) = flume::bounded(4);
         let mut helper = Self {
             child,
             tx: Some(tx),
@@ -60,11 +61,11 @@ impl Helper {
         let stdout = helper.child.stdout.take().context("无法读取键鼠助手")?;
         thread::Builder::new()
             .name("input-stdout".into())
-            .spawn(move || read(stdout, output))
+            .spawn(move || read(stdout, output, ended))
             .context("无法启动键鼠助手读取线程")?;
         thread::Builder::new()
             .name("input-stdin".into())
-            .spawn(move || write(stdin, input))
+            .spawn(move || write(stdin, input, drag_ends))
             .context("无法启动键鼠助手写入线程")?;
         Ok(helper)
     }
@@ -155,7 +156,7 @@ impl Helper {
     }
 }
 
-fn read(stdout: ChildStdout, output: Sender<Value>) {
+fn read(stdout: ChildStdout, output: Sender<Value>, ended: Sender<String>) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
@@ -172,6 +173,13 @@ fn read(stdout: ChildStdout, output: Sender<Value>) {
             // A lost key-up is worse than returning control to the user.
             return;
         };
+        if matches!(
+            message["event"].as_str(),
+            Some("dragEnded" | "dragState" | "dragDone")
+        ) && let Some(tag) = message["drag"].as_str()
+        {
+            let _ = ended.try_send(tag.to_owned());
+        }
         if output
             .send_timeout(message, Duration::from_millis(100))
             .is_err()
@@ -181,11 +189,16 @@ fn read(stdout: ChildStdout, output: Sender<Value>) {
     }
 }
 
-fn write(mut stdin: ChildStdin, input: Receiver<Value>) {
+fn write(mut stdin: ChildStdin, input: Receiver<Value>, drag_ends: Receiver<String>) {
     let mut bytes = Vec::with_capacity(512);
+    let mut drag = None;
     while let Ok(message) = input.recv() {
         if input.is_disconnected() && message["cmd"] != "dragCancel" {
             continue; // never replay queued input on shutdown
+        }
+        if message["cmd"] == "dragStart" || message["cmd"] == "dragLocal" {
+            while drag_ends.try_recv().is_ok() {}
+            drag = message["drag"].as_str().map(str::to_owned);
         }
         bytes.clear();
         if serde_json::to_writer(&mut bytes, &message).is_err() {
@@ -196,6 +209,14 @@ fn write(mut stdin: ChildStdin, input: Receiver<Value>) {
             return;
         }
     }
+    // Even if the command queue was full, cancel before releaseAll. Swift
+    // releases the synthetic button asynchronously over its refusal panel;
+    // EOF would terminate the helper before that mouse-up. OLE likewise
+    // needs its drag thread to wake and observe cancellation.
+    let drag = drag.filter(|tag| !drag_ends.try_iter().any(|id| id == *tag));
+    if let Some(tag) = &drag {
+        let _ = writeln!(stdin, "{}", json!({"cmd":"dragCancel", "drag":tag}));
+    }
     let _ = stdin.write_all(
         concat!(
             "{\"cmd\":\"capture\",\"on\":false}\n",
@@ -205,6 +226,14 @@ fn write(mut stdin: ChildStdin, input: Receiver<Value>) {
         )
         .as_bytes(),
     );
+    if let Some(tag) = drag {
+        let until = Instant::now() + Duration::from_millis(250);
+        while let Ok(id) = drag_ends.recv_deadline(until) {
+            if id == tag {
+                break;
+            }
+        }
+    }
     // EOF makes both native helpers release again, restore the cursor and exit.
 }
 
@@ -213,6 +242,8 @@ impl Drop for Helper {
         self.tx.take();
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
+            // Keep stdout flowing until the native cleanup has run.
+            self.messages.try_iter().take(512).for_each(drop);
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
                 Ok(None) => thread::sleep(Duration::from_millis(10)),

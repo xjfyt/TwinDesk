@@ -174,7 +174,7 @@ pub struct Sending {
     pub drag: String,
     pub output: Option<Receiver<Result<Value>>>,
     pub released: bool,
-    pub announced: bool,
+    announced: bool,
     pub current: Option<String>,
     accepted: Sender<()>,
     waiting: bool,

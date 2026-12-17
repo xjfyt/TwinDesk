@@ -11,7 +11,6 @@ use std::{
 };
 use tempfile::TempDir;
 use twindesk_core::transfer::Frame;
-use uuid::Uuid;
 
 pub struct Receiving {
     pub drag: String,
@@ -51,7 +50,7 @@ impl Receiving {
         let native = Native::new(root.path(), &manifest)?;
         Ok(Self {
             drag,
-            tag: Uuid::new_v4().to_string(),
+            tag: String::new(),
             manifest,
             unoffered,
             ids: HashMap::new(),
@@ -72,20 +71,25 @@ impl Receiving {
         })
     }
 
-    pub fn arm(&mut self, ports: &Ports) -> Result<()> {
-        if self.armed_at.is_none() {
-            ports.event(crate::Event::Arm {
-                wire_id: self.drag.clone(),
-                command: self
-                    .native
-                    .start(&self.tag, &self.manifest, self.root.path())?,
-            })?;
-            self.last = Instant::now();
-            self.armed_at = Some(self.last);
-            // A wire offer can race the input worker's Mode(Driven).
-            self.accept(ports)?;
-        }
-        Ok(())
+    pub fn armed(&self) -> bool {
+        self.armed_at.is_some()
+    }
+
+    pub fn arm(&mut self, tag: String, count: usize, ports: &Ports) -> Result<()> {
+        ensure!(
+            !self.armed() && self.manifest.items.len() == count,
+            "拖放项目数不符"
+        );
+        self.tag = tag;
+        ports.event(crate::Event::Arm {
+            wire_id: self.drag.clone(),
+            command: self
+                .native
+                .start(&self.tag, &self.manifest, self.root.path())?,
+        })?;
+        self.last = Instant::now();
+        self.armed_at = Some(self.last);
+        self.accept(ports)
     }
 
     pub fn offer(&mut self, id: &str, msg: &Value, ports: &Ports) -> Result<()> {
@@ -210,15 +214,18 @@ impl Receiving {
 
     /// True only when the native target and every network stream finished.
     pub fn step(&mut self, ports: &Ports) -> Result<bool> {
-        if self.armed_at.is_none() {
+        let Some(armed_at) = self.armed_at else {
             ensure!(
                 self.last.elapsed() < Duration::from_millis(1500),
                 "等待对方接管鼠标超时"
             );
             return Ok(false);
-        }
+        };
+        // Incoming bytes are progress for a copy, not evidence that the
+        // native drag still has an owner (e.g. a lost physical release).
         ensure!(
-            self.last.elapsed() < Duration::from_secs(120),
+            self.last.elapsed() < Duration::from_secs(120)
+                && (self.released() || armed_at.elapsed() < Duration::from_secs(120)),
             "文件拖放超时"
         );
         #[cfg(windows)]
@@ -238,8 +245,7 @@ impl Receiving {
         {
             if !self.started && !self.dropped {
                 ensure!(
-                    self.armed_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(5)),
+                    armed_at.elapsed() < Duration::from_secs(5),
                     "等待系统开始拖放超时"
                 );
             }
@@ -259,6 +265,7 @@ impl Receiving {
     }
 
     pub fn finish(self, result: &str, ports: &Ports) {
+        let _ = ports.event(crate::Event::Retired(self.drag.clone()));
         let success = result == "dropped";
         if self.armed_at.is_some() && !success {
             let _ = ports.helper(json!({"cmd":"dragCancel", "drag":self.tag}));
