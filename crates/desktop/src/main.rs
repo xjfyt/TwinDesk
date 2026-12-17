@@ -1,5 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod foreground;
+mod general;
+mod resident;
 mod shortcuts;
 mod view;
 
@@ -16,6 +19,7 @@ use twindesk_runtime::{Action, Command, Preferences, Runtime, View};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Connection,
+    General,
     Mouse,
     Keyboard,
     Professional,
@@ -32,6 +36,7 @@ enum Choose {
 
 struct Desktop {
     runtime: Runtime,
+    resident: Option<resident::Resident>,
     shortcuts: shortcuts::Shortcuts,
     state: View,
     address: Entity<InputState>,
@@ -40,6 +45,7 @@ struct Desktop {
     message: String,
     saving: bool,
     forget: bool,
+    history_expanded: bool,
 }
 
 impl Desktop {
@@ -63,9 +69,24 @@ impl Desktop {
                 if this
                     .update(cx, |app, cx| {
                         let view = app.runtime.snapshot();
+                        #[cfg(windows)]
+                        if view.already_running
+                            && std::env::args_os().nth(1).as_deref()
+                                == Some(std::ffi::OsStr::new("--login"))
+                        {
+                            cx.quit();
+                            return;
+                        }
                         if app.state.code != view.code && view.code.is_some() {
                             app.page = Page::Connection;
                             app.forget = false;
+                        }
+                        #[cfg(target_os = "macos")]
+                        if view.unlock.request.is_some()
+                            && app.state.unlock.request != view.unlock.request
+                            && view.mode == twindesk_core::Mode::Home
+                        {
+                            app.page = Page::General;
                         }
                         if view.session != app.state.session || view.peer != app.state.peer {
                             app.message.clear();
@@ -87,6 +108,7 @@ impl Desktop {
         .detach();
         Self {
             runtime,
+            resident: resident::Resident::new(window, cx),
             shortcuts,
             state,
             address: cx.new(|cx| InputState::new(window, cx).placeholder("输入 IP 地址或 IP:端口")),
@@ -100,6 +122,7 @@ impl Desktop {
             message: String::new(),
             saving: false,
             forget: false,
+            history_expanded: false,
         }
     }
     fn submit(&mut self, cmd: Command, cx: &mut Context<Self>) {
@@ -211,6 +234,13 @@ impl Desktop {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::var_os("TWINDESK_MACHINE_DIR").is_some() {
+        if twindesk_runtime::run_machine().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {

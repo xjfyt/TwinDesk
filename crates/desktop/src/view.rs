@@ -1,9 +1,11 @@
+mod connection;
+mod control;
+mod sharing;
+
 use super::{Choose, Desktop, Page};
 use gpui_kit::{
     component::{
-        Disableable, StyledExt,
-        button::*,
-        input::{Input, Textarea},
+        Disableable, Sizable, StyledExt, Theme, button::*, scroll::ScrollableElement,
         switch::Switch,
     },
     prelude::FluentBuilder,
@@ -14,8 +16,9 @@ use twindesk_core::{Mode, crossing::Side};
 use twindesk_runtime::{Action, Command, Preferences, ProOperation, RETURN_KEYS};
 use twindesk_session::discovery::Platform;
 
-// Original paths and tile colours: mac/control.js and mac/ui-*.js.
-const TABS: [(Page, &str, u32, u32, &str); 6] = [
+// TwinDesk 3.3.5 (C) 2026 inukaasith, GPL-3.0: mac/control.js, windows/ui-kit.js
+// and the tab definitions in ui-*.js. The last group sits below a rule.
+const TABS: [(Page, &str, u32, u32, &str); 7] = [
     (
         Page::Connection,
         "连接",
@@ -42,7 +45,7 @@ const TABS: [(Page, &str, u32, u32, &str); 6] = [
         "登录与 UAC",
         0x5ac8fa,
         0x007aff,
-        "M10 2.5l6 2v5q0 5-6 8-6-3-6-8v-5z M7.5 9.5l2 2 3.5-4",
+        "M1.5 8.5h11v8h-11z M4 11.3h1 M7 11.3h1 M10 11.3h0 M5 13.9h4 M14 5h4.5v4.5H14z M15.1 5V3.9a1.15 1.15 0 0 1 2.3 0V5",
     ),
     (
         Page::Clipboard,
@@ -57,6 +60,13 @@ const TABS: [(Page, &str, u32, u32, &str); 6] = [
         0x64d2ff,
         0x0a84ff,
         "M10 2.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15z M2.5 10h15 M10 2.5c-2.2 2.3-2.2 12.7 0 15 M10 2.5c2.2 2.3 2.2 12.7 0 15",
+    ),
+    (
+        Page::General,
+        "通用",
+        0xaeaeb2,
+        0x636366,
+        "M10 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M10 2.5v2 M10 15.5v2 M2.5 10h2 M15.5 10h2 M4.7 4.7l1.4 1.4 M13.9 13.9l1.4 1.4 M4.7 15.3l1.4-1.4 M13.9 6.1l1.4-1.4",
     ),
 ];
 
@@ -75,9 +85,9 @@ fn icon(path: &str) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
 
-// Transfer progress can repaint the whole window many times a second.
-// Reuse the decoded image identities instead of invalidating GPUI's cache.
-static TAB_ICONS: LazyLock<[Arc<Image>; 6]> = LazyLock::new(|| TABS.map(|tab| icon(tab.4)));
+// Reuse image identities during progress repaints.
+static TAB_ICONS: LazyLock<[Arc<Image>; TABS.len()]> =
+    LazyLock::new(|| TABS.map(|tab| icon(tab.4)));
 static LOGOS: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
     let bytes: [&[u8]; 2] = [
         include_bytes!("../assets/sidebar-icon-light@2x.png"),
@@ -86,477 +96,460 @@ static LOGOS: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
     bytes.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec())))
 });
 
-#[derive(Clone)]
-struct PeerScreen;
+const ACCENT: u32 = 0x0a84ff;
+type Flag = fn(&mut Preferences) -> &mut bool;
+type Sections = Vec<(&'static str, Div)>;
 
-fn screen_tile() -> Div {
+// Components (including text fields and scrollbars) use the Kit theme rather
+// than the surrounding Div's foreground. Kit starts in light mode.
+fn sync_theme(window: &mut Window, cx: &mut App) {
+    Theme::sync_system_appearance(Some(window), cx);
+    Theme::update(cx, |theme| {
+        let dark = theme.is_dark();
+        theme.radius = px(6.);
+        theme.primary = rgb(ACCENT).into();
+        theme.button_primary = theme.primary;
+        theme.button_primary_hover = rgb(0x2391ff).into();
+        theme.button_primary_active = rgb(0x0071e5).into();
+        theme.button_primary_foreground = rgb(0xffffff).into();
+        theme.switch_thumb = rgb(0xffffff).into();
+        theme.switch = rgba(if dark { 0xffffff29 } else { 0x0000001f }).into();
+        theme.button = rgba(if dark { 0xffffff10 } else { 0xffffff90 }).into();
+        theme.button_hover = rgba(if dark { 0xffffff20 } else { 0xffffffdc }).into();
+        theme.button_active = rgba(if dark { 0xffffff26 } else { 0x0000000f }).into();
+    });
+}
+
+fn muted(dark: bool) -> Rgba {
+    rgb(if dark { 0xa9a9b1 } else { 0x62626a })
+}
+
+fn good(dark: bool) -> Rgba {
+    rgb(if dark { 0x32d74b } else { 0x30b94d })
+}
+
+fn dot(color: Rgba, size: f32) -> Div {
+    div().flex_none().size(px(size)).rounded_full().bg(color)
+}
+
+fn hint(dark: bool, text: impl Into<SharedString>) -> Div {
     div()
-        .h_flex()
-        .justify_center()
-        .w(px(106.))
-        .h(px(40.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgba(0x80808055))
+        .text_size(px(12.))
+        .line_height(px(17.))
+        .text_color(muted(dark))
+        .child(text.into())
 }
 
-impl Render for PeerScreen {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        screen_tile()
-            .bg(rgb(0x0874d1))
-            .text_color(rgb(0xffffff))
-            .child("对方")
-    }
+fn note(text: impl Into<SharedString>, warning: bool) -> Div {
+    div()
+        .flex_none()
+        .rounded(px(10.))
+        .py(px(10.))
+        .px(px(14.))
+        .bg(rgba(if warning { 0xe8a10c27 } else { 0x0a84ff20 }))
+        .child(text.into())
 }
 
-fn card(dark: bool) -> Div {
+fn stack() -> Div {
+    div().v_flex().flex_none().w_full().gap(px(16.))
+}
+
+fn titled(title: &'static str, body: Div) -> Div {
     div()
         .v_flex()
+        .flex_none()
         .w_full()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(rgba(if dark { 0xffffff22 } else { 0xffffffcc }))
-        .bg(rgba(if dark { 0xffffff0e } else { 0xffffff88 }))
-        .shadow_sm()
-        .px(px(14.))
-        .py(px(4.))
+        .gap(px(6.))
+        .child(
+            div()
+                .px(px(2.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(body)
 }
 
-fn row(label: impl Into<SharedString>) -> Div {
+// Two inset edges and a very soft outer shadow, as in shared/ui-glass.css.
+fn glass(dark: bool, selected: bool) -> Div {
+    let (fill, light, shade, shadow) = match (dark, selected) {
+        (false, false) => (0xffffff80, 0xfffffff2, 0xffffff66, 0x0000000d),
+        (false, true) => (0x3299ff99, 0xfffffff2, 0xffffff66, 0x00000012),
+        (true, false) => (0xffffff06, 0xffffff21, 0xffffff0a, 0x0000002e),
+        (true, true) => (0x228eff74, 0xffffff33, 0xffffff0f, 0x00000033),
+    };
+    div().bg(rgba(fill)).shadow(vec![
+        BoxShadow::new(px(1.), px(1.), rgba(light).into()).inset(),
+        BoxShadow::new(px(-1.), px(-1.), rgba(shade).into()).inset(),
+        BoxShadow::new(
+            px(0.),
+            px(if selected { 2. } else { 6. }),
+            rgba(shadow).into(),
+        )
+        .blur_radius(px(if selected { 10. } else { 20. })),
+    ])
+}
+
+pub(super) fn card(dark: bool) -> Div {
+    glass(dark, false)
+        .v_flex()
+        .flex_none()
+        .w_full()
+        .rounded(px(10.))
+        .px(px(14.))
+}
+
+fn divider(dark: bool) -> Div {
+    div()
+        .flex_none()
+        .h(px(1.))
+        .bg(rgba(if dark { 0xffffff10 } else { 0x00000010 }))
+}
+
+fn rows(dark: bool, items: impl IntoIterator<Item = Div>) -> Div {
+    let mut group = card(dark);
+    for (i, item) in items.into_iter().enumerate() {
+        group = group.when(i > 0, |g| g.child(divider(dark))).child(item);
+    }
+    group
+}
+
+fn line() -> Div {
     div()
         .h_flex()
+        .flex_none()
         .min_h(px(44.))
+        .py(px(8.))
         .gap(px(12.))
-        .justify_between()
-        .child(div().flex_1().min_w_0().child(label.into()))
+}
+
+pub(super) fn row(label: impl Into<SharedString>) -> Div {
+    line().child(div().flex_1().min_w_0().child(label.into()))
+}
+
+fn details(dark: bool, label: impl Into<SharedString>, help: impl Into<SharedString>) -> Div {
+    div()
+        .v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(1.))
+        .child(label.into())
+        .child(hint(dark, help))
+}
+
+fn button(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .small()
+        .label(title)
+        .flex_none()
+        .text_size(px(12.))
+}
+
+fn primary(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Button {
+    button(id, title).primary()
+}
+
+fn segment(id: impl Into<ElementId>, title: &'static str, active: bool, dark: bool) -> Button {
+    button(id, title)
+        .ghost()
+        .aria_selected(active)
+        .when(active, |b| {
+            b.bg(rgba(if dark { 0xffffff25 } else { 0xffffffcf }))
+                .shadow_sm()
+        })
+}
+
+fn segments(dark: bool) -> Div {
+    div()
+        .h_flex()
+        .flex_none()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(rgba(if dark { 0xffffff14 } else { 0x00000012 }))
+}
+
+fn drag_region() -> Div {
+    div().when(cfg!(target_os = "macos"), |area| {
+        area.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+    })
 }
 
 impl Desktop {
-    fn toggle(
-        &self,
-        label: &'static str,
-        field: fn(&mut Preferences) -> &mut bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let value = *field(&mut self.state.settings.clone());
-        row(label).child(
-            Switch::new(label)
-                .accessibility_label(label)
-                .checked(value)
-                .disabled(self.saving || self.state.port == 0)
-                .on_click(
-                    cx.listener(move |app, on: &bool, _, cx| app.save(|p| *field(p) = *on, cx)),
-                ),
-        )
+    fn switch(&self, label: &'static str, field: Flag, cx: &mut Context<Self>) -> Switch {
+        Switch::new(label)
+            .accessibility_label(label)
+            .color(rgb(ACCENT))
+            .checked(*field(&mut self.state.settings.clone()))
+            .disabled(self.saving || self.state.port == 0)
+            .on_click(cx.listener(move |app, on: &bool, _, cx| app.save(|p| *field(p) = *on, cx)))
     }
 
-    fn connection(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn toggle(&self, label: &'static str, field: Flag, cx: &mut Context<Self>) -> Div {
+        row(label).child(self.switch(label, field, cx))
+    }
+
+    fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.forget = false;
+            self.message.clear();
+            cx.notify();
+        }
+    }
+
+    fn sidebar(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let focus = window
+            .use_keyed_state("nav-focus", cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
         let state = &self.state;
-        let mut body = div().v_flex().gap(px(14.));
-        if let Some((name, code)) = &state.code {
-            let code = code.clone();
-            return body.child(
-                card(dark)
-                    .gap(px(12.))
-                    .py(px(16.))
-                    .child(format!("与 {name} 配对"))
-                    .child("请核对两台电脑上显示的六位数字。如果数字相同，在两边确认。")
-                    .when(state.settings.mouse && state.settings.driven, |card| {
-                        card.child(if state.professional.active {
-                            "配对后对方可控制本机，包括管理员窗口和 UAC 提示。"
-                        } else if !state.settings.keyboard {
-                            "配对后对方可使用鼠标控制本机。"
-                        } else {
-                            "配对后对方可使用键鼠控制本机。"
-                        })
-                    })
-                    .when(state.settings.receive_files, |card| {
-                        card.child("配对后对方可发送文件到本机接收目录。")
-                    })
+        let p = &state.settings;
+        let has_focus = focus.is_focused(window);
+        let status = if state.code.is_some() {
+            "请核对配对码"
+        } else if state.peer.is_some() {
+            "已连接"
+        } else if !state.connection.is_empty() && state.connection != "等待连接" {
+            &state.connection
+        } else {
+            "未连接"
+        };
+        let color = if state.code.is_some() || state.port == 0 {
+            rgb(0xffb340)
+        } else if state.peer.is_some() {
+            good(dark)
+        } else {
+            rgb(if dark { 0x6c6c70 } else { 0xa1a1a6 })
+        };
+        let brand = drag_region()
+            .h_flex()
+            .flex_none()
+            .gap(px(14.))
+            .pl(px(4.))
+            .pr(px(8.))
+            .pt(px(6.))
+            .pb(px(20.))
+            .child(
+                img(LOGOS[usize::from(dark)].clone())
+                    .flex_none()
+                    .size(px(60.)),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(32.))
+                            .text_size(px(18.))
+                            .line_height(px(22.))
                             .font_weight(FontWeight::BOLD)
-                            .child(code.clone()),
+                            .child("TwinDesk"),
                     )
                     .child(
                         div()
                             .h_flex()
-                            .gap(px(8.))
-                            .child(Button::new("confirm").primary().label("数字相同").on_click(
-                                cx.listener(move |app, _, _, cx| {
-                                    app.submit(Command::Confirm(code.clone()), cx)
-                                }),
-                            ))
-                            .child(Button::new("reject").label("拒绝").on_click(
-                                cx.listener(|app, _, _, cx| app.submit(Command::Cancel, cx)),
-                            )),
+                            .gap(px(6.))
+                            .child(dot(color, 7.))
+                            .child(hint(dark, status.to_owned()).min_w_0().truncate()),
                     ),
             );
-        }
-        if let Some(name) = &state.peer {
-            body =
-                body.child(card(dark).child(
-                    row(name.clone()).child(Button::new("disconnect").label("断开连接").on_click(
-                        cx.listener(|app, _, _, cx| app.submit(Command::Disconnect, cx)),
-                    )),
-                ));
-        } else {
-            let mut nearby = card(dark).child(
-                row("附近的设备").child(
-                    Button::new("refresh")
-                        .label("刷新")
-                        .disabled(state.port == 0)
-                        .on_click(cx.listener(|app, _, _, cx| app.submit(Command::Refresh, cx))),
-                ),
-            );
-            if let Some(reason) = &state.discovery_error {
-                nearby = nearby.child(row(reason.clone()));
-            } else if state.nearby.is_empty() {
-                nearby = nearby.child(row("请在同一网络中的另一台电脑上打开 TwinDesk。"));
-            }
-            let mut index = 0usize;
-            for d in &state.nearby {
-                let os = match d.platform {
-                    Platform::Mac => "macOS",
-                    Platform::Windows => "Windows",
+        let mut nav = div().v_flex().track_focus(&focus).on_key_down(cx.listener(
+            |app, event: &KeyDownEvent, _, cx| {
+                let pages: Vec<_> = TABS
+                    .iter()
+                    .map(|t| t.0)
+                    .filter(|&page| cfg!(windows) || page != Page::Professional)
+                    .collect();
+                let current = pages.iter().position(|&page| page == app.page).unwrap_or(0);
+                let i = match event.keystroke.key.as_str() {
+                    "up" | "left" => (current + pages.len() - 1) % pages.len(),
+                    "down" | "right" => (current + 1) % pages.len(),
+                    "home" => 0,
+                    "end" => pages.len() - 1,
+                    _ => return,
                 };
-                for &addr in &d.addresses {
-                    nearby = nearby.child(
-                        row(format!(
-                            "{} · {os}{}",
-                            d.name,
-                            if d.invited { " · 邀请你连接" } else { "" }
-                        ))
-                        .child(addr.to_string())
-                        .child(
-                            Button::new(("connect", index))
-                                .label("连接")
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.submit(Command::Connect(addr), cx)
-                                })),
-                        ),
-                    );
-                    index += 1;
-                }
+                app.navigate(pages[i], cx);
+                cx.stop_propagation();
+            },
+        ));
+        for (index, (page, label, a, b, _)) in TABS.into_iter().enumerate() {
+            if page == Page::Professional && !cfg!(windows) {
+                continue;
             }
-            body = body.child(nearby).child(
-                card(dark).child(row("按地址连接")).child(
-                    div()
-                        .h_flex()
-                        .gap(px(8.))
-                        .pb(px(10.))
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.address)))
-                        .child(
-                            Button::new("dial")
-                                .primary()
-                                .label("连接")
-                                .disabled(state.port == 0)
-                                .on_click(cx.listener(|app, _, _, cx| app.connect(cx))),
-                        )
-                        .child(Button::new("cancel").label("取消").on_click(
-                            cx.listener(|app, _, _, cx| app.submit(Command::Cancel, cx)),
-                        )),
-                ),
-            );
-        }
-        if state.port > 0 {
-            let p = &state.settings;
-            let sharing = if p.recommended_sharing() {
-                row("双向键鼠、文件收发与跨屏拖放").child("已开启")
-            } else if !p.directory.is_absolute() {
-                row("请先在「文件共享」中选择接收目录")
-            } else {
-                row("双向键鼠、文件收发与跨屏拖放").child(
-                    Button::new("recommended-sharing")
-                        .label("一键开启")
-                        .disabled(self.saving)
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.save(Preferences::enable_recommended_sharing, cx)
-                        })),
-                )
+            if matches!(page, Page::Mouse | Page::Clipboard) {
+                nav = nav.child(div().flex_none().h(px(10.)));
+            } else if page == Page::General {
+                nav = nav.child(divider(dark).m(px(8.)));
+            }
+            let enabled = match page {
+                Page::Mouse => p.mouse,
+                Page::Keyboard => p.keyboard,
+                Page::Clipboard => p.clipboard,
+                Page::Files => p.receive_files,
+                Page::Professional => state.professional.active,
+                _ => false,
             };
-            body = body.child(card(dark).child(sharing));
-        }
-        let mut local = card(dark).child(row("这台电脑").child(state.name.clone()));
-        if state.port > 0 {
-            if !state.addresses.is_empty() {
-                local = local.child(
-                    row("本机 IP 地址").child(
-                        state
-                            .addresses
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(" · "),
-                    ),
-                );
-            }
-            local = local
-                .child(row("连接端口").child(state.port.to_string()))
-                .child(row("原生助手").child(if state.helper_installed {
-                    "已安装"
-                } else {
-                    "未安装 · 键鼠与跨屏拖放不可用"
-                }));
-            let Some(saved) = &state.paired else {
-                return body.child(local);
-            };
-            let mut forget = row(if self.forget {
-                format!("确认忘记 {}？", saved.name)
-            } else {
-                format!("已配对 · {}", saved.name)
-            });
-            if !self.forget
-                && state.peer.is_none()
-                && let Some(addr) = saved.address
-            {
-                forget = forget.child(Button::new("redial").label("重新连接").on_click(
-                    cx.listener(move |app, _, _, cx| app.submit(Command::Connect(addr), cx)),
-                ));
-            }
-            if self.forget {
-                forget = forget.child(Button::new("keep").label("取消").on_click(cx.listener(
-                    |app, _, _, cx| {
-                        app.forget = false;
-                        cx.notify()
-                    },
-                )));
-            }
-            local = local.child(
-                forget.child(
-                    Button::new("forget")
-                        .label(if self.forget {
-                            "确认移除"
-                        } else {
-                            "忘记设备"
-                        })
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            if app.forget {
-                                app.submit(Command::Forget, cx);
-                            }
-                            app.forget = !app.forget;
-                            cx.notify();
-                        })),
-                ),
-            );
-        }
-        body.child(local)
-    }
-
-    fn speed(
-        &self,
-        label: &'static str,
-        field: fn(&mut Preferences) -> &mut u16,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let value = *field(&mut self.state.settings.clone());
-        let mut control = row(format!("{label} · {value}%"));
-        for (id, title, percent) in [
-            (0, "−", value.saturating_sub(25).max(25)),
-            (1, "默认", 100),
-            (2, "+", (value + 25).min(400)),
-        ] {
-            control = control.child(
-                Button::new((label, id as usize))
-                    .label(title)
-                    .disabled(self.saving || value == percent || self.state.port == 0)
-                    .on_click(
-                        cx.listener(move |app, _, _, cx| app.save(|p| *field(p) = percent, cx)),
-                    ),
-            );
-        }
-        control
-    }
-
-    fn arrangement(&self, cx: &mut Context<Self>) -> Div {
-        let enabled = !self.saving && self.state.port != 0;
-        let slot = |side: Side, label: &'static str| {
-            let tile = screen_tile().id(label);
-            if side == self.state.settings.side {
-                tile.bg(rgb(0x0874d1))
-                    .text_color(rgb(0xffffff))
-                    .child(format!("对方 · {label}"))
-                    .when(enabled, |tile| {
-                        tile.cursor_move()
-                            .on_drag(PeerScreen, |_, _, _, cx| cx.new(|_| PeerScreen))
+            let active = self.page == page;
+            let handle = focus.clone();
+            let item = if active { glass(dark, true) } else { div() };
+            nav = nav.child(
+                item.id(label)
+                    .h_flex()
+                    .flex_none()
+                    .h(px(30.))
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(active && has_focus, |el| {
+                        el.border_1().border_color(rgba(0x0a84ff66)).px(px(7.))
                     })
-            } else {
-                tile.child(label).when(enabled, |tile| {
-                    tile.cursor_pointer()
-                        .hover(|style| style.bg(rgba(0x0a84ff22)))
-                        .drag_over::<PeerScreen>(|style, _, _, _| style.bg(rgba(0x0a84ff44)))
-                        .on_click(cx.listener(move |app, _, _, cx| app.save(|p| p.side = side, cx)))
-                        .on_drop(cx.listener(move |app, _: &PeerScreen, _, cx| {
-                            app.save(|p| p.side = side, cx)
-                        }))
-                })
-            }
-        };
+                    .when(!active, |el| {
+                        el.hover(move |s| s.bg(rgba(if dark { 0xffffff10 } else { 0x0000000d })))
+                    })
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        handle.focus(window, cx);
+                        app.navigate(page, cx);
+                    }))
+                    .child(
+                        div()
+                            .h_flex()
+                            .justify_center()
+                            .flex_none()
+                            .size(px(22.))
+                            .rounded(px(6.))
+                            .bg(gradient(a, b, 180.))
+                            .shadow(vec![
+                                BoxShadow::new(px(0.), px(1.), rgba(0xffffff38).into()).inset(),
+                            ])
+                            .child(img(TAB_ICONS[index].clone()).size(px(14.))),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(enabled, |el| el.child(dot(good(dark), 6.)))
+                    .when(
+                        page == Page::Connection && state.discovery_error.is_some(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .text_color(rgb(0xe8a10c))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("!"),
+                            )
+                        },
+                    ),
+            );
+        }
         div()
-            .v_flex()
-            .items_center()
-            .gap(px(6.))
-            .child(slot(Side::Top, "上方"))
+            .flex_none()
+            .w(px(220.))
+            .h_full()
+            .bg(rgba(if dark { 0xffffff03 } else { 0xffffff4d }))
+            .border_r_1()
+            .border_color(rgba(if dark { 0xffffff12 } else { 0x00000014 }))
             .child(
                 div()
-                    .h_flex()
-                    .gap(px(6.))
-                    .child(slot(Side::Left, "左侧"))
-                    .child(screen_tile().bg(rgba(0x80808022)).child("本机"))
-                    .child(slot(Side::Right, "右侧")),
-            )
-            .child(slot(Side::Bottom, "下方"))
-    }
-
-    fn choices<T: Copy + Eq + 'static>(
-        &self,
-        label: &'static str,
-        current: T,
-        options: impl IntoIterator<Item = (&'static str, T)>,
-        apply: impl Fn(&mut Preferences, T) + Copy + 'static,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut line = row(label);
-        for (index, (title, option)) in options.into_iter().enumerate() {
-            line = line.child(
-                Button::new((label, index))
-                    .label(title)
-                    .when(current == option, |button| button.primary())
-                    .disabled(self.saving || self.state.port == 0)
-                    .on_click(cx.listener(move |app, _, _, cx| app.save(|p| apply(p, option), cx))),
-            );
-        }
-        line
-    }
-
-    fn control(&self, dark: bool, cx: &mut Context<Self>) -> Div {
-        let state = &self.state;
-        let p = &state.settings;
-        let (family, side) = p.return_key().unwrap_or_default();
-        let keys = if cfg!(windows) {
-            ["Alt", "Ctrl", "Shift", "Win"]
-        } else {
-            ["Option", "Control", "Shift", "Command"]
-        };
-        let sides = ["右侧", "左侧", "左右均可"];
-        let mut body = div().v_flex().gap(px(14.));
-        if self.page == Page::Mouse {
-            body = body.child("将指针移出屏幕边缘，切换到另一台电脑。").child(
-                card(dark)
-                    .child(self.toggle("共享鼠标", |p| &mut p.mouse, cx))
-                    .child(self.toggle("使用本机控制对方", |p| &mut p.drive, cx))
-                    .child(self.toggle("允许对方控制本机", |p| &mut p.driven, cx)),
-            );
-            let axis = match p.side {
-                Side::Left | Side::Right => "垂直偏移（向下为正）",
-                Side::Top | Side::Bottom => "水平偏移（向右为正）",
-            };
-            let mut offset = row(format!("{axis} · {}", p.along));
-            for (label, step) in [("− 20", -20), ("归零", 0), ("+ 20", 20)] {
-                offset = offset.child(
-                    Button::new(label)
-                        .label(label)
-                        .disabled(self.saving || state.port == 0)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.save(
-                                |p| {
-                                    p.along = if step == 0 {
-                                        0
-                                    } else {
-                                        (p.along + step).clamp(-100000, 100000)
-                                    }
-                                },
-                                cx,
-                            )
-                        })),
-                );
-            }
-            body = body.child(
-                card(dark)
-                    .child(row("拖动蓝色屏幕或点击方位，设置对方电脑的位置。"))
-                    .child(self.arrangement(cx))
-                    .child(offset),
-            );
-            body = body.child(
-                card(dark)
-                    .child(self.choices(
-                        "边缘阻力",
-                        p.resistance_px,
-                        [("无", 0), ("轻", 60), ("默认", 120), ("强", 240)],
-                        |p, value| p.resistance_px = value,
-                        cx,
-                    ))
-                    .child(self.speed("本机指针速度", |p| &mut p.speed, cx))
-                    .child(self.speed("本机滚动速度", |p| &mut p.scroll_speed, cx))
-                    .child(self.toggle("反转滚动方向", |p| &mut p.reverse_scroll, cx))
-                    .child(self.toggle("全屏时停留在本机", |p| &mut p.stay_fullscreen, cx))
-                    .child(self.toggle("操作本机鼠标时收回控制权", |p| &mut p.take_back, cx)),
-            );
-        } else {
-            body = body
-                .child("在指针所在的电脑上输入。")
-                .child(
-                    card(dark)
-                        .child(self.toggle("共享键盘", |p| &mut p.keyboard, cx))
-                        .child(self.toggle(
-                            "跨系统时交换 Ctrl 与 Command",
-                            |p| &mut p.swap_ctrl_cmd,
-                            cx,
-                        ))
-                        .child(row("鼠标共享").child(if p.mouse {
-                            "已开启"
+                    .v_flex()
+                    .size_full()
+                    .px(px(10.))
+                    .pb(px(12.))
+                    .child(
+                        drag_region()
+                            .flex_none()
+                            .h(px(if cfg!(windows) { 16. } else { 46. })),
+                    )
+                    .child(brand)
+                    .when_some(state.peer.as_ref(), |sidebar, peer| {
+                        let status = if state.transport.is_empty() {
+                            "已连接".to_owned()
                         } else {
-                            "请在「鼠标」中开启"
-                        })),
-                )
-                .child(
-                    card(dark)
-                        .child(self.choices(
-                            "双击返回本机",
-                            family,
-                            keys.into_iter().zip(0..),
-                            move |p, i| p.hotkey = RETURN_KEYS[i][side].into(),
-                            cx,
-                        ))
-                        .child(self.choices(
-                            "返回键位置",
-                            side,
-                            sides.into_iter().zip(0..),
-                            move |p, i| p.hotkey = RETURN_KEYS[family][i].into(),
-                            cx,
-                        )),
-                );
-        }
-        let mode = match state.mode {
-            Mode::Home => "在本机",
-            Mode::Driving => "正在控制对方",
-            Mode::Driven => "由对方控制",
+                            state.transport.clone()
+                        };
+                        sidebar.child(
+                            glass(dark, true)
+                                .id("active-peer")
+                                .h_flex()
+                                .flex_none()
+                                .gap(px(10.))
+                                .px(px(8.))
+                                .h(px(58.))
+                                .rounded(px(9.))
+                                .mb(px(12.))
+                                .cursor_pointer()
+                                .on_click(
+                                    cx.listener(|app, _, _, cx| app.navigate(Page::Connection, cx)),
+                                )
+                                .child(connection::device(dark, cfg!(windows), false))
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(peer.clone()),
+                                        )
+                                        .child(hint(dark, status).truncate().text_size(px(11.))),
+                                )
+                                .child(dot(good(dark), 7.)),
+                        )
+                    })
+                    .child(nav)
+                    .overflow_y_scrollbar()
+                    .id("sidebar"),
+            )
+    }
+
+    fn header(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let title = TABS.iter().find(|t| t.0 == self.page).unwrap().1;
+        let description = match self.page {
+            Page::Mouse => "将指针移出屏幕边缘，切换到另一台电脑。",
+            Page::Keyboard => "在指针所在的电脑上输入。",
+            Page::Clipboard => "在一台电脑上复制，在另一台电脑上粘贴。",
+            Page::Files => "在两台电脑间拖放文件，或选择文件和文件夹发送。",
+            _ => "",
         };
-        body = body.child(
-            card(dark).child(row("键盘和鼠标").child(mode)).child(
-                row("收回鼠标和键盘控制权").child(
-                    Button::new("home")
-                        .label("返回本机")
-                        .disabled(state.peer.is_none())
-                        .on_click(cx.listener(|app, _, _, cx| app.action(Action::Home, cx))),
-                ),
-            ),
-        );
-        if !state.helper_installed {
-            body = body.child("请安装原生助手，并在系统设置中授予输入控制权限。");
-        } else if p.mouse {
-            let emergency = if cfg!(windows) {
-                "Ctrl+Alt+Win+Esc"
-            } else {
-                "Control+Option+Command+Esc"
-            };
-            body = body.child(format!(
-                "双击 {} 键（{}）返回本机；紧急停止请按 {emergency}。",
-                keys[family], sides[side]
-            ));
-        }
-        body.child(state.input.clone())
+        let master: Option<(&str, Flag)> = match self.page {
+            Page::Mouse => Some(("共享鼠标", |p| &mut p.mouse)),
+            Page::Keyboard => Some(("共享键盘", |p| &mut p.keyboard)),
+            Page::Clipboard => Some(("共享剪贴板", |p| &mut p.clipboard)),
+            _ => None,
+        };
+        div()
+            .h_flex()
+            .flex_none()
+            .gap(px(16.))
+            .pb(px(12.))
+            .child(
+                drag_region()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .line_height(px(31.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .when(!description.is_empty(), |el| {
+                        el.child(div().text_color(muted(dark)).child(description))
+                    }),
+            )
+            .when_some(master, |el, (label, field)| {
+                el.child(self.switch(label, field, cx))
+            })
+            .when(self.page == Page::Connection, |el| {
+                el.child(
+                    hint(dark, self.state.connection.clone())
+                        .max_w(relative(0.65))
+                        .text_right(),
+                )
+            })
     }
 
     fn professional(&self, dark: bool, cx: &mut Context<Self>) -> Div {
@@ -579,373 +572,299 @@ impl Desktop {
         } else {
             "普通模式"
         };
-        let refresh = Button::new("pro-refresh")
-            .label("刷新")
+        let refresh = button("pro-refresh", "刷新")
             .disabled(pro.busy || state.port == 0)
             .on_click(cx.listener(|app, _, _, cx| {
                 app.submit(Command::Professional(ProOperation::Refresh), cx)
             }));
-        let change = Button::new("pro-change")
-            .label(label)
+        let change = button("pro-change", label)
             .disabled(pro.busy || !pro.available || connected || state.port == 0)
             .on_click(
                 cx.listener(move |app, _, _, cx| app.submit(Command::Professional(operation), cx)),
             );
-        let mut body = div().v_flex().gap(px(14.))
-            .child("TwinDesk Professional · Windows")
-            .child("登录 Windows 后，使用另一台电脑的键鼠操作管理员窗口、UAC 提示和锁屏，或按 Ctrl+Alt+Del。")
-            .child(card(dark)
-                .child(row(pro.message.clone()).child(refresh))
-                .child(row("当前键鼠通道").child(route)))
-            .child("开启后，允许控制本机的已配对电脑也能确认管理员提示。启用和关闭都需要在本机获得管理员批准。")
-            .child(card(dark).child(row("已登录模式").child(change)));
+        let (node_op, node_label) = if pro.system {
+            (ProOperation::Enable, "撤销登录屏幕授权")
+        } else {
+            (ProOperation::EnableSystem, "允许登录前控制…")
+        };
+        let missing = state.paired.is_none()
+            || !state.settings.mouse
+            || !state.settings.driven
+            || !state.settings.keyboard;
+        let node = button("login-screen", node_label)
+            .disabled(
+                pro.busy
+                    || !pro.available
+                    || connected
+                    || state.port == 0
+                    || (!pro.system && missing),
+            )
+            .on_click(
+                cx.listener(move |app, _, _, cx| app.submit(Command::Professional(node_op), cx)),
+            );
+        let mut body = stack()
+            .child("使用另一台电脑的键鼠操作管理员窗口、UAC 提示和锁屏，或按 Ctrl+Alt+Del。")
+            .child(rows(dark, [row(pro.message.clone()).child(refresh), row("当前键鼠通道").child(route)]))
+            .child(note("开启后，允许控制本机的已配对电脑也能确认管理员提示。启用和关闭都需要在本机获得管理员批准。", true))
+            .child(rows(dark, [
+                row("登录与 UAC 服务").child(change),
+                row("重启或注销后的登录屏幕").child(node),
+            ]));
+        if pro.system {
+            if let Some(peer) = &state.paired {
+                body = body.child(card(dark).child(row("本机配对设备").child(peer.name.clone())));
+            }
+            body = body.child(hint(dark, if pro.node_running { "登录屏幕节点正在运行。" } else {
+                "登录屏幕授权已保存。无人登录时由机器节点接收键鼠，登录后交回桌面应用。撤销授权后仍保留已登录模式。"
+            }));
+        } else if missing {
+            body = body.child(hint(
+                dark,
+                "登录前控制需要先完成配对、开启鼠标和键盘共享并允许对方控制本机。",
+            ));
+        } else if let Some(peer) = &state.paired {
+            body = body.child(note(format!("允许后，Windows 将保留「{}」的机器级配对副本。即使桌面应用未启动，这台设备也能在登录屏幕操作键鼠。",peer.name), true));
+        }
         if connected {
             body = body.child("更改模式前，请先到「连接」页断开连接或取消配对。");
         }
         if !state.input.is_empty() {
             body = body.child(state.input.clone());
         }
-        body.child("重启或注销后，需先在本机登录 Windows 并打开 TwinDesk。")
-    }
-
-    fn clipboard(&self, dark: bool, cx: &mut Context<Self>) -> Div {
-        let p = &self.state.settings;
-        div()
-            .v_flex()
-            .gap(px(14.))
-            .child("在一台电脑上复制，在另一台电脑上粘贴。")
-            .child(
-                card(dark)
-                    .child(self.toggle("共享剪贴板", |p| &mut p.clipboard, cx))
-                    .child(self.toggle("发送本机剪贴板", |p| &mut p.send_clip, cx))
-                    .child(self.toggle("接收对方的剪贴板", |p| &mut p.receive_clip, cx)),
-            )
-            .child(
-                card(dark)
-                    .child(self.toggle("同步图片", |p| &mut p.pictures, cx))
-                    .child(self.toggle(
-                        "立即同步（关闭时仅在切换电脑时同步）",
-                        |p| &mut p.instant,
-                        cx,
-                    )),
-            )
-            .child(Textarea::new(&self.draft).h(px(80.)))
-            .child(
-                div()
-                    .h_flex()
-                    .gap(px(8.))
-                    .child(div().flex_1().child(self.state.clipboard.clone()))
-                    .child(
-                        Button::new("copy")
-                            .label("写入本机剪贴板")
-                            .primary()
-                            .disabled(self.state.peer.is_none() || !p.clipboard)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                let text = app.draft.read(cx).value().to_string();
-                                app.action(Action::Copy(text), cx);
+        #[cfg(windows)]
+        {
+            let mut group = card(dark).child(self.toggle(
+                "允许配对的 Mac 用 Touch ID 解锁",
+                |p| &mut p.touch_id,
+                cx,
+            ));
+            if state.settings.touch_id {
+                let unlock = &state.unlock;
+                let id = unlock.request.clone();
+                let label = if unlock.enrolled {
+                    "移除登记…"
+                } else if id.is_some() {
+                    "确认登记…"
+                } else {
+                    "添加 Mac…"
+                };
+                group = group.child(
+                    row("锁屏解锁").child(
+                        button("manage-touch-id", label)
+                            .disabled(
+                                pro.busy
+                                    || !state.via_service
+                                    || !unlock.ready
+                                    || state.settings.driven
+                                    || state.mode != Mode::Home,
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.action(Action::ManageTouchId(id.clone()), cx)
                             })),
                     ),
-            )
-    }
-
-    fn files(&self, dark: bool, cx: &mut Context<Self>) -> Div {
-        let state = &self.state;
-        let p = &state.settings;
-        let disabled = state.peer.is_none() || !p.send_files;
-        let mut paste = row("文件剪贴板").child(
-            Button::new("copy-files")
-                .label("复制给对方")
-                .disabled(disabled || !p.clipboard || !p.send_clip)
-                .on_click(cx.listener(|app, _, _, cx| app.copy_files(cx))),
-        );
-        if let Some((token, count)) = &state.paste {
-            let token = token.clone();
-            paste = paste.child(
-                Button::new("paste-files")
-                    .primary()
-                    .label(format!("粘贴 {count} 个文件"))
-                    .disabled(
-                        !p.clipboard || !p.receive_clip || !p.receive_files || state.peer.is_none(),
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.action(Action::PasteFiles(token.clone()), cx)
-                    })),
-            );
-        }
-        div()
-            .v_flex()
-            .gap(px(14.))
-            .child(
-                div()
-                    .id("send-zone")
-                    .v_flex()
-                    .items_center()
-                    .justify_center()
-                    .w_full()
-                    .min_h(px(132.))
-                    .gap(px(16.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgba(0x0a84ff77))
-                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                        if disabled {
-                            style
-                        } else {
-                            style.bg(rgba(0x0a84ff22)).border_color(rgb(0x0a84ff))
-                        }
-                    })
-                    .on_drop(cx.listener(|app, paths: &ExternalPaths, _, cx| {
-                        app.send(paths.paths().to_vec(), cx)
-                    }))
-                    .child(if state.peer.is_none() {
-                        "连接后即可发送文件"
-                    } else if !p.send_files {
-                        "请开启发送文件"
-                    } else {
-                        "将文件或文件夹拖到这里发送"
-                    })
-                    .child(
-                        div().h_flex().gap(px(8.)).children(
-                            [
-                                ("选择文件…", Choose::Files),
-                                ("选择文件夹…", Choose::Folders),
-                            ]
-                            .map(|(label, kind)| {
-                                Button::new(label).label(label).disabled(disabled).on_click(
-                                    cx.listener(move |app, _, _, cx| app.choose(kind, cx)),
-                                )
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                card(dark)
-                    .child(self.toggle("发送文件", |p| &mut p.send_files, cx))
-                    .child(if p.directory.is_absolute() {
-                        self.toggle("接收对方的文件", |p| &mut p.receive_files, cx)
-                    } else {
-                        row("请先选择接收文件夹，再开启文件接收")
-                    })
-                    .child(row(format!("保存到：{}", p.directory.display())).child(
-                        Button::new("directory").label("更改…").disabled(self.saving || state.port == 0).on_click(
-                            cx.listener(|app, _, _, cx| app.choose(Choose::Destination, cx)),
-                        ),
-                    ))
-                    .child(self.toggle("在电脑间拖动文件", |p| &mut p.edge_drag, cx)),
-            )
-            .child(card(dark).child(paste)
-                .child(self.toggle("使用系统文件快捷键", |p| &mut p.file_shortcuts, cx))
-                .child(div().pb(px(10.)).text_size(px(12.)).child(if !p.clipboard {
-                    "请先在「剪贴板」开启共享，并允许相应的文件和剪贴板方向。"
-                } else if p.file_shortcuts {
-                    "在本机复制文件后，按 Ctrl+Alt+C 共享清单；收到清单后，按 Ctrl+Alt+V 粘贴到接收目录。Mac 上 Alt 为 Option。仅在键鼠位于本机时生效。"
+                );
+                let guide = if !state.via_service {
+                    "先启用登录与 UAC，打开鼠标共享并通过局域网连接 Mac。"
+                } else if state.settings.driven {
+                    "登记或移除前，请在「鼠标」暂时关闭「允许对方控制本机」，保留本机控制对方。"
                 } else {
-                    "先在系统中复制文件，再点「复制给对方」。对方点击粘贴后，文件才传到接收目录。"
-                }))
-                .when_some(self.shortcuts.error, |card, message| card.child(row(message))))
-            .child(if !p.edge_drag {
-                "跨屏拖放已关闭，仍可使用上方发送区。"
-            } else if !p.mouse || !(p.drive || p.driven) {
-                "请开启共享鼠标，并至少选择一个控制方向。"
-            } else if !p.send_files {
-                "拖到对方需开启发送文件。"
-            } else if !state.helper_installed {
-                "跨屏拖放需要安装原生助手。"
-            } else if state.peer.is_none() {
-                "连接后，按住文件拖过屏幕边缘即可发送。"
-            } else if !state.can_drag_to_peer {
-                "对方尚未允许拖入，请检查对方的鼠标控制、接收文件和跨屏拖放设置。"
-            } else if !p.drive {
-                "对方控制本机时，可以选中本机文件并拖回对方屏幕。"
-            } else {
-                "对方已允许拖入。按住文件拖过屏幕边缘，在目标文件夹松开。"
-            })
-            .child(
-                card(dark).child(
-                    row(if state.files.is_empty() {
-                        "文件传输".to_owned()
-                    } else {
-                        state.files.clone()
-                    })
-                    .when(state.sending, |row| {
-                        let pause = !state.paused;
-                        row.child(Button::new("pause-files")
-                            .label(if pause { "暂停发送" } else { "继续发送" })
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.action(Action::PauseFiles(pause), cx)
-                            })))
-                    })
-                    .child(
-                        Button::new("cancel-files")
-                            .label("取消全部传输")
-                            .disabled(state.peer.is_none())
-                            .on_click(
-                                cx.listener(|app, _, _, cx| app.action(Action::CancelFiles, cx)),
-                            ),
-                    ),
-                ).when_some(state.last_received.clone(), |card, path| {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    card.child(row(format!("最近接收：{name}")).child(
-                        Button::new("reveal-received")
-                            .label("在文件夹中显示")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path))),
-                    ))
-                }),
-            )
-            .child(state.drag.clone())
+                    "先在 Mac 的「通用」开启 Touch ID。登记时请用当前 Windows 账户批准管理员提示，再输入账户密码。"
+                };
+                group = group.child(hint(dark, guide).pb(px(10.)));
+                if !unlock.notice.is_empty() {
+                    group = group.child(hint(dark, unlock.notice.clone()).pb(px(10.)));
+                }
+            }
+            body = body.child("生物识别").child(group);
+        }
+        body.child(hint(
+            dark,
+            "建议在「通用」开启登录时启动，登录 Windows 后自动恢复桌面共享。",
+        ))
     }
 
-    fn content(&self, dark: bool, cx: &mut Context<Self>) -> Div {
-        let state = &self.state;
-        let title = TABS.iter().find(|t| t.0 == self.page).unwrap().1;
+    fn content(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let width = window.viewport_size().width;
+        let inset = if width < px(860.) { 18. } else { 28. };
         let mut content = div()
             .v_flex()
-            .w_full()
-            .max_w(px(980.))
-            .px(px(28.))
-            .pt(px(if cfg!(windows) { 24. } else { 42. }))
-            .pb(px(28.))
-            .gap(px(16.))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .max_w(px(if cfg!(windows) { 920. } else { 980. }))
             .child(
-                div()
-                    .h_flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(title),
-                    )
-                    .child(div().text_size(px(12.)).child(state.connection.clone())),
+                drag_region()
+                    .flex_none()
+                    .h(px(if cfg!(windows) { 26. } else { 30. })),
             );
-        for message in [&state.warning, &self.message] {
-            if !message.is_empty() {
-                content = content.child(card(dark).child(row(message.clone())));
-            }
+        if let Some((name, code)) = &self.state.code {
+            content = content.child(self.pairing(dark, name, code, cx).mx(px(inset)).mb(px(8.)));
         }
-        content.child(match self.page {
-            Page::Connection => self.connection(dark, cx),
-            Page::Mouse | Page::Keyboard => self.control(dark, cx),
-            Page::Professional => self.professional(dark, cx),
-            Page::Clipboard => self.clipboard(dark, cx),
-            Page::Files => self.files(dark, cx),
-        })
+        content = content.child(self.header(dark, cx).mx(px(inset)));
+        if !self.state.warning.is_empty() || !self.message.is_empty() {
+            let messages = [&self.state.warning, &self.message]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| note(s.clone(), true));
+            content = content.child(
+                div().mx(px(inset)).mb(px(10.)).child(
+                    div()
+                        .v_flex()
+                        .gap(px(6.))
+                        .max_h(px(80.))
+                        .children(messages)
+                        .overflow_y_scrollbar()
+                        .id("status-notices"),
+                ),
+            );
+        }
+        let mut settings = false;
+        let sections = match self.page {
+            Page::Connection => self.connection(dark, window, cx),
+            Page::Mouse => self.mouse(dark, window, cx),
+            Page::Keyboard => vec![("", self.keyboard(dark, cx))],
+            Page::Professional => vec![("", self.professional(dark, cx))],
+            Page::Clipboard => vec![("", self.clipboard(dark, cx))],
+            Page::Files => {
+                let tab = window.use_keyed_state("file-settings", cx, |_, _| false);
+                settings = *tab.read(cx);
+                content = content.child(self.file_tabs(dark, tab, cx).mx(px(inset)).mb(px(10.)));
+                vec![("", self.files(dark, settings, cx))]
+            }
+            Page::General => vec![("", self.general(dark, cx))],
+        };
+        // Only the groups are scroll children. This keeps the title, switches and
+        // pending confirmation in reach, including when a new code arrives.
+        let id = self.page as usize * 2 + usize::from(settings);
+        let scroll = window
+            .use_keyed_state(("page-scroll", id), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let mut body = div().flex().flex_1().min_h_0().pl(px(inset - 10.));
+        if width > px(760.) && sections.len() > 1 {
+            let active = if scroll.max_offset().y > px(0.)
+                && -scroll.offset().y >= scroll.max_offset().y - px(2.)
+            {
+                sections.len() - 1
+            } else {
+                scroll.top_item()
+            };
+            let mut links = div()
+                .v_flex()
+                .flex_none()
+                .pt(px(14.))
+                .gap(px(2.))
+                .w(px(if width >= px(980.) { 168. } else { 96. }));
+            for (i, (title, _)) in sections.iter().enumerate() {
+                let target = scroll.clone();
+                links = links.child(
+                    div()
+                        .id(("group", i))
+                        .h_flex()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .text_color(muted(dark))
+                        .when(i == active, |el| {
+                            el.bg(rgba(if dark { 0x0a84ff38 } else { 0x0a84ff1f }))
+                                .text_color(rgb(if dark { 0x71baff } else { 0x0069cf }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(i != active, |el| el.hover(|s| s.bg(rgba(0x8080801c))))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            target.scroll_to_top_of_item(i);
+                            cx.notify();
+                            // ScrollHandle applies the request during prepaint.
+                            cx.on_next_frame(window, |_, _, cx| cx.notify());
+                        }))
+                        .child(*title),
+                );
+            }
+            body = body.child(links).gap(px(12.));
+        }
+        let groups = div()
+            .id(("content", id))
+            .v_flex()
+            .size_full()
+            .pl(px(10.))
+            .pr(px(inset))
+            .pb(px(24.))
+            .track_scroll(&scroll)
+            .overflow_y_scroll()
+            .children(sections.into_iter().map(|(title, group)| {
+                div()
+                    .v_flex()
+                    .flex_none()
+                    .w_full()
+                    .pt(px(4.))
+                    .pb(px(12.))
+                    .gap(px(6.))
+                    .when(!title.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px(px(2.))
+                                .text_size(px(15.))
+                                .line_height(px(21.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                    })
+                    .child(group)
+            }));
+        content.child(
+            body.child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(groups)
+                    .vertical_scrollbar(&scroll),
+            ),
+        )
     }
 }
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.use_keyed_state("system-appearance", cx, |window, cx| {
+            sync_theme(window, cx);
+            window.observe_window_appearance(sync_theme)
+        });
         let dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let mut sidebar = div()
-            .v_flex()
-            .flex_shrink_0()
-            .w(px(220.))
-            .h_full()
-            .px(px(10.))
-            .bg(rgba(if dark { 0xffffff08 } else { 0xffffff55 }))
-            .border_r_1()
-            .border_color(rgba(0x80808025))
-            .child(
-                div()
-                    .h(px(if cfg!(windows) { 16. } else { 46. }))
-                    .w_full()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .gap(px(14.))
-                    .pl(px(4.))
-                    .pt(px(6.))
-                    .pb(px(20.))
-                    .child(img(LOGOS[usize::from(dark)].clone()).size(px(60.)))
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("TwinDesk"),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .gap(px(6.))
-                                    .child(div().size(px(7.)).rounded_full().bg(rgb(
-                                        if self.state.peer.is_some() {
-                                            0x30b94d
-                                        } else {
-                                            0xa1a1a6
-                                        },
-                                    )))
-                                    .child(div().text_size(px(12.)).truncate().child(
-                                        self.state.peer.as_deref().unwrap_or("未连接").to_string(),
-                                    )),
-                            ),
-                    ),
-            );
-        for (index, (page, label, a, b, _)) in TABS.into_iter().enumerate() {
-            if page == Page::Professional && !cfg!(windows) {
-                continue;
-            }
-            if matches!(page, Page::Mouse | Page::Clipboard) {
-                sidebar = sidebar.child(div().h(px(10.)));
-            }
-            let active = self.page == page;
-            sidebar = sidebar.child(
-                div()
-                    .id(label)
-                    .h_flex()
-                    .h(px(30.))
-                    .gap(px(8.))
-                    .px(px(8.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .bg(rgba(if active { 0x0a84ff55 } else { 0 }))
-                    .hover(move |s| if active { s } else { s.bg(rgba(0x80808020)) })
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.page = page;
-                        app.forget = false;
-                        app.message.clear();
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .h_flex()
-                            .justify_center()
-                            .size(px(22.))
-                            .rounded(px(6.))
-                            .bg(gradient(a, b, 180.))
-                            .child(img(TAB_ICONS[index].clone()).size(px(14.))),
-                    )
-                    .child(label),
-            );
-        }
+        // Opposite corner tints fade into the neutral base independently.
+        let (base, blue, violet) = if dark {
+            (0x151518, 0x0a84ff1a, 0x9c32ff13)
+        } else {
+            (0xf2f2f5, 0x0a84ff33, 0x0a47ff1f)
+        };
+        let glow = |angle, color| {
+            div().absolute().inset_0().bg(linear_gradient(
+                angle,
+                linear_color_stop(rgba(color), 0.),
+                linear_color_stop(rgba(color & 0xffffff00), 0.64),
+            ))
+        };
         div()
+            .relative()
             .flex()
             .size_full()
             .text_size(px(13.))
+            .line_height(px(18.))
+            .when(cfg!(windows), |el| el.font_family("Segoe UI"))
             .text_color(rgb(if dark { 0xf5f5f7 } else { 0x1d1d1f }))
-            .bg(if dark {
-                gradient(0x162435, 0x21202c, 135.)
-            } else {
-                gradient(0xc6e1ff, 0xf0effc, 135.)
-            })
-            .child(sidebar)
-            .child(
-                div()
-                    .id(("content", self.page as usize))
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_y_scroll()
-                    .child(self.content(dark, cx)),
-            )
+            .bg(rgb(base))
+            .child(glow(135., blue))
+            .child(glow(315., violet))
+            .child(self.sidebar(dark, window, cx))
+            .child(self.content(dark, window, cx).with_animation(
+                ("page-enter", self.page as usize),
+                Animation::new(std::time::Duration::from_millis(140)),
+                |panel, delta| panel.opacity(1. - 0.42 * (1. - delta).powi(2)),
+            ))
     }
 }
