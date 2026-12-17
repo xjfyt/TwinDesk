@@ -1,0 +1,150 @@
+use super::*;
+
+fn pair(settings: Settings) -> (Session, Receiver<Value>) {
+    let (tx, rx) = flume::bounded(16);
+    let mut session = Session::new(settings, tx);
+    session.view.ready = true;
+    (session, rx)
+}
+
+#[test]
+fn login_node_never_completes_desktop_handshake() {
+    let (outgoing, wire) = flume::bounded(8);
+    let p = Settings {
+        share_status: true,
+        share_wake: true,
+        allow_power: true,
+        ..Default::default()
+    };
+    let mut s = Session::new(p, outgoing);
+    s.wire(json!({"t":"device.hello","desktop":false})).unwrap();
+    s.wire(json!({"t":"notify.policy","receive":true,"offer":[],"accept":[]}))
+        .unwrap();
+    s.wire(json!({"t":"device.act","id":1,"action":"lock"}))
+        .unwrap();
+    s.wire(json!({"t":"device.state","power":true,"audio":true}))
+        .unwrap();
+    s.act(Action::Lock).unwrap();
+    assert!(wire.is_empty() && !s.view.ready && s.helper.is_none());
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn session_requires_local_action_and_matching_reply() {
+    let (tx, rx) = flume::bounded(8);
+    let (events, views) = flume::bounded(8);
+    let (outgoing, wire) = flume::bounded(8);
+    let worker =
+        thread::spawn(move || run(Settings::default(), "paired".into(), rx, events, outgoing));
+    let next = || wire.recv_timeout(Duration::from_secs(2)).unwrap();
+    let hello = next();
+    assert_eq!(hello, json!({"t":"device.hello","desktop":1}));
+    tx.send(Command::Wire(hello)).unwrap();
+    assert_eq!(next()["t"], "notify.policy");
+    assert_eq!(next()["status"], Value::Null);
+    tx.send(Command::Wire(json!({"t":"device.state","power":true})))
+        .unwrap();
+    tx.send(Command::Act(Action::Lock)).unwrap();
+    assert_eq!(next(), json!({"t":"device.act","id":1,"action":"lock"}));
+    for id in [2, 1] {
+        tx.send(Command::Wire(
+            json!({"t":"device.result","id":id,"ok":id == 1}),
+        ))
+        .unwrap();
+    }
+    let mut pending = false;
+    loop {
+        let view = views.recv_timeout(Duration::from_secs(2)).unwrap();
+        pending |= view.pending;
+        if pending && !view.pending {
+            assert_eq!(view.result, "对方系统助手已提交操作");
+            break;
+        }
+    }
+    drop(tx);
+    worker.join().unwrap().unwrap();
+    assert!(wire.is_disconnected());
+}
+
+#[test]
+fn default_denies_actions_and_discloses_no_status() {
+    let (mut s, wire) = pair(Settings::default());
+    s.view.helper = true;
+    s.view.local.volume = Some(50);
+    s.publish().unwrap();
+    assert_eq!(
+        wire.recv().unwrap(),
+        json!({"t":"device.state","status":null,"audio":false,"power":false,"macs":[]})
+    );
+    s.wire(json!({"t":"device.act","id":1,"action":"deckAppOpen","cmd":"deckSys"}))
+        .unwrap();
+    assert!(wire.is_empty());
+    let msg = json!({"t":"device.act","id":1,"action":"sleep"});
+    s.wire(msg.clone()).unwrap();
+    assert_eq!(
+        wire.recv().unwrap(),
+        json!({"t":"device.result","id":1,"ok":false})
+    );
+    s.wire(msg).unwrap();
+    assert!(wire.is_empty());
+}
+
+#[test]
+fn both_directions_require_the_same_app_and_revocation_stops_delivery() {
+    let app = "com.example.chat".to_owned();
+    let sender = Settings {
+        send_notifications: true,
+        send_apps: Apps::from([app.clone()]),
+        ..Default::default()
+    };
+    let receiver = Settings {
+        receive_notifications: true,
+        ..Default::default()
+    };
+    let (mut a, ab) = pair(sender);
+    let (mut b, ba) = pair(receiver.clone());
+    a.view.readable = Some(true);
+    a.policy().unwrap();
+    assert_eq!(ab.recv().unwrap()["offer"], json!([]));
+    b.policy().unwrap();
+    a.wire(ba.recv().unwrap()).unwrap();
+    b.wire(ab.recv().unwrap()).unwrap();
+    assert!(b.view.offered.contains(&app));
+    a.wire(ba.recv().unwrap()).unwrap();
+    a.local(native::Event::Notification(app.clone())).unwrap();
+    assert!(ab.is_empty());
+    b.settings.receive_apps.insert(app.clone());
+    b.policy().unwrap();
+    a.wire(ba.recv().unwrap()).unwrap();
+    a.local(native::Event::Notification("other".into()))
+        .unwrap();
+    assert!(ab.is_empty());
+    a.local(native::Event::Notification(app.clone())).unwrap();
+    let item = ab.recv().unwrap();
+    assert_eq!(item, json!({"t":"notify.item","app":app,"seq":1}));
+    // Suppress real system pop-ups in this protocol test.
+    b.popup_at = Some(Instant::now());
+    b.wire(item.clone()).unwrap();
+    b.wire(item).unwrap();
+    assert_eq!(b.view.received, 1);
+    b.configure(receiver).unwrap();
+    b.wire(json!({"t":"notify.item","app":app,"seq":2}))
+        .unwrap();
+    assert_eq!(b.view.received, 1);
+    assert!(b.view.recent.is_empty());
+    for m in ba.try_iter() {
+        a.wire(m).unwrap();
+    }
+    a.local(native::Event::Notification(app)).unwrap();
+    assert!(ab.is_empty());
+}
+
+#[test]
+fn malicious_policy_and_unavailable_audio_are_not_rendered_as_valid() {
+    assert!(apps(&json!(vec!["test"; MAX_APPS + 1])).is_none());
+    assert!(apps(&json!(["ok", "/Users/name/private"])).is_none());
+    let (mut s, _) = pair(Settings::default());
+    s.wire(json!({"t":"device.state","status":{"windows":false,"volume":101}}))
+        .unwrap();
+    assert!(s.view.remote.is_none());
+}
