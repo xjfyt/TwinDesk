@@ -10,6 +10,7 @@ fn status(dark: bool, ok: bool, yes: &'static str, no: &'static str) -> Div {
         .child(tr(if ok { yes } else { no }))
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn system_settings(id: &'static str, url: &'static str) -> Button {
     button(id, "打开设置").on_click(move |_, _, cx| cx.open_url(url))
 }
@@ -124,6 +125,14 @@ impl Desktop {
                     row(if english { "Firewall" } else { "防火墙" })
                         .child(system_settings("firewall", "windowsdefender://network")),
                 );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            checks = checks.child(hint(dark, if english {
+                "For keyboard and mouse sharing, use an X11 session. Wayland support depends on the desktop and input permissions. File transfers work independently."
+            } else {
+                "键鼠共享建议使用 X11 会话。Wayland 下取决于桌面环境和输入设备权限。文件传输可独立使用。"
+            }).pb(px(12.)));
         }
         body = body.child(titled("系统权限", checks));
         let ips = v

@@ -3,7 +3,6 @@ use super::{
     i18n::tr,
     view::{card, row},
 };
-#[cfg(target_os = "macos")]
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{Disableable, StyledExt, button::Button},
@@ -70,7 +69,7 @@ impl Desktop {
             .child(card(dark).child(self.language_picker(dark, cx)))),
             ("启动与窗口", group()
             .child(startup.child(self.toggle("自动重新连接", |p| &mut p.auto_reconnect, cx)))
-            .child(note(dark, placement))),
+            .when(self.resident.is_some(), |el| el.child(note(dark, placement)))),
             ("跨屏输入",
                 card(dark)
                     .child(self.toggle("共享触控板手势", |p| &mut p.gestures, cx))
@@ -137,8 +136,10 @@ impl Desktop {
             }
             sections.push(("生物识别", group));
         }
+        if !cfg!(target_os = "linux") {
+            sections.push(("系统集成", self.integration(dark, window, cx)));
+        }
         sections.extend([
-            ("系统集成", self.integration(dark, window, cx)),
             ("软件更新", self.updates(dark, window, cx)),
             ("关于", about),
         ]);

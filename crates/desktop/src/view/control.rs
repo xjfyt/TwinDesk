@@ -35,6 +35,8 @@ impl Render for PeerScreen {
 
 const KEYS: [&str; 4] = if cfg!(windows) {
     ["Alt", "Ctrl", "Shift", "Win"]
+} else if cfg!(target_os = "linux") {
+    ["Alt", "Ctrl", "Shift", "Super"]
 } else {
     ["Option", "Control", "Shift", "Command"]
 };
@@ -45,6 +47,17 @@ const MODIFIERS: [&str; 8] = if cfg!(windows) {
         "右 Ctrl",
         "左 Win",
         "右 Win",
+        "左 Alt",
+        "右 Alt",
+        "左 Shift",
+        "右 Shift",
+    ]
+} else if cfg!(target_os = "linux") {
+    [
+        "左 Ctrl",
+        "右 Ctrl",
+        "左 Super",
+        "右 Super",
         "左 Alt",
         "右 Alt",
         "左 Shift",
@@ -317,6 +330,13 @@ impl Desktop {
     }
 
     fn exclusions(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        if cfg!(target_os = "linux") {
+            return card(dark).child(self.toggle(
+                "全屏时停留在本机",
+                |p| &mut p.stay_fullscreen,
+                cx,
+            ));
+        }
         let disabled = self.saving || self.state.port == 0;
         let mut items = vec![
             self.toggle("全屏时停留在本机", |p| &mut p.stay_fullscreen, cx),
@@ -631,7 +651,12 @@ impl Desktop {
                 hint(dark, "仅在连接后、键鼠位于本机且允许对应的文件和剪贴板方向时生效。收到文件后才注册粘贴快捷键。").py(px(8.))
             },
         ]).when_some(self.shortcuts.error, |el, message| el.child(note(message, true).mb(px(10.))));
-        let reset = row("恢复文件快捷键与紧急停止键").child(
+        let reset = row(if cfg!(target_os = "linux") {
+            "恢复紧急停止键"
+        } else {
+            "恢复文件快捷键与紧急停止键"
+        })
+        .child(
             button("reset-shortcuts", "重置")
                 .disabled(self.saving || self.state.port == 0 || self.state.mode != Mode::Home)
                 .on_click(cx.listener(|app, _, _, cx| {
@@ -650,7 +675,7 @@ impl Desktop {
             .child(self.input_status(dark, cx))
             .child(rows(dark, [mouse, self.toggle("输入法跟随键盘", |p| &mut p.input_source, cx)]))
             .child(titled("键盘切换", hotkey))
-            .child(titled("文件快捷键", files))
+            .when(visible_page(Page::Clipboard), |el| el.child(titled("文件快捷键", files)))
             .child(hint(dark, "点按组合键后，按住至少两个修饰键并按字母、数字、F1–F12、空格或 Esc。单按 Esc 取消。"))
             .child(card(dark).child(reset))
             .child(titled("修饰键", self.modifier_rows(dark, cx)))

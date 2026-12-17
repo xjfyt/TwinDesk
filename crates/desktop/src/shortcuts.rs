@@ -35,6 +35,8 @@ impl Shortcut {
         let label = value.replace("Escape", "Esc");
         if cfg!(windows) {
             label.replace("Control", "Ctrl").replace("Command", "Win")
+        } else if cfg!(target_os = "linux") {
+            label.replace("Control", "Ctrl").replace("Command", "Super")
         } else {
             label.replace("Alt", "Option")
         }
@@ -257,7 +259,7 @@ impl Shortcuts {
         if view.mode != Mode::Home || view.port == 0 {
             self.recording = None;
         }
-        let next = if self.recording.is_some() {
+        let next = if cfg!(target_os = "linux") || self.recording.is_some() {
             Bindings::default()
         } else {
             Bindings::for_view(view)

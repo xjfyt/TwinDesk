@@ -334,6 +334,8 @@ impl Desktop {
         }
         let install = if cfg!(windows) {
             "升级或回退前，先在「登录与 UAC」关闭并移除已启用的服务，再退出 TwinDesk，手动运行所选版本的安装包。"
+        } else if cfg!(target_os = "linux") {
+            "退出 TwinDesk，将所选版本的 tar.gz 解压到新目录，运行其中的 TwinDesk/TwinDesk。请保留 helpers 子目录。"
         } else {
             "升级或回退前，请退出 TwinDesk，解压所选版本的 ZIP，将应用拖入「应用程序」并替换原版本。"
         };

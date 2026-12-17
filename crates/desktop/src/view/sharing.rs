@@ -412,7 +412,9 @@ impl Desktop {
             .child(self.sharing_direction(dark, false, incoming));
         stack()
             .child(self.send_zone(dark, cx))
-            .child(self.file_clipboard(dark, cx))
+            .when(visible_page(Page::Clipboard), |el| {
+                el.child(self.file_clipboard(dark, cx))
+            })
             .child(directions)
             .when(!state.drag.is_empty(), |el| {
                 el.child(note(state.drag.clone(), false))

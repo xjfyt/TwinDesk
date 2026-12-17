@@ -22,6 +22,8 @@ pub enum Platform {
     Mac,
     #[serde(rename = "win")]
     Windows,
+    #[serde(rename = "linux")]
+    Linux,
 }
 
 /// Untrusted discovery metadata; never use it to authorize a connection.
@@ -72,6 +74,7 @@ fn record(
     let fallback = match platform {
         Platform::Mac => "Mac",
         Platform::Windows => "PC",
+        Platform::Linux => "Linux",
     };
     let name = crate::display_name(msg.name.as_deref().unwrap_or_default(), fallback);
     let port = msg.port.filter(|p| *p != 0).unwrap_or(SESSION_PORT);
@@ -84,7 +87,7 @@ fn record(
         });
     let device = seen.entry(msg.id).or_insert_with(|| Sighting {
         name: String::new(),
-        platform: Platform::Mac,
+        platform: platform.clone(),
         invited: None,
         routes: BTreeMap::new(),
     });
@@ -114,6 +117,24 @@ fn interfaces() -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>) {
         }
     }
     (broadcasts, local)
+}
+
+#[test]
+fn linux_beacon_and_invitation_share_one_device() {
+    let mut seen = HashMap::new();
+    let ip = Ipv4Addr::new(192, 168, 1, 42);
+    for kind in ["beacon", "invite"] {
+        let beacon = serde_json::from_value(serde_json::json!({
+            "v":1, "t":kind, "id":"workstation", "os":"linux", "port":48000
+        }))
+        .unwrap();
+        assert!(record(&mut seen, ip, beacon, Instant::now()));
+    }
+    let device = &seen["workstation"];
+    assert_eq!(device.platform, Platform::Linux);
+    assert_eq!(device.name, "Linux");
+    assert_eq!(device.routes[&ip].0, 48000);
+    assert!(device.invited.is_some());
 }
 
 /// The refresh channel is owned by the supervisor. Dropping it closes the socket.

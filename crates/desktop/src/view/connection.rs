@@ -162,7 +162,7 @@ impl Desktop {
                     tile.hover(|s| s.bg(rgb(ACCENT).alpha(0.15)))
                 })
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    if app.state.peer.is_some() {
+                    if app.state.peer.is_some() && visible_page(Page::Overview) {
                         app.navigate(Page::Overview, cx);
                     } else {
                         app.navigate(Page::Connection, cx);
@@ -439,6 +439,7 @@ impl Desktop {
             let (os, mac) = match d.platform {
                 Platform::Mac => ("macOS", true),
                 Platform::Windows => ("Windows", false),
+                Platform::Linux => ("Linux", false),
             };
             for &addr in &d.addresses {
                 let connect = if d.invited {
@@ -545,7 +546,7 @@ impl Desktop {
                 div()
                     .h_flex()
                     .mb(px(18.))
-                    .child(host(&state.name, !cfg!(windows)))
+                    .child(host(&state.name, cfg!(target_os = "macos")))
                     .child(
                         div()
                             .v_flex()
@@ -658,7 +659,11 @@ impl Desktop {
             ));
         }
         let p = &state.settings;
-        let sharing = row("双向键鼠、文件收发与跨屏拖放");
+        let sharing = row(if cfg!(target_os = "linux") {
+            "双向键鼠与文件收发"
+        } else {
+            "双向键鼠、文件收发与跨屏拖放"
+        });
         let sharing = if p.recommended_sharing() {
             sharing.child(hint(dark, "已开启"))
         } else if !p.directory.is_absolute() {
@@ -680,6 +685,8 @@ impl Desktop {
             dark,
             if state.helper_installed {
                 "已安装"
+            } else if cfg!(target_os = "linux") {
+                "未安装 · 键鼠不可用"
             } else {
                 "未安装 · 键鼠与跨屏拖放不可用"
             },

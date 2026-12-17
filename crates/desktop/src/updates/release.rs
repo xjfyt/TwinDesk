@@ -12,6 +12,8 @@ pub(super) fn target(os: &str, arch: &str) -> Option<&'static str> {
         ("macos", "x86_64") => Some("macOS-x64.zip"),
         ("windows", "aarch64") => Some("arm64.exe"),
         ("windows", "x86_64") => Some("x64.exe"),
+        ("linux", "aarch64") => Some("Linux-arm64.tar.gz"),
+        ("linux", "x86_64") => Some("Linux-x64.tar.gz"),
         _ => None,
     }
 }
@@ -205,6 +207,8 @@ mod tests {
             ("windows", "aarch64", "arm64.exe"),
             ("macos", "aarch64", "macOS-arm64.zip"),
             ("macos", "x86_64", "macOS-x64.zip"),
+            ("linux", "aarch64", "Linux-arm64.tar.gz"),
+            ("linux", "x86_64", "Linux-x64.tar.gz"),
         ] {
             let name = format!("TwinDesk-{version}-{suffix}");
             let package = |r| {

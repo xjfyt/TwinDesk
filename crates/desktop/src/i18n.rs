@@ -334,6 +334,20 @@ fn english(text: &str) -> Option<&'static str> {
             "Quit TwinDesk, unzip the chosen version and replace the previous app in Applications."
         }
         "打开下载位置" => "Show download",
+        "退出 TwinDesk，将所选版本的 tar.gz 解压到新目录，运行其中的 TwinDesk/TwinDesk。请保留 helpers 子目录。" => {
+            "Quit TwinDesk, extract the selected tar.gz into a new directory and run TwinDesk/TwinDesk. Keep the helpers subdirectory."
+        }
+        "选择文件和文件夹发送，或拖到下方的发送区域。" => {
+            "Choose files and folders or drag them into the send area below."
+        }
+        "双向键鼠与文件收发" => "Two-way input and file transfers",
+        "未安装 · 键鼠不可用" => "Not installed · input sharing unavailable",
+        "后台菜单不可用，关闭窗口将退出应用" => {
+            "No tray menu available. Closing the window quits the app."
+        }
+        "左 Super" => "Left Super",
+        "右 Super" => "Right Super",
+        "恢复紧急停止键" => "Reset emergency shortcut",
         "检查失败" => "Check failed",
         "重试检查" => "Retry check",
         "重试下载" => "Retry download",

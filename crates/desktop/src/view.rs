@@ -111,6 +111,15 @@ const TABS: [(Page, &str, u32, u32, &str); 11] = [
     ),
 ];
 
+fn visible_page(page: Page) -> bool {
+    match page {
+        Page::Professional => cfg!(windows),
+        Page::Overview | Page::Notifications => twindesk_runtime::device::SUPPORTED,
+        Page::Clipboard => !cfg!(target_os = "linux"),
+        _ => true,
+    }
+}
+
 fn gradient(a: u32, b: u32, angle: f32) -> Background {
     linear_gradient(
         angle,
@@ -504,7 +513,7 @@ impl Desktop {
                 let pages: Vec<_> = TABS
                     .iter()
                     .map(|t| t.0)
-                    .filter(|&page| cfg!(windows) || page != Page::Professional)
+                    .filter(|&page| visible_page(page))
                     .collect();
                 let current = pages.iter().position(|&page| page == app.page).unwrap_or(0);
                 let i = match event.keystroke.key.as_str() {
@@ -518,10 +527,12 @@ impl Desktop {
                 cx.stop_propagation();
             }));
         for (index, (page, label, ..)) in TABS.into_iter().enumerate() {
-            if page == Page::Professional && !cfg!(windows) {
+            if !visible_page(page) {
                 continue;
             }
-            if matches!(page, Page::Mouse | Page::Clipboard) {
+            if matches!(page, Page::Mouse | Page::Clipboard)
+                || (page == Page::Files && !visible_page(Page::Clipboard))
+            {
                 nav = nav.child(div().flex_none().h(px(if compact { 6. } else { 10. })));
             } else if page == Page::Professional || (page == Page::Diagnostics && !cfg!(windows)) {
                 nav = nav.child(divider(dark).m(px(8.)));
@@ -642,6 +653,9 @@ impl Desktop {
             Page::Keyboard => "在指针所在的电脑上输入。",
             Page::Clipboard => "在一台电脑上复制，在另一台电脑上粘贴。",
             Page::Notifications => "在这里查看来自另一台电脑的通知。",
+            Page::Files if cfg!(target_os = "linux") => {
+                "选择文件和文件夹发送，或拖到下方的发送区域。"
+            }
             Page::Files => "在两台电脑间拖放文件，或选择文件和文件夹发送。",
             Page::Folders => "选择要与已配对电脑共享的文件夹。",
             _ => "",
@@ -880,9 +894,12 @@ impl Desktop {
             Page::Folders => vec![("", self.folders(dark, window, cx))],
             Page::Diagnostics => vec![("", self.diagnostics(dark, window, cx))],
             Page::Files => {
-                let tab = window.use_keyed_state("file-settings", cx, |_, _| false);
-                settings = *tab.read(cx);
-                content = content.child(self.file_tabs(dark, tab, cx).mx(px(inset)).mb(px(10.)));
+                if !cfg!(target_os = "linux") {
+                    let tab = window.use_keyed_state("file-settings", cx, |_, _| false);
+                    settings = *tab.read(cx);
+                    content =
+                        content.child(self.file_tabs(dark, tab, cx).mx(px(inset)).mb(px(10.)));
+                }
                 vec![("", self.files(dark, settings, cx))]
             }
             Page::General => self.general(dark, window, cx),
