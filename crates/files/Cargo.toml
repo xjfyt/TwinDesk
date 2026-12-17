@@ -1,0 +1,16 @@
+[package]
+name = "twindesk-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flume.workspace = true
+serde_json.workspace = true
+twindesk-core.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

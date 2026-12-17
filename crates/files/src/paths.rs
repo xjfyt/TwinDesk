@@ -1,0 +1,221 @@
+use crate::MAX_FILES;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+};
+use twindesk_core::transfer::drag_path;
+
+pub fn linked(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes junctions and other reparse points.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+fn device(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+fn forbidden(c: char) -> bool {
+    c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+}
+
+pub fn relative(rel: &str) -> Option<PathBuf> {
+    if rel.len() > 16_000
+        || rel
+            .split('/')
+            .any(|s| s.ends_with([' ', '.']) || s.chars().any(forbidden) || device(s))
+    {
+        return None;
+    }
+    drag_path(rel).ok()
+}
+
+fn numbered(name: &str, n: usize) -> String {
+    if n == 1 {
+        return name.to_owned();
+    }
+    let split = name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len());
+    format!("{} {n}{}", &name[..split], &name[split..])
+}
+
+// Make local names portable before offering them. Resolve collisions within
+// each sibling set, including distinct picked paths with the same basename.
+pub fn portable(path: &Path, used: &mut HashSet<String>) -> Option<String> {
+    let raw = path.file_name()?.to_str()?;
+    let mut name = raw
+        .replace(forbidden, "_")
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .to_owned();
+    if name.is_empty() || device(&name) {
+        name.insert(0, '_');
+    }
+    for n in 1..=MAX_FILES + 1 {
+        let candidate = numbered(&name, n);
+        if used.insert(candidate.to_lowercase()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn open_source(path: &Path, size: u64) -> io::Result<File> {
+    // The walk stored the canonical path. Check it again after file.accept;
+    // a directory could have been replaced by a link while waiting.
+    if linked(&path.symlink_metadata()?) || path.canonicalize()? != path {
+        return Err(io::Error::other("源路径已更改"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if linked(&meta) || !meta.is_file() || meta.len() != size {
+        return Err(io::Error::other("源文件已更改"));
+    }
+    Ok(file)
+}
+
+fn directory(path: &Path) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() || linked(&meta) {
+        return Err(io::Error::other("接收路径不是普通目录"));
+    }
+    Ok(())
+}
+
+pub fn root(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(io::Error::other("未设置接收目录"));
+    }
+    fs::create_dir_all(path)?;
+    directory(path)?;
+    path.canonicalize()
+}
+
+/// Recheck the entire chain immediately before publishing or removing an
+/// empty directory. Never follow a peer-named link, including dangling links.
+pub fn check_parent(root: &Path, target: &Path) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .and_then(|p| p.strip_prefix(root).ok())
+        .ok_or_else(|| io::Error::other("无效的接收路径"))?;
+    let mut path = root.to_owned();
+    directory(&path)?;
+    for part in parent {
+        path.push(part);
+        directory(&path)?;
+    }
+    Ok(())
+}
+
+// Only directories atomically created by this batch may be reused. Thus a
+// pre-existing Photos (even a symlink) becomes Photos 2 for the entire tree.
+#[derive(Default)]
+pub struct Tree {
+    dirs: HashMap<PathBuf, PathBuf>,
+    created: Vec<PathBuf>,
+}
+
+impl Tree {
+    pub fn target(
+        &mut self,
+        root: &Path,
+        rel: &Path,
+        reserved: &HashSet<PathBuf>,
+    ) -> io::Result<PathBuf> {
+        let mut parent = root.to_owned();
+        let mut prefix = PathBuf::new();
+        directory(root)?;
+        for part in rel.parent().unwrap() {
+            prefix.push(part);
+            if let Some(existing) = self.dirs.get(&prefix) {
+                directory(existing)?;
+                parent = existing.clone();
+                continue;
+            }
+            if self.dirs.len() >= MAX_FILES {
+                return Err(io::Error::other("目录数量过多"));
+            }
+            let path = unique(&parent, part.to_str().unwrap(), reserved, true)?;
+            self.created.push(path.clone());
+            self.dirs.insert(prefix.clone(), path.clone());
+            parent = path;
+        }
+        unique(
+            &parent,
+            rel.file_name().unwrap().to_str().unwrap(),
+            reserved,
+            false,
+        )
+    }
+
+    pub fn cleanup(&self, root: &Path) {
+        for path in self.created.iter().rev() {
+            if check_parent(root, path).is_ok() && directory(path).is_ok() {
+                // Never recursively remove a tree or delete a completed file.
+                let _ = fs::remove_dir(path);
+            }
+        }
+    }
+}
+
+fn unique(
+    parent: &Path,
+    name: &str,
+    reserved: &HashSet<PathBuf>,
+    dir: bool,
+) -> io::Result<PathBuf> {
+    for n in 1..=MAX_FILES + 1 {
+        let candidate = parent.join(numbered(name, n));
+        if reserved.contains(&candidate) {
+            continue;
+        }
+        if dir {
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        match candidate.symlink_metadata() {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("同名文件过多"))
+}
