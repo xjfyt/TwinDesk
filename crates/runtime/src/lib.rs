@@ -14,6 +14,8 @@ use std::{
     thread,
 };
 use twindesk_core::Mode;
+use twindesk_input::professional;
+pub use twindesk_input::professional::{Operation as ProOperation, Status as ProStatus};
 use twindesk_session::{
     discovery::{self, Nearby},
     link,
@@ -41,6 +43,8 @@ pub struct View {
     pub drag: String,
     pub warning: String,
     pub helper_installed: bool,
+    pub professional: ProStatus,
+    pub via_service: bool,
 }
 
 pub enum Action {
@@ -53,6 +57,7 @@ pub enum Action {
 }
 
 pub enum Command {
+    Professional(ProOperation),
     Refresh,
     Connect(SocketAddrV4),
     Confirm(String),
@@ -71,6 +76,34 @@ struct State {
 }
 
 impl State {
+    fn manage_service(&self, op: ProOperation) {
+        let mut allowed = false;
+        self.edit(|v| {
+            if !cfg!(windows) || v.professional.busy {
+                return;
+            }
+            if !matches!(op, ProOperation::Refresh) && (v.peer.is_some() || v.code.is_some()) {
+                v.warning = "请先断开连接或取消配对，再更改登录与 UAC 设置".into();
+                return;
+            }
+            allowed = true;
+            v.professional.busy = true;
+            v.professional.message = if matches!(op, ProOperation::Refresh) {
+                "正在读取服务状态…"
+            } else {
+                "请在本机确认 Windows 管理员提示…"
+            }
+            .into();
+        });
+        if allowed {
+            let bus = self.clone();
+            thread::spawn(move || {
+                let result = professional::run(op);
+                bus.edit(|v| v.professional = result);
+            });
+        }
+    }
+
     fn edit(&self, f: impl FnOnce(&mut View)) {
         {
             let mut view = self.view.lock().unwrap();
@@ -108,6 +141,7 @@ impl Runtime {
                     v.connection = "服务已停止".into();
                     v.port = 0;
                     v.peer = None;
+                    v.via_service = false;
                     v.code = None;
                     v.mode = Mode::Home;
                     v.warning = e.to_string();
@@ -153,6 +187,10 @@ impl Drop for Runtime {
 fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
     let (dir, _lock) = settings::profile()?;
     let mut prefs = Preferences::load(&dir)?;
+    if cfg!(windows) {
+        let status = professional::run(ProOperation::Refresh);
+        state.edit(|v| v.professional = status);
+    }
     let name = std::env::var("TWINDESK_NAME")
         .ok()
         .or_else(|| hostname::get().ok()?.into_string().ok())
@@ -205,6 +243,7 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
         match next {
             Next::Stop => break,
             Next::Ui(cmd) => match cmd {
+                Command::Professional(op) => state.manage_service(op),
                 Command::Refresh => {
                     let _ = refresh.try_send(());
                 }
@@ -307,6 +346,11 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                     outgoing,
                     incoming,
                 } => {
+                    if state.view.lock().unwrap().professional.busy {
+                        send(link::Command::Disconnect);
+                        state.warn("正在管理登录与 UAC 服务，请稍后重新连接");
+                        continue;
+                    }
                     active.take();
                     code = None;
                     generation += 1;
@@ -315,6 +359,7 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                         v.peer = Some(name);
                         v.connection = "已连接".into();
                         v.session = generation;
+                        v.via_service = false;
                         v.mode = Mode::Home;
                         v.warning.clear();
                         v.input.clear();
@@ -337,6 +382,7 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                     state.edit(|v| {
                         v.code = None;
                         v.peer = None;
+                        v.via_service = false;
                         v.mode = Mode::Home;
                         v.connection = text;
                         v.files.clear();

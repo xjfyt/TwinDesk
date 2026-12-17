@@ -15,6 +15,7 @@
 | `Confirm`、`Cancel` | 确认当前展示的配对码、取消进行中的协商 |
 | `Disconnect`、`Forget` | 断开当前会话、移除本地保存的配对 |
 | `Save` | 验证并保存完整设置，通知受影响的工作线程 |
+| `Professional(operation)` | Windows 本地窗口查询、启用或关闭已登录模式；更改时需断开设备，`professional` 返回服务状态，`via_service` 表示实际输入通道 |
 | `Act(session, action)` | 仅接受当前会话的 `Send`、`Copy`、`CopyFiles`、`PasteFiles`、`CancelFiles` 和 `Home` |
 
 ## 二、状态通知

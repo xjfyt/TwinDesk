@@ -167,6 +167,8 @@ impl Router {
                 }
             }
             input::Event::Status(text) => state.edit(|v| v.input = text),
+            #[cfg(windows)]
+            input::Event::Service(on) => state.edit(|v| v.via_service = on),
             input::Event::DragStart(tag, paths) => {
                 self.drag.push(drag::Command::Start(tag, paths))?
             }
@@ -200,7 +202,26 @@ fn serve(
     thread::scope(|scope| {
         let mut router = Router {
             input: worker(scope, 256, |cmd, e| {
-                input::run(settings::helper(), prefs.input(), cmd, e, outgoing.clone())
+                #[cfg(windows)]
+                let professional = {
+                    let view = state.view.lock().unwrap();
+                    let pro = &view.professional;
+                    pro.available
+                        && pro.enabled
+                        && pro.active
+                        && !pro.busy
+                        && std::env::var_os("TWINDESK_HELPER").is_none()
+                        && std::env::var_os("TWINDESK_PROFILE").is_none()
+                };
+                input::run(
+                    settings::helper(),
+                    #[cfg(windows)]
+                    professional,
+                    prefs.input(),
+                    cmd,
+                    e,
+                    outgoing.clone(),
+                )
             }),
             clip: worker(scope, 16, |cmd, e| {
                 clip::run(id, prefs.clipboard(), cmd, e, outgoing.clone())
