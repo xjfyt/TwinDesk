@@ -1,7 +1,11 @@
 //! One router and four bounded workers per authenticated connection. Only
 //! the input worker can write to the helper. Never pass a wire object to it
 //! as a local command, even if the object contains a `cmd` field.
-use super::{Action, Preferences, State, settings};
+#[cfg(target_os = "macos")]
+use super::unlock;
+#[cfg(windows)]
+use super::unlock_host as unlock;
+use super::{Action, Preferences, State, history::Meter, settings};
 use anyhow::{Result, ensure};
 use flume::{Receiver, Sender};
 use serde_json::Value;
@@ -16,6 +20,13 @@ use twindesk_drag as drag;
 use twindesk_files as files;
 use twindesk_input as input;
 
+pub(super) struct Session {
+    pub local_id: String,
+    pub peer_id: String,
+    pub resume: files::ResumeStore,
+    pub lan: bool,
+}
+
 pub(super) enum Request {
     Save(Preferences),
     Act(Action),
@@ -28,7 +39,7 @@ pub(super) struct Active {
 
 impl Active {
     pub(super) fn start(
-        id: String,
+        session: Session,
         prefs: Preferences,
         state: State,
         outgoing: Sender<Value>,
@@ -38,7 +49,7 @@ impl Active {
         let worker = thread::spawn(move || {
             // Dropping our session-specific channels closes only this relay.
             // A global Disconnect could accidentally cancel a later reconnect.
-            let result = serve(id, prefs, &state, outgoing, incoming.clone(), rx);
+            let result = serve(session, prefs, &state, outgoing, incoming.clone(), rx);
             if result.is_err() && !incoming.is_disconnected() {
                 state.warn("共享服务中断，请重新连接");
             }
@@ -95,6 +106,8 @@ impl<C, E> Port<C, E> {
 }
 
 struct Router {
+    #[cfg(any(target_os = "macos", windows))]
+    unlock: Option<Sender<unlock::Request>>,
     input: Port<input::Command, input::Event>,
     clip: Port<clip::Command, clip::Event>,
     files: Port<files::Command, files::Event>,
@@ -109,6 +122,15 @@ impl Router {
         let Some(t) = m["t"].as_str() else {
             return Ok(());
         };
+        #[cfg(any(target_os = "macos", windows))]
+        if t.starts_with("unlock.") {
+            if (self.settings.touch_id || t == "unlock.hi")
+                && let Some(port) = &self.unlock
+            {
+                let _ = port.try_send(unlock::Request::Wire(m));
+            }
+            return Ok(());
+        }
         if t.starts_with("k.") || t.starts_with("kvm.") || matches!(t, "ping" | "pong") {
             self.input.push(input::Command::Wire(m))
         } else if t == "clip" || t.starts_with("clip.") {
@@ -166,6 +188,16 @@ impl Router {
 
     fn update(&mut self, next: Preferences) -> Result<()> {
         let old = &self.settings;
+        #[cfg(any(target_os = "macos", windows))]
+        if old.touch_id != next.touch_id
+            && let Some(port) = &self.unlock
+        {
+            ensure!(
+                port.try_send(unlock::Request::Enabled(next.touch_id))
+                    .is_ok(),
+                "无法切换 Touch ID"
+            );
+        }
         if old.input() != next.input() {
             self.input.push(input::Command::Settings(next.input()))?;
         }
@@ -196,7 +228,18 @@ impl Router {
             }
             input::Event::Status(text) => state.edit(|v| v.input = text),
             #[cfg(windows)]
-            input::Event::Service(on) => state.edit(|v| v.via_service = on),
+            input::Event::Service(on) => {
+                state.edit(|v| v.via_service = on);
+                if let Some(tx) = &self.unlock {
+                    let _ = tx.try_send(unlock::Request::Service(on));
+                }
+            }
+            #[cfg(windows)]
+            input::Event::Biometric(m) => {
+                if let Some(tx) = &self.unlock {
+                    let _ = tx.try_send(unlock::Request::Reply(m));
+                }
+            }
             input::Event::DragStart(tag, paths) => {
                 self.drag.push(drag::Command::Start(tag, paths))?
             }
@@ -220,7 +263,7 @@ enum Next {
 }
 
 fn serve(
-    id: String,
+    session: Session,
     prefs: Preferences,
     state: &State,
     outgoing: Sender<Value>,
@@ -228,34 +271,75 @@ fn serve(
     requests: Receiver<Request>,
 ) -> Result<()> {
     thread::scope(|scope| {
-        let mut router = Router {
-            input: worker(scope, 256, |cmd, e| {
+        let input = worker(scope, 256, |cmd, e| {
+            #[cfg(windows)]
+            let professional = {
+                let view = state.view.lock().unwrap();
+                let pro = &view.professional;
+                pro.available
+                    && pro.enabled
+                    && pro.active
+                    && !pro.busy
+                    && std::env::var_os("TWINDESK_HELPER").is_none()
+                    && std::env::var_os("TWINDESK_PROFILE").is_none()
+            };
+            input::run(
+                settings::helper(),
                 #[cfg(windows)]
-                let professional = {
-                    let view = state.view.lock().unwrap();
-                    let pro = &view.professional;
-                    pro.available
-                        && pro.enabled
-                        && pro.active
-                        && !pro.busy
-                        && std::env::var_os("TWINDESK_HELPER").is_none()
-                        && std::env::var_os("TWINDESK_PROFILE").is_none()
-                };
-                input::run(
-                    settings::helper(),
+                professional,
+                prefs.input(),
+                cmd,
+                e,
+                outgoing.clone(),
+            )
+        });
+        #[cfg(any(target_os = "macos", windows))]
+        let unlock = session.lan.then(|| {
+            let (tx, rx) = flume::bounded(8);
+            let peer = session.peer_id.clone();
+            let wire = outgoing.clone();
+            let enabled = prefs.touch_id;
+            #[cfg(windows)]
+            let commands = input.cmd.clone();
+            scope.spawn(move || {
+                if unlock::run(
+                    peer,
+                    state,
+                    enabled,
+                    rx,
+                    wire,
                     #[cfg(windows)]
-                    professional,
-                    prefs.input(),
+                    commands,
+                )
+                .is_err()
+                {
+                    state.edit(|v| v.unlock.notice = "Touch ID 服务不可用".into());
+                }
+            });
+            tx
+        });
+        let mut router = Router {
+            #[cfg(any(target_os = "macos", windows))]
+            unlock,
+            input,
+            clip: worker(scope, 16, |cmd, e| {
+                clip::run(
+                    session.local_id,
+                    prefs.clipboard(),
                     cmd,
                     e,
                     outgoing.clone(),
                 )
             }),
-            clip: worker(scope, 16, |cmd, e| {
-                clip::run(id, prefs.clipboard(), cmd, e, outgoing.clone())
-            }),
             files: worker(scope, 32, |cmd, e| {
-                files::run(prefs.files(), cmd, e, outgoing.clone())
+                files::run_with_resume(
+                    prefs.files(),
+                    cmd,
+                    e,
+                    outgoing.clone(),
+                    session.resume,
+                    session.peer_id,
+                )
             }),
             drag: worker(scope, 32, |cmd, e| {
                 drag::run(prefs.drag(), cmd, e, outgoing.clone())
@@ -264,6 +348,7 @@ fn serve(
             mode: Mode::Home,
             drag_ids: HashMap::new(),
         };
+        let mut meters = [Meter::default(), Meter::default()];
         while !requests.is_disconnected() && !incoming.is_disconnected() {
             let next = flume::Selector::new()
                 .recv(&requests, |v| v.map(Next::Request).unwrap_or(Next::Stop))
@@ -287,6 +372,33 @@ fn serve(
                 Next::Wire(m) => router.wire(m)?,
                 Next::Request(Request::Save(p)) => router.update(p)?,
                 Next::Request(Request::Act(action)) => match action {
+                    #[cfg(target_os = "macos")]
+                    Action::DeclineTouchId(rid) => {
+                        if let Some(port) = &router.unlock
+                            && port.try_send(unlock::Request::Decline(rid)).is_err()
+                        {
+                            state.warn("Touch ID 正忙，请稍后重试");
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    Action::TouchId(rid) => {
+                        if let Some(port) = &router.unlock
+                            && router.mode == Mode::Home
+                            && port.try_send(unlock::Request::Local(rid)).is_err()
+                        {
+                            state.warn("Touch ID 正忙，请稍后重试");
+                        }
+                    }
+                    #[cfg(windows)]
+                    Action::ManageTouchId(id) => {
+                        if router.mode == Mode::Home
+                            && !router.settings.driven
+                            && let Some(port) = &router.unlock
+                            && port.try_send(unlock::Request::Local(id)).is_err()
+                        {
+                            state.warn("Touch ID 正忙，请稍后重试");
+                        }
+                    }
                     Action::Home => router.input.push(input::Command::Home)?,
                     Action::PauseFiles(paused) => {
                         router.files.push(files::Command::Pause(paused))?
@@ -298,6 +410,9 @@ fn serve(
                     Action::Send(paths) => router.files.push(files::Command::Send(paths))?,
                     Action::CopyFiles(paths) => router.files.push(files::Command::Copy(paths))?,
                     Action::PasteFiles(token) => router.files.push(files::Command::Paste(token))?,
+                    Action::PasteTo(token, path) => {
+                        router.files.push(files::Command::PasteTo(token, path))?
+                    }
                     Action::Copy(text) => router.clip.push(clip::Command::CopyText(text))?,
                 },
                 Next::Input(e) => router.handle_input(e, state)?,
@@ -319,8 +434,20 @@ fn serve(
                 Next::Files(e) => state.edit(|v| {
                     v.files = match e {
                         files::Event::SendState { active, paused } => {
+                            if v.paused != paused || !active {
+                                meters[0] = Meter::default();
+                            }
                             v.sending = active;
                             v.paused = paused;
+                            return;
+                        }
+                        files::Event::TransferState { sending, receiving } => {
+                            for (i, active) in [sending, receiving].into_iter().enumerate() {
+                                if !active {
+                                    v.progress[i] = None;
+                                    meters[i] = Meter::default();
+                                }
+                            }
                             return;
                         }
                         files::Event::Paste(grant) => {
@@ -334,13 +461,28 @@ fn serve(
                             bytes,
                             total,
                         } => {
-                            let direction = if received {
-                                "正在接收"
+                            let i = usize::from(received);
+                            let label = meters[i].progress(name, received, bytes, total);
+                            let fraction = if total == 0 {
+                                1.
                             } else {
-                                "正在发送"
+                                bytes.min(total) as f32 / total as f32
                             };
-                            let percent = bytes.saturating_mul(100).checked_div(total).unwrap_or(0);
-                            format!("{direction} {name} · {percent}%")
+                            v.progress[i] = Some((label, fraction));
+                            String::new()
+                        }
+                        files::Event::Completed {
+                            name,
+                            received,
+                            bytes,
+                        } => {
+                            meters[usize::from(received)] = Meter::default();
+                            v.progress[usize::from(received)] = None;
+                            v.completed(&name, received, bytes);
+                            if v.settings.save_history {
+                                let _ = state.history_dirty.try_send(());
+                            }
+                            return;
                         }
                         files::Event::Done(path) => {
                             let message = format!("已接收：{}", path.display());

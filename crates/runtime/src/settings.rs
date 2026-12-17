@@ -20,6 +20,11 @@ pub const RETURN_KEYS: [[&str; 3]; 4] = [
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
+    pub keep_running: bool,
+    pub gestures: bool,
+    pub input_source: bool,
+    pub save_history: bool,
+    pub touch_id: bool,
     pub mouse: bool,
     pub keyboard: bool,
     pub drive: bool,
@@ -53,6 +58,11 @@ impl Default for Preferences {
             .map(|p| p.join("TwinDesk"))
             .unwrap_or_default();
         Self {
+            keep_running: true,
+            gestures: true,
+            input_source: true,
+            save_history: true,
+            touch_id: false,
             mouse: true,
             keyboard: true,
             drive: true,
@@ -118,6 +128,8 @@ impl Preferences {
         twindesk_input::Settings {
             enabled: self.mouse,
             keyboard: self.keyboard,
+            gestures: self.gestures,
+            input_source: self.input_source,
             drive: self.drive,
             driven: self.driven,
             side: self.side,
@@ -196,12 +208,17 @@ impl Preferences {
     }
 }
 
-pub(crate) fn profile() -> Result<(PathBuf, File)> {
+pub(crate) fn profile_dir() -> Result<PathBuf> {
     let dir = env::var_os("TWINDESK_PROFILE")
         .map(PathBuf::from)
         .or_else(|| dirs::data_local_dir().map(|p| p.join("TwinDesk-Rust")))
         .context("找不到用户数据目录")?;
     ensure!(dir.is_absolute(), "TWINDESK_PROFILE 需要绝对路径");
+    Ok(dir)
+}
+
+pub(crate) fn profile() -> Result<(PathBuf, File)> {
+    let dir = profile_dir()?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

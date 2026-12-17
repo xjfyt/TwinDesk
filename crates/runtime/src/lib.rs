@@ -1,11 +1,21 @@
 //! Desktop supervisor. The window holds only a non-blocking command port and
 //! a coalesced view subscription. All blocking work belongs to worker threads.
 mod active;
+mod history;
+#[cfg(windows)]
+mod machine;
 mod settings;
+#[cfg(target_os = "macos")]
+mod unlock;
+#[cfg(windows)]
+mod unlock_host;
 
 use active::Active;
 use anyhow::{Context, Result};
 use flume::{Receiver, Sender};
+pub use history::{History, Transfer, size as transfer_size};
+#[cfg(windows)]
+pub use machine::run_machine;
 pub use settings::{Preferences, RETURN_KEYS};
 use std::{
     net::SocketAddrV4,
@@ -23,6 +33,7 @@ use twindesk_session::{
 
 #[derive(Clone, Default)]
 pub struct View {
+    pub already_running: bool,
     pub settings: Preferences,
     pub save_revision: u64,
     pub name: String,
@@ -40,6 +51,11 @@ pub struct View {
     pub input: String,
     pub clipboard: String,
     pub files: String,
+    /// Most recent active file in each direction (send, receive).
+    pub progress: [Option<(String, f32)>; 2],
+    pub history: History,
+    pub transport: String,
+    pub unlock: Unlock,
     pub sending: bool,
     pub paused: bool,
     pub last_received: Option<PathBuf>,
@@ -66,14 +82,33 @@ impl View {
         self.input.clear();
         self.clipboard.clear();
         self.files.clear();
+        self.progress = [None, None];
+        self.transport.clear();
+        self.unlock = Unlock::default();
         self.drag.clear();
     }
 }
 
+#[derive(Clone, Default)]
+pub struct Unlock {
+    pub notice: String,
+    pub request: Option<String>,
+    pub ready: bool,
+    #[cfg(windows)]
+    pub enrolled: bool,
+}
+
 pub enum Action {
+    #[cfg(target_os = "macos")]
+    TouchId(Option<String>),
+    #[cfg(target_os = "macos")]
+    DeclineTouchId(String),
+    #[cfg(windows)]
+    ManageTouchId(Option<String>),
     Send(Vec<PathBuf>),
     CopyFiles(Vec<PathBuf>),
     PasteFiles(String),
+    PasteTo(String, PathBuf),
     Copy(String),
     PauseFiles(bool),
     CancelFiles,
@@ -83,6 +118,7 @@ pub enum Action {
 pub enum Command {
     Professional(ProOperation),
     Refresh,
+    ClearHistory,
     Connect(SocketAddrV4),
     Confirm(String),
     Cancel,
@@ -97,10 +133,24 @@ pub enum Command {
 struct State {
     view: Arc<Mutex<View>>,
     changed: Sender<()>,
+    history_dirty: Sender<()>,
 }
 
 impl State {
-    fn manage_service(&self, op: ProOperation) {
+    fn pairing_locked(&self) -> bool {
+        {
+            let view = self.view.lock().unwrap();
+            if view.professional.busy || view.professional.system {
+                return true;
+            }
+        }
+        #[cfg(windows)]
+        return professional::machine_authorized().unwrap_or(true);
+        #[cfg(not(windows))]
+        false
+    }
+
+    fn manage_service(&self, op: ProOperation, dir: PathBuf) {
         let mut allowed = false;
         self.edit(|v| {
             if !cfg!(windows) || v.professional.busy {
@@ -108,6 +158,15 @@ impl State {
             }
             if !matches!(op, ProOperation::Refresh) && (v.peer.is_some() || v.code.is_some()) {
                 v.warning = "请先断开连接或取消配对，再更改登录与 UAC 设置".into();
+                return;
+            }
+            if matches!(op, ProOperation::EnableSystem)
+                && (v.paired.is_none()
+                    || !v.settings.mouse
+                    || !v.settings.driven
+                    || !v.settings.keyboard)
+            {
+                v.warning = "请先配对，开启键鼠共享并允许对方控制本机".into();
                 return;
             }
             allowed = true;
@@ -122,8 +181,37 @@ impl State {
         if allowed {
             let bus = self.clone();
             thread::spawn(move || {
-                let result = professional::run(op);
-                bus.edit(|v| v.professional = result);
+                #[cfg(windows)]
+                let result = if matches!(op, ProOperation::EnableSystem) {
+                    match link::stage_machine(&dir) {
+                        Ok(stage) => professional::enable_system(stage.path()),
+                        Err(_) => {
+                            bus.edit(|v| {
+                                v.professional.busy = false;
+                                v.professional.message =
+                                    "无法准备登录屏幕授权，请检查配对和配置目录".into();
+                            });
+                            return;
+                        }
+                    }
+                } else {
+                    professional::run(op)
+                };
+                #[cfg(not(windows))]
+                let result = {
+                    let _ = dir;
+                    professional::run(op)
+                };
+                bus.edit(|v| {
+                    let mut result = result;
+                    // Failed status probes must not imply successful revocation.
+                    if !result.available {
+                        result.system =
+                            v.professional.system || matches!(op, ProOperation::EnableSystem);
+                        result.enabled = v.professional.enabled;
+                    }
+                    v.professional = result;
+                });
             });
         }
     }
@@ -151,6 +239,7 @@ impl Runtime {
     pub fn start() -> Self {
         let (commands, rx) = flume::bounded(32);
         let (changed, updates) = flume::bounded(1);
+        let (history_dirty, dirty) = flume::bounded(1);
         let state = Arc::new(Mutex::new(View {
             connection: "正在启动…".into(),
             ..View::default()
@@ -158,10 +247,15 @@ impl Runtime {
         let bus = State {
             view: state.clone(),
             changed,
+            history_dirty,
         };
         let worker = thread::spawn(move || {
-            if let Err(e) = supervise(rx, &bus) {
+            if let Err(e) = supervise(rx, dirty, &bus) {
                 bus.edit(|v| {
+                    v.already_running = matches!(
+                        e.downcast_ref::<std::fs::TryLockError>(),
+                        Some(std::fs::TryLockError::WouldBlock)
+                    );
                     v.connection = "服务已停止".into();
                     v.port = 0;
                     v.reset_session();
@@ -205,9 +299,22 @@ impl Drop for Runtime {
     }
 }
 
-fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
+fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) -> Result<()> {
     let (dir, _lock) = settings::profile()?;
     let mut prefs = Preferences::load(&dir)?;
+    let history = if prefs.save_history {
+        history::load(&dir)
+    } else {
+        history::save(&dir, &History::default())
+            .unwrap_or_else(|_| state.warn("无法清除本机传输记录"));
+        History::default()
+    };
+    let save_history = || {
+        let snapshot = state.view.lock().unwrap().history.clone();
+        if history::save(&dir, &snapshot).is_err() {
+            state.warn("无法更新本机传输记录，请检查配置目录权限");
+        }
+    };
     if cfg!(windows) {
         let status = professional::run(ProOperation::Refresh);
         state.edit(|v| v.professional = status);
@@ -224,6 +331,7 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
     let helper_installed = settings::helper().is_file();
     state.edit(|v| {
         v.settings = prefs.clone();
+        v.history = history;
         v.name = name.clone();
         v.helper_installed = helper_installed;
     });
@@ -241,16 +349,32 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
     let mut own_id = String::new();
     let mut generation = 0;
     let mut code = None;
+    let resume = twindesk_files::ResumeStore::default();
+    let mut flush = None;
     enum Next {
         Ui(Command),
         Link(link::Event),
+        Dirty,
         Stop,
     }
     while !commands.is_disconnected() {
-        let next = flume::Selector::new()
+        let selector = flume::Selector::new()
             .recv(&commands, |r| r.map(Next::Ui).unwrap_or(Next::Stop))
             .recv(&rx, |r| r.map(Next::Link).unwrap_or(Next::Stop))
-            .wait();
+            .recv(&dirty, |_| Next::Dirty);
+        let next = if let Some(deadline) = flush {
+            if std::time::Instant::now() >= deadline {
+                save_history();
+                flush = None;
+                continue;
+            }
+            let Ok(event) = selector.wait_deadline(deadline) else {
+                continue;
+            };
+            event
+        } else {
+            selector.wait()
+        };
         let send = |cmd| {
             if control.try_send(cmd).is_err() {
                 state.warn("连接服务繁忙，请稍后重试");
@@ -260,8 +384,17 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
         };
         match next {
             Next::Stop => break,
+            Next::Dirty => {
+                flush.get_or_insert_with(|| {
+                    std::time::Instant::now() + std::time::Duration::from_millis(650)
+                });
+            }
             Next::Ui(cmd) => match cmd {
-                Command::Professional(op) => state.manage_service(op),
+                Command::Professional(op) => state.manage_service(op, dir.clone()),
+                Command::ClearHistory => {
+                    state.edit(|v| v.history = History::default());
+                    save_history();
+                }
                 Command::Refresh => {
                     let _ = refresh.try_send(());
                 }
@@ -269,6 +402,12 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                     send(link::Command::Connect(a));
                 }
                 Command::Confirm(shown) if code.as_ref() == Some(&shown) => {
+                    if state.pairing_locked() {
+                        send(link::Command::Cancel);
+                        state.warn("请先刷新登录服务状态并撤销登录屏幕授权");
+                        continue;
+                    }
+                    resume.clear();
                     if !send(link::Command::Confirm(shown)) {
                         continue;
                     }
@@ -280,11 +419,21 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                 }
                 Command::Confirm(_) => state.warn("配对码已更换，请重新核对"),
                 Command::Cancel | Command::Disconnect | Command::Forget => {
+                    if matches!(cmd, Command::Forget) && state.pairing_locked() {
+                        state.warn("请先在「登录与 UAC」关闭登录屏幕授权，再忘记设备");
+                        continue;
+                    }
                     if send(match cmd {
                         Command::Cancel => link::Command::Cancel,
                         Command::Disconnect => link::Command::Disconnect,
                         _ => link::Command::Forget,
                     }) {
+                        active.take();
+                        resume.clear();
+                        #[cfg(target_os = "macos")]
+                        if matches!(cmd, Command::Forget) {
+                            unlock::forget(&dir);
+                        }
                         code = None;
                         state.edit(|v| v.code = None);
                     }
@@ -301,17 +450,34 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                     }
                 }
                 Command::Save(next) => {
+                    #[cfg(windows)]
+                    if state.view.lock().unwrap().professional.busy {
+                        state.edit(|v| {
+                            v.save_revision += 1;
+                            v.warning = "请在登录服务操作完成后再修改设置".into();
+                        });
+                        continue;
+                    }
                     if next.save(&dir).is_err() {
                         if active.is_some() {
                             send(link::Command::Disconnect);
                             active.take();
                         }
+                        resume.clear();
                         state.edit(|v| {
                             v.save_revision += 1;
                             v.warning = "无法保存设置，请检查目录和权限".into();
                         });
                         continue;
                     }
+                    if active.is_none()
+                        && (prefs.directory != next.directory
+                            || !next.send_files
+                            || !next.receive_files)
+                    {
+                        resume.clear();
+                    }
+                    let clear = prefs.save_history && !next.save_history;
                     prefs = next;
                     let helper_installed = settings::helper().is_file();
                     state.edit(|v| {
@@ -320,15 +486,22 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                             v.last_received = None;
                         }
                         v.settings = prefs.clone();
+                        if clear {
+                            v.history = History::default();
+                        }
                         v.warning.clear();
                         v.helper_installed = helper_installed;
                     });
+                    if clear {
+                        save_history();
+                    }
                     if let Some(a) = &active
                         && a.send(active::Request::Save(prefs.clone())).is_err()
                     {
                         state.warn("设置同步失败，已中断会话");
                         send(link::Command::Disconnect);
                         active.take();
+                        resume.clear();
                     }
                 }
             },
@@ -362,13 +535,22 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                 }
                 link::Event::Paired(peer) => state.edit(|v| v.paired = peer),
                 link::Event::Code { name, code: digits } => {
+                    if state.pairing_locked() {
+                        send(link::Command::Cancel);
+                        state.warn("更换配对前，请先关闭登录屏幕授权");
+                        continue;
+                    }
                     code = Some(digits.clone());
                     state.edit(|v| v.code = Some((name, digits)));
                 }
                 link::Event::Status(text) => state.edit(|v| v.connection = text),
                 link::Event::Connected {
                     name,
-                    id: _,
+                    id,
+                    lan,
+                    binary,
+                    input_lane,
+                    fast_files,
                     outgoing,
                     incoming,
                 } => {
@@ -384,11 +566,33 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                         v.reset_session();
                         v.peer = Some(name);
                         v.connection = "已连接".into();
+                        let path = if lan { "局域网" } else { "直连" };
+                        v.transport = format!(
+                            "{path} · {}",
+                            if binary {
+                                "加密二进制"
+                            } else {
+                                "加密 WSS"
+                            }
+                        );
+                        if input_lane {
+                            v.transport.push_str(" · 已协商 tdv2");
+                        }
+                        if let Some(fx) = fast_files {
+                            v.transport
+                                .push_str(if input_lane { " / " } else { " · 已协商 " });
+                            v.transport.push_str(fx);
+                        }
                         v.session = generation;
                         v.warning.clear();
                     });
                     active = Some(Active::start(
-                        own_id.clone(),
+                        active::Session {
+                            local_id: own_id.clone(),
+                            peer_id: id,
+                            resume: resume.clone(),
+                            lan,
+                        },
                         prefs.clone(),
                         state.clone(),
                         outgoing,
@@ -410,6 +614,10 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
     drop(control);
     drop(refresh);
     drop(active);
+    resume.clear();
+    if flush.is_some() || !dirty.is_empty() {
+        save_history();
+    }
     if let Some(t) = listener {
         let _ = t.join();
     }
