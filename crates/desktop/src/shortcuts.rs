@@ -1,6 +1,6 @@
 //! Only register the two explicit file shortcuts while the local desktop
 //! owns input. The system callback never reads the clipboard or waits on UI.
-use super::Desktop;
+use super::{Desktop, foreground};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
@@ -61,22 +61,48 @@ impl Shortcuts {
         }));
         cx.spawn(async move |this, cx| {
             while let Ok((id, pressed)) = rx.recv_async().await {
+                // Never queue a second focus lookup behind a slow OS dialog.
+                let copy = id == key(Code::KeyC).id && pressed.copy;
+                if pressed.session == 0
+                    || !(copy || id == key(Code::KeyV).id && pressed.paste.is_some())
+                {
+                    continue;
+                }
+                let Ok(Some(task)) = this.update(cx, |app, cx| {
+                    if !pressed.current(app) {
+                        return None;
+                    }
+                    let token = pressed.paste.clone();
+                    Some(cx.background_executor().spawn(async move {
+                        if copy {
+                            foreground::selection().map(|s| s.map(Action::CopyFiles))
+                        } else {
+                            let token = token.unwrap();
+                            foreground::folder().map(|dir| {
+                                Some(match dir {
+                                    Some(path) => Action::PasteTo(token, path),
+                                    None => Action::PasteFiles(token),
+                                })
+                            })
+                        }
+                    }))
+                }) else {
+                    continue;
+                };
+                let result = task.await;
+                rx.drain().for_each(drop);
                 if this
                     .update(cx, |app, cx| {
-                        // Don't paste a replacement offer or send to a new peer if
-                        // the window was busy when this shortcut was pressed.
-                        if pressed.session == 0
-                            || pressed != Bindings::for_view(&app.state)
-                            || pressed != Bindings::for_view(&app.runtime.snapshot())
-                        {
+                        if !pressed.current(app) {
                             return;
                         }
-                        if id == key(Code::KeyC).id && pressed.copy {
-                            app.copy_files(cx);
-                        } else if id == key(Code::KeyV).id
-                            && let Some(token) = pressed.paste
-                        {
-                            app.action(Action::PasteFiles(token), cx);
+                        match result {
+                            Ok(Some(action)) => app.action(action, cx),
+                            Ok(None) => app.copy_files(cx),
+                            Err(message) => {
+                                app.message = message;
+                                cx.notify();
+                            }
                         }
                     })
                     .is_err()
@@ -139,6 +165,12 @@ impl Shortcuts {
             }
             *self.callback.lock().unwrap() = self.current.clone();
         }
+    }
+}
+
+impl Bindings {
+    fn current(&self, app: &Desktop) -> bool {
+        *self == Self::for_view(&app.state) && *self == Self::for_view(&app.runtime.snapshot())
     }
 }
 
