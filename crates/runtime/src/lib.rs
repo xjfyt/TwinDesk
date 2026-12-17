@@ -6,7 +6,7 @@ mod settings;
 use active::Active;
 use anyhow::{Context, Result};
 use flume::{Receiver, Sender};
-pub use settings::Preferences;
+pub use settings::{Preferences, RETURN_KEYS};
 use std::{
     net::SocketAddrV4,
     path::PathBuf,
@@ -24,6 +24,7 @@ use twindesk_session::{
 #[derive(Clone, Default)]
 pub struct View {
     pub settings: Preferences,
+    pub save_revision: u64,
     pub name: String,
     pub port: u16,
     pub identity: String,
@@ -39,6 +40,8 @@ pub struct View {
     pub input: String,
     pub clipboard: String,
     pub files: String,
+    pub sending: bool,
+    pub paused: bool,
     pub last_received: Option<PathBuf>,
     pub can_drag_to_peer: bool,
     pub paste: Option<(String, usize)>,
@@ -49,11 +52,30 @@ pub struct View {
     pub via_service: bool,
 }
 
+impl View {
+    fn reset_session(&mut self) {
+        self.peer = None;
+        self.code = None;
+        self.mode = Mode::Home;
+        self.via_service = false;
+        self.can_drag_to_peer = false;
+        self.last_received = None;
+        self.sending = false;
+        self.paused = false;
+        self.paste = None;
+        self.input.clear();
+        self.clipboard.clear();
+        self.files.clear();
+        self.drag.clear();
+    }
+}
+
 pub enum Action {
     Send(Vec<PathBuf>),
     CopyFiles(Vec<PathBuf>),
     PasteFiles(String),
     Copy(String),
+    PauseFiles(bool),
     CancelFiles,
     Home,
 }
@@ -142,12 +164,7 @@ impl Runtime {
                 bus.edit(|v| {
                     v.connection = "服务已停止".into();
                     v.port = 0;
-                    v.peer = None;
-                    v.last_received = None;
-                    v.can_drag_to_peer = false;
-                    v.via_service = false;
-                    v.code = None;
-                    v.mode = Mode::Home;
+                    v.reset_session();
                     v.warning = e.to_string();
                 });
             }
@@ -195,23 +212,20 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
         let status = professional::run(ProOperation::Refresh);
         state.edit(|v| v.professional = status);
     }
-    let name = std::env::var("TWINDESK_NAME")
+    let device_name = std::env::var("TWINDESK_NAME")
         .ok()
         .or_else(|| hostname::get().ok()?.into_string().ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "TwinDesk".into())
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(80)
-        .collect::<String>();
+        .unwrap_or_default();
+    let name = twindesk_session::display_name(&device_name, "TwinDesk");
     let port = std::env::var("TWINDESK_PORT")
         .unwrap_or_else(|_| "47800".into())
         .parse()
         .context("无效的 TWINDESK_PORT")?;
+    let helper_installed = settings::helper().is_file();
     state.edit(|v| {
         v.settings = prefs.clone();
         v.name = name.clone();
-        v.helper_installed = settings::helper().is_file();
+        v.helper_installed = helper_installed;
     });
     let config = link::Config {
         dir: dir.clone(),
@@ -232,7 +246,7 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
         Link(link::Event),
         Stop,
     }
-    loop {
+    while !commands.is_disconnected() {
         let next = flume::Selector::new()
             .recv(&commands, |r| r.map(Next::Ui).unwrap_or(Next::Stop))
             .recv(&rx, |r| r.map(Next::Link).unwrap_or(Next::Stop))
@@ -292,17 +306,22 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                             send(link::Command::Disconnect);
                             active.take();
                         }
-                        state.warn("无法保存设置，请检查目录和权限");
+                        state.edit(|v| {
+                            v.save_revision += 1;
+                            v.warning = "无法保存设置，请检查目录和权限".into();
+                        });
                         continue;
                     }
                     prefs = next;
+                    let helper_installed = settings::helper().is_file();
                     state.edit(|v| {
+                        v.save_revision += 1;
                         if v.settings.directory != prefs.directory {
                             v.last_received = None;
                         }
                         v.settings = prefs.clone();
                         v.warning.clear();
-                        v.helper_installed = settings::helper().is_file()
+                        v.helper_installed = helper_installed;
                     });
                     if let Some(a) = &active
                         && a.send(active::Request::Save(prefs.clone())).is_err()
@@ -362,20 +381,11 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                     code = None;
                     generation += 1;
                     state.edit(|v| {
-                        v.code = None;
+                        v.reset_session();
                         v.peer = Some(name);
                         v.connection = "已连接".into();
                         v.session = generation;
-                        v.last_received = None;
-                        v.can_drag_to_peer = false;
-                        v.via_service = false;
-                        v.mode = Mode::Home;
                         v.warning.clear();
-                        v.input.clear();
-                        v.files.clear();
-                        v.paste = None;
-                        v.clipboard.clear();
-                        v.drag.clear();
                     });
                     active = Some(Active::start(
                         own_id.clone(),
@@ -389,18 +399,8 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                     active.take();
                     code = None;
                     state.edit(|v| {
-                        v.code = None;
-                        v.peer = None;
-                        v.last_received = None;
-                        v.can_drag_to_peer = false;
-                        v.via_service = false;
-                        v.mode = Mode::Home;
+                        v.reset_session();
                         v.connection = text;
-                        v.files.clear();
-                        v.paste = None;
-                        v.input.clear();
-                        v.drag.clear();
-                        v.clipboard.clear();
                     });
                 }
             },

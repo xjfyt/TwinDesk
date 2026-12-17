@@ -5,7 +5,11 @@ use super::{Action, Preferences, State, settings};
 use anyhow::{Result, ensure};
 use flume::{Receiver, Sender};
 use serde_json::Value;
-use std::{collections::HashSet, thread, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    thread,
+    time::Duration,
+};
 use twindesk_clipboard as clip;
 use twindesk_core::Mode;
 use twindesk_drag as drag;
@@ -95,7 +99,7 @@ struct Router {
     clip: Port<clip::Command, clip::Event>,
     files: Port<files::Command, files::Event>,
     drag: Port<drag::Command, drag::Event>,
-    drag_ids: HashSet<String>,
+    drag_ids: HashMap<String, HashSet<String>>,
     settings: Preferences,
     mode: Mode,
 }
@@ -110,21 +114,45 @@ impl Router {
         } else if t == "clip" || t.starts_with("clip.") {
             self.clip.push(clip::Command::Wire(m))
         } else if t.starts_with("drag.") {
+            // A second drag may be refused while an earlier drop is still
+            // streaming. Retire only the manifest that actually finished.
+            if t == "drag.start"
+                && let Some(tag) = m["drag"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+            {
+                ensure!(self.drag_ids.len() < 32, "拖放清单队列已满");
+                self.drag_ids.entry(tag.to_owned()).or_default();
+            }
             self.drag.push(drag::Command::Wire(m))
         } else if t.starts_with("fclip.") {
             self.files.push(files::Command::Wire(m))
         } else if t.starts_with("file.") || t.starts_with("files.") {
             let id = m["id"].as_str().unwrap_or_default();
             if t == "file.offer" && m["drop"] == "drag" {
-                ensure!(
-                    !id.is_empty() && id.len() <= 128 && self.drag_ids.len() < 10000,
-                    "拖放清单无效"
-                );
-                self.drag_ids.insert(id.to_owned());
+                let outstanding: usize = self.drag_ids.values().map(HashSet::len).sum();
+                if let Some(ids) = m["drag"]
+                    .as_str()
+                    .and_then(|tag| self.drag_ids.get_mut(tag))
+                {
+                    ensure!(
+                        !id.is_empty() && id.len() <= 128 && outstanding < 10_000,
+                        "拖放清单无效"
+                    );
+                    ids.insert(id.to_owned());
+                }
+                return self.drag.push(drag::Command::Wire(m));
             }
-            let is_drag = self.drag_ids.contains(id) || id.starts_with("drag-");
+            let is_drag = self.drag_ids.values().any(|ids| ids.contains(id))
+                || (id.starts_with("drag-")
+                    && matches!(
+                        t,
+                        "file.accept" | "file.refuse" | "file.done" | "file.cancel"
+                    ));
             if matches!(t, "file.end" | "file.cancel") {
-                self.drag_ids.remove(id);
+                for ids in self.drag_ids.values_mut() {
+                    ids.remove(id);
+                }
             }
             if is_drag {
                 self.drag.push(drag::Command::Wire(m))
@@ -234,7 +262,7 @@ fn serve(
             }),
             settings: prefs.clone(),
             mode: Mode::Home,
-            drag_ids: HashSet::new(),
+            drag_ids: HashMap::new(),
         };
         while !requests.is_disconnected() && !incoming.is_disconnected() {
             let next = flume::Selector::new()
@@ -260,6 +288,9 @@ fn serve(
                 Next::Request(Request::Save(p)) => router.update(p)?,
                 Next::Request(Request::Act(action)) => match action {
                     Action::Home => router.input.push(input::Command::Home)?,
+                    Action::PauseFiles(paused) => {
+                        router.files.push(files::Command::Pause(paused))?
+                    }
                     Action::CancelFiles => {
                         router.files.push(files::Command::Cancel)?;
                         router.drag.push(drag::Command::Cancel)?;
@@ -272,6 +303,9 @@ fn serve(
                 Next::Input(e) => router.handle_input(e, state)?,
                 Next::Clipboard(clip::Event::Status(text)) => state.edit(|v| v.clipboard = text),
                 Next::Drag(e) => match e {
+                    drag::Event::Retired(tag) => {
+                        router.drag_ids.remove(&tag);
+                    }
                     drag::Event::Arm { wire_id, command } => router
                         .input
                         .push(input::Command::ArmDrag { wire_id, command })?,
@@ -284,6 +318,11 @@ fn serve(
                 },
                 Next::Files(e) => state.edit(|v| {
                     v.files = match e {
+                        files::Event::SendState { active, paused } => {
+                            v.sending = active;
+                            v.paused = paused;
+                            return;
+                        }
                         files::Event::Paste(grant) => {
                             v.paste = grant;
                             return;

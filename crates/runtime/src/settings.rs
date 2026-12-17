@@ -7,6 +7,14 @@ use std::{
 };
 use twindesk_core::crossing::Side;
 
+// Same family/side order as the two rows in the keyboard preferences.
+pub const RETURN_KEYS: [[&str; 3]; 4] = [
+    ["AltRight", "AltLeft", "Alt"],
+    ["ControlRight", "ControlLeft", "Control"],
+    ["ShiftRight", "ShiftLeft", "Shift"],
+    ["MetaRight", "MetaLeft", "Meta"],
+];
+
 /// Preferences apply only to an authenticated peer. Stored choices override
 /// the defaults, including explicit `false` values from older profiles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +26,8 @@ pub struct Preferences {
     pub driven: bool,
     pub side: Side,
     pub along: i32,
+    pub resistance_px: u16,
+    pub hotkey: String,
     pub speed: u16,
     pub scroll_speed: u16,
     pub reverse_scroll: bool,
@@ -32,6 +42,7 @@ pub struct Preferences {
     pub send_files: bool,
     pub receive_files: bool,
     pub edge_drag: bool,
+    pub file_shortcuts: bool,
     pub directory: PathBuf,
 }
 
@@ -52,6 +63,8 @@ impl Default for Preferences {
                 Side::Right
             },
             along: 0,
+            resistance_px: 120,
+            hotkey: "AltRight".into(),
             speed: 100,
             scroll_speed: 100,
             reverse_scroll: false,
@@ -66,12 +79,21 @@ impl Default for Preferences {
             send_files: true,
             receive_files: directory.is_absolute(),
             edge_drag: true,
+            file_shortcuts: false,
             directory,
         }
     }
 }
 
 impl Preferences {
+    pub fn return_key(&self) -> Option<(usize, usize)> {
+        RETURN_KEYS.iter().enumerate().find_map(|(family, keys)| {
+            keys.iter()
+                .position(|&key| key == self.hotkey)
+                .map(|side| (family, side))
+        })
+    }
+
     pub fn recommended_sharing(&self) -> bool {
         self.mouse
             && self.keyboard
@@ -100,6 +122,10 @@ impl Preferences {
             driven: self.driven,
             side: self.side,
             along: self.along,
+            resistance_px: self.resistance_px,
+            hotkey: self
+                .return_key()
+                .map_or("AltRight", |(family, side)| RETURN_KEYS[family][side]),
             speed: self.speed,
             scroll_speed: self.scroll_speed,
             reverse_scroll: self.reverse_scroll,
@@ -127,9 +153,12 @@ impl Preferences {
         }
     }
     pub(crate) fn drag(&self) -> twindesk_drag::Settings {
+        // A one-way mouse route can carry files in both directions: the
+        // driver can pick up files on the driven desktop on the way home.
+        let enabled = self.edge_drag && self.mouse && (self.drive || self.driven);
         twindesk_drag::Settings {
-            send: self.edge_drag && self.mouse && self.drive && self.send_files,
-            receive: self.edge_drag && self.mouse && self.driven && self.receive_files,
+            send: enabled && self.send_files,
+            receive: enabled && self.receive_files,
         }
     }
     pub(crate) fn load(dir: &Path) -> Result<Self> {
@@ -149,6 +178,8 @@ impl Preferences {
             "请先选择有效的接收文件夹"
         );
         ensure!(self.along.unsigned_abs() <= 100000, "屏幕偏移量超出范围");
+        ensure!(self.resistance_px <= 400, "边缘阻力超出范围");
+        ensure!(self.return_key().is_some(), "无效的返回键");
         ensure!(
             (25..=400).contains(&self.speed) && (25..=400).contains(&self.scroll_speed),
             "指针或滚动速度超出范围"
