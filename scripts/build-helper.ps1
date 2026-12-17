@@ -1,10 +1,11 @@
 # TwinDesk — Copyright (C) 2026 inukaasith. GPL-3.0, see LICENSE.
-# Adapted from TwinDesk 3.3.5 windows-helper/build.cmd for the single-device JSONL helper.
+# Adapted from TwinDesk 3.3.5 windows-helper/build.cmd and windows/fullkvm/build.cmd.
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
     [ValidateNotNullOrEmpty()][string]$SourceRoot,
-    [ValidatePattern('^10\.\d+\.\d+\.\d+$')][string]$SdkVersion
+    [ValidatePattern('^10\.\d+\.\d+\.\d+$')][string]$SdkVersion,
+    [switch]$Professional
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,20 +40,36 @@ function Invoke-SourceGit {
     if ($LASTEXITCODE -ne 0) { throw "git $($args[0]) failed ($LASTEXITCODE)." }
 }
 
+function Build-Executable {
+    param([string]$RelativePath, [string]$SourceDirectory, [string[]]$Options)
+
+    $exe = Join-Path $work $RelativePath
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $exe))
+    & $csc /nologo /optimize+ /platform:anycpu /target:exe /codepage:65001 "/out:$exe" @Options "$SourceDirectory\*.cs"
+    if ($LASTEXITCODE -ne 0) { throw "csc.exe failed for $RelativePath ($LASTEXITCODE)." }
+}
+
 $target = Join-Path (Split-Path -Parent $PSScriptRoot) 'target'
-$out = Join-Path $target 'helpers'
+$out = if ($Professional) { Join-Path $target 'professional' } else { $target }
 $work = Join-Path $target "helper.$([guid]::NewGuid().ToString('N'))"
-[void][IO.Directory]::CreateDirectory($out)
 [void][IO.Directory]::CreateDirectory($work)
 try {
-    if (-not $SourceRoot) {
+    if (-not $SourceRoot -or $Professional) {
+        # Professional always uses the pinned commit, including with a local Git source.
         $revision = '3f1671592f6dd94fff7ad9b9904aca481a447766'
+        $origin = if ($SourceRoot) {
+            (Resolve-Path -LiteralPath $SourceRoot).ProviderPath
+        } else {
+            'https://github.com/InukaAsith/TwinDesk.git'
+        }
+        $paths = @('/LICENSE', '/windows-helper/src/')
+        if ($Professional) { $paths += '/windows/fullkvm/service/' }
         $SourceRoot = Join-Path $work 'src'
         [void][IO.Directory]::CreateDirectory($SourceRoot)
         Invoke-SourceGit init -q
-        Invoke-SourceGit remote add origin https://github.com/InukaAsith/TwinDesk.git
+        Invoke-SourceGit remote add origin $origin
         Invoke-SourceGit fetch --depth=1 --no-tags --filter=blob:none origin $revision
-        Invoke-SourceGit sparse-checkout set --no-cone '/LICENSE' '/windows-helper/src/'
+        Invoke-SourceGit sparse-checkout set --no-cone @paths
         Invoke-SourceGit checkout -q --detach $revision
     }
 
@@ -69,12 +86,27 @@ try {
         "$framework\System.Threading.Tasks.dll", "$framework\System.Runtime.InteropServices.WindowsRuntime.dll"
     ) | ForEach-Object { "/r:$_" }
 
-    $exe = Join-Path $work 'macshare-winhelper.exe'
-    & $csc /nologo /optimize+ /platform:anycpu /target:exe /codepage:65001 "/out:$exe" @references "$src\*.cs"
-    if ($LASTEXITCODE -ne 0) { throw "csc.exe failed ($LASTEXITCODE)." }
-    $destination = Join-Path $out 'macshare-winhelper.exe'
-    Move-Item -LiteralPath $exe -Destination $destination -Force
-    Write-Host "Built $destination (AnyCPU, SDK $SdkVersion)"
+    $helper = 'helpers\macshare-winhelper.exe'
+    Build-Executable $helper $src $references
+    $artifacts = @($helper)
+    if ($Professional) {
+        # Service.cs: Paths.AppRoot walks up three directories from the service's bin.
+        $agent = 'windows-helper\bin\macshare-winhelper-agent.exe'
+        $service = 'windows\fullkvm\bin\twindesk-fullkvm.exe'
+        Build-Executable $agent $src ($references + '/define:MULTI;FULLKVM')
+        Build-Executable $service (Join-Path $SourceRoot 'windows\fullkvm\service') @(
+            '/r:System.ServiceProcess.dll', '/r:System.Web.Extensions.dll', '/r:System.Core.dll'
+        )
+        $artifacts += $agent, $service
+    }
+
+    # Publish only after every requested executable has compiled.
+    foreach ($artifact in $artifacts) {
+        $destination = Join-Path $out $artifact
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
+        Move-Item -LiteralPath (Join-Path $work $artifact) -Destination $destination -Force
+        Write-Host "Built $destination (AnyCPU, SDK $SdkVersion)"
+    }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force
 }

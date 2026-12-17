@@ -1,8 +1,8 @@
-# 单设备原生助手构建
+# 原生助手构建
 
 > **对应代码**
 > - `scripts/build-helper.sh` — 编译 macOS 单设备 Swift 助手
-> - `scripts/build-helper.ps1` — 编译 Windows 单设备 C# 助手
+> - `scripts/build-helper.ps1` — 编译 Windows 单设备 C# 助手及可选的 Professional 已登录模式组件
 >
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径或标准流协议变化时更新本文档
 > **最后验证** — 2026-12-17（静态核对上游构建脚本与协议入口，未执行构建或测试）
@@ -14,7 +14,7 @@
 默认使用 [TwinDesk 3.3.5](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，固定提交为 `3f1671592f6dd94fff7ad9b9904aca481a447766`。两种取源方式任选其一：
 
 1. **在线构建**：安装 Git 2.37 或更新版本并确保可访问 GitHub。脚本每次在 `target/helper.*` 临时目录内浅拉取固定提交，稀疏检出本平台源码、所需头文件及 `LICENSE`，直接调用本机编译器。脚本退出时清理临时目录。
-2. **本地构建**：指定已有的 TwinDesk 源码根目录，路径中应包含 `mac-helper/` 或 `windows-helper/`。脚本直接读取工作目录，跳过 Git 和网络步骤。此模式不校验提交，未提交的源码也会参与编译；复现默认构建时请使用上述提交的干净副本。
+2. **本地构建**：普通构建指定已有的 TwinDesk 源码根目录，路径中应包含 `mac-helper/` 或 `windows-helper/`。脚本直接读取工作目录，跳过 Git 和网络步骤，不校验提交；复现默认构建时请使用上述提交的干净副本。Windows `-Professional` 仍需 Git 2.37 或更新版本，`-SourceRoot` 必须指向含上述提交的本地 Git 仓库。脚本从该仓库提取固定提交到临时目录，不使用工作区改动。
 
 两种方式都不执行上游构建脚本。运行助手无需保留源码目录，也无需安装 Node.js 或 Electron。源码与编译参数固定后，编译器和 SDK 版本仍会影响二进制结果。
 
@@ -54,11 +54,33 @@
 
 产物为 `target/helpers/macshare-winhelper.exe`（AnyCPU）。若找不到 `Windows.winmd`，请检查 SDK 组件和版本目录；`System32\WinMetadata` 中的分散文件无法替代统一元数据。
 
+### 3、Windows Professional（已登录模式）
+
+显式指定 `-Professional`，可与 `-SourceRoot`、`-SdkVersion` 合用：
+
+```powershell
+.\scripts\build-helper.ps1 -Professional
+```
+
+脚本从同一份固定提交的原始源码编译三个 AnyCPU 可执行文件，采用上游 `windows-helper/build.cmd` 和 `windows/fullkvm/build.cmd` 的 C# 编译选项，并显式指定 UTF-8 源码编码。全部编译成功后才输出到 `target/professional/`。打包时将下列相对路径原样放在**主程序所在目录**下，不带 `professional/` 前缀：
+
+| 相对路径 | 编译来源 |
+| --- | --- |
+| `helpers/macshare-winhelper.exe` | `windows-helper/src/*.cs`，普通单设备助手 |
+| `windows-helper/bin/macshare-winhelper-agent.exe` | 同一组助手源码，定义 `MULTI;FULLKVM` |
+| `windows/fullkvm/bin/twindesk-fullkvm.exe` | `windows/fullkvm/service/*.cs`，官方服务及其管理入口 |
+
+上游 `Service.cs` 的 `Paths.AppRoot` 从服务所在的 `bin` 目录向上三级定位应用根目录，`Paths.Agent` 再从根目录定位 `windows-helper/bin/macshare-winhelper-agent.exe`。不能把 Agent 移入 `helpers/` 或将目录扁平化。
+
+脚本只生成文件，不运行产物、不请求提权、不安装或启停服务，也不修改系统配置。官方服务源码包含其依赖的 `Unlock.cs`；独立的 C++ 凭据提供程序 `TwinDeskUnlock.dll` 不参与构建。此布局仅供已登录模式使用，不提供系统级登录节点或生物识别解锁。
+
+**与原版共用服务的风险**：两版使用同一服务名 `TwinDeskFullKvm`、命名管道 `TwinDesk.kvm` 和 `%ProgramData%\TwinDesk` 配置目录。服务绑定获授权的客户端路径；重新配置或移除服务可能使原版失效，甚至影响原版的 `TwinDeskFullKvmNode` 和机器配置。发现原版服务时不得自动接管、覆盖或卸载。启用须经用户明确同意和 Windows 管理员授权，保留官方客户端路径、管道权限和身份验证检查。
+
 ## 三、接入与限制
 
-Rust 宿主应在交互式桌面会话中启动对应可执行文件，以 UTF-8 写入每行一个 JSON 对象，持续读取标准输出，并单独处理标准错误。
+以下标准流协议适用于普通单设备助手。Rust 宿主应在交互式桌面会话中启动助手，以 UTF-8 写入每行一个 JSON 对象，持续读取标准输出，并单独处理标准错误。Professional 的 Agent 由官方服务管理。
 
 1. **请求与响应**：例如写入 `{"id":1,"cmd":"portalCapabilities"}` 并追加换行，等待同一 `id` 的响应，检查 `ok` 和 `version`。异步事件可能穿插其间。Windows 会在标准输出发送 `ready` 事件，macOS 则把 `ready` 写入标准错误。关闭标准输入会触发退出，应先读完所需响应。
-2. **功能范围**：只编译一对一助手，不定义 `MULTI` 或 `FULLKVM`，不构建桌面应用、驱动、扩展或其他辅助程序。macOS 不定义 `TDFAST`，Windows 不生成 `tdfast.dll`，因此仅靠这些产物无法使用 `lane` 原生快速输入通道。
+2. **功能范围**：默认只编译一对一助手，不定义 `MULTI` 或 `FULLKVM`。macOS 不定义 `TDFAST`，Windows 不生成 `tdfast.dll`，因此仅靠这些产物无法使用 `lane` 原生快速输入通道。
 3. **系统权限**：macOS 的输入控制、输入监听和屏幕录制受系统隐私授权限制；Windows 的输入控制受进程权限级别限制。构建成功不代表系统已授权。脚本不负责发行签名或公证。
 4. **许可**：上游构建脚本声明 `TwinDesk — Copyright (C) 2026 inukaasith. GPL-3.0, see LICENSE.`。分发时请保留助手源码中的第三方声明，并按 [LICENSE](../../LICENSE) 和 [NOTICE](../../NOTICE) 提供相应许可信息及对应源码。
