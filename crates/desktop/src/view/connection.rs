@@ -1,39 +1,224 @@
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent};
-use std::time::Duration;
 
 // The small OS marks and the two larger silhouettes on the connected card
 // share the same outline. A laptop has a full-width base; a PC has a stand.
 pub(super) fn device(dark: bool, laptop: bool, large: bool) -> Div {
-    let (width, height, stroke) = if large {
-        (88., 55., 3.)
+    let (width, height, stroke, radius, base, gap) = if large && laptop {
+        (92., 58., 3., 6., 114., 1.)
+    } else if large {
+        (84., 56., 3., 4., 20., 6.)
+    } else if laptop {
+        (22., 14., 2., 3., 28., 1.)
     } else {
-        (22., 14., 2.)
+        (22., 14., 2., 3., 6., 2.)
     };
-    let color = muted(dark);
+    let color = if large {
+        foreground(dark).alpha(0.85)
+    } else {
+        muted(dark)
+    };
     div()
         .v_flex()
         .flex_none()
         .items_center()
-        .gap(px(if large { 4. } else { 2. }))
+        .gap(px(gap))
         .child(
             div()
                 .w(px(width))
                 .h(px(height))
-                .rounded(px(if large { 6. } else { 3. }))
+                .rounded(px(radius))
                 .border(px(stroke))
                 .border_color(color),
         )
         .child(
             div()
-                .rounded_full()
+                .rounded_b(px(radius))
                 .bg(color)
-                .h(px(stroke))
-                .w(px(width * if laptop { 1.23 } else { 0.38 })),
+                .h(px(if large && laptop { 5. } else { stroke }))
+                .w(px(base)),
+        )
+}
+
+// The same bounded dash / pulse as control-pages.css. One clipped strip rather
+// than an independently animated element for each dash.
+fn link_line(dark: bool, online: bool) -> Div {
+    let track = div()
+        .relative()
+        .w_full()
+        .h(px(3.))
+        .rounded_full()
+        .overflow_hidden();
+    if !online {
+        let dash = rgb(if dark { 0x6c6c70 } else { 0xa1a1a6 });
+        return track.child(
+            div()
+                .absolute()
+                .h_full()
+                .h_flex()
+                .gap(px(6.))
+                .children((0..32).map(|_| div().flex_none().h_full().w(px(6.)).bg(dash)))
+                .with_animation(
+                    "search-line",
+                    Animation::new(Duration::from_millis(9600)),
+                    |el, t| el.left(px(-24. + (t * 6.).fract() * 24.)),
+                ),
+        );
+    }
+    let half = |angle| {
+        div().w(px(20.)).h_full().bg(linear_gradient(
+            angle,
+            linear_color_stop(rgba(0xffffff00), 0.),
+            linear_color_stop(rgba(0xffffffe6), 1.),
+        ))
+    };
+    track
+        .bg(gradient(
+            if dark { 0x32d74b } else { 0x30b94d },
+            ACCENT,
+            90.,
+        ))
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(0.), good(dark).alpha(0.35).into()).blur_radius(px(8.)),
+        ])
+        .child(
+            div()
+                .absolute()
+                .h_flex()
+                .h_full()
+                .child(half(90.))
+                .child(half(270.))
+                .with_animation(
+                    "link-pulse",
+                    Animation::new(Duration::from_millis(6600)),
+                    |el, t| {
+                        let x = 1. - (1. - (t * 3.).fract()).powi(4);
+                        el.left(relative(x)).ml(px(-40. * (1. - x)))
+                    },
+                ),
         )
 }
 
 impl Desktop {
+    fn peer_is_mac(&self) -> bool {
+        if let Some(remote) = self.state.device.remote {
+            return !remote.windows;
+        }
+        if let Some(addr) = self.state.paired.as_ref().and_then(|p| p.address)
+            && let Some(device) = self
+                .state
+                .nearby
+                .iter()
+                .find(|d| d.addresses.contains(&addr))
+        {
+            return device.platform == Platform::Mac;
+        }
+        cfg!(windows)
+    }
+
+    pub(super) fn peer_tile(
+        &self,
+        dark: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let state = &self.state;
+        let saved = state.paired.as_ref();
+        let peer = state.peer.as_ref().or_else(|| saved.map(|p| &p.name))?;
+        let online = state.peer.is_some();
+        // Discovery is not an identity check. Only dial the stored endpoint;
+        // session authentication and pairing still run in the runtime.
+        let address = saved
+            .and_then(|p| p.address)
+            .filter(|_| !online && state.port != 0 && state.code.is_none());
+        let status = if online {
+            state
+                .stats
+                .rtt_ms
+                .map(|ms| format!("{ms} ms"))
+                .unwrap_or_else(|| tr("已连接").to_owned())
+        } else if address.is_some() {
+            tr("重新连接").to_owned()
+        } else {
+            tr("未连接").to_owned()
+        };
+        let tile = if online {
+            glass(dark, true)
+        } else {
+            div().bg(rgba(if dark { 0xffffff10 } else { 0x0000000d }))
+        };
+        Some(
+            tile.id("paired-computer")
+                .h_flex()
+                .flex_none()
+                .mt(px(-6.))
+                .mb(px(12.))
+                .h(px(if compact { 46. } else { 58. }))
+                .px(px(8.))
+                .gap(px(10.))
+                .rounded(px(9.))
+                .cursor_pointer()
+                .when(!online, |tile| {
+                    tile.hover(|s| s.bg(rgb(ACCENT).alpha(0.15)))
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if app.state.peer.is_some() {
+                        app.navigate(Page::Overview, cx);
+                    } else {
+                        app.navigate(Page::Connection, cx);
+                        if let Some(address) = address
+                            && app.state.code.is_none()
+                        {
+                            app.submit(Command::Connect(address), cx);
+                        }
+                    }
+                }))
+                .child(
+                    div()
+                        .h_flex()
+                        .flex_none()
+                        .w(px(26.))
+                        .justify_center()
+                        .child(device(dark, self.peer_is_mac(), false)),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(peer.clone()),
+                        )
+                        .child(
+                            literal_hint(dark, status)
+                                .truncate()
+                                .text_size(px(11.))
+                                .line_height(px(15.)),
+                        ),
+                )
+                .when(online, |tile| {
+                    tile.child(dot(good(dark), 7.).with_animation(
+                        ("peer-signal", state.session as usize),
+                        Animation::new(Duration::from_millis(8400)),
+                        move |el, t| {
+                            let pulse = (t * std::f32::consts::PI * 3.).sin().abs();
+                            el.shadow(vec![
+                                BoxShadow::new(
+                                    px(0.),
+                                    px(0.),
+                                    good(dark).alpha(0.45 * (1. - pulse)).into(),
+                                )
+                                .spread_radius(px(3. * pulse)),
+                            ])
+                        },
+                    ))
+                }),
+        )
+    }
+
     pub(super) fn pairing(
         &self,
         dark: bool,
@@ -52,7 +237,7 @@ impl Desktop {
                     .truncate()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("与 {name} 配对")),
+                    .child(format!("{} · {name}", tr("请核对配对码"))),
             )
             .child(
                 div()
@@ -94,8 +279,10 @@ impl Desktop {
             .rounded(px(12.))
             .border_1()
             .border_color(rgb(if dark { 0xffb340 } else { 0xe8a10c }))
-            .bg(rgb(if dark { 0x222226 } else { 0xf8f8fb }))
-            .shadow_md()
+            .bg(rgb(if dark { 0x18181c } else { 0xf2f2f5 }))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(6.), rgba(0x0000002e).into()).blur_radius(px(24.)),
+            ])
             .child(info)
             .child(
                 button("reject", "拒绝")
@@ -108,19 +295,23 @@ impl Desktop {
 
     fn addresses(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
-        let mut local = line()
-            .child(device(dark, !cfg!(windows), false))
-            .child(details(
-                dark,
-                state.name.clone(),
-                if state.port == 0 {
-                    "这台电脑".to_owned()
-                } else {
-                    format!("本机地址 · 端口 {}", state.port)
-                },
-            ));
+        let mut local = line().child(literal_details(
+            dark,
+            state.name.clone(),
+            tr(if state.port == 0 {
+                "未就绪"
+            } else {
+                "本机地址"
+            }),
+        ));
         if state.port != 0 {
-            let mut addresses = div().v_flex().flex_none().gap(px(4.));
+            let mut addresses = div()
+                .v_flex()
+                .flex_none()
+                .gap(px(4.))
+                .when(state.addresses.is_empty(), |el| {
+                    el.child(hint(dark, "无网络连接"))
+                });
             for (i, ip) in state.addresses.iter().enumerate() {
                 let addr = if state.port == 47800 {
                     ip.to_string()
@@ -140,7 +331,7 @@ impl Desktop {
                         )
                         .child(
                             button(("copy-address", i), "复制")
-                                .tooltip("复制本机连接地址")
+                                .tooltip(tr("复制本机连接地址"))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(addr.clone()))
                                 }),
@@ -175,26 +366,36 @@ impl Desktop {
             panel = panel.child(divider(dark)).child(
                 line()
                     .gap(px(8.))
-                    .child("按地址连接")
+                    .child(tr("按地址连接"))
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.address)
                                 .small()
-                                .aria_label("对方的 IP 地址或 IP:端口"),
+                                .aria_label(tr("对方的 IP 地址或 IP:端口")),
                         ),
                     )
                     .child(
                         primary("dial", "连接")
                             .disabled(state.port == 0)
                             .on_click(cx.listener(|app, _, _, cx| app.connect(cx))),
-                    )
-                    .child(
-                        button("cancel", "取消")
-                            .disabled(state.port == 0)
-                            .tooltip("取消正在进行的连接或配对")
-                            .on_click(cx.listener(|app, _, _, cx| app.submit(Command::Cancel, cx))),
                     ),
             );
+            if !state.connection.is_empty() && state.connection != "等待连接" {
+                panel = panel.child(
+                    line()
+                        .min_h(px(30.))
+                        .pt_0()
+                        .child(hint(dark, state.connection.clone()).flex_1().min_w_0())
+                        .child(
+                            button("cancel", "取消")
+                                .disabled(state.port == 0)
+                                .tooltip(tr("取消正在进行的连接或配对"))
+                                .on_click(
+                                    cx.listener(|app, _, _, cx| app.submit(Command::Cancel, cx)),
+                                ),
+                        ),
+                );
+            }
         }
         panel
     }
@@ -223,15 +424,15 @@ impl Desktop {
                 })
                 .detach();
             }));
-        let mut panel = card(dark).child(row("附近的设备").child(refresh));
+        let mut panel = card(dark);
         if let Some(reason) = &state.discovery_error {
-            panel = panel
-                .child(divider(dark))
-                .child(line().child(hint(dark, reason.clone())));
+            panel = panel.child(line().child(hint(dark, reason.clone())));
         } else if state.nearby.is_empty() {
-            panel = panel
-                .child(divider(dark))
-                .child(line().child(hint(dark, "请在同一网络中的另一台电脑上打开 TwinDesk。")));
+            panel = panel.child(line().child(details(
+                dark,
+                "正在查找电脑…",
+                "请在同一网络中的另一台电脑上打开 TwinDesk。",
+            )));
         }
         let mut index = 0usize;
         for d in &state.nearby {
@@ -245,21 +446,53 @@ impl Desktop {
                 } else {
                     button(("connect", index), "连接")
                 };
-                panel = panel.child(divider(dark)).child(
-                    line()
-                        .child(device(dark, mac, false))
-                        .child(details(dark, d.name.clone(), format!("{os} · {addr}")))
-                        .child(connect.disabled(state.port == 0).on_click(cx.listener(
-                            move |app, _, _, cx| app.submit(Command::Connect(addr), cx),
-                        ))),
-                );
+                panel = panel
+                    .when(index > 0 || state.discovery_error.is_some(), |el| {
+                        el.child(divider(dark))
+                    })
+                    .child(
+                        line()
+                            .child(device(dark, mac, false))
+                            .child(literal_details(
+                                dark,
+                                d.name.clone(),
+                                format!("{os} · {addr}"),
+                            ))
+                            .child(connect.disabled(state.port == 0).on_click(cx.listener(
+                                move |app, _, _, cx| app.submit(Command::Connect(addr), cx),
+                            ))),
+                    );
                 index += 1;
             }
         }
-        panel
+        div()
+            .v_flex()
+            .flex_none()
+            .gap(px(6.))
+            .child(
+                div()
+                    .h_flex()
+                    .justify_between()
+                    .px(px(2.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr("附近的设备")),
+                    )
+                    .child(refresh),
+            )
+            .child(panel)
     }
 
-    fn connected(&self, dark: bool, name: &str, cx: &mut Context<Self>) -> Div {
+    fn connection_hero(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let state = &self.state;
+        let online = state.peer.is_some();
+        let name = state
+            .peer
+            .as_deref()
+            .or_else(|| state.code.as_ref().map(|(name, _)| name.as_str()))
+            .or_else(|| state.paired.as_ref().map(|p| p.name.as_str()))
+            .unwrap_or(tr("对方"));
         let host = |label: &str, laptop| {
             div()
                 .v_flex()
@@ -277,49 +510,72 @@ impl Desktop {
                         .child(label.to_owned()),
                 )
         };
-        let status = match self.state.mode {
-            Mode::Home => "键鼠在本机",
-            Mode::Driving => "正在控制对方",
-            Mode::Driven => "由对方控制",
+        let (caption, status) = if online {
+            let caption = state
+                .stats
+                .rtt_ms
+                .map(|ms| format!("{ms} ms"))
+                .unwrap_or_else(|| tr("已连接").to_owned());
+            let status = match state.mode {
+                Mode::Home => "键鼠在本机",
+                Mode::Driving => "正在控制对方",
+                Mode::Driven => "由对方控制",
+            };
+            (caption, status)
+        } else if state.code.is_some() {
+            (tr("配对码").to_owned(), "请核对配对码")
+        } else if state.port == 0 {
+            (tr("未连接").to_owned(), "未就绪")
+        } else if state.paired.is_some() {
+            (
+                tr("未连接").to_owned(),
+                "请在同一网络中的另一台电脑上打开 TwinDesk。",
+            )
+        } else {
+            (
+                tr("未连接").to_owned(),
+                "在上方选择一台电脑，或按地址连接。",
+            )
         };
         card(dark)
-            .pt(px(20.))
-            .pb(px(10.))
-            .gap(px(12.))
+            .px(px(20.))
+            .pt(px(22.))
+            .pb(px(16.))
             .child(
                 div()
                     .h_flex()
-                    .gap(px(10.))
-                    .child(host(&self.state.name, !cfg!(windows)))
+                    .mb(px(18.))
+                    .child(host(&state.name, !cfg!(windows)))
                     .child(
                         div()
                             .v_flex()
                             .flex_1()
+                            .flex_grow(1.2)
+                            .min_w_0()
+                            .px(px(8.))
                             .items_center()
                             .gap(px(6.))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(3.))
-                                    .rounded_full()
-                                    .bg(gradient(0x30b94d, ACCENT, 90.)),
-                            )
-                            .child(hint(dark, "已连接")),
+                            .child(link_line(dark, online))
+                            .child(literal_hint(dark, caption).text_center()),
                     )
-                    .child(host(name, cfg!(windows))),
+                    .child(host(name, self.peer_is_mac())),
             )
             .child(divider(dark))
-            .child(hint(dark, self.state.transport.clone()).text_center())
             .child(
                 div()
-                    .h_flex()
-                    .justify_center()
-                    .gap(px(12.))
-                    .child(hint(dark, status))
-                    .child(button("disconnect", "断开连接").on_click(
-                        cx.listener(|app, _, _, cx| app.submit(Command::Disconnect, cx)),
-                    )),
+                    .mt(px(12.))
+                    .text_center()
+                    .text_color(muted(dark))
+                    .child(tr(status)),
             )
+            .when(online, |el| {
+                el.child(hint(dark, i18n::transport(&state.transport)).text_center())
+                    .child(div().h_flex().justify_center().mt(px(10.)).child(
+                        button("disconnect", "断开连接").on_click(
+                            cx.listener(|app, _, _, cx| app.submit(Command::Disconnect, cx)),
+                        ),
+                    ))
+            })
     }
 
     pub(super) fn connection(
@@ -330,25 +586,32 @@ impl Desktop {
     ) -> Sections {
         let state = &self.state;
         let mut first = stack().child(self.addresses(dark, window, cx));
-        let title = if let Some(name) = &state.peer {
-            first = first.child(self.connected(dark, name, cx));
-            "当前连接"
-        } else {
-            if state.code.is_none() {
-                first = first.child(self.nearby(dark, window, cx));
-            }
-            "附近"
-        };
-        let mut sections = vec![(title, first)];
+        if state.peer.is_none() && state.code.is_none() {
+            first = first.child(self.nearby(dark, window, cx));
+        }
+        first = first.child(self.connection_hero(dark, cx));
+        let mut sections = vec![(
+            if state.peer.is_some() {
+                "当前连接"
+            } else {
+                "附近"
+            },
+            first,
+        )];
         if state.port == 0 || state.code.is_some() {
             return sections;
         }
         if let Some(saved) = &state.paired {
-            let mut forget = row(if self.forget {
-                format!("确认忘记 {}？", saved.name)
+            let status = if self.forget {
+                "确认移除"
+            } else if state.peer.is_some() {
+                "已连接"
             } else {
-                saved.name.clone()
-            });
+                "未连接"
+            };
+            let mut forget = line()
+                .child(device(dark, self.peer_is_mac(), false))
+                .child(literal_details(dark, saved.name.clone(), tr(status)));
             if !self.forget
                 && state.peer.is_none()
                 && let Some(addr) = saved.address
@@ -384,6 +647,15 @@ impl Desktop {
                 })),
             );
             sections.push(("已配对", card(dark).child(forget)));
+        } else {
+            sections.push((
+                "已配对",
+                card(dark).child(line().child(details(
+                    dark,
+                    "未配对",
+                    "在「附近」选择一台电脑进行配对。",
+                ))),
+            ));
         }
         let p = &state.settings;
         let sharing = row("双向键鼠、文件收发与跨屏拖放");

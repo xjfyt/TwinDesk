@@ -1,5 +1,9 @@
 use super::*;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use crate::shortcuts::Shortcut;
+use gpui_kit::component::{
+    menu::{DropdownMenu, PopupMenuItem},
+    slider::{Slider, SliderEvent, SliderState},
+};
 
 #[derive(Clone)]
 struct PeerScreen;
@@ -20,7 +24,7 @@ fn peer_tile() -> Div {
     screen_tile()
         .bg(rgb(0x8e8e93))
         .text_color(rgb(0xffffff))
-        .child("对方")
+        .child(tr("对方"))
 }
 
 impl Render for PeerScreen {
@@ -35,17 +39,55 @@ const KEYS: [&str; 4] = if cfg!(windows) {
     ["Option", "Control", "Shift", "Command"]
 };
 const SIDES: [&str; 3] = ["右侧", "左侧", "左右均可"];
+const MODIFIERS: [&str; 8] = if cfg!(windows) {
+    [
+        "左 Ctrl",
+        "右 Ctrl",
+        "左 Win",
+        "右 Win",
+        "左 Alt",
+        "右 Alt",
+        "左 Shift",
+        "右 Shift",
+    ]
+} else {
+    [
+        "左 Control",
+        "右 Control",
+        "左 Command",
+        "右 Command",
+        "左 Option",
+        "右 Option",
+        "左 Shift",
+        "右 Shift",
+    ]
+};
+
+#[derive(Clone, Copy)]
+enum Scale {
+    Pointer,
+    Wheel,
+    Resistance,
+}
+
+impl Scale {
+    fn field(self, p: &mut Preferences) -> &mut u16 {
+        match self {
+            Self::Pointer => &mut p.speed,
+            Self::Wheel => &mut p.scroll_speed,
+            Self::Resistance => &mut p.resistance_px,
+        }
+    }
+}
 
 impl Desktop {
-    fn speed(
-        &self,
-        dark: bool,
-        label: &'static str,
-        field: fn(&mut Preferences) -> &mut u16,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let value = *field(&mut self.state.settings.clone());
+    fn scale(&self, dark: bool, scale: Scale, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = &self.state.settings;
+        let (label, value, min, increment, default, unit) = match scale {
+            Scale::Pointer => ("本机指针速度", p.speed, 25, 25, 100, "%"),
+            Scale::Wheel => ("本机滚动速度", p.scroll_speed, 25, 25, 100, "%"),
+            Scale::Resistance => ("边缘阻力", p.resistance_px, 0, 10, 120, " px"),
+        };
         let app = cx.weak_entity();
         // Moving the thumb previews the value; only release writes preferences.
         let slider = window.use_keyed_state(
@@ -54,28 +96,31 @@ impl Desktop {
             |_, cx: &mut Context<SliderState>| {
                 cx.subscribe_self(move |_, event: &SliderEvent, cx| {
                     if let SliderEvent::Release(new) = event {
-                        let _ = app
-                            .update(cx, |app, cx| app.save(|p| *field(p) = new.end() as u16, cx));
+                        let _ = app.update(cx, |app, cx| {
+                            app.save(|p| *scale.field(p) = new.end() as u16, cx)
+                        });
                     }
                 })
                 .detach();
                 SliderState::new()
-                    .min(25.)
+                    .min(min as f32)
                     .max(400.)
-                    .step(25.)
+                    .step(increment as f32)
                     .default_value(value as f32)
             },
         );
         let disabled = self.saving || self.state.port == 0;
-        let step = |id, title: &'static str, percent| {
+        let step = |id, title: &'static str, next| {
             button((label, id as usize), title)
-                .disabled(disabled || value == percent)
-                .on_click(cx.listener(move |app, _, _, cx| app.save(|p| *field(p) = percent, cx)))
+                .disabled(disabled || value == next)
+                .on_click(
+                    cx.listener(move |app, _, _, cx| app.save(|p| *scale.field(p) = next, cx)),
+                )
         };
         line()
             .gap(px(8.))
-            .child(div().flex_1().min_w_0().child(label))
-            .child(step(0, "−", value.saturating_sub(25).max(25)))
+            .child(div().flex_1().min_w_0().child(tr(label)))
+            .child(step(0, "−", value.saturating_sub(increment).max(min)))
             .child(
                 div().w(relative(0.28)).max_w(px(180.)).child(
                     Slider::new(&slider)
@@ -83,13 +128,13 @@ impl Desktop {
                         .disabled(disabled),
                 ),
             )
-            .child(step(1, "+", (value + 25).min(400)))
+            .child(step(1, "+", (value + increment).min(400)))
             .child(
-                hint(dark, format!("{:.0}%", slider.read(cx).value().end()))
-                    .w(px(38.))
+                hint(dark, format!("{:.0}{unit}", slider.read(cx).value().end()))
+                    .w(px(44.))
                     .text_right(),
             )
-            .child(step(2, "默认", 100))
+            .child(step(2, "默认", default))
     }
 
     fn arrangement(&self, dark: bool, cx: &mut Context<Self>) -> Div {
@@ -110,7 +155,7 @@ impl Desktop {
                     .text_color(muted(dark))
                     .text_size(px(12.))
                     .font_weight(FontWeight::NORMAL)
-                    .child(label)
+                    .child(tr(label))
                     .when(enabled, |tile| {
                         tile.cursor_pointer()
                             .hover(|style| style.bg(rgba(0x0a84ff22)))
@@ -130,7 +175,7 @@ impl Desktop {
             Side::Left | Side::Right => "垂直偏移（向下为正）",
             Side::Top | Side::Bottom => "水平偏移（向右为正）",
         };
-        let mut offset = row(format!("{axis} · {}", p.along)).gap(px(6.));
+        let mut offset = row(format!("{} · {}", tr(axis), p.along)).gap(px(6.));
         for (label, step) in [("− 20", -20), ("归零", 0), ("+ 20", 20)] {
             let next = if step == 0 {
                 0
@@ -159,7 +204,7 @@ impl Desktop {
                         screen_tile()
                             .bg(rgb(ACCENT))
                             .text_color(rgb(0xffffff))
-                            .child("本机"),
+                            .child(tr("本机")),
                     )
                     .child(slot(Side::Right, "右侧")),
             )
@@ -168,7 +213,7 @@ impl Desktop {
         rows(dark, [map, offset])
     }
 
-    pub(super) fn choices<T: Copy + Eq + 'static>(
+    pub(crate) fn choices<T: Copy + Eq + 'static>(
         &self,
         dark: bool,
         label: &'static str,
@@ -197,15 +242,21 @@ impl Desktop {
             Mode::Driving => "正在控制对方",
             Mode::Driven => "由对方控制",
         };
-        let emergency = if cfg!(windows) {
-            "Ctrl+Alt+Win+Esc"
+        let emergency = if state.via_service && state.mode == Mode::Driven {
+            "Ctrl+Alt+Win+Esc".into()
         } else {
-            "Control+Option+Command+Esc"
+            Shortcut::Emergency.label(p)
         };
         let help = if !state.helper_installed {
             "请安装原生助手，并在系统设置中授予输入控制权限。".to_owned()
-        } else if !p.mouse {
-            "请在「鼠标」页开启共享鼠标。".to_owned()
+        } else if !(p.mouse || p.keyboard && p.hotkey_switch == 2) {
+            "请开启共享鼠标，或在「键盘」页选择仅切换键盘。".to_owned()
+        } else if p.language == 1 {
+            let side = ["right", "left", "either side"][side];
+            format!(
+                "Double-tap {} ({side}) to return. Emergency stop: {emergency}.",
+                KEYS[family]
+            )
         } else {
             format!(
                 "双击 {} 键（{}）返回本机。紧急停止：{emergency}。",
@@ -224,6 +275,80 @@ impl Desktop {
         )
     }
 
+    fn choose_excluded(&self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            directories: false,
+            files: true,
+            multiple: true,
+            prompt: Some("添加应用".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = picker.await;
+            let _ = this.update(cx, |app, cx| {
+                let ext = if cfg!(windows) { "exe" } else { "app" };
+                match result {
+                    Ok(Ok(None)) => return,
+                    Ok(Ok(Some(paths)))
+                        if paths.iter().all(|path| {
+                            path.extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                        }) =>
+                    {
+                        let mut apps = app.state.settings.stay_apps.clone();
+                        for path in paths {
+                            if let Some(name) = path.file_name().and_then(|s| s.to_str())
+                                && !apps.iter().any(|app| app.eq_ignore_ascii_case(name))
+                            {
+                                apps.push(name.to_owned());
+                            }
+                        }
+                        if apps.len() > 64 {
+                            app.message = "最多可以添加 64 个应用".into();
+                        } else {
+                            app.save(|p| p.stay_apps = apps, cx);
+                        }
+                    }
+                    _ => app.message = format!("请选择 .{ext} 应用程序"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn exclusions(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let disabled = self.saving || self.state.port == 0;
+        let mut items = vec![
+            self.toggle("全屏时停留在本机", |p| &mut p.stay_fullscreen, cx),
+            line()
+                .child(details(
+                    dark,
+                    "指定应用中停留在本机",
+                    "当前台应用与列表中的文件名相同时，触边不切屏。",
+                ))
+                .child(
+                    button("add-exclusion", "添加应用…")
+                        .disabled(disabled)
+                        .on_click(cx.listener(|app, _, _, cx| app.choose_excluded(cx))),
+                ),
+        ];
+        for (i, name) in self.state.settings.stay_apps.iter().enumerate() {
+            let name = name.clone();
+            items.push(
+                line()
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .child(
+                        button(("remove-exclusion", i), "移除")
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.save(|p| p.stay_apps.retain(|s| s != &name), cx);
+                            })),
+                    ),
+            );
+        }
+        rows(dark, items)
+    }
+
     pub(super) fn mouse(
         &self,
         dark: bool,
@@ -238,28 +363,93 @@ impl Desktop {
                 self.toggle("允许对方控制本机", |p| &mut p.driven, cx),
             ],
         );
+        let edge = rows(
+            dark,
+            [
+                self.scale(dark, Scale::Resistance, window, cx),
+                if p.resistance_px == 0 {
+                    row("推住边缘").child(hint(dark, "无阻力时立即切换"))
+                } else {
+                    self.choices(
+                        dark,
+                        "推住边缘",
+                        p.dwell_ms,
+                        [
+                            ("立即", 0),
+                            ("150 ms", 150),
+                            ("300 ms", 300),
+                            ("500 ms", 500),
+                        ],
+                        |p, v| p.dwell_ms = v,
+                        cx,
+                    )
+                },
+                self.choices(
+                    dark,
+                    "切换冷却",
+                    p.cooldown_ms,
+                    [("无", 0), ("250 ms", 250), ("500 ms", 500), ("1 秒", 1000)],
+                    |p, v| p.cooldown_ms = v,
+                    cx,
+                ),
+                self.choices(
+                    dark,
+                    "按住键跨屏",
+                    p.crossing_modifier,
+                    std::iter::once(("无", 0)).chain(KEYS.into_iter().zip(1..)),
+                    |p, v| p.crossing_modifier = v,
+                    cx,
+                ),
+                self.choices(
+                    dark,
+                    "两端预留边角",
+                    p.corner_percent,
+                    [("无", 0), ("3%", 3), ("5%", 5), ("10%", 10), ("20%", 20)],
+                    |p, v| p.corner_percent = v,
+                    cx,
+                ),
+            ],
+        );
         let feel = rows(
             dark,
             [
+                self.scale(dark, Scale::Pointer, window, cx),
+                self.scale(dark, Scale::Wheel, window, cx),
+                self.toggle("反转垂直滚动", |p| &mut p.reverse_scroll, cx),
                 self.choices(
                     dark,
-                    "边缘阻力",
-                    p.resistance_px,
-                    [("无", 0), ("轻", 60), ("默认", 120), ("强", 240)],
-                    |p, value| p.resistance_px = value,
+                    "水平滚动",
+                    p.reverse_horizontal,
+                    [
+                        ("跟随垂直", None),
+                        ("正常", Some(false)),
+                        ("反转", Some(true)),
+                    ],
+                    |p, v| p.reverse_horizontal = v,
                     cx,
                 ),
-                self.speed(dark, "本机指针速度", |p| &mut p.speed, window, cx),
-                self.speed(dark, "本机滚动速度", |p| &mut p.scroll_speed, window, cx),
-                self.toggle("反转滚动方向", |p| &mut p.reverse_scroll, cx),
+                self.toggle("共享触控板手势", |p| &mut p.gestures, cx),
             ],
         );
-        let more = rows(
-            dark,
-            [
-                self.toggle("全屏时停留在本机", |p| &mut p.stay_fullscreen, cx),
-                self.toggle("操作本机鼠标时收回控制权", |p| &mut p.take_back, cx),
-            ],
+        let mut recovery = vec![
+            self.toggle("操作本机鼠标时收回控制权", |p| &mut p.take_back, cx),
+            self.toggle("左右摇动鼠标或触控板返回本机", |p| &mut p.shake_home, cx),
+        ];
+        if cfg!(windows) && p.shake_home {
+            recovery.push(self.choices(
+                dark,
+                "摇动力度",
+                p.shake_level,
+                [("轻", 0), ("默认", 1), ("强", 2)],
+                |p, v| p.shake_level = v,
+                cx,
+            ));
+        }
+        recovery.push(
+            row("双击切屏与紧急停止").child(
+                button("keys-page", "键盘设置")
+                    .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Keyboard, cx))),
+            ),
         );
         vec![
             (
@@ -269,9 +459,117 @@ impl Desktop {
                     .child(titled("当前状态", self.input_status(dark, cx))),
             ),
             ("屏幕", titled("对方电脑的位置", self.arrangement(dark, cx))),
-            ("操作手感", feel),
-            ("更多", more),
+            (
+                "触边切换",
+                stack().child(edge).when(p.crossing_modifier != 0, |el| {
+                    el.child(hint(
+                        dark,
+                        "离开本机时按住指定键。双方共享键盘且助手支持时，从本机边缘返回也需要按住它。",
+                    ))
+                }),
+            ),
+            ("停留本机", self.exclusions(dark, cx)),
+            ("操作手感", titled("使用对方的鼠标或触控板时", feel)),
+            ("收回控制", rows(dark, recovery)),
         ]
+    }
+
+    fn shortcut_row(&self, shortcut: Shortcut, cx: &mut Context<Self>) -> Div {
+        let label = match shortcut {
+            Shortcut::Copy => "共享所选文件",
+            Shortcut::Paste => "粘贴对方文件",
+            Shortcut::Emergency => "紧急停止",
+        };
+        if let Some(focus) = self.shortcuts.recording(shortcut) {
+            return row(label)
+                .track_focus(focus)
+                .capture_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        app.save_shortcut(shortcut, &event.keystroke, cx);
+                    }
+                }))
+                .child(div().text_color(rgb(ACCENT)).child(tr("按下组合键…")))
+                .child(
+                    button(("cancel-key", shortcut as usize), "取消")
+                        .on_click(cx.listener(|app, _, _, cx| app.end_recording(cx))),
+                );
+        }
+        row(label).child(
+            button(label, shortcut.label(&self.state.settings))
+                .disabled(self.saving || self.state.port == 0 || self.state.mode != Mode::Home)
+                .tooltip(tr("点按后录入新的组合键"))
+                .on_click(
+                    cx.listener(move |app, _, window, cx| {
+                        app.record_shortcut(shortcut, window, cx)
+                    }),
+                ),
+        )
+    }
+
+    fn modifier_button(&self, source: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let app = cx.weak_entity();
+        let current = usize::from(self.state.settings.modifier_map[source]);
+        let label = |index| match index {
+            1..=8 => MODIFIERS[index - 1],
+            _ => "默认",
+        };
+        button(("map", source), format!("{}  ▾", tr(label(current))))
+            .disabled(self.saving || self.state.port == 0)
+            .w(px(115.))
+            .dropdown_menu(move |mut menu, _, _| {
+                for index in 0..=8 {
+                    let app = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr(label(index)))
+                            .checked(current == index)
+                            .on_click(move |_, _, cx| {
+                                let _ = app.update(cx, |app, cx| {
+                                    app.save(|p| p.modifier_map[source] = index as u8, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn modifier_rows(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let mut items = vec![
+            line()
+                .child(details(
+                    dark,
+                    "跨系统时交换 Ctrl 与 Command",
+                    "接收对方键盘输入时生效。单独指定的键优先于交换规则。",
+                ))
+                .child(self.switch("交换 Ctrl 与 Command", |p| &mut p.swap_ctrl_cmd, cx)),
+            row("对方的修饰键")
+                .child(hint(dark, "左键映射").w(px(115.)).text_center())
+                .child(hint(dark, "右键映射").w(px(115.)).text_center()),
+        ];
+        for (index, family) in ["Ctrl", "Command / Win", "Option / Alt", "Shift"]
+            .into_iter()
+            .enumerate()
+        {
+            items.push(
+                row(family)
+                    .child(self.modifier_button(index * 2, cx))
+                    .child(self.modifier_button(index * 2 + 1, cx)),
+            );
+        }
+        if self.state.settings.modifier_map != [0; 8] {
+            items.push(
+                row("恢复全部修饰键").child(
+                    button("reset-modifiers", "重置")
+                        .disabled(self.saving || self.state.port == 0)
+                        .on_click(
+                            cx.listener(|app, _, _, cx| app.save(|p| p.modifier_map = [0; 8], cx)),
+                        ),
+                ),
+            );
+        }
+        rows(dark, items)
     }
 
     pub(super) fn keyboard(&self, dark: bool, cx: &mut Context<Self>) -> Div {
@@ -282,7 +580,7 @@ impl Desktop {
             [
                 self.choices(
                     dark,
-                    "双击返回本机",
+                    "双击返回键",
                     family,
                     KEYS.into_iter().zip(0..),
                     move |p, i| p.hotkey = RETURN_KEYS[i][side].into(),
@@ -296,23 +594,65 @@ impl Desktop {
                     move |p, i| p.hotkey = RETURN_KEYS[family][i].into(),
                     cx,
                 ),
+                self.choices(
+                    dark, "在本机双击时", p.hotkey_switch,
+                    [("不切换", 0), ("切到对方", 1), ("仅切键盘", 2)],
+                    |p, v| p.hotkey_switch = v,
+                    cx,
+                ),
+                hint(dark, match p.hotkey_switch {
+                    1 => "鼠标共享开启时，双击直接切到对方屏幕中央，再次双击返回。手动切换不受触边限制。",
+                    2 => "双方开启键盘共享后，双击只切换键盘。关闭鼠标共享后仍可使用，控制方向沿用「鼠标」设置。",
+                    _ => "正在控制对方或被对方控制时，双击均可收回键鼠。",
+                }).py(px(8.)),
+                self.shortcut_row(Shortcut::Emergency, cx),
+                hint(dark, if self.state.via_service {
+                    "登录与 UAC 服务被控时，普通桌面仍使用 Ctrl+Alt+Win+Esc。紧急停止后请关闭鼠标和键盘共享，再按需开启。"
+                } else {
+                    "紧急停止会中断控制。要恢复，请关闭鼠标和键盘共享后再开启。"
+                }).pb(px(8.)),
             ],
         );
         let mouse = row("鼠标共享").child(
             button("mouse-page", if p.mouse { "已开启" } else { "前往开启" })
-                .tooltip("打开鼠标设置")
+                .tooltip(tr("打开鼠标设置"))
                 .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Mouse, cx))),
         );
-        let swap = line()
-            .child(details(
-                dark,
-                "跨系统时交换 Ctrl 与 Command",
-                "在 Mac 与 Windows 之间使用熟悉的复制、粘贴快捷键。",
-            ))
-            .child(self.switch("交换 Ctrl 与 Command", |p| &mut p.swap_ctrl_cmd, cx));
+        let files = rows(dark, [
+            self.toggle("使用系统文件快捷键", |p| &mut p.file_shortcuts, cx),
+            self.shortcut_row(Shortcut::Copy, cx),
+            self.shortcut_row(Shortcut::Paste, cx),
+            if !p.clipboard {
+                line().child(hint(dark, "请先开启共享剪贴板。").flex_1()).child(
+                    button("shortcut-clipboard", "剪贴板")
+                        .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Clipboard, cx))),
+                )
+            } else {
+                hint(dark, "仅在连接后、键鼠位于本机且允许对应的文件和剪贴板方向时生效。收到文件后才注册粘贴快捷键。").py(px(8.))
+            },
+        ]).when_some(self.shortcuts.error, |el, message| el.child(note(message, true).mb(px(10.))));
+        let reset = row("恢复文件快捷键与紧急停止键").child(
+            button("reset-shortcuts", "重置")
+                .disabled(self.saving || self.state.port == 0 || self.state.mode != Mode::Home)
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.save(
+                        |p| {
+                            let defaults = Preferences::default();
+                            p.copy_shortcut = defaults.copy_shortcut;
+                            p.paste_shortcut = defaults.paste_shortcut;
+                            p.emergency_keys = defaults.emergency_keys;
+                        },
+                        cx,
+                    )
+                })),
+        );
         stack()
             .child(self.input_status(dark, cx))
+            .child(rows(dark, [mouse, self.toggle("输入法跟随键盘", |p| &mut p.input_source, cx)]))
             .child(titled("键盘切换", hotkey))
-            .child(titled("修饰键", rows(dark, [swap, mouse])))
+            .child(titled("文件快捷键", files))
+            .child(hint(dark, "点按组合键后，按住至少两个修饰键并按字母、数字、F1–F12、空格或 Esc。单按 Esc 取消。"))
+            .child(card(dark).child(reset))
+            .child(titled("修饰键", self.modifier_rows(dark, cx)))
     }
 }
