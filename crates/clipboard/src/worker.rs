@@ -61,7 +61,8 @@ struct Local {
     changed: Instant,
     stamp: Option<Stamp>,
     trigger: Option<Trigger>,
-    awaiting_policy: Option<Trigger>,
+    instant_copy: bool,
+    retry_since: Option<Instant>,
     offered: bool,
 }
 
@@ -69,15 +70,26 @@ impl Local {
     // Instant mode starts at the current OS sequence, without reading the
     // pre-existing content. An explicit switch can offer it once.
     fn baseline() -> Self {
+        Self::at(platform::sequence())
+    }
+
+    fn at(sequence: Option<u64>) -> Self {
         Self {
-            sequence: platform::sequence(),
+            sequence,
             changed: Instant::now(),
             stamp: None,
             trigger: None,
-            awaiting_policy: None,
+            instant_copy: false,
+            retry_since: None,
             offered: false,
         }
     }
+}
+
+struct Pending {
+    offer: Outgoing,
+    signature: u64,
+    trigger: Trigger,
 }
 
 struct Session {
@@ -87,15 +99,15 @@ struct Session {
     tx: Sender<Value>,
     policy_due: bool,
     request_due: bool,
-    peer_accepts: bool,
-    peer_images: Option<bool>,
+    peer_accepts: Option<bool>,
+    peer_images: bool,
     local: Local,
     latest: Latest,
     recent: VecDeque<Origin>,
     key: RandomState,
     echo: Option<(u64, Instant)>,
     incoming: Option<Incoming>,
-    outgoing: Option<Outgoing>,
+    outgoing: Option<Pending>,
 }
 
 impl Session {
@@ -103,8 +115,8 @@ impl Session {
         let _ = self.events.try_send(Event::Status(text.into()));
     }
 
-    fn sends(&self) -> bool {
-        self.settings.enabled && self.settings.send && self.peer_accepts
+    fn can_schedule(&self) -> bool {
+        self.settings.enabled && self.settings.send && self.peer_accepts != Some(false)
     }
 
     fn receives(&self) -> bool {
@@ -118,33 +130,34 @@ impl Session {
         if !self.receives() || !self.settings.pictures {
             self.incoming = None;
         }
-        if !self.sends() {
-            self.local.trigger = None;
+        if !self.can_schedule() || !self.settings.instant {
+            self.local.instant_copy = false;
         }
-        if !self.sends() || !self.settings.pictures {
-            self.local.awaiting_policy = None;
-        }
-        if !self.sends()
-            || ((!self.settings.pictures || self.peer_images != Some(true))
-                && self.outgoing.as_ref().is_some_and(Outgoing::is_image))
+        if !self.can_schedule()
+            || (!self.settings.instant && self.local.trigger == Some(Trigger::Change))
         {
+            self.local.trigger = None;
+            self.local.retry_since = None;
+        }
+        if self.outgoing.as_ref().is_some_and(|pending| {
+            !self.can_schedule()
+                || (!self.settings.instant && pending.trigger == Trigger::Change)
+                || (pending.offer.is_image() && (!self.settings.pictures || !self.peer_images))
+        }) {
             self.outgoing = None;
-            self.local.offered = false;
         }
     }
 
     fn configure(&mut self, settings: Settings) {
         let old = self.settings;
         self.settings = settings;
-        if settings.enabled
-            && (!old.enabled || (settings.send && !old.send) || (settings.instant && !old.instant))
-        {
+        // watch() already tracks the current sequence in switch mode. Keep
+        // its stamp and any in-flight switch when instant mode is selected.
+        if settings.enabled && (!old.enabled || (!old.send && !old.receive)) {
             self.local = Local::baseline();
         }
-        if !settings.instant {
-            self.local.trigger = self.local.trigger.filter(|t| *t == Trigger::Switch);
-            self.local.awaiting_policy =
-                self.local.awaiting_policy.filter(|t| *t == Trigger::Switch);
+        if old.pictures && !settings.pictures {
+            self.request_due = false;
         }
         self.restrict();
         self.policy_due = true;
@@ -165,74 +178,106 @@ impl Session {
         self.outgoing = None;
         self.request_due = false;
         let fresh = seq.is_some() && self.local.sequence.is_some();
-        self.local = Local {
-            sequence: seq,
-            changed: Instant::now(),
-            stamp: fresh.then(|| self.latest.copied(now_ms())),
-            trigger: (fresh && self.sends() && self.settings.instant).then_some(Trigger::Change),
-            awaiting_policy: None,
-            offered: false,
-        };
+        self.local = Local::at(seq);
+        if fresh {
+            self.local.stamp = Some(self.latest.copied(now_ms()));
+            if self.can_schedule() && self.settings.instant {
+                self.local.instant_copy = true;
+                self.local.trigger = Some(Trigger::Change);
+            }
+        }
     }
 
     fn switch(&mut self) {
-        if self.sends() && !self.local.offered {
-            self.local.trigger = Some(Trigger::Switch);
+        if self.can_schedule() && !self.local.offered {
+            if let Some(pending) = &mut self.outgoing {
+                pending.trigger = Trigger::Switch;
+            } else {
+                self.local.trigger = Some(Trigger::Switch);
+            }
         }
     }
 
     fn offer(&mut self) -> ClipResult<()> {
         // A newer header may arrive while an older local copy is settling.
         // Defer that send until the picture is committed or abandoned.
-        if self.incoming.is_some() {
+        // Both 3.3.5 desktops send policy on connection. Until then retain
+        // only the trigger, never read the payload speculatively.
+        if self.incoming.is_some() || self.peer_accepts != Some(true) {
             return Ok(());
         }
         // Applications can declare privacy flags a little after the payload.
-        if self.local.changed.elapsed() < POLL || self.local.sequence.is_none() {
+        let Some(expected) = self.local.sequence else {
+            return Ok(());
+        };
+        if self.local.changed.elapsed() < POLL {
             return Ok(());
         }
         let Some(trigger) = self.local.trigger.take() else {
             return Ok(());
         };
-        if !self.sends() || self.local.offered {
+        if !self.can_schedule() || self.local.offered {
             return Ok(());
         }
-        let pictures = self.settings.pictures && self.peer_images == Some(true);
-        let item = match platform::read(pictures, trigger == Trigger::Switch) {
-            Ok(Some(item)) => item,
-            Ok(None) => {
-                // A switch can race the first policy exchange. Retry only
-                // that same OS sequence once image support is confirmed.
-                if self.settings.pictures && self.peer_images.is_none() {
-                    self.local.awaiting_policy = Some(trigger);
-                }
-                return Ok(());
-            }
-            Err(READ_FAILED) if self.local.changed.elapsed() < Duration::from_secs(1) => {
+        let pictures = self.settings.pictures && self.peer_images;
+        let read = platform::read(pictures, trigger == Trigger::Switch, expected);
+        if matches!(read, Err(READ_FAILED)) {
+            // A switch can occur hours after the copy. Measure contention
+            // from the first failed read, not from the copy itself.
+            let since = self.local.retry_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < Duration::from_secs(1) {
                 self.local.trigger = Some(trigger);
                 return Ok(());
             }
-            Err(e) => return Err(e),
+        }
+        self.local.retry_since = None;
+        let Some((item, sequence)) = read? else {
+            return Ok(());
         };
-        let signature = item.fingerprint(&self.key);
+        self.local.sequence = Some(sequence);
+        // Clipboard managers can republish our write without its private
+        // format. Compare before re-encoding, which can resize the image.
+        let mut signature = item.fingerprint(&self.key);
+        if self.is_echo(signature) {
+            self.local.offered = true;
+            return Ok(());
+        }
+        let mut next = self.latest.clone();
         let stamp = self
             .local
             .stamp
             .clone()
-            .unwrap_or_else(|| self.latest.copied(now_ms()));
+            .unwrap_or_else(|| next.copied(now_ms()));
         let offer = match item {
             Item::Text(text) => {
                 validate(&text)?;
                 Outgoing::text(text, stamp)
             }
-            Item::Image(image) => Outgoing::image(picture::for_peer(image)?, stamp),
+            Item::Image(mut image) => {
+                // The peer may echo the *resized* image, not the original pixels.
+                let original = image.dimensions();
+                let png = picture::for_peer(&mut image)?;
+                if image.dimensions() != original {
+                    signature = Item::Image(image).fingerprint(&self.key);
+                }
+                Outgoing::image(png, stamp)
+            }
         };
-        if platform::sequence() == self.local.sequence {
-            self.local.offered = true;
-            self.echo = Some((signature, Instant::now()));
-            self.outgoing = Some(offer);
+        if platform::sequence() != self.local.sequence {
+            return Ok(());
         }
+        self.latest = next;
+        self.outgoing = Some(Pending {
+            offer,
+            signature,
+            trigger,
+        });
         Ok(())
+    }
+
+    fn is_echo(&self, signature: u64) -> bool {
+        self.echo
+            .is_some_and(|(hash, at)| hash == signature && at.elapsed() < ECHO_WINDOW)
     }
 
     // Stage the logical clock. A bad PNG, missing part or failed OS write
@@ -257,7 +302,7 @@ impl Session {
             .then_some(next)
     }
 
-    fn write(&self, item: Item, remote: bool) -> ClipResult<()> {
+    fn write(&self, item: Item, remote: bool) -> ClipResult<Option<u64>> {
         // Recheck after image conversion, immediately before replacing the
         // clipboard. On Windows this runs inside the OpenClipboard lock.
         platform::write(item, remote, || {
@@ -275,11 +320,7 @@ impl Session {
 
     fn apply(&mut self, item: Item, origin: Origin, next: Latest) -> ClipResult<()> {
         let signature = item.fingerprint(&self.key);
-        if origin.stamp.is_none()
-            && self
-                .echo
-                .is_some_and(|(hash, at)| hash == signature && at.elapsed() < ECHO_WINDOW)
-        {
+        if origin.stamp.is_none() && self.is_echo(signature) {
             return Ok(());
         }
         if self.commands.is_disconnected() {
@@ -289,7 +330,7 @@ impl Session {
             Item::Text(_) => "已接收剪贴板文本",
             Item::Image(_) => "已接收剪贴板图片",
         };
-        self.write(item, true)?;
+        let sequence = self.write(item, true)?;
         self.latest = next;
         if origin.identifiable() {
             // Keep the original (unclamped) stamp too: re-clamping a future
@@ -300,7 +341,7 @@ impl Session {
             self.recent.push_back(origin);
         }
         self.echo = Some((signature, Instant::now()));
-        self.local = Local::baseline();
+        self.local = Local::at(sequence);
         self.local.offered = true;
         self.incoming = None;
         self.outgoing = None;
@@ -322,16 +363,23 @@ impl Session {
     fn wire(&mut self, mut m: Value) -> ClipResult<()> {
         match m["t"].as_str() {
             Some("clip.policy") => {
-                self.peer_accepts = m.get("accept").is_none_or(|v| v == true);
-                self.peer_images = Some(m["images"] == true);
-                if let Some(trigger) = self.local.awaiting_policy.take()
-                    && self.peer_images == Some(true)
-                {
-                    self.local.trigger.get_or_insert(trigger);
-                }
+                self.peer_accepts = Some(m["accept"] == true);
+                self.peer_images = m["images"] == true;
                 self.restrict();
             }
-            Some("clip.request") => self.switch(),
+            // A peer request is not a local KVM transition. It can retry
+            // a new instant copy, but cannot pull the initial clipboard,
+            // bypass switch-only mode or fetch Universal Clipboard data.
+            Some("clip.request") => {
+                if self.can_schedule()
+                    && self.settings.instant
+                    && self.local.instant_copy
+                    && !self.local.offered
+                    && self.outgoing.is_none()
+                {
+                    self.local.trigger.get_or_insert(Trigger::Change);
+                }
+            }
             _ if !self.receives() => {}
             Some("clip.latest") => {
                 if (m["kind"] == "text" || (m["kind"] == "image" && self.settings.pictures))
@@ -401,11 +449,11 @@ impl Session {
             self.request_due = false;
         }
         if self.incoming.is_none()
-            && let Some(offer) = &mut self.outgoing
+            && let Some(pending) = &mut self.outgoing
         {
+            let offer = &mut pending.offer;
             if offer.started.elapsed() > wire::TIMEOUT {
                 self.outgoing = None;
-                self.local.offered = false;
                 self.status("剪贴板发送超时");
             } else if offer.pump(&self.tx) {
                 let message = if offer.is_image() {
@@ -413,6 +461,8 @@ impl Session {
                 } else {
                     "已发送剪贴板文本"
                 };
+                self.echo = Some((pending.signature, Instant::now()));
+                self.local.offered = true;
                 self.outgoing = None;
                 self.status(message);
             }
@@ -432,7 +482,9 @@ impl Session {
             if self.echo.is_some_and(|(_, at)| at.elapsed() >= ECHO_WINDOW) {
                 self.echo = None;
             }
-            if let Err(e) = self.offer() {
+            if self.commands.is_empty()
+                && let Err(e) = self.offer()
+            {
                 self.status(e);
             }
             if self.commands.is_disconnected() {
@@ -448,6 +500,14 @@ impl Session {
                 Duration::from_millis(10)
             } else {
                 POLL
+            };
+            // A switch arriving just before the privacy settling deadline
+            // should not restart the entire polling interval.
+            let settle = POLL.saturating_sub(self.local.changed.elapsed());
+            let wait = if self.local.trigger.is_some() && !settle.is_zero() {
+                wait.min(settle)
+            } else {
+                wait
             };
             match self.commands.recv_timeout(wait) {
                 Ok(command) => {
@@ -478,8 +538,8 @@ pub fn run(
         tx: outgoing,
         policy_due: true,
         request_due: false,
-        peer_accepts: true,
-        peer_images: None,
+        peer_accepts: None,
+        peer_images: false,
         local: Local::baseline(),
         latest: Latest::new(id),
         recent: VecDeque::new(),

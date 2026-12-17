@@ -111,13 +111,13 @@ pub fn for_system(image: &RgbaImage) -> ClipResult<Vec<u8>> {
     encode(image, MAX_PNG * 4)
 }
 
-pub fn for_peer(mut image: RgbaImage) -> ClipResult<(Vec<u8>, u32, u32)> {
+pub fn for_peer(image: &mut RgbaImage) -> ClipResult<(Vec<u8>, u32, u32)> {
     for _ in 0..6 {
         let (w, h) = image.dimensions();
-        if let Ok(bytes) = encode(&image, MAX_PNG) {
+        if let Ok(bytes) = encode(image, MAX_PNG) {
             return Ok((bytes, w, h));
         }
-        image = imageops::thumbnail(&image, (w * 2 / 3).max(1), (h * 2 / 3).max(1));
+        *image = imageops::thumbnail(image, (w * 2 / 3).max(1), (h * 2 / 3).max(1));
     }
     Err(INVALID)
 }
