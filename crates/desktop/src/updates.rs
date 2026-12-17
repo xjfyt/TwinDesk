@@ -1,0 +1,351 @@
+//! Local Beta checks and opt-in downloads. No install or launch operation.
+mod release;
+mod transfer;
+
+use super::{
+    Desktop,
+    i18n::tr,
+    view::{card, row},
+};
+use gpui_kit::{
+    component::{
+        Disableable, Sizable, StyledExt,
+        button::{Button, ButtonVariants},
+    },
+    *,
+};
+use release::{Catalog, Package};
+use std::{path::PathBuf, time::Duration};
+use tokio::sync::oneshot;
+use twindesk_runtime::transfer_size;
+
+const RELEASES: &str = "https://github.com/xjfyt/TwinDesk-Rust/releases";
+const CURRENT: &str = match option_env!("TWINDESK_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+const INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone)]
+enum Job {
+    Check { automatic: bool },
+    Download(Package),
+}
+
+enum Outcome {
+    Checked(Catalog),
+    Downloaded(PathBuf),
+}
+
+enum Event {
+    Progress(u64),
+    Finished(Result<Outcome>),
+}
+
+struct Running {
+    job: Job,
+    stop: Option<oneshot::Sender<()>>,
+    done: oneshot::Receiver<()>,
+    bytes: u64,
+}
+
+impl Running {
+    fn cancel(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Updates {
+    schedule: Option<Task<()>>,
+    running: Option<Running>,
+    catalog: Option<Catalog>,
+    downloaded: Option<PathBuf>,
+    message: Option<(&'static str, Option<Job>)>,
+    stopping: bool,
+}
+
+impl Updates {
+    pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
+        // The first snapshot may precede preference loading. Observe confirmed
+        // settings, including changes made while this page isn't visible.
+        cx.observe_self(Desktop::sync_update_schedule).detach();
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, Desktop::sync_update_schedule);
+        })
+        .detach();
+        cx.on_app_quit(|app, _| {
+            app.updates.stopping = true;
+            app.updates.schedule = None;
+            let running = app.updates.running.take();
+            async move {
+                if let Some(mut running) = running {
+                    running.cancel();
+                    let _ = running.done.await;
+                }
+            }
+        })
+        .detach();
+        Self::default()
+    }
+
+    fn finish(&mut self, result: Result<Outcome>) {
+        let Some(task) = self.running.take() else {
+            return;
+        };
+        match result {
+            Ok(Outcome::Checked(catalog)) => self.catalog = Some(catalog),
+            Ok(Outcome::Downloaded(path)) => self.downloaded = Some(path),
+            Err(transfer::CANCELLED) => self.message = Some((transfer::CANCELLED, None)),
+            Err(message) => self.message = Some((message, Some(task.job))),
+        }
+    }
+}
+
+impl Desktop {
+    fn sync_update_schedule(&mut self, cx: &mut Context<Self>) {
+        let enabled =
+            !self.updates.stopping && self.state.port != 0 && self.state.settings.auto_update;
+        if enabled == self.updates.schedule.is_some() {
+            return;
+        }
+        if !enabled {
+            self.updates.schedule = None;
+            if let Some(task) = &mut self.updates.running
+                && matches!(task.job, Job::Check { automatic: true })
+            {
+                task.cancel();
+            }
+            return;
+        }
+        self.updates.schedule = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(INTERVAL).await;
+                if this
+                    .update(cx, |app, cx| {
+                        app.start_update(Job::Check { automatic: true }, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        self.start_update(Job::Check { automatic: true }, cx);
+    }
+
+    fn start_update(&mut self, job: Job, cx: &mut Context<Self>) {
+        if self.updates.stopping || self.updates.running.is_some() {
+            return;
+        }
+        if matches!(job, Job::Check { .. }) {
+            self.updates.catalog = None;
+        }
+        self.updates.message = None;
+        let (stop, cancel) = oneshot::channel();
+        let (finished, done) = oneshot::channel();
+        // At most one progress event in flight, leaving a slot for completion.
+        let (tx, rx) = flume::bounded(2);
+        let work = job.clone();
+        let worker = std::thread::Builder::new()
+            .name("TwinDesk update".into())
+            .spawn(move || {
+                let result = transfer::run(work, cancel, &tx);
+                let _ = tx.try_send(Event::Finished(result));
+                let _ = finished.send(());
+            });
+        if worker.is_err() {
+            self.updates.message = Some(("无法启动更新任务，请重试", Some(job)));
+            cx.notify();
+            return;
+        }
+        self.updates.running = Some(Running {
+            job,
+            stop: Some(stop),
+            done,
+            bytes: 0,
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                let event = rx
+                    .recv_async()
+                    .await
+                    .unwrap_or(Event::Finished(Err("更新任务中断，请重试")));
+                let finished = matches!(event, Event::Finished(_));
+                if this
+                    .update(cx, |app, cx| {
+                        match event {
+                            Event::Progress(bytes) => {
+                                if let Some(task) = &mut app.updates.running {
+                                    task.bytes = bytes;
+                                }
+                            }
+                            Event::Finished(result) => app.updates.finish(result),
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                    || finished
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn updates(&self, dark: bool, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let updates = &self.updates;
+        let english = self.state.settings.language == 1;
+        let busy = updates.running.is_some();
+        let hint = |label: &'static str| {
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(if dark { 0xb5b5ba } else { 0x606069 }))
+                .child(tr(label))
+        };
+        let mut versions = card(dark)
+            .child(
+                row(format!("TwinDesk {CURRENT}")).child(
+                    Button::new("check-beta")
+                        .small()
+                        .label(tr("检查更新"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.start_update(Job::Check { automatic: false }, cx)
+                        })),
+                ),
+            )
+            .child(self.toggle(
+                "启动时和每 12 小时检查 Beta 更新",
+                |p| &mut p.auto_update,
+                cx,
+            ));
+        if let Some(list) = &updates.catalog {
+            let description = match (list.newer, list.update.is_some()) {
+                (false, _) if english => format!("Up to date · Latest Beta {}", list.latest),
+                (true, false) if english => {
+                    format!("No compatible package or checksums for {}", list.latest)
+                }
+                (true, true) if english => format!("Version {} is available", list.latest),
+                (false, _) => format!("已是最新版本 · 最新 Beta {}", list.latest),
+                (true, false) => format!("新版本 {} 暂无适用安装包或校验清单", list.latest),
+                (true, true) => format!("发现新版本 {}", list.latest),
+            };
+            let mut latest = row(description);
+            if let Some(package) = list.update.clone() {
+                latest = latest.child(
+                    Button::new("download-beta")
+                        .small()
+                        .primary()
+                        .label(format!(
+                            "{} · {}",
+                            tr("后台下载"),
+                            transfer_size(package.size)
+                        ))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.start_update(Job::Download(package.clone()), cx)
+                        })),
+                );
+            }
+            versions = versions.child(latest);
+            if let Some(package) = list.previous.clone() {
+                versions = versions.child(
+                    row(format!("{} {}", tr("手动回退至"), package.version)).child(
+                        Button::new("download-previous-beta")
+                            .small()
+                            .label(tr("下载旧版"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.start_update(Job::Download(package.clone()), cx)
+                            })),
+                    ),
+                );
+            }
+        }
+        if let Some(task) = &updates.running {
+            let status = match &task.job {
+                Job::Check { .. } => "正在检查 GitHub 发布记录…".into(),
+                Job::Download(package) => format!(
+                    "{} {} · {} / {}",
+                    tr("正在下载并核验"),
+                    package.version,
+                    transfer_size(task.bytes),
+                    transfer_size(package.size)
+                ),
+            };
+            versions = versions.child(
+                row(status).child(
+                    Button::new("cancel-update")
+                        .small()
+                        .label(if task.stop.is_some() {
+                            tr("取消")
+                        } else {
+                            tr("取消中…")
+                        })
+                        .disabled(task.stop.is_none())
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            if let Some(task) = &mut app.updates.running {
+                                task.cancel();
+                                cx.notify();
+                            }
+                        })),
+                ),
+            );
+        }
+        if let Some((message, retry)) = &updates.message {
+            let mut notice = row(*message);
+            if let Some(job) = retry {
+                let (label, retry) = match job {
+                    Job::Check { .. } => {
+                        (tr("重试检查").to_owned(), Job::Check { automatic: false })
+                    }
+                    Job::Download(package) => (
+                        format!("{} {}", tr("重试下载"), package.version),
+                        job.clone(),
+                    ),
+                };
+                notice = notice.child(Button::new("retry-update").small().label(label).on_click(
+                    cx.listener(move |app, _, _, cx| app.start_update(retry.clone(), cx)),
+                ));
+            }
+            versions = versions.child(notice);
+        }
+        if let Some(path) = updates.downloaded.clone() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            versions = versions.child(
+                row(if english {
+                    format!("SHA-256 verified · {name}")
+                } else {
+                    format!("SHA-256 已通过 · {name}")
+                })
+                .child(
+                    Button::new("reveal-beta")
+                        .small()
+                        .label(tr("打开下载位置"))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path))),
+                ),
+            );
+        }
+        let install = if cfg!(windows) {
+            "升级或回退前，先在「登录与 UAC」关闭并移除已启用的服务，再退出 TwinDesk，手动运行所选版本的安装包。"
+        } else {
+            "升级或回退前，请退出 TwinDesk，解压所选版本的 ZIP，将应用拖入「应用程序」并替换原版本。"
+        };
+        div().v_flex().gap(px(10.))
+            .child(versions)
+            .child(hint("自动检查只读取 GitHub 发布信息。选择下载后，安装包保存到本机下载目录下的 TwinDesk 文件夹。"))
+            .child(tr("安装与回退"))
+            .child(card(dark).child(row("更多版本和发布说明").child(
+                Button::new("beta-releases").small().label(tr("查看 GitHub 发布记录"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(RELEASES))),
+            )))
+            .child(hint("当前安装包未经发行签名和公证。SHA-256 仅核对文件完整性，请确认来源后手动安装。"))
+            .child(hint(install))
+    }
+}
