@@ -7351,9 +7351,16 @@ dependencies = [
  "anyhow",
  "core-graphics 0.25.0",
  "flume 0.11.1",
+ "hex",
+ "hmac",
+ "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tokio",
  "twindesk-core",
  "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
