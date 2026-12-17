@@ -7,7 +7,7 @@
 
 ## 一、环境
 
-Rustup 从根目录读取 `1.100.1`。工作区使用 edition 2024、resolver 3，默认包是 `twindesk-desktop`，固定 `gpui-kit = 1.0.0`。macOS 安装 Xcode 命令行工具；Windows 安装 MSVC C++ 工具和 Windows SDK。准备 CMake 用于编译 TLS 原生依赖 AWS-LC。Node.js 24 用于维护文档和提交说明，不参与桌面运行。
+Rustup 从根目录读取 `1.100.1`。工作区使用 edition 2024、resolver 3，默认包是 `twindesk-desktop`，固定 `gpui-kit = 1.0.0`。系统文件快捷键使用 [global-hotkey 0.11.0](https://crates.io/crates/global-hotkey/0.11.0)。macOS 安装 Xcode 命令行工具；Windows 安装 MSVC C++ 工具和 Windows SDK。准备 CMake 用于编译 TLS 原生依赖 AWS-LC。Node.js 24 用于文档校验、提交说明和 macOS 打包时读取版本，不参与桌面运行。
 
 ## 二、命令
 
@@ -36,7 +36,7 @@ rustup target add x86_64-pc-windows-msvc
 
 在 Apple Silicon 的 Mac 上执行 `sh scripts/package-macos.sh`。脚本构建 ARM64 桌面和原生助手，装入 `TwinDesk Rust.app`，使用本机临时签名并验证签名结构，再用 `ditto` 生成 `target/installer/TwinDesk-Rust-<版本>-macOS-arm64.zip`。开发包尚未使用 Developer ID 签名和公证。
 
-[Desktop build](../../.github/workflows/desktop.yml) 支持手动触发。向 `rust` 推送工作区代码、根 Cargo 文件、工具链、脚本或工作流变更时也会触发。相同分支仅保留最新构建运行，纯文档改动不触发。两个平台分别执行文档、格式和 Clippy 检查，然后打包，成功的任务将产物上传至 [Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)，保留 14 天。为缩短迭代时间，CI 使用 release 配置并关闭 LTO。实际安装、启动与双机交互需单独记录。
+[Desktop build](../../.github/workflows/desktop.yml) 支持手动触发。向 `rust` 推送工作区代码、根 Cargo 文件、工具链、脚本或工作流变更时也会触发。相同分支仅保留最新构建运行，纯文档改动不触发。两个平台分别执行文档、格式、Clippy 检查和核心、文件、剪贴板模块的自动测试，然后打包，成功的任务将产物上传至 [Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)，保留 14 天。为缩短迭代时间，CI 使用 release 配置并关闭 LTO。实际安装、启动与双机交互需单独记录。
 
 ## 五、维护命令
 

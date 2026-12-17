@@ -25,4 +25,6 @@
 
 已保存的开关优先。「连接 → 一键开启」只启用上述共享方向，不重置目录、屏幕位置、速度、键位或剪贴板策略。删除配对与清空用户收到的文件是独立操作。
 
+「文件共享 → 使用系统文件快捷键」对应 `fileShortcuts`，默认关闭。快捷键依赖剪贴板和相应文件方向；[使用方法](../04-modules/04-sharing.md)。
+
 Windows [登录与 UAC](../04-modules/05-professional.md) 的服务状态来自系统。设置了 `TWINDESK_HELPER` 或 `TWINDESK_PROFILE` 时仅使用普通模式。服务自身的系统目录为 `%ProgramData%\TwinDesk`，与上游同名服务共用。
