@@ -1,0 +1,223 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use disk::Item;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Read, Write},
+};
+use tempfile::NamedTempFile;
+
+const BLOCK: usize = 64 * 1024;
+
+pub(super) struct Upload {
+    pub id: String,
+    pub entry: Entry,
+    pub sync: bool,
+    pub sent: bool,
+    pub at: Instant,
+    file: File,
+    seq: u64,
+    acked: u64,
+    hash: Sha256,
+    remaining: u64,
+}
+
+impl Upload {
+    pub fn new(id: String, root: &Path, item: &Item, sync: bool) -> Result<Self> {
+        Ok(Self {
+            id,
+            entry: item.entry.clone(),
+            sync,
+            sent: false,
+            at: Instant::now(),
+            file: item.open(root)?,
+            seq: 0,
+            acked: 0,
+            hash: Sha256::new(),
+            remaining: item.entry.size,
+        })
+    }
+
+    pub fn credit(&mut self, received: u64) {
+        if received > self.acked && received <= self.seq {
+            self.acked = received;
+        }
+    }
+
+    pub fn writable(&self) -> bool {
+        !self.sent && self.seq - self.acked < 8
+    }
+
+    pub fn next(&mut self) -> Result<Message> {
+        self.at = Instant::now();
+        let id = self.id.clone();
+        if self.remaining == 0 {
+            ensure!(self.file.read(&mut [0])? == 0, "文件大小已变化");
+            let sha256 = format!("{:x}", self.hash.clone().finalize());
+            ensure!(!self.sync || sha256 == self.entry.hash, "同步源文件已变化");
+            self.sent = true;
+            return Ok(Message::End { id, sha256 });
+        }
+        let seq = self.seq;
+        let mut buf = vec![0; self.remaining.min(BLOCK as u64) as usize];
+        self.file.read_exact(&mut buf)?;
+        self.hash.update(&buf);
+        self.seq += 1;
+        self.remaining -= buf.len() as u64;
+        Ok(Message::Chunk {
+            id,
+            seq,
+            data: STANDARD.encode(buf),
+        })
+    }
+}
+
+pub(super) struct Download {
+    pub id: String,
+    pub entry: Entry,
+    pub sync: bool,
+    pub at: Instant,
+    root: PathBuf,
+    local: Option<Item>,
+    temp: NamedTempFile,
+    seq: u64,
+    hash: Sha256,
+    remaining: u64,
+    finished: bool,
+    check: Option<(File, u64, Sha256)>,
+}
+
+impl Download {
+    pub fn new(root: PathBuf, entry: Entry, local: Option<&Item>, sync: bool) -> Result<Self> {
+        ensure!(!entry.dir && disk::valid_entry(&entry, sync), "无效文件");
+        paths::check_root(&root)?;
+        Ok(Self {
+            id: token(),
+            at: Instant::now(),
+            temp: NamedTempFile::new_in(&root)?,
+            local: local.cloned().map(|mut old| {
+                // Different files both claimed as unchanged have no reliable
+                // common base. Preserve both just like concurrent edits.
+                old.entry.changed |= !entry.changed;
+                old
+            }),
+            root,
+            seq: 0,
+            hash: Sha256::new(),
+            remaining: entry.size,
+            entry,
+            sync,
+            finished: false,
+            check: None,
+        })
+    }
+
+    pub fn write(&mut self, seq: u64, data: String) -> Result<()> {
+        ensure!(!self.finished && self.seq == seq && data.len() <= BLOCK.div_ceil(3) * 4);
+        let bytes = STANDARD.decode(data)?;
+        ensure!(!bytes.is_empty() && bytes.len() == self.remaining.min(BLOCK as u64) as usize);
+        self.temp.write_all(&bytes)?;
+        self.hash.update(&bytes);
+        self.seq += 1;
+        self.remaining -= bytes.len() as u64;
+        self.at = Instant::now();
+        Ok(())
+    }
+
+    pub fn finish(&mut self, sha256: String) -> Result<()> {
+        ensure!(
+            !self.finished
+                && self.remaining == 0
+                && (!self.sync || self.entry.hash == sha256)
+                && sha256 == format!("{:x}", self.hash.clone().finalize())
+        );
+        self.temp.as_file().sync_all()?;
+        self.finished = true;
+        // Check the actual current content, not just mtime, before replacing
+        // any version previously observed as a common ancestor.
+        if let Some(old) = &self.local
+            && !old.entry.changed
+        {
+            self.check = Some((old.open(&self.root)?, old.entry.size, Sha256::new()));
+        }
+        Ok(())
+    }
+
+    pub fn checking(&self) -> bool {
+        self.check.is_some()
+    }
+
+    pub fn ready(&mut self) -> bool {
+        if let Some((file, remaining, hash)) = &mut self.check {
+            let n = (*remaining).min(256 * 1024) as usize;
+            let mut buf = vec![0; n];
+            if file.read_exact(&mut buf).is_err() {
+                self.local.as_mut().unwrap().entry.changed = true;
+                self.check = None;
+                return true;
+            }
+            hash.update(&buf);
+            *remaining -= n as u64;
+            self.at = Instant::now();
+            if *remaining != 0 {
+                return false;
+            }
+            let old = self.local.as_mut().unwrap();
+            old.entry.changed = old.entry.hash != format!("{:x}", hash.clone().finalize());
+            self.check = None;
+        }
+        self.finished
+    }
+
+    pub fn publish(self) -> Result<(PathBuf, bool)> {
+        ensure!(self.finished && self.check.is_none(), "文件尚未校验");
+        paths::check_root(&self.root)?;
+        let rel = paths::relative(&self.entry.path).ok_or_else(|| anyhow!("无效文件名"))?;
+        let name = rel.file_name().unwrap().to_str().unwrap();
+        if !self.sync {
+            let target =
+                paths::Tree::default().target(&self.root, Path::new(name), &Default::default())?;
+            self.temp.persist_noclobber(&target)?;
+            return Ok((target, false));
+        }
+        let mut parent = self.root.clone();
+        for part in rel.parent().unwrap() {
+            parent.push(part);
+            paths::check_parent(&self.root, &parent)?;
+            match fs::create_dir(&parent) {
+                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
+                _ => {}
+            }
+            paths::check_parent(&self.root, &parent.join("child"))?;
+            ensure!(parent.canonicalize()? == parent, "目录别名冲突");
+        }
+        let target = parent.join(name);
+        paths::check_parent(&self.root, &target)?;
+        if let Some(old) = self.local {
+            old.open(&self.root)?;
+            if old.entry.changed {
+                let suffix = format!(" (冲突-{})", &token()[..12]);
+                let split = name.rfind('.').unwrap_or(name.len());
+                let mut conflict = format!("{}{}{}", &name[..split], suffix, &name[split..]);
+                if conflict.len() > 255 {
+                    conflict = format!("冲突-{}", token());
+                }
+                let copy = parent.join(conflict);
+                ensure!(
+                    matches!(copy.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+                );
+                fs::rename(&target, &copy)?;
+                // Even if publication now fails, the original still exists
+                // under a visible name and is picked up on the next scan.
+                self.temp.persist_noclobber(&target)?;
+                return Ok((target, true));
+            }
+            self.temp.persist(&target)?;
+        } else {
+            // Includes equivalent case/normalization names on macOS/Windows.
+            self.temp.persist_noclobber(&target)?;
+        }
+        Ok((target, false))
+    }
+}
