@@ -7375,7 +7375,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-clipboard"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7393,7 +7393,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-core"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -7404,7 +7404,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-desktop"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "flume 0.11.1",
  "global-hotkey",
@@ -7423,7 +7423,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-drag"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7439,7 +7439,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-files"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "flume 0.11.1",
@@ -7452,7 +7452,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-input"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "core-graphics 0.25.0",
@@ -7471,7 +7471,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-runtime"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -7493,7 +7493,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-session"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
