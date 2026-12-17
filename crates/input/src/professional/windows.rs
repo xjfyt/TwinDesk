@@ -53,7 +53,7 @@ use windows_sys::{
 };
 
 const TIMEOUT: &str = "Full KVM 操作超时，请稍后刷新确认状态";
-const PROTECTED: &str = "请将完整的 TwinDesk Rust 安装到受保护的 Program Files 目录";
+const PROTECTED: &str = "请将完整的 TwinDesk 安装到受保护的 Program Files 目录";
 const CONFLICT: &str = "检测到其他 Full KVM 安装或机器节点，请使用原安装程序管理";
 const UNKNOWN: &str = "无法核实 Full KVM 服务归属，请稍后刷新";
 
@@ -316,7 +316,10 @@ impl Package {
         ensure!(
             root != base.as_path()
                 && root.starts_with(&base)
-                && client.file_name().and_then(|n| n.to_str()) == Some("twindesk-desktop.exe"),
+                && matches!(
+                    client.file_name().and_then(|n| n.to_str()),
+                    Some("twindesk-desktop.exe" | "TwinDesk.exe")
+                ),
             PROTECTED
         );
         let manager = root.join(r"windows\fullkvm\bin\twindesk-fullkvm.exe");
@@ -344,7 +347,16 @@ impl Package {
             ensure!(Some(dos) == file.to_str(), PROTECTED);
         }
         ensure!(
-            !root.join("TwinDesk.exe").try_exists().context(PROTECTED)?,
+            !root
+                .join("resources/app.asar")
+                .try_exists()
+                .context(PROTECTED)?
+                && !root
+                    .join("resources/app/package.json")
+                    .try_exists()
+                    .context(PROTECTED)?
+                && (client == root.join("TwinDesk.exe")
+                    || !root.join("TwinDesk.exe").try_exists().context(PROTECTED)?),
             CONFLICT
         );
         Ok(Self { client, manager })

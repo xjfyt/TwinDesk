@@ -76,6 +76,32 @@ impl Monitors {
             .map(|crossing| crossing.helper_zones())
     }
 
+    // Trim the two outer corners of the desktop, not every monitor seam.
+    // Keep the full contacts for landing and for returning home.
+    pub fn outbound(&self, layout: Layout, corners: u8) -> Option<String> {
+        let zones = self.zones(layout);
+        if corners == 0 {
+            return zones;
+        }
+        let margin = f64::from(corners) / 100.;
+        let trimmed = zones
+            .as_deref()
+            .unwrap_or("0-1")
+            .split(',')
+            .filter_map(|zone| {
+                let (lo, hi) = zone.split_once('-')?;
+                let lo = lo.parse::<f64>().ok()?.max(margin);
+                let hi = hi.parse::<f64>().ok()?.min(1. - margin);
+                (lo < hi).then(|| format!("{lo:.4}-{hi:.4}"))
+            })
+            .collect::<Vec<_>>();
+        Some(if trimmed.is_empty() {
+            "none".into()
+        } else {
+            trimmed.join(",")
+        })
+    }
+
     pub fn to_peer(&self, layout: Layout, offset: f64) -> f64 {
         Crossing::new(&self.local, &self.remote, layout.side, layout.along)
             .map_or(offset, |crossing| crossing.map_offset(offset))
@@ -88,6 +114,22 @@ impl Monitors {
         Crossing::new(&self.remote, &self.local, reverse.side, reverse.along)
             .map_or(offset, |back| back.map_offset(self.to_peer(layout, offset)))
     }
+}
+
+#[test]
+fn corners_intersect_contacts_but_leave_the_way_back_open() {
+    let mut m = Monitors::default();
+    let mut layout = Layout {
+        side: Side::Top,
+        along: 0,
+    };
+    assert_eq!(m.outbound(layout, 5).as_deref(), Some("0.0500-0.9500"));
+    m.update_local(json!([{"x":0,"y":0,"w":1000,"h":600}]));
+    m.update_remote(&json!([{"x":0,"y":0,"w":100,"h":600}]));
+    assert_eq!(m.outbound(layout, 5).as_deref(), Some("0.0500-0.1000"));
+    assert_eq!(m.zones(layout).as_deref(), Some("0.0000-0.1000"));
+    layout.along = 960;
+    assert_eq!(m.outbound(layout, 5).as_deref(), Some("none"));
 }
 
 fn parse(list: &Value) -> Option<Vec<Display>> {

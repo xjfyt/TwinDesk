@@ -1,0 +1,158 @@
+//! Exercise the real route engine with a pair of bounded helper/wire queues.
+use super::*;
+use crate::{Event, Settings, Side, Worker};
+
+struct Desktop {
+    worker: Worker,
+    native: Receiver<Value>,
+    wire: Receiver<Value>,
+    _events: Receiver<Event>,
+}
+
+fn desktop(mouse: bool) -> Desktop {
+    let settings = Settings {
+        enabled: mouse,
+        keyboard: true,
+        gestures: true,
+        input_source: true,
+        drive: true,
+        driven: true,
+        side: Side::Left,
+        along: 0,
+        resistance_px: 100,
+        hotkey: "AltRight",
+        speed: 100,
+        scroll_speed: 150,
+        reverse_scroll: false,
+        swap_ctrl_cmd: false,
+        take_back: true,
+        stay_fullscreen: true,
+        stay_apps: Vec::new(),
+        corner_percent: 5,
+        crossing_modifier: "Shift",
+        dwell_ms: 300,
+        cooldown_ms: 500,
+        shake_home: false,
+        shake_level: "normal",
+        reverse_horizontal: true,
+        hotkey_switch: if mouse { 1 } else { 2 },
+        emergency_keys: "Alt+Shift+X".into(),
+        modifier_map: [0; 8],
+    };
+    let (tx, native) = flume::bounded(64);
+    let (events, received) = flume::bounded(64);
+    let (outgoing, wire) = flume::bounded(64);
+    let mut worker = Worker::new(
+        None,
+        #[cfg(windows)]
+        false,
+        settings,
+        events,
+        outgoing,
+    );
+    worker.helper = Some(Helper {
+        child: None,
+        tx: Some(tx),
+        messages: flume::bounded(1).1,
+        ready: true,
+        configuring: None,
+        config_id: FIRST_CONFIG,
+        ping: None,
+        #[cfg(windows)]
+        via_service: false,
+    });
+    Desktop {
+        worker,
+        native,
+        wire,
+        _events: received,
+    }
+}
+
+#[test]
+fn keyboard_only_roundtrip_never_moves_the_pointer_or_restarts_on_a_late_return() {
+    let mut driver = desktop(false);
+    let mut peer = desktop(false);
+    driver.worker.configure().unwrap();
+    let config = driver.native.try_recv().unwrap();
+    assert_eq!(config["driveOther"], false);
+    assert_eq!(config["emergencyKeys"], "Alt+Shift+X");
+    driver
+        .worker
+        .native_message(json!({"id":config["id"], "ok":true}))
+        .unwrap();
+    driver.worker.helper_event("hotkey", &Value::Null).unwrap();
+    assert_eq!(
+        driver.native.try_recv().unwrap(),
+        json!({"cmd":"capture","mouse":false,"keyboard":true,"on":true})
+    );
+    let take = driver.wire.try_recv().unwrap();
+    assert_eq!(take["mouse"], false);
+    assert!(take.get("side").is_none());
+    peer.worker.wire(take).unwrap();
+    driver.worker.wire(peer.wire.try_recv().unwrap()).unwrap();
+    peer.worker
+        .wire(json!({"t":"k.md","route":1,"b":0}))
+        .unwrap();
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"KeyA"}}))
+        .unwrap();
+    peer.worker.wire(driver.wire.try_recv().unwrap()).unwrap();
+    let cmds = peer.native.drain().collect::<Vec<_>>();
+    assert!(
+        !cmds
+            .iter()
+            .any(|v| v["cmd"] == "place" || v["cmd"] == "armReturn" || v["ev"]["t"] == "k.md")
+    );
+    assert!(cmds.iter().any(|v| v["ev"]["code"] == "KeyA"));
+    peer.worker.helper_event("hotkey", &Value::Null).unwrap();
+    driver.worker.wire(peer.wire.try_recv().unwrap()).unwrap();
+    assert!(driver.worker.route.is_none());
+    for late in [json!({"local":true}), json!({"wasCapturing":true})] {
+        driver.worker.helper_event("hotkey", &late).unwrap();
+    }
+    assert!(driver.wire.is_empty());
+    peer.worker
+        .wire(json!({"t":"kvm.take","route":2,"mouse":true}))
+        .unwrap();
+    assert_eq!(peer.wire.try_recv().unwrap()["t"], "kvm.refuse");
+}
+
+#[test]
+fn explicit_switch_skips_corners_but_respects_policy_and_shake_preference() {
+    let mut driver = desktop(true);
+    let mut peer = desktop(true);
+    driver
+        .worker
+        .helper_event("edge", &json!({"offset":0.01}))
+        .unwrap();
+    assert_eq!(
+        driver.native.try_recv().unwrap(),
+        json!({"cmd":"capture","on":false})
+    );
+    assert!(driver.wire.is_empty());
+    driver.worker.peer.driven = false;
+    driver.worker.helper_event("hotkey", &Value::Null).unwrap();
+    assert!(driver.native.is_empty());
+    driver.worker.peer.driven = true;
+    driver.worker.helper_event("hotkey", &Value::Null).unwrap();
+    peer.worker.wire(driver.wire.try_recv().unwrap()).unwrap();
+    assert!(
+        peer.native
+            .drain()
+            .any(|cmd| cmd["cmd"] == "place" && cmd["center"] == true)
+    );
+    peer.worker
+        .wire(json!({"t":"k.wh","route":1,"dx":2,"dy":4}))
+        .unwrap();
+    let scroll = peer.native.try_recv().unwrap();
+    assert_eq!(scroll["ev"]["dx"], -3.);
+    assert_eq!(scroll["ev"]["dy"], 6.);
+    driver.worker.helper_event("shake", &Value::Null).unwrap();
+    assert!(driver.worker.route.is_some());
+    driver.worker.settings.shake_home = true;
+    driver.worker.helper_event("shake", &Value::Null).unwrap();
+    assert!(driver.worker.route.is_none());
+    assert_eq!(driver.wire.try_recv().unwrap()["t"], "kvm.release");
+}

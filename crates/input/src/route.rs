@@ -135,6 +135,7 @@ impl Route {
 
 impl Worker {
     fn route_features(&self, route: &mut Route) {
+        route.keys.modifier_map = self.settings.modifier_map;
         if route.keyboard && self.ordinary_desktop() {
             route.keys.input_source = self.settings.input_source;
             // A semantic gesture can become a key combination at the peer.
@@ -358,6 +359,9 @@ impl Worker {
                 });
             }
             "kvm.home" if current && self.mode() == Mode::Driving => {
+                if self.route.as_ref().is_some_and(|r| !r.mouse) {
+                    return self.home(false, None);
+                }
                 let returning = offset(m).is_some()
                     && self
                         .route
@@ -422,6 +426,7 @@ impl Worker {
         } else {
             peer.drive = m["drive"] == true;
             peer.driven = m["driven"] == true;
+            peer.mouse = m["mouse"] != false;
             peer.keyboard = m["keyboard"] == true;
             peer.swap = swap(m, peer);
         }
@@ -430,6 +435,7 @@ impl Worker {
                 !peer.linked
                     || (r.mode == Mode::Driving && !peer.driven)
                     || (r.mode == Mode::Driven && !peer.drive)
+                    || (r.mouse && !peer.mouse)
                     || (r.keyboard && !peer.keyboard)
             }) {
                 self.home(true, None)?;
@@ -492,8 +498,27 @@ impl Worker {
                 self.home(true, None)?;
                 self.status("当前窗口无法接收远程输入，已停止控制");
             }
-            "hotkey" => self.home(true, None)?,
-            "captureEnded" | "shake" if self.mode() == Mode::Driving => {
+            "hotkey" if self.mode() != Mode::Home => self.home(true, None)?,
+            // A native return can arrive just after a remote release. It must
+            // never be interpreted as a new request to leave this desktop.
+            "hotkey" if m["local"] != true && m["wasCapturing"] != true => {
+                if self.can_drive() {
+                    match self.settings.hotkey_switch {
+                        1 if self.settings.enabled && self.peer.mouse => {
+                            self.start_drive(true, None)?
+                        }
+                        2 if self.settings.keyboard && self.peer.keyboard => {
+                            self.start_drive(false, None)?
+                        }
+                        2 => self.status("仅切换键盘需要双方都开启共享键盘"),
+                        _ => {}
+                    }
+                }
+            }
+            "shake" if self.mode() == Mode::Driving && self.settings.shake_home => {
+                self.home(true, None)?;
+            }
+            "captureEnded" if self.mode() == Mode::Driving => {
                 self.home(true, None)?;
                 if m["reason"] == "deadman" {
                     self.status("键鼠助手超时，已自动收回控制");
@@ -504,9 +529,8 @@ impl Worker {
         Ok(())
     }
 
-    fn edge(&mut self, m: &Value) -> Result<()> {
-        let layout = self.settings.layout();
-        let allowed = self.ready()
+    fn can_drive(&self) -> bool {
+        self.ready()
             && self.settings.drive
             && self.peer.linked
             && self.peer.driven
@@ -515,26 +539,48 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|h| h.configuring.is_none())
             && self.mode() == Mode::Home
-            && self.monitors.zones(layout).as_deref() != Some("none");
-        if !allowed || offset(m).is_none() || (m.get("drag").is_some() && !self.drag_files) {
+    }
+
+    fn edge(&mut self, m: &Value) -> Result<()> {
+        let margin = f64::from(self.settings.corner_percent) / 100.;
+        let allowed = self.can_drive()
+            && self.settings.enabled
+            && self.peer.mouse
+            && !self.excluded()
+            && offset(m).is_some_and(|v| (margin..=1. - margin).contains(&v))
+            && self.monitors.zones(self.settings.layout()).as_deref() != Some("none");
+        if !allowed || (m.get("drag").is_some() && !self.drag_files) {
             // Both helpers grab the pointer BEFORE reporting an edge.
             if self.mode() == Mode::Driving {
                 return self.home(true, None);
             }
             return self.native(json!({"cmd":"capture", "on":false}));
         }
+        self.start_drive(true, Some(m))
+    }
+
+    fn start_drive(&mut self, mouse: bool, edge: Option<&Value>) -> Result<()> {
+        let layout = self.settings.layout();
         let keyboard = self.settings.keyboard && self.peer.keyboard;
+        let modifiers = mouse && keyboard && self.ordinary_desktop();
         self.local_route += 1;
         let id = self.local_route;
-        let point = self.monitors.to_peer(layout, offset(m).unwrap_or(0.5));
         let mut take = json!({
-            "t":"kvm.take", "route":id, "mouse":true, "keyboard":keyboard, "os":super::OS,
-            "side":layout.reverse().side, "offset":point, "along":layout.along,
-            "heartbeat":true, "crossingModifierV1":keyboard,
-            "crossingFlags":if keyboard { bits(&m["crossingFlags"]) } else { 0 },
+            "t":"kvm.take", "route":id, "mouse":mouse, "keyboard":keyboard, "os":super::OS,
+            "heartbeat":true, "crossingModifierV1":modifiers,
         });
-        let paths = local_paths(m);
+        if let Some(m) = edge {
+            take["side"] = json!(layout.reverse().side);
+            take["offset"] = json!(self.monitors.to_peer(layout, offset(m).unwrap_or(0.5)));
+            take["along"] = json!(layout.along);
+            if modifiers {
+                take["crossingFlags"] = json!(bits(&m["crossingFlags"]));
+            }
+        }
+        let paths = edge.map(local_paths).unwrap_or_default();
         let mut route = Route::new(Mode::Driving, id, layout, keyboard);
+        route.mouse = mouse;
+        route.modifiers = modifiers;
         self.route_features(&mut route);
         let drag = (!paths.is_empty()).then(|| uuid::Uuid::new_v4().to_string());
         if let Some(tag) = &drag {
@@ -543,6 +589,9 @@ impl Worker {
         }
         self.clear_drag()?;
         self.route = Some(route);
+        if edge.is_none() {
+            self.native(json!({"cmd":"capture","on":true,"mouse":mouse,"keyboard":keyboard}))?;
+        }
         self.native(json!({"cmd":"emergencyActive", "on":true}))?;
         self.refresh_keyboard()?;
         self.send(take)?;
@@ -570,7 +619,7 @@ impl Worker {
         r.pending = false;
         r.last_rx = Instant::now();
         r.heartbeat = m["heartbeat"] == true;
-        r.modifiers = r.keyboard && m["crossingModifierV1"] == true;
+        r.modifiers &= m["crossingModifierV1"] == true;
         r.queue_motion()?;
         let queued = std::mem::take(&mut r.queued);
         let id = r.id;
@@ -595,6 +644,7 @@ impl Worker {
             && self.settings.driven
             && self.peer.linked
             && self.peer.drive
+            && (!mouse || (self.settings.enabled && self.peer.mouse))
             && (mouse || keyboard)
             && m.get("portal").is_none();
         if !permitted || self.mode() == Mode::Driving {
@@ -623,15 +673,21 @@ impl Worker {
         self.route_features(&mut route);
         route.swap = self.settings.swap_ctrl_cmd && swap(m, self.peer);
         route.heartbeat = m["heartbeat"] == true;
-        let modifiers = keyboard && m["crossingModifierV1"] == true;
+        // Full KVM's service allowlist does not relay crossingWatch/Flags.
+        let modifiers =
+            mouse && keyboard && self.ordinary_desktop() && m["crossingModifierV1"] == true;
         route.modifiers = modifiers;
         self.route = Some(route);
         self.native(json!({"cmd":"releaseAll"}))?;
         self.native(json!({"cmd":"emergencyActive", "on":true}))?;
         self.native(json!({"cmd":"crossingFlags", "flags":if modifiers { bits(&m["crossingFlags"]) } else { 0 }}))?;
         if mouse {
-            let point = self.monitors.land(layout, offset(m).unwrap_or(0.5));
-            self.native(json!({"cmd":"place", "side":layout.side, "offset":point}))?;
+            if m.get("side").is_none() && m.get("offset").is_none() {
+                self.native(json!({"cmd":"place", "center":true}))?;
+            } else {
+                let point = self.monitors.land(layout, offset(m).unwrap_or(0.5));
+                self.native(json!({"cmd":"place", "side":layout.side, "offset":point}))?;
+            }
             self.arm_return()?;
         }
         self.refresh_keyboard()?;
@@ -737,14 +793,16 @@ impl Worker {
                 route.wheel = [0.; 2];
                 route.wheel_lines = lines;
             }
-            let factor = f64::from(self.settings.scroll_speed) / 100.
-                * if self.settings.reverse_scroll {
-                    -1.
-                } else {
-                    1.
-                };
+            let factor = f64::from(self.settings.scroll_speed) / 100.;
+            let reverse = [
+                self.settings.reverse_horizontal,
+                self.settings.reverse_scroll,
+            ];
             for (i, key) in ["dx", "dy"].iter().enumerate() {
                 let mut delta = event[*key].as_f64().unwrap_or_default() * factor;
+                if reverse[i] {
+                    delta = -delta;
+                }
                 // The macOS injector consumes whole wheel units; Windows
                 // accumulates sub-notch deltas inside its native injector.
                 if cfg!(target_os = "macos") {

@@ -1,6 +1,7 @@
 //! One ordered input stream per authenticated desktop connection.
 //! Drop all command senders on disconnect, even if queued input remains.
 mod drag;
+mod foreground;
 mod geometry;
 mod gesture;
 mod keyboard;
@@ -23,7 +24,7 @@ use std::{
 };
 use twindesk_core::{Mode, crossing::Side};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub enabled: bool,
     pub keyboard: bool,
@@ -42,18 +43,30 @@ pub struct Settings {
     pub swap_ctrl_cmd: bool,
     pub take_back: bool,
     pub stay_fullscreen: bool,
+    pub stay_apps: Vec<String>,
+    pub corner_percent: u8,
+    pub crossing_modifier: &'static str,
+    pub dwell_ms: u16,
+    pub cooldown_ms: u16,
+    pub shake_home: bool,
+    pub shake_level: &'static str,
+    pub reverse_horizontal: bool,
+    /// Double tap at home: 0 return only, 1 pointer, 2 keyboard only.
+    pub hotkey_switch: u8,
+    pub emergency_keys: String,
+    pub modifier_map: [u8; 8],
 }
 
 impl Settings {
-    fn layout(self) -> Layout {
+    fn layout(&self) -> Layout {
         Layout {
             side: self.side,
             along: self.along,
         }
     }
 
-    fn active(self) -> bool {
-        self.enabled && (self.drive || self.driven)
+    fn active(&self) -> bool {
+        (self.enabled || (self.keyboard && self.hotkey_switch == 2)) && (self.drive || self.driven)
     }
 }
 
@@ -101,6 +114,7 @@ struct Peer {
     linked: bool,
     drive: bool,
     driven: bool,
+    mouse: bool,
     keyboard: bool,
     swap: bool,
 }
@@ -111,6 +125,7 @@ impl Default for Peer {
             linked: true,
             drive: true,
             driven: true,
+            mouse: true,
             keyboard: true,
             swap: true,
         }
@@ -128,6 +143,8 @@ struct Worker {
     peer: Peer,
     monitors: Monitors,
     next_display_check: Instant,
+    next_app_check: Instant,
+    app_excluded: bool,
     local_route: u64,
     peer_route: u64,
     route: Option<Route>,
@@ -186,37 +203,56 @@ fn serve(
     events: Sender<Event>,
     outgoing: Sender<Value>,
 ) -> Result<()> {
-    let mut worker = Worker {
+    let mut worker = Worker::new(
         path,
         #[cfg(windows)]
         professional,
         settings,
         events,
         outgoing,
-        helper: None,
-        peer: Peer::default(),
-        monitors: Monitors::default(),
-        next_display_check: Instant::now(),
-        local_route: 0,
-        peer_route: 0,
-        route: None,
-        emergency: false,
-        secure_desktop: false,
-        drag_files: false,
-        incoming_drag: None,
-    };
+    );
     let result = worker.listen(&commands);
     worker.stop();
     result
 }
 
 impl Worker {
+    fn new(
+        path: Option<PathBuf>,
+        #[cfg(windows)] professional: bool,
+        settings: Settings,
+        events: Sender<Event>,
+        outgoing: Sender<Value>,
+    ) -> Self {
+        Self {
+            path,
+            #[cfg(windows)]
+            professional,
+            settings,
+            events,
+            outgoing,
+            helper: None,
+            peer: Peer::default(),
+            monitors: Monitors::default(),
+            next_display_check: Instant::now(),
+            next_app_check: Instant::now(),
+            app_excluded: false,
+            local_route: 0,
+            peer_route: 0,
+            route: None,
+            emergency: false,
+            secure_desktop: false,
+            drag_files: false,
+            incoming_drag: None,
+        }
+    }
+
     fn listen(&mut self, commands: &Receiver<Command>) -> Result<()> {
         if self.disconnected(commands) {
             return Ok(());
         }
         self.notify(Event::Mode(Mode::Home));
-        self.apply(self.settings)?;
+        self.apply(self.settings.clone())?;
         while !self.disconnected(commands) {
             if let Err(error) = self.tick(commands) {
                 self.failed(error)?;
@@ -353,13 +389,15 @@ impl Worker {
         self.send(json!({
             "t":"kvm.policy", "os":OS, "drive":self.ready() && self.settings.drive,
             "driven":self.ready() && self.settings.driven, "keyboard":self.settings.keyboard,
+            "mouse":self.settings.enabled,
         }))
     }
 
     fn apply(&mut self, next: Settings) -> Result<()> {
-        let old = self.settings;
+        let old = &self.settings;
         let changed_layout = old.side != next.side || old.along != next.along;
-        if !next.enabled {
+        let rearm = old.resistance_px != next.resistance_px || old.take_back != next.take_back;
+        if !next.active() {
             self.emergency = false;
         }
         if !next.active() || self.emergency {
@@ -368,10 +406,14 @@ impl Worker {
             return self.policy();
         }
         if self.route.as_ref().is_some_and(|r| {
-            old.keyboard != next.keyboard
+            old.enabled != next.enabled
+                || old.keyboard != next.keyboard
                 || old.gestures != next.gestures
                 || old.input_source != next.input_source
                 || old.hotkey != next.hotkey
+                || old.hotkey_switch != next.hotkey_switch
+                || old.emergency_keys != next.emergency_keys
+                || old.modifier_map != next.modifier_map
                 || old.swap_ctrl_cmd != next.swap_ctrl_cmd
                 || match r.mode {
                     Mode::Driving => !next.drive || changed_layout,
@@ -382,6 +424,7 @@ impl Worker {
             self.home(true, None)?;
         }
         self.settings = next;
+        self.app_excluded = self.excluded();
         let starting = self.helper.is_none();
         if starting {
             let started = match &self.path {
@@ -409,16 +452,24 @@ impl Worker {
             self.next_display_check = Instant::now();
         }
         if starting || changed_layout {
-            self.send(json!({"t":"kvm.layout", "pcSide":next.side, "along":next.along}))?;
+            self.send(
+                json!({"t":"kvm.layout", "pcSide":self.settings.side, "along":self.settings.along}),
+            )?;
         }
         self.configure()?;
-        if old.resistance_px != next.resistance_px {
+        if rearm {
             self.arm_return()?;
         }
         if !starting {
             self.policy()?;
         }
         Ok(())
+    }
+
+    fn excluded(&self) -> bool {
+        self.settings.enabled
+            && self.settings.drive
+            && foreground::excluded(&self.settings.stay_apps)
     }
 
     fn configure(&mut self) -> Result<()> {
@@ -428,19 +479,23 @@ impl Worker {
             return Ok(());
         };
         let layout = self.settings.layout();
-        let drive = self.settings.drive
+        let drive = self.settings.enabled
+            && self.settings.drive
+            && !self.app_excluded
             && self.peer.linked
             && self.peer.driven
+            && self.peer.mouse
             && !self.secure_desktop
             && !self.emergency;
         helper.configure(json!({
-            "cmd":"kvmConfig", "side":layout.side, "zones":self.monitors.zones(layout),
+            "cmd":"kvmConfig", "side":layout.side, "zones":self.monitors.outbound(layout, self.settings.corner_percent),
             "driveOther":drive, "keyboard":keyboard,
-            "hotkey":self.settings.hotkey, "emergencyKeys":"Control+Alt+Command+Escape",
+            "hotkey":self.settings.hotkey, "emergencyKeys":self.settings.emergency_keys,
             "resistancePx":self.settings.resistance_px, "deadmanMs":1500, "doubleTapMs":400,
-            "cooldownMs":250, "dwellMs":150, "takeBack":self.settings.take_back, "gestures":gestures,
+            "cooldownMs":self.settings.cooldown_ms, "dwellMs":self.settings.dwell_ms,
+            "takeBack":self.settings.take_back, "gestures":gestures, "shake":self.settings.shake_level,
             "stayFullscreen":self.settings.stay_fullscreen,
-            "crossingModifier":"", "dragFiles":self.drag_files,
+            "crossingModifier":self.settings.crossing_modifier, "dragFiles":self.drag_files && self.settings.enabled,
         }))
     }
 
@@ -458,6 +513,14 @@ impl Worker {
             return Ok(());
         };
         helper.check()?;
+        if self.route.is_none() && Instant::now() >= self.next_app_check {
+            self.next_app_check = Instant::now() + Duration::from_millis(250);
+            let excluded = self.excluded();
+            if excluded != self.app_excluded {
+                self.app_excluded = excluded;
+                self.configure()?;
+            }
+        }
         if Instant::now() >= self.next_display_check {
             self.next_display_check = Instant::now() + DISPLAY_INTERVAL;
             #[cfg(target_os = "macos")]
@@ -569,7 +632,7 @@ impl Worker {
             // Start a fresh ordinary helper, never carry pending input into it.
             self.professional = false;
             self.policy()?;
-            self.apply(self.settings)?;
+            self.apply(self.settings.clone())?;
             self.status("登录与 UAC 服务不可用，已退回普通模式。请检查服务后重新连接");
             return Ok(());
         }

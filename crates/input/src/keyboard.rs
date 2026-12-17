@@ -75,6 +75,8 @@ fn layout(value: &Value) -> Map {
 #[derive(Default)]
 pub(super) struct Keys {
     pub input_source: bool,
+    /// Indices in MODS, one-based. Zero keeps the normal cross-OS mapping.
+    pub modifier_map: [u8; 8],
     plain: Map,
     shifted: Map,
     by_letter: Map,
@@ -180,9 +182,16 @@ impl Keys {
         let code = event["code"].as_str().expect("checked key");
         let down = event["t"] == "k.kd";
         let modifier = MODS.iter().position(|&k| k == code);
-        if let Some(i) = modifier {
-            self.modifiers[i] = down;
-        }
+        let physical = modifier.map_or(code, |i| {
+            let target = usize::from(self.modifier_map[i]);
+            if (1..=MODS.len()).contains(&target) {
+                MODS[target - 1]
+            } else if swap && i < 4 {
+                MODS[i ^ 2]
+            } else {
+                code
+            }
+        });
         let mut commands = Vec::with_capacity(2);
         let plain = self.plain.get(code);
         let typing = self.input_source && down && !self.shortcut() && plain.is_some();
@@ -197,10 +206,6 @@ impl Keys {
             }
         }
         let text = event["tx"].as_str().filter(|_| typing && self.can_type);
-        let physical = match modifier {
-            Some(i @ 0..4) if swap => MODS[i ^ 2],
-            _ => code,
-        };
         let mapped = if !down {
             self.held
                 .remove(code)
@@ -225,6 +230,17 @@ impl Keys {
             mapped
         };
         if let Some(code) = mapped {
+            if let Some(i) = MODS.iter().position(|&k| k == code) {
+                // Several source keys can map to the same modifier. Release
+                // only when the last physical key targeting it comes up.
+                if !down && self.held.values().any(|held| held.as_ref() == Some(&code)) {
+                    return Ok(commands);
+                }
+                if self.modifiers[i] == down {
+                    return Ok(commands);
+                }
+                self.modifiers[i] = down;
+            }
             commands.push(json!({"cmd":"inject", "ev":{"t":event["t"], "code":code}}));
         } else if let Some(text) = text {
             commands.push(json!({"cmd":"type", "text":text}));
@@ -245,6 +261,31 @@ mod tests {
     fn deliver(keys: &mut Keys, wire: Value) -> Vec<Value> {
         let event = keys.checked(&wire, false).unwrap();
         keys.receive(&event, true).unwrap()
+    }
+
+    #[test]
+    fn explicit_mapping_wins_over_swap_and_shared_targets_release_once() {
+        let mut k = Keys::default();
+        k.modifier_map[0] = 5; // left Ctrl -> left Alt, not Meta
+        let press = |code| json!({"t":"k.kd","code":code});
+        let release = |code| json!({"t":"k.ku","code":code});
+        assert_eq!(
+            deliver(&mut k, press("ControlLeft"))[0]["ev"],
+            press("AltLeft")
+        );
+        assert!(deliver(&mut k, press("AltLeft")).is_empty());
+        assert!(deliver(&mut k, release("ControlLeft")).is_empty());
+        assert!(k.shortcut());
+        assert_eq!(
+            deliver(&mut k, release("AltLeft"))[0]["ev"],
+            release("AltLeft")
+        );
+        assert!(!k.shortcut());
+        k.modifier_map[1] = u8::MAX;
+        assert_eq!(
+            deliver(&mut k, press("ControlRight"))[0]["ev"],
+            press("MetaRight")
+        );
     }
 
     #[test]

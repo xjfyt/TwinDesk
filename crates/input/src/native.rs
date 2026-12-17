@@ -5,6 +5,8 @@ use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 #[cfg(windows)]
 mod service;
+#[cfg(test)]
+mod tests;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
