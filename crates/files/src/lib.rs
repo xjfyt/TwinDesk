@@ -1,5 +1,6 @@
 //! One authenticated v1 peer. File picker and external window drops both use
 //! `Send`; an explicit file copy needs a matching paste before streaming.
+pub mod folders;
 mod paste;
 mod paths;
 mod receive;
@@ -44,6 +45,8 @@ pub enum Command {
     Paste(String),
     /// One local, existing folder scoped to this exact clipboard grant.
     PasteTo(String, PathBuf),
+    /// One receipt for the whole local grant, independent of UI refreshes.
+    PasteIntoApp(String, PathBuf, Sender<Vec<PathBuf>>),
     /// Pause/resume ordinary sends on this connection, including queued sends.
     Pause(bool),
     Cancel,
@@ -372,12 +375,18 @@ pub fn run_with_resume(
             Command::Send(_) => output.status("文件发送已关闭"),
             Command::Copy(paths) if settings.copy => clipboard.copy(paths, &mut output),
             Command::Paste(token) if settings.paste && settings.directory.is_absolute() => {
-                clipboard.paste(token, None, &mut output)
+                clipboard.paste(token, None, None, &mut output)
             }
             Command::PasteTo(token, dir) if settings.paste => {
-                clipboard.paste(token, Some(dir), &mut output)
+                clipboard.paste(token, Some(dir), None, &mut output)
             }
-            Command::Copy(_) | Command::Paste(_) | Command::PasteTo(..) => {
+            Command::PasteIntoApp(token, dir, receipt) if settings.paste => {
+                clipboard.paste(token, Some(dir), Some(receipt), &mut output)
+            }
+            Command::Copy(_)
+            | Command::Paste(_)
+            | Command::PasteTo(..)
+            | Command::PasteIntoApp(..) => {
                 output.status("请先开启对应的文件与剪贴板权限并选择接收目录")
             }
             Command::Wire(m) => match m["t"].as_str() {

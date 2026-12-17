@@ -18,6 +18,8 @@ pub(super) struct Manifest {
     id: String,
     token: String,
     pub directory: Option<PathBuf>,
+    receipt: Option<flume::Sender<Vec<PathBuf>>>,
+    saved: Vec<PathBuf>,
     entries: Vec<(String, u64)>,
     touched: Instant,
 }
@@ -46,9 +48,26 @@ impl Manifest {
             id: id.into(),
             token: Uuid::new_v4().to_string(),
             directory: None,
+            receipt: None,
+            saved: Vec::new(),
             entries,
             touched: Instant::now(),
         })
+    }
+
+    // A cancelled, failed or expired batch drops the sender without a receipt.
+    pub fn committed(&mut self, path: &std::path::Path) {
+        if self.receipt.is_some() {
+            self.saved.push(path.to_owned());
+        }
+    }
+
+    pub fn finish(self) {
+        if self.saved.len() == self.entries.len()
+            && let Some(tx) = self.receipt
+        {
+            let _ = tx.try_send(self.saved);
+        }
     }
 
     // The receiving batch owns the grant and rejects duplicate indices.
@@ -222,7 +241,13 @@ impl Clipboard {
         }
     }
 
-    pub fn paste(&mut self, token: String, directory: Option<PathBuf>, output: &mut Output) {
+    pub fn paste(
+        &mut self,
+        token: String,
+        directory: Option<PathBuf>,
+        receipt: Option<flume::Sender<Vec<PathBuf>>>,
+        output: &mut Output,
+    ) {
         let Some(m) = self
             .remote
             .as_mut()
@@ -239,6 +264,7 @@ impl Clipboard {
             };
             m.directory = Some(root);
         }
+        m.receipt = receipt;
         m.touched = Instant::now();
         output.push(json!({"t":"fclip.paste","id":m.id}));
         self.grants.push(self.remote.take().unwrap());

@@ -359,6 +359,47 @@ fn replacing_the_selected_folder_with_a_link_cannot_redirect_the_write() {
 }
 
 #[test]
+fn app_paste_receipt_requires_every_verified_file_even_without_ui_updates() {
+    for corrupt in [false, true] {
+        let root = tempdir().unwrap();
+        let folder = root.path().canonicalize().unwrap();
+        let b = Worker::start(&folder, &ResumeStore::default(), "A");
+        b.deliver(json!({"t":"fclip.offer","id":"batch","list":[
+            {"rel":"a","size":3},{"rel":"b","size":3}],"files":2,"bytes":6}));
+        let Event::Paste(Some((token, 2))) = b.wait_for(|e| matches!(e, Event::Paste(Some(_))))
+        else {
+            unreachable!()
+        };
+        let (tx, rx) = flume::bounded(1);
+        b.command(Command::PasteIntoApp(token, folder.clone(), tx));
+        b.next("fclip.paste");
+        for (i, name) in ["a", "b"].iter().enumerate() {
+            b.deliver(
+                json!({"t":"file.offer","id":name,"name":name,"rel":name,"size":3,
+                "drop":"paste","batch":"batch","count":2,"index":i}),
+            );
+            b.next("file.accept");
+            b.deliver(json!({"t":"file.chunk","id":name,"seq":0,
+                "data":if corrupt && i == 1 { "ZGVm" } else { "YWJj" }}));
+            assert!(matches!(rx.try_recv(), Err(flume::TryRecvError::Empty)));
+            b.deliver(json!({"t":"file.end","id":name,
+                "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}));
+            b.next("file.done");
+        }
+        b.next("files.done");
+        if corrupt {
+            assert!(matches!(
+                rx.try_recv(),
+                Err(flume::TryRecvError::Disconnected)
+            ));
+        } else {
+            assert_eq!(rx.try_recv().unwrap(), [folder.join("a"), folder.join("b")]);
+        }
+        b.stop();
+    }
+}
+
+#[test]
 fn paste_to_is_fenced_to_one_manifest_and_never_redirects_concurrent_sends() {
     let root = tempdir().unwrap();
     let dst = root.path().join("default");

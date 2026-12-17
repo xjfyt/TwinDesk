@@ -564,6 +564,14 @@ impl Queue {
                 self.reserved.remove(&target);
                 output.push(json!({"t":"file.done","id":id,"ok":true}));
                 output.complete(file.rel.to_string_lossy().into_owned(), true, file.size);
+                if let Some(grant) = file
+                    .batch
+                    .as_ref()
+                    .and_then(|key| self.batches.get_mut(key))
+                    .and_then(|b| b.grant.as_mut())
+                {
+                    grant.committed(&target);
+                }
                 output.completed.push_back(Event::Done(target));
                 self.step(&id, file.batch.as_deref(), true, output);
             }
@@ -596,6 +604,8 @@ impl Queue {
             b.report(key, output);
             if b.saved < b.count {
                 b.tree.cleanup(&b.root);
+            } else if let Some(grant) = b.grant {
+                grant.finish();
             }
         }
     }
