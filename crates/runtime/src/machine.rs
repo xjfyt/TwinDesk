@@ -16,6 +16,7 @@ pub fn run_machine() -> Result<()> {
         .unwrap_or_default();
     let name = twindesk_session::display_name(&name, "TwinDesk");
     let config = link::Config {
+        auto_reconnect: false,
         dir,
         name: name.clone(),
         port: 47800,

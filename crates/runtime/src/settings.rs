@@ -20,6 +20,18 @@ pub const RETURN_KEYS: [[&str; 3]; 4] = [
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
+    pub theme: u8,
+    pub simple_style: bool,
+    pub accent: u8,
+    pub language: u8,
+    pub setup_complete: bool,
+    pub auto_update: bool,
+    pub auto_reconnect: bool,
+    pub device: crate::device::Settings,
+    pub folders: crate::folders::Settings,
+    pub recent: crate::recent::Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sharing_peer: Option<String>,
     pub keep_running: bool,
     pub gestures: bool,
     pub input_source: bool,
@@ -39,6 +51,19 @@ pub struct Preferences {
     pub swap_ctrl_cmd: bool,
     pub take_back: bool,
     pub stay_fullscreen: bool,
+    pub stay_apps: Vec<String>,
+    pub corner_percent: u8,
+    pub crossing_modifier: u8,
+    pub dwell_ms: u16,
+    pub cooldown_ms: u16,
+    pub shake_home: bool,
+    pub shake_level: u8,
+    pub reverse_horizontal: Option<bool>,
+    pub hotkey_switch: u8,
+    pub emergency_keys: String,
+    pub modifier_map: [u8; 8],
+    pub copy_shortcut: String,
+    pub paste_shortcut: String,
     pub clipboard: bool,
     pub send_clip: bool,
     pub receive_clip: bool,
@@ -58,6 +83,17 @@ impl Default for Preferences {
             .map(|p| p.join("TwinDesk"))
             .unwrap_or_default();
         Self {
+            theme: 0,
+            simple_style: false,
+            accent: 13,
+            language: 0,
+            setup_complete: false,
+            auto_update: false,
+            auto_reconnect: true,
+            device: Default::default(),
+            folders: Default::default(),
+            recent: Default::default(),
+            sharing_peer: None,
             keep_running: true,
             gestures: true,
             input_source: true,
@@ -81,6 +117,19 @@ impl Default for Preferences {
             swap_ctrl_cmd: true,
             take_back: true,
             stay_fullscreen: false,
+            stay_apps: Vec::new(),
+            corner_percent: 0,
+            crossing_modifier: 0,
+            dwell_ms: 150,
+            cooldown_ms: 250,
+            shake_home: true,
+            shake_level: 1,
+            reverse_horizontal: None,
+            hotkey_switch: 0,
+            emergency_keys: "Control+Alt+Command+Escape".into(),
+            modifier_map: [0; 8],
+            copy_shortcut: "Control+Alt+C".into(),
+            paste_shortcut: "Control+Alt+V".into(),
             clipboard: false,
             send_clip: true,
             receive_clip: true,
@@ -144,16 +193,49 @@ impl Preferences {
             swap_ctrl_cmd: self.swap_ctrl_cmd,
             take_back: self.take_back,
             stay_fullscreen: self.stay_fullscreen,
+            stay_apps: self.stay_apps.clone(),
+            corner_percent: self.corner_percent.min(20),
+            crossing_modifier: match self.crossing_modifier {
+                1 => "Alt",
+                2 => "Control",
+                3 => "Shift",
+                4 => "Command",
+                _ => "",
+            },
+            dwell_ms: self.dwell_ms.min(1000),
+            cooldown_ms: self.cooldown_ms.min(2000),
+            shake_home: self.shake_home,
+            shake_level: match self.shake_level {
+                0 => "gentle",
+                2 => "firm",
+                _ => "normal",
+            },
+            reverse_horizontal: self.reverse_horizontal.unwrap_or(self.reverse_scroll),
+            hotkey_switch: self.hotkey_switch,
+            emergency_keys: self.emergency_keys.clone(),
+            modifier_map: self.modifier_map,
         }
     }
     pub(crate) fn clipboard(&self) -> twindesk_clipboard::Settings {
         twindesk_clipboard::Settings {
+            recent: self.recent.clone(),
             enabled: self.clipboard,
             send: self.send_clip,
             receive: self.receive_clip,
             pictures: self.pictures,
             instant: self.instant,
         }
+    }
+    pub(crate) fn folder_settings(&self) -> crate::folders::Settings {
+        self.folders.effective(self.send_files, self.receive_files)
+    }
+
+    // Directory access and notification forwarding belong to the approved
+    // peer. Never migrate these grants to another pairing via a stale form.
+    pub(crate) fn revoke_shares(&mut self) {
+        self.sharing_peer = None;
+        self.device = Default::default();
+        self.folders = Default::default();
     }
     pub(crate) fn files(&self) -> twindesk_files::Settings {
         twindesk_files::Settings {
@@ -185,6 +267,7 @@ impl Preferences {
         Ok(prefs)
     }
     fn validate(&self) -> Result<()> {
+        self.recent.validate().map_err(anyhow::Error::msg)?;
         ensure!(
             !self.receive_files || self.directory.is_absolute(),
             "请先选择有效的接收文件夹"

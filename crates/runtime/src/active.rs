@@ -1,11 +1,11 @@
-//! One router, four bounded workers and an optional LAN biometric worker. Only
-//! the input worker can write to the helper. Never pass a wire object to it
-//! as a local command, even if the object contains a `cmd` field.
+//! One router, bounded business workers and an optional LAN biometric worker. Only
+//! local workers construct helper commands. Never pass a wire object to a
+//! helper as a local command, even if the object contains a `cmd` field.
 #[cfg(target_os = "macos")]
 use super::unlock;
 #[cfg(windows)]
 use super::unlock_host as unlock;
-use super::{Action, Preferences, State, history::Meter, settings};
+use super::{Action, Preferences, State, device, folders, history::Meter, settings};
 use anyhow::{Result, ensure};
 use flume::{Receiver, Sender};
 use serde_json::Value;
@@ -21,6 +21,7 @@ use twindesk_files as files;
 use twindesk_input as input;
 
 pub(super) struct Session {
+    pub profile: std::path::PathBuf,
     pub local_id: String,
     pub peer_id: String,
     pub resume: files::ResumeStore,
@@ -28,7 +29,7 @@ pub(super) struct Session {
 }
 
 pub(super) enum Request {
-    Save(Preferences, Option<files::ResumeEpoch>),
+    Save(Box<Preferences>, Option<files::ResumeEpoch>),
     Act(Action, Option<files::ResumeEpoch>),
 }
 
@@ -110,6 +111,8 @@ struct Router {
     unlock: Option<Sender<unlock::Request>>,
     input: Port<input::Command, input::Event>,
     clip: Port<clip::Command, clip::Event>,
+    folders: Port<folders::Command, folders::View>,
+    device: Port<device::Command, device::View>,
     files: Port<files::Command, files::Event>,
     drag: Port<drag::Command, drag::Event>,
     drag_ids: HashMap<String, HashSet<String>>,
@@ -131,7 +134,11 @@ impl Router {
             }
             return Ok(());
         }
-        if t.starts_with("k.") || t.starts_with("kvm.") || matches!(t, "ping" | "pong") {
+        if t.starts_with("folder.") {
+            self.folders.push(folders::Command::Wire(m))
+        } else if t.starts_with("device.") || t.starts_with("notify.") {
+            self.device.push(device::Command::Wire(m))
+        } else if t.starts_with("k.") || t.starts_with("kvm.") || matches!(t, "ping" | "pong") {
             self.input.push(input::Command::Wire(m))
         } else if t == "clip" || t.starts_with("clip.") {
             self.clip.push(clip::Command::Wire(m))
@@ -188,6 +195,14 @@ impl Router {
 
     fn update(&mut self, next: Preferences) -> Result<()> {
         let old = &self.settings;
+        if old.device != next.device {
+            self.device
+                .push(device::Command::Settings(next.device.clone()))?;
+        }
+        if old.folder_settings() != next.folder_settings() {
+            self.folders
+                .push(folders::Command::Settings(next.folder_settings()))?;
+        }
         #[cfg(any(target_os = "macos", windows))]
         if old.touch_id != next.touch_id
             && let Some(port) = &self.unlock
@@ -252,6 +267,8 @@ impl Router {
 }
 
 enum Next {
+    Folders(folders::View),
+    Device(device::View),
     Stop,
     Failed,
     Request(Request),
@@ -318,17 +335,32 @@ fn serve(
             });
             tx
         });
+        let folders_peer = session.peer_id.clone();
+        let device_peer = session.peer_id.clone();
         let mut router = Router {
             #[cfg(any(target_os = "macos", windows))]
             unlock,
             input,
+            device: worker(scope, 16, |cmd, e| {
+                device::run(prefs.device.clone(), device_peer, cmd, e, outgoing.clone())
+            }),
+            folders: worker(scope, 32, |cmd, e| {
+                folders::run(
+                    prefs.folder_settings(),
+                    folders_peer,
+                    cmd,
+                    e,
+                    outgoing.clone(),
+                )
+            }),
             clip: worker(scope, 16, |cmd, e| {
-                clip::run(
+                clip::run_with_profile(
                     session.local_id,
                     prefs.clipboard(),
                     cmd,
                     e,
                     outgoing.clone(),
+                    session.profile,
                 )
             }),
             files: worker(scope, 32, |cmd, e| {
@@ -365,18 +397,29 @@ fn serve(
                 .recv(&router.files.events, |v| {
                     v.map(Next::Files).unwrap_or(Next::Failed)
                 })
+                .recv(&router.folders.events, |v| {
+                    v.map(Next::Folders).unwrap_or(Next::Failed)
+                })
+                .recv(&router.device.events, |v| {
+                    v.map(Next::Device).unwrap_or(Next::Failed)
+                })
                 .wait();
             match next {
                 Next::Stop => break,
                 Next::Failed => anyhow::bail!("共享服务退出"),
                 Next::Wire(m) => router.wire(m)?,
                 Next::Request(Request::Save(p, epoch)) => {
-                    router.update(p)?;
+                    router.update(*p)?;
                     if let Some(epoch) = epoch {
                         router.files.push(files::Command::Rearm(epoch))?;
                     }
                 }
                 Next::Request(Request::Act(action, reset)) => match action {
+                    Action::Folders(action) => {
+                        router.folders.push(folders::Command::Act(action))?
+                    }
+                    Action::Device(action) => router.device.push(device::Command::Act(action))?,
+                    Action::Recent(action) => router.clip.push(clip::Command::Recent(action))?,
                     #[cfg(target_os = "macos")]
                     Action::DeclineTouchId(rid) => {
                         if let Some(port) = &router.unlock
@@ -410,6 +453,7 @@ fn serve(
                     }
                     Action::CancelFiles => {
                         router.files.push(files::Command::Cancel)?;
+                        router.folders.push(folders::Command::Cancel)?;
                         if let Some(epoch) = reset {
                             router.files.push(files::Command::Rearm(epoch))?;
                         }
@@ -421,9 +465,19 @@ fn serve(
                     Action::PasteTo(token, path) => {
                         router.files.push(files::Command::PasteTo(token, path))?
                     }
+                    Action::PasteIntoApp(token, path, receipt) => {
+                        if router.settings.file_shortcuts && router.mode == Mode::Home {
+                            router
+                                .files
+                                .push(files::Command::PasteIntoApp(token, path, receipt))?;
+                        }
+                    }
                     Action::Copy(text) => router.clip.push(clip::Command::CopyText(text))?,
                 },
                 Next::Input(e) => router.handle_input(e, state)?,
+                Next::Folders(view) => state.edit(|v| v.folders = view),
+                Next::Device(view) => state.edit(|v| v.device = view),
+                Next::Clipboard(clip::Event::Recent(view)) => state.edit(|v| v.recent = view),
                 Next::Clipboard(clip::Event::Status(text)) => state.edit(|v| v.clipboard = text),
                 Next::Drag(e) => match e {
                     drag::Event::Retired(tag) => {
@@ -470,13 +524,13 @@ fn serve(
                             total,
                         } => {
                             let i = usize::from(received);
-                            let label = meters[i].progress(name, received, bytes, total);
+                            let progress = meters[i].progress(name, bytes, total);
                             let fraction = if total == 0 {
                                 1.
                             } else {
                                 bytes.min(total) as f32 / total as f32
                             };
-                            v.progress[i] = Some((label, fraction));
+                            v.progress[i] = Some((progress, fraction));
                             String::new()
                         }
                         files::Event::Completed {

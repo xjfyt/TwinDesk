@@ -1,6 +1,7 @@
 //! Desktop supervisor. The window holds only a non-blocking command port and
 //! a coalesced view subscription. All blocking work belongs to worker threads.
 mod active;
+pub mod device;
 mod history;
 #[cfg(windows)]
 mod machine;
@@ -13,10 +14,13 @@ mod unlock_host;
 use active::Active;
 use anyhow::{Context, Result};
 use flume::{Receiver, Sender};
-pub use history::{History, Transfer, size as transfer_size};
+pub use history::{History, Progress, Transfer, size as transfer_size};
 #[cfg(windows)]
 pub use machine::run_machine;
 pub use settings::{Preferences, RETURN_KEYS};
+pub use twindesk_clipboard::recent;
+pub use twindesk_files::folders;
+
 use std::{
     net::SocketAddrV4,
     path::PathBuf,
@@ -31,8 +35,17 @@ use twindesk_session::{
     link,
 };
 
+pub fn helper_installed() -> bool {
+    settings::helper().is_file()
+}
+
 #[derive(Clone, Default)]
 pub struct View {
+    pub pairing_loaded: bool,
+    pub stats: link::Stats,
+    pub device: device::View,
+    pub folders: folders::View,
+    pub recent: recent::View,
     pub already_running: bool,
     pub settings: Preferences,
     pub save_revision: u64,
@@ -52,7 +65,7 @@ pub struct View {
     pub clipboard: String,
     pub files: String,
     /// Most recent active file in each direction (send, receive).
-    pub progress: [Option<(String, f32)>; 2],
+    pub progress: [Option<(Progress, f32)>; 2],
     pub history: History,
     pub transport: String,
     pub unlock: Unlock,
@@ -70,6 +83,10 @@ pub struct View {
 
 impl View {
     fn reset_session(&mut self) {
+        self.stats = Default::default();
+        self.device = Default::default();
+        self.folders = Default::default();
+        self.recent = Default::default();
         self.peer = None;
         self.code = None;
         self.mode = Mode::Home;
@@ -99,6 +116,9 @@ pub struct Unlock {
 }
 
 pub enum Action {
+    Device(device::Action),
+    Folders(folders::Action),
+    Recent(recent::Action),
     #[cfg(target_os = "macos")]
     TouchId(Option<String>),
     #[cfg(target_os = "macos")]
@@ -109,6 +129,7 @@ pub enum Action {
     CopyFiles(Vec<PathBuf>),
     PasteFiles(String),
     PasteTo(String, PathBuf),
+    PasteIntoApp(String, PathBuf, Sender<Vec<PathBuf>>),
     Copy(String),
     PauseFiles(bool),
     CancelFiles,
@@ -124,7 +145,7 @@ pub enum Command {
     Cancel,
     Disconnect,
     Forget,
-    Save(Preferences),
+    Save(u64, Box<Preferences>),
     // A stale picker or a queued click must never send to a new connection.
     Act(u64, Action),
 }
@@ -299,9 +320,33 @@ impl Drop for Runtime {
     }
 }
 
+// New six-digit consent is a new trust relationship, even if a peer
+// presents the same device ID. Revoke before committing that pairing.
+fn clear_grants(dir: &std::path::Path, prefs: &mut Preferences, state: &State) -> bool {
+    let mut revoked = prefs.clone();
+    revoked.revoke_shares();
+    if revoked != *prefs {
+        if revoked.save(dir).is_err() {
+            state.warn("无法清除共享授权，请检查配置目录权限");
+            return false;
+        }
+        *prefs = revoked;
+        state.edit(|v| v.settings = prefs.clone());
+    }
+    true
+}
+
 fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) -> Result<()> {
     let (dir, _lock) = settings::profile()?;
     let mut prefs = Preferences::load(&dir)?;
+    let clear_recent = || {
+        if recent::remove_saved(&dir).is_err() {
+            state.warn("无法删除加密剪贴板记录，请检查配置目录权限");
+        }
+    };
+    if !prefs.recent.save {
+        clear_recent();
+    }
     let history = if prefs.save_history {
         history::load(&dir)
     } else {
@@ -336,6 +381,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
         v.helper_installed = helper_installed;
     });
     let config = link::Config {
+        auto_reconnect: prefs.auto_reconnect,
         dir: dir.clone(),
         name: name.clone(),
         port,
@@ -347,6 +393,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
     let mut listener = None;
     let mut active: Option<Active> = None;
     let mut own_id = String::new();
+    let mut current_peer: Option<String> = None;
     let mut generation = 0;
     let mut code = None;
     let resume = twindesk_files::ResumeStore::default();
@@ -407,6 +454,10 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                         state.warn("请先刷新登录服务状态并撤销登录屏幕授权");
                         continue;
                     }
+                    if !clear_grants(&dir, &mut prefs, state) {
+                        send(link::Command::Cancel);
+                        continue;
+                    }
                     resume.clear();
                     if !send(link::Command::Confirm(shown)) {
                         continue;
@@ -423,12 +474,23 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                         state.warn("请先在「登录与 UAC」关闭登录屏幕授权，再忘记设备");
                         continue;
                     }
+                    if matches!(cmd, Command::Forget) {
+                        if !clear_grants(&dir, &mut prefs, state) {
+                            continue;
+                        }
+                        // Even if the network queue fills, stop serving old
+                        // grants as soon as revocation has been persisted.
+                        active.take();
+                        current_peer = None;
+                        resume.clear();
+                    }
                     if send(match cmd {
                         Command::Cancel => link::Command::Cancel,
                         Command::Disconnect => link::Command::Disconnect,
                         _ => link::Command::Forget,
                     }) {
                         active.take();
+                        current_peer = None;
                         resume.clear();
                         #[cfg(target_os = "macos")]
                         if matches!(cmd, Command::Forget) {
@@ -458,7 +520,36 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                         state.warn("连接已改变，请重新操作");
                     }
                 }
-                Command::Save(next) => {
+                Command::Save(epoch, next) => {
+                    let mut next = *next;
+                    if epoch != generation || next.sharing_peer != prefs.sharing_peer {
+                        state.edit(|v| {
+                            v.save_revision += 1;
+                            v.warning = "设备已切换，请重新更改设置".into();
+                        });
+                        continue;
+                    }
+                    if next.folders != prefs.folders || next.device != prefs.device {
+                        if state.view.lock().unwrap().mode != Mode::Home {
+                            state.edit(|v| {
+                                v.save_revision += 1;
+                                v.warning = "将键鼠切回本机后才能更改授权".into();
+                            });
+                            continue;
+                        }
+                        let Some(id) = current_peer
+                            .as_ref()
+                            .filter(|_| active.is_some())
+                            .or(prefs.sharing_peer.as_ref())
+                        else {
+                            state.edit(|v| {
+                                v.save_revision += 1;
+                                v.warning = "请先连接要授权的设备，再设置共享目录或设备功能".into();
+                            });
+                            continue;
+                        };
+                        next.sharing_peer = Some(id.clone());
+                    }
                     #[cfg(windows)]
                     if state.view.lock().unwrap().professional.busy {
                         state.edit(|v| {
@@ -484,6 +575,10 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                         || prefs.receive_files && !next.receive_files)
                         .then(|| resume.clear());
                     let clear = prefs.save_history && !next.save_history;
+                    let clear_clipboard = prefs.recent.save && !next.recent.save;
+                    if next.auto_reconnect != prefs.auto_reconnect {
+                        send(link::Command::AutoReconnect(next.auto_reconnect));
+                    }
                     prefs = next;
                     let helper_installed = settings::helper().is_file();
                     state.edit(|v| {
@@ -501,8 +596,12 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                     if clear {
                         save_history();
                     }
+                    if clear_clipboard && active.is_none() {
+                        clear_recent();
+                    }
                     if let Some(a) = &active
-                        && a.send(active::Request::Save(prefs.clone(), reset)).is_err()
+                        && a.send(active::Request::Save(Box::new(prefs.clone()), reset))
+                            .is_err()
                     {
                         state.warn("设置同步失败，已中断会话");
                         send(link::Command::Disconnect);
@@ -512,6 +611,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                 }
             },
             Next::Link(event) => match event {
+                link::Event::Stats(stats) => state.edit(|v| v.stats = stats),
                 link::Event::Ready { id, port, fp } => {
                     own_id = id.clone();
                     state.edit(|v| {
@@ -521,8 +621,11 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                     });
                     if listener.is_none() {
                         let (name, watch, bus) = (name.clone(), watch.clone(), state.clone());
+                        let reconnect = control.clone();
                         listener = Some(thread::spawn(move || {
                             if discovery::watch(id, name, fp, port, watch, |devices, addresses| {
+                                let _ =
+                                    reconnect.try_send(link::Command::Discovered(devices.clone()));
                                 bus.edit(|v| {
                                     v.nearby = devices;
                                     v.addresses = addresses;
@@ -539,7 +642,10 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                         }));
                     }
                 }
-                link::Event::Paired(peer) => state.edit(|v| v.paired = peer),
+                link::Event::Paired(peer) => state.edit(|v| {
+                    v.paired = peer;
+                    v.pairing_loaded = true;
+                }),
                 link::Event::Code { name, code: digits } => {
                     if state.pairing_locked() {
                         send(link::Command::Cancel);
@@ -568,8 +674,17 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                     active.take();
                     code = None;
                     generation += 1;
+                    current_peer = Some(id.clone());
+                    if prefs.sharing_peer.as_ref() != Some(&id)
+                        && !clear_grants(&dir, &mut prefs, state)
+                    {
+                        send(link::Command::Disconnect);
+                        current_peer = None;
+                        continue;
+                    }
                     state.edit(|v| {
                         v.reset_session();
+                        v.settings = prefs.clone();
                         v.peer = Some(name);
                         v.connection = "已连接".into();
                         let path = if lan { "局域网" } else { "直连" };
@@ -594,6 +709,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                     });
                     active = Some(Active::start(
                         active::Session {
+                            profile: dir.clone(),
                             local_id: own_id.clone(),
                             peer_id: id,
                             resume: resume.clone(),
@@ -607,6 +723,11 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                 }
                 link::Event::Disconnected(text) => {
                     active.take();
+                    // A disconnect can overtake a queued settings change.
+                    if !prefs.recent.save {
+                        clear_recent();
+                    }
+                    current_peer = None;
                     code = None;
                     state.edit(|v| {
                         v.reset_session();
@@ -620,6 +741,9 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
     drop(control);
     drop(refresh);
     drop(active);
+    if !prefs.recent.save {
+        clear_recent();
+    }
     resume.clear();
     if flush.is_some() || !dirty.is_empty() {
         save_history();
@@ -630,4 +754,46 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
     network
         .join()
         .map_err(|_| anyhow::anyhow!("网络服务意外终止"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_replacement_clears_grants_across_restart_without_resetting_local_choices() {
+        let profile = tempfile::tempdir().unwrap();
+        let share = profile.path().join("shared");
+        std::fs::create_dir(&share).unwrap();
+        let mut prefs: Preferences =
+            serde_json::from_str(r#"{"mouse":false,"clipboard":true}"#).unwrap();
+        assert!(prefs.auto_reconnect && !prefs.auto_update && !prefs.recent.save);
+        prefs.sharing_peer = Some("previous".to_string());
+        prefs.device.allow_power = true;
+        prefs.device.send_notifications = true;
+        prefs.device.send_apps.insert("mail".to_string());
+        prefs.folders.select("previous", false, share).unwrap();
+        prefs.save(profile.path()).unwrap();
+        let state = State {
+            view: Arc::new(Mutex::new(View {
+                settings: prefs.clone(),
+                ..View::default()
+            })),
+            changed: flume::bounded(1).0,
+            history_dirty: flume::bounded(1).0,
+        };
+        assert!(!clear_grants(
+            &profile.path().join("missing"),
+            &mut prefs,
+            &state
+        ));
+        assert_eq!(prefs, Preferences::load(profile.path()).unwrap());
+        assert!(clear_grants(profile.path(), &mut prefs, &state));
+        let restored = Preferences::load(profile.path()).unwrap();
+        assert_eq!(state.view.lock().unwrap().settings, restored);
+        assert_eq!(restored.device, device::Settings::default());
+        assert_eq!(restored.folders, folders::Settings::default());
+        assert!(restored.sharing_peer.is_none());
+        assert!(!restored.mouse && restored.clipboard);
+    }
 }

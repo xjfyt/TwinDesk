@@ -122,8 +122,16 @@ pub fn size(bytes: u64) -> String {
     unreachable!()
 }
 
+#[derive(Clone)]
+pub struct Progress {
+    pub title: String,
+    pub bytes: u64,
+    pub total: u64,
+    pub speed: u64,
+}
+
 impl Meter {
-    pub fn progress(&mut self, name: String, received: bool, bytes: u64, total: u64) -> String {
+    pub fn progress(&mut self, name: String, bytes: u64, total: u64) -> Progress {
         let now = Instant::now();
         let title = filename(&name);
         match &mut self.sample {
@@ -147,28 +155,11 @@ impl Meter {
                 self.sample = Some((name, total, bytes, now));
             }
         }
-        let direction = if received {
-            "正在接收"
-        } else {
-            "正在发送"
-        };
-        let percent = bytes.saturating_mul(100).checked_div(total).unwrap_or(100);
-        let mut label = format!(
-            "{direction} {title} · {percent}% · {} / {}",
-            size(bytes),
-            size(total)
-        );
-        if bytes == total {
-            label.push_str(" · 等待确认");
-        } else if self.speed >= 1. {
-            let secs = (total.saturating_sub(bytes) as f64 / self.speed).ceil() as u64;
-            let eta = match secs {
-                0..60 => format!("{secs} 秒"),
-                60..3600 => format!("{} 分 {} 秒", secs / 60, secs % 60),
-                _ => format!("{} 小时 {} 分", secs / 3600, secs % 3600 / 60),
-            };
-            label.push_str(&format!(" · {}/s · 剩余约 {eta}", size(self.speed as u64)));
+        Progress {
+            title,
+            bytes,
+            total,
+            speed: self.speed as u64,
         }
-        label
     }
 }
