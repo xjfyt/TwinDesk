@@ -2,10 +2,10 @@
 
 > **对应代码**
 > - `scripts/build-helper.sh` — 编译 macOS 单设备 Swift 助手
-> - `scripts/build-helper.ps1`、`scripts/Enrollment.cs` — Windows 单设备助手、登录服务、Agent 和凭据提供程序
+> - `scripts/build-helper.ps1`、`scripts/windows-tools.ps1`、`scripts/Enrollment.cs` — Windows 工具链、单设备助手、登录服务、Agent 和凭据提供程序
 >
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径或标准流协议变化时更新本文档
-> **最后验证** — 2026-12-17（[Beta 构建](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50038042037)已构建两端助手、Windows 服务、Agent 和凭据提供程序，未做真机操作验收）
+> **最后验证** — 2026-12-17（TD-007：macOS ARM64 与 x86_64 助手本机编译；Windows 新构建脚本与 SDK 要求静态核对，待 CI 和实机验收）
 
 在目标平台上运行对应脚本，生成供 Rust 宿主通过标准输入、标准输出调用的 JSONL 子进程。以下命令均从本仓库根目录执行。
 
@@ -40,28 +40,29 @@
 
 ### 2、Windows
 
-使用 64 位 Windows、PowerShell 5.1 或更新版本、.NET Framework 4.8（含 `Framework64\v4.0.30319\csc.exe` 和 WPF）、Visual Studio x64 C++ 工具及 Windows 10/11 SDK。构建前先退出正在占用目标文件的助手进程。
+使用 64 位 Windows、PowerShell 5.1 或更新版本、.NET Framework 4.8 或以上（含 `Framework64\v4.0.30319\csc.exe` 和 WPF）、Visual Studio MSVC C++ 目标工具和 Windows 10/11 SDK。ARM64 原生运行要求 Windows 11 和 [.NET Framework 4.8.1](https://learn.microsoft.com/dotnet/framework/whats-new/#introducing-net-framework-481)。构建前先退出正在占用目标文件的助手进程。
 
 ```powershell
-.\scripts\build-helper.ps1
+.\scripts\build-helper.ps1 -Arch x64
+.\scripts\build-helper.ps1 -Arch arm64
 ```
 
-默认选取 `%ProgramFiles(x86)%\Windows Kits\10\UnionMetadata` 下含 `Windows.winmd` 的最高 SDK 版本。使用本地源码并指定已安装的 SDK 版本：
+按需选择一条命令。默认使用主机架构。脚本通过 `vswhere` 查找 `VC.Tools.x86.x64` 或 `VC.Tools.ARM64`，用 `vcvarsall.bat` 选择目标；在 x64 主机上指定 `arm64` 时使用 `amd64_arm64` 交叉工具。默认选取 `%ProgramFiles(x86)%\Windows Kits\10` 下同时提供 `UnionMetadata`、目标架构的 UM/UCRT 库以及主机可执行的 `fxc.exe` 的最高 SDK 版本。使用本地源码并指定已安装的 SDK 版本：
 
 ```powershell
 .\scripts\build-helper.ps1 -SourceRoot 'D:\Source\TwinDesk' -SdkVersion 10.0.26100.0
 ```
 
-产物为 `target/helpers/macshare-winhelper.exe`（AnyCPU）。若找不到 `Windows.winmd`，请检查 SDK 组件和版本目录；`System32\WinMetadata` 中的分散文件无法替代统一元数据。
+若找不到 `Windows.winmd`，请检查 SDK 组件和版本目录；`System32\WinMetadata` 中的分散文件无法替代统一元数据。桌面打包和 CI 会把 `GPUI_FXC_PATH` 指向所选 SDK 的 HLSL 编译器。ARM64 桌面还需在 PATH 提供 LLVM `clang-cl`、`clang`，供锁定的 `aws-lc-sys 0.48.0` 等原生依赖编译使用。CI 使用的 [Windows 11 ARM64 镜像](https://github.com/actions/runner-images/blob/main/images/windows/Windows11-VS2026-Arm64-Readme.md)提供 ARM64 MSVC、LLVM、Windows 11 SDK、.NET Framework 和 Inno Setup。
 
-脚本从同一份固定提交的原始源码编译三个 AnyCPU 可执行文件，采用上游 `windows-helper/build.cmd` 和 `windows/fullkvm/build.cmd` 的 C# 编译选项，并显式指定 UTF-8 源码编码。全部编译成功后才输出到 `target/`。打包时将下列相对路径原样放在**主程序所在目录**下：
+三个 C# 可执行文件使用 `/platform:anycpu`（不偏好 32 位），由对应系统的 CLR 即时编译为本机代码；凭据 DLL 是按架构编译的 C++ 文件，打包前核对 PE 机器类型。编译全部成功后才输出到 `target/`。打包时将下列相对路径原样放在**主程序所在目录**下：
 
 | 相对路径 | 编译来源 |
 | --- | --- |
 | `helpers/macshare-winhelper.exe` | `windows-helper/src/*.cs`，普通单设备助手 |
 | `windows-helper/bin/macshare-winhelper-agent.exe` | 同一组助手源码，定义 `MULTI;FULLKVM` |
 | `windows/fullkvm/bin/twindesk-fullkvm.exe` | `windows/fullkvm/service/*.cs` 与 `scripts/Enrollment.cs`，服务及本机登记管理入口 |
-| `windows/fullkvm/bin/TwinDeskUnlock.dll` | `windows/fullkvm/unlock/TwinDeskUnlock.cpp` 和 `.def`，使用 MSVC x64 编译 |
+| `windows/fullkvm/bin/TwinDeskUnlock.dll` | `windows/fullkvm/unlock/TwinDeskUnlock.cpp` 和 `.def`，使用 MSVC x64 或 ARM64 编译 |
 
 上游 `Service.cs` 的 `Paths.AppRoot` 从服务所在的 `bin` 目录向上三级定位应用根目录，`Paths.Agent` 再从根目录定位 `windows-helper/bin/macshare-winhelper-agent.exe`。不能把 Agent 移入 `helpers/` 或将目录扁平化。
 

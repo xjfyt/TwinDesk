@@ -1,9 +1,9 @@
 # 本地构建
 
-> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/build-helper.sh`、`scripts/build-helper.ps1`、`scripts/package-windows.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`.github/workflows/desktop.yml`
+> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录或助手查找规则变化时更新
-> **最后验证** — 2026-12-17（构建入口核对，未做安装包验收）
+> **最后验证** — 2026-12-17（TD-007：actionlint 1.7.12、离线模拟发布、macOS 两架构本机构建、解压及签名结构检查；四目标 CI 与安装升级待验收）
 
 ## 一、环境
 
@@ -23,26 +23,56 @@ cargo run --locked
 
 ## 三、Windows 统一安装包
 
-在 Windows 安装 [Inno Setup 6.3 或更高版本](https://jrsoftware.org/isinfo.php) 和 [Windows 助手工具链](02-native-helper.md)。执行：
+在 Windows 安装 [Inno Setup 6.3 或更高版本](https://jrsoftware.org/isinfo.php) 和 [Windows 助手工具链](02-native-helper.md)。按目标执行其中一组。省略 `-Arch` 时默认跟随主机。同一工作目录请依次打包，各架构共用助手输出目录。
 
 ```powershell
 rustup target add x86_64-pc-windows-msvc
-.\scripts\package-windows.ps1
+.\scripts\package-windows.ps1 -Arch x64
+
+rustup target add aarch64-pc-windows-msvc
+.\scripts\package-windows.ps1 -Arch arm64
 ```
 
-构建入口读取 Cargo 版本，以 release 模式编译 x64 桌面，调用 `build-helper.ps1`，最后用 ISCC 生成 `target/installer/TwinDesk-Rust-<版本>-x64.exe`。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向包含上游固定提交的本地 Git 仓库。默认包含桌面、助手、Agent、服务、凭据提供程序和许可文件。保留旧 AppId 以便原位升级。构建和安装都不启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。签名与实机安装待验证。
+脚本按 MSVC 目标编译桌面、调用 `build-helper.ps1`，在 ISCC 打包前检查桌面和凭据 DLL 的 PE 机器类型。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向含上游固定提交的本地 Git 仓库。两个安装包都含桌面、助手、Agent、服务、凭据提供程序及许可，构建和安装都不启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。
 
-## 四、macOS 与 GitHub Actions
+[Inno Setup 6 的引导程序](https://jrsoftware.org/ishelp/topic_setup_setuparchitecture.htm)是 x86；内置载荷按目标编译。安装器通过 [x64os / arm64](https://jrsoftware.org/ishelp/topic_archidentifiers.htm) 限定系统并使用 64 位安装模式，ARM64 要求 Windows 11 和 .NET Framework 4.8.1。请勿以安装器外壳的 PE 机器类型判断桌面架构。
 
-在 Apple Silicon 的 Mac 上执行 `sh scripts/package-macos.sh`。可传 `--source-root /path/to/TwinDesk` 从本地上游 3.3.5 检出读取助手和图标。脚本构建 ARM64 桌面和原生助手，装入 `TwinDesk Rust.app`，使用本机临时签名并验证签名结构，再用 `ditto` 生成 `target/installer/TwinDesk-Rust-<版本>-macOS-arm64.zip`。开发包尚未使用 Developer ID 签名和公证。
+新装位置为 `%ProgramFiles%\xjfyt\TwinDesk\TwinDesk.exe`，开始菜单快捷方式在 `xjfyt` 子目录内。升级保留 `TwinDesk-Rust-Professional` AppId，接受该身份记录的旧目录 `%ProgramFiles%\TwinDesk Rust`。安装器拒绝原版默认目录及带 Electron 应用文件的目录。升级前先在旧应用内移除已启用的服务，退出应用。升级会替换 `twindesk-desktop.exe` 并清理旧版快捷方式。
 
-[Desktop build](../../.github/workflows/desktop.yml) 支持手动触发。向 `rust` 推送工作区代码、根 Cargo 文件、工具链、脚本或工作流变更时也会触发，纯文档改动不触发。同分支构建串行运行。两个平台分别执行文档、格式、Clippy 检查和核心、文件、剪贴板、输入、会话、运行时模块的自动测试，然后打包，成功的任务将产物上传至 [Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)，保留 14 天。为缩短迭代时间，CI 使用 release 配置并关闭 LTO。
+新登录启动项使用独立的 `xjfyt.TwinDesk`。安装器只更新当前安装账户中精确匹配本目录旧命令的启动路径，沿用旧值名以保留任务管理器的禁用状态。卸载只删除命令匹配本目录的登录项。使用另一管理员账户安装时，原账户若提示路径变化，请在应用内关闭再开启登录启动。
 
-仅公开仓库 `xjfyt/TwinDesk-Rust` 的 `rust` 分支自动发布。工作区版本指定系列和起始序号，如 `0.1.0-beta.1`；CI 从该系列已有标签取下一序号，使用 `TWINDESK_BUILD_VERSION` 统一两端窗口、包名和标签。本地打包默认使用 Cargo 版本。macOS 的短版本与构建号分别使用数字主版本和 Beta 序号，Windows 安装包数字版本使用四段。
+## 四、macOS 应用包
 
-双端都成功后，发布任务校验 ZIP 和 EXE 文件头，生成 `SHA256SUMS.txt`，把两个包放入同一条 [GitHub 预发布](https://github.com/xjfyt/TwinDesk-Rust/releases)，标签指向构建提交。若单端失败，先检查对应任务的日志，修复后再构建。实际安装、启动与双机交互需单独记录。
+默认跟随 `uname -m`，也可按目标执行其中一组。可传 `--source-root /path/to/TwinDesk` 从本地上游 3.3.5 检出读取助手和图标。
 
-## 五、维护命令
+```sh
+rustup target add aarch64-apple-darwin
+sh scripts/package-macos.sh --arch arm64
+
+rustup target add x86_64-apple-darwin
+sh scripts/package-macos.sh --arch x64
+```
+
+桌面与助手的部署目标均为 macOS 13.0。脚本用 `lipo` 核对两者的架构，装入 `TwinDesk.app`，临时签名并验证后用 `ditto` 打包。保留 `org.twindesk.rust` 和原有独立配置。升级时先退出旧应用，移走旧的 `TwinDesk Rust.app`；若另有原版 `TwinDesk.app`，请将新版放入「应用程序」下单独的子目录。开发包未使用 Developer ID 签名和公证。
+
+## 五、GitHub Actions 与 Beta 发布
+
+[Desktop build](../../.github/workflows/desktop.yml) 支持手动触发。向 `rust` 推送工作区代码、根 Cargo 文件、工具链、脚本或工作流变更也会触发，纯文档改动不触发。下表对应 [GitHub 托管镜像](https://github.com/actions/runner-images#available-images) 与本地 `target/installer/` 产物。
+
+| 运行器 | Rust 目标 | 安装产物 |
+| --- | --- | --- |
+| `windows-2025` | `x86_64-pc-windows-msvc` | `TwinDesk-<version>-x64.exe` |
+| `windows-11-arm` | `aarch64-pc-windows-msvc` | `TwinDesk-<version>-arm64.exe` |
+| `macos-15` | `aarch64-apple-darwin` | `TwinDesk-<version>-macOS-arm64.zip` |
+| `macos-15-intel` | `x86_64-apple-darwin` | `TwinDesk-<version>-macOS-x64.zip` |
+
+同分支工作流串行，不取消正在运行的构建；连续推送时 GitHub 可用最新等待任务替换先前等待任务。每轮四个目标并行，按运行器、目标、工具链、构建配置与依赖隔离缓存。各自执行文档、格式、Clippy 检查和整个工作区的测试（包括桌面集成、更新和快捷键），再用 release 配置关闭 LTO 打包。成功任务的 [Actions 产物](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)保留 14 天。
+
+仅 `xjfyt/TwinDesk-Rust` 的 `rust` 分支自动发布。`desktop-beta.py` 用 Python 3.11+ 和 GitHub CLI 分页读取标签和发布记录。工作区版本指定系列和起始序号，CI 取该系列下一个 Beta 号，用 `TWINDESK_BUILD_VERSION` 统一各端窗口、包名和标签。本地默认使用 Cargo 版本。macOS 的短版本与构建号分别使用数字主版本和 Beta 序号，Windows 安装包数字版本使用四段。
+
+四个任务全部成功后，发布任务检查 EXE 文件头、ZIP 完整性和包内两个 Mach-O 的架构，生成 `SHA256SUMS.txt`。四个包和校验清单全部上传草稿后，才公开一条 [TwinDesk Beta 预发布](https://github.com/xjfyt/TwinDesk-Rust/releases)，标签指向构建提交。根据发布说明中的完整构建链接识别 `github.run_id`：已发布则跳过，同一轮同一提交的草稿可重新上传。若只重跑失败任务而旧版本已被其他轮次使用，请检查草稿并重跑全部任务以重新分配版本。安装、启动和双机交互仍需单独验收。
+
+## 六、维护命令
 
 文档核对、格式化、静态检查和测试分开记录。以下为命令参考，不代表已执行。
 

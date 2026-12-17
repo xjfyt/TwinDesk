@@ -7,7 +7,9 @@
 
 ## 一、配对
 
-在 [Releases](https://github.com/xjfyt/TwinDesk-Rust/releases) 选择同一版 Beta。Windows x64 运行 EXE 安装包；Apple Silicon Mac（macOS 13+）解压 `-macOS-arm64.zip`，将完整的 `.app` 移到「应用程序」。也可按[本地构建](../06-build/01-local-build.md)准备程序。确保局域网可达；如已安装原版，请先退出原版，避免占用 TCP 47800、UDP 47801。
+在 [Releases](https://github.com/xjfyt/TwinDesk-Rust/releases) 选择同一版 Beta，以实际附件为准。Windows 选 `-x64.exe` 或 `-arm64.exe`（ARM64 需要 Windows 11 和 .NET Framework 4.8.1）。macOS 13+ 的 Apple Silicon 选 `-macOS-arm64.zip`，Intel 选 `-macOS-x64.zip`。解压后将完整的 `TwinDesk.app` 移到「应用程序」。如已有原版同名应用，请放在独立子目录，启动前先退出原版，避免占用 TCP 47800、UDP 47801。
+
+新用户在「诊断」选择语言、检查原生助手和系统权限，再点「开始连接」。已有配对可直接打开「连接」。连接异常时，「诊断」还可查看延迟、传输统计及复制脱敏摘要。
 
 1. 两端打开「连接」。在其中一端点击附近设备的「连接」，另一端保持等待。
 2. 若广播不可达，输入对方的 IPv4 地址和可选的 `:端口`。如 `192.168.1.8:47800`。
@@ -19,7 +21,9 @@
 
 可直接拖文件越过屏幕边缘，在对方文件夹内松手。也可在「文件共享」选择文件发送，接收后点击「在文件夹中显示」定位文件。旧配置保留原开关，可在「连接」页点「一键开启」。剪贴板同步需另行开启。
 
-两端开启剪贴板及「文件共享 → 设置 → 使用系统文件快捷键」后，选中文件按 `Ctrl+Alt+C`，在对方当前文件夹按 `Ctrl+Alt+V`（Mac 用 Option 代替 Alt）。关窗默认保持连接，可从菜单栏或托盘重新打开、退出，或在「通用」修改。Windows 仅提供统一安装包；需要管理登录屏幕时参阅[登录与 UAC](../04-modules/05-professional.md)。
+两端开启剪贴板及「文件共享 → 设置 → 使用系统文件快捷键」后，选中文件按 `Ctrl+Alt+C`，在对方当前文件夹按 `Ctrl+Alt+V`（Mac 用 Option 代替 Alt）。关窗默认保持连接，可从菜单栏或托盘重新打开、退出，或在「通用」修改。Windows 两个架构均包含[登录与 UAC](../04-modules/05-professional.md)组件。
+
+按需开启[共享文件夹与同步](../04-modules/06-folders.md)、[设备操作与通知](../04-modules/07-device.md)或[系统文件分享](../11-hosts/01-desktop/02-integration.md)。双向同步会合并两端内容，同名冲突保留两份，单端删除的文件可能从另一端恢复。
 
 ## 三、遇到问题
 

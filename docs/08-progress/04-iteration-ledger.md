@@ -15,6 +15,7 @@
 | TD-004 | 一对一共享补齐与稳定性复查 | 开发中，待双机验收 | [连接](../04-modules/02-link.md) · [键鼠与拖放](../04-modules/03-input.md) · [剪贴板与传输](../04-modules/04-sharing.md) |
 | TD-005 | 六项桌面增强与 Windows 统一安装包 | 双端打包通过，待真机验收 | [常驻与界面](../11-hosts/01-desktop/01-overview.md) · [快速通道](../04-modules/02-link.md) · [文件协作](../04-modules/04-sharing.md) · [登录与 UAC](../04-modules/05-professional.md) |
 | TD-006 | 断点撤销复查与双平台 Beta 自动发布 | 已发布并核验下载包 | [构建说明](../06-build/01-local-build.md) · [v0.1.0-beta.1](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.1) |
+| TD-007 | 桌面协作、设置还原与四架构 Beta | 已接入桌面，待四目标构建与双机验收 | [优先级与范围](../09-archive/plans/2026-12-17-desktop-next.md) · [研发摘要](01-changelog.md) · [验收矩阵](../05-maintenance/01-coding-standards.md) |
 
 ## 二、当前证据与差距
 
@@ -34,6 +35,12 @@ TD-006 在 macOS ARM64 通过格式检查、工作区全目标 Clippy 和 35 项
 
 `a6d5498e` 的 [Desktop build #3](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50038042037) 完成版本分配、双平台编译测试、打包和预发布。Windows x64 通过 34 项，Inno Setup 6.7.1 打包桌面、普通助手、Agent、服务与 `TwinDeskUnlock.dll`；上游 `Ble.cs:803` 的异步关闭提示 CS4014，当前桌面未接入蓝牙通道。macOS ARM64 通过 35 项。已从预发布重新下载两个包并核对 `SHA256SUMS.txt`；Mac ZIP 解压后的应用及助手通过 `codesign --verify --deep --strict`。尚未安装或运行预发布包。
 
+TD-007 在 macOS ARM64 通过 `cargo check --locked --workspace`、格式、全目标 Clippy 和 84 项测试（剪贴板 7、核心 5、桌面 12、文件 16、输入 13、运行时 12、会话 19）。覆盖旧配置迁移、重新配对撤销授权、整批文件粘贴回执及单文件损坏时不发回执。工作流通过 actionlint 1.7.12。Windows x64 / ARM64 的五个业务模块用跳过 AWS-LC 原生构建的配置做过交叉静态检查，未验证完整桌面与安装器。
+
+使用临时副本启用 GPUI Kit 驱动，在独立配置中打开 Mac 首次引导和十个页面并截图，核对文件与剪贴板页面；切换英语、简约风格和紫色后回读配置成功。另以 760 × 520 浅色中文复核连接、通用、键盘、鼠标、剪贴板和文件共享。未做已连接状态、Windows 或全尺寸逐项验收。
+
+本机以 `0.1.0-beta.2` 作为打包验证版本，分别构建并解压 Intel 和 Apple Silicon 两个 Mac ZIP。核对 `TwinDesk.app` 的名称、可执行文件和版本，`lipo` 确认桌面与助手的架构一致，临时签名通过 `codesign --verify --deep --strict`。此版本号不代表远端已经发布。
+
 ## 三、待验证
 
 两端助手权限、互连、系统文件落点、输入恢复、Windows 安全桌面、性能和窗口逐页对照均待记录。后续验收按具体提交附证据。
@@ -42,7 +49,7 @@ TD-006 在 macOS ARM64 通过格式检查、工作区全目标 Clippy 和 35 项
 
 | 方向 | 当前边界 | 后续工作 |
 |---|---|---|
-| 文件协作 | 前台文件夹、同进程同设备断点、历史和预计时间 | 第三方应用直接粘贴、跨进程续传 |
+| 文件协作 | 系统分享、应用粘贴、授权目录同步、同进程同设备断点 | 第三方应用实测、跨进程续传、系统挂载 |
 | 日常常驻 | 菜单栏、托盘、登录启动和关窗后台 | 实机权限、签名、升级回退与原版视觉对照 |
 | 输入与大文件性能 | tdv2、fx/fx2、移动合并、输入法与手势 | 原版互通、双机性能与长稳测量 |
 | Windows 登录 | 统一包、已登录服务、仅键鼠的登录节点、Mac Touch ID 锁屏解锁 | 实机验证注销与交接、取消登记及恢复；手机和多设备另列 |

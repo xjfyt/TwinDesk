@@ -7,7 +7,7 @@
 
 ## 一、操作与范围
 
-唯一的 Windows 安装包默认包含上游 [Full KVM](https://github.com/InukaAsith/TwinDesk/blob/3f1671592f6dd94fff7ad9b9904aca481a447766/docs/full-kvm.md) 服务、Agent 和凭据提供程序。`simple` 已登录模式用于管理员窗口、UAC、安全选项（Ctrl+Alt+Del）和锁屏。`system` 另允许无人登录时从已配对的电脑输入键鼠。启用后，允许控制这台电脑的已配对设备也可以确认 UAC 提示。
+Windows x64 和 ARM64 安装包均默认包含上游 [Full KVM](https://github.com/InukaAsith/TwinDesk/blob/3f1671592f6dd94fff7ad9b9904aca481a447766/docs/full-kvm.md) 服务、Agent 和凭据提供程序。`simple` 已登录模式用于管理员窗口、UAC、安全选项（Ctrl+Alt+Del）和锁屏。`system` 另允许无人登录时从已配对的电脑输入键鼠。启用后，允许控制这台电脑的已配对设备也可以确认 UAC 提示。
 
 1. 使用[统一安装包](../06-build/01-local-build.md)安装到默认目录，以普通用户身份启动。安装文件时不会启用服务或注册凭据提供程序。
 2. 断开设备并结束配对协商，进入「登录与 UAC」，点击「启用已登录模式」，在本机确认 Windows 管理员提示。取消后可用「刷新」查看实际状态。

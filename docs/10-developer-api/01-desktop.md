@@ -14,9 +14,9 @@
 | `Refresh`、`Connect` | 请求再次广播发现、连接指定 IPv4 地址和端口 |
 | `Confirm`、`Cancel` | 确认当前展示的配对码、取消进行中的协商 |
 | `Disconnect`、`Forget` | 断开当前会话、移除本地保存的配对 |
-| `Save` | 验证并保存完整设置，通知受影响的工作线程 |
+| `Save(session, Box<Preferences>)` | 校验会话代次和原授权身份，持久化后通知工作线程。目录和设备授权要求输入归属本机 |
 | `Professional(operation)` | Windows 本地窗口查询、启用已登录模式、授权登录屏幕或关闭服务；更改时需断开设备，`professional` 返回服务状态，`via_service` 表示实际输入通道 |
-| `Act(session, action)` | 仅接受当前会话的 `Send`、`Copy`、`CopyFiles`、`PasteFiles`、`PasteTo`、`PauseFiles(bool)`、`CancelFiles`、`Home` 和平台专用 `TouchId` / `DeclineTouchId` / `ManageTouchId` |
+| `Act(session, action)` | 仅接受当前会话的 `Send`、`Copy`、`CopyFiles`、`PasteFiles`、`PasteTo`、`PasteIntoApp`、`PauseFiles(bool)`、`CancelFiles`、`Home`、`Recent`、`Folders`、`Device` 和平台专用 `TouchId` / `DeclineTouchId` / `ManageTouchId` |
 | `ClearHistory` | 清空本机完成记录，保留用户文件 |
 
 ## 二、状态通知
@@ -25,6 +25,8 @@
 
 `can_drag_to_peer` 表示本机允许发送拖动且已收到对方的允许拖入通知，系统助手和权限仍需就绪。`last_received` 仅保存当前会话最近一次普通文件接收成功后的本机路径，断开连接时清空。
 
-`save_revision` 在每次保存成功或失败时递增，供窗口确认请求是否处理完毕。`sending` 与 `paused` 表示发送队列状态；`PauseFiles(true)` 暂停、`PauseFiles(false)` 继续。`CancelFiles` 作用于双向文件、粘贴和拖放。断开和服务异常会清除会话临时状态。
+`save_revision` 在每次保存成功或失败时递增，供窗口确认请求是否处理完毕。`sending` 与 `paused` 表示发送队列状态；`PauseFiles(true)` 暂停、`PauseFiles(false)` 继续。`CancelFiles` 作用于双向文件、粘贴、目录传输和拖放。断开和服务异常会清除会话临时状态。
 
-`transport` 展示连接与快速通道协商能力。`progress` 的两个槽位依次表示发送、接收方向的进度文字与完成比例，`history` 只含确认完成记录。`PasteTo` 的目录来自本机前台查询，绑定本次粘贴令牌。`unlock` 仅向窗口提供操作提示、请求标识及可用性。会话退出后清空挑战状态。
+`pairing_loaded` 区分配对尚未读取与本机没有配对。`stats` 提供延迟、速率和通道计数。`device`、`folders`、`recent` 分别提供设备与通知、目录操作、剪贴板历史的会话快照。`PasteIntoApp(token, directory, receipt)` 的回执仅供本机使用：整批校验成功后返回一次路径列表，取消或失败直接关闭通道。界面不通过 `last_received` 推断批次完成。
+
+`transport` 展示连接与快速通道协商能力。`progress` 的两个槽位依次表示发送、接收方向的 `Progress` 和完成比例；窗口根据文件名、字节数、总量和速率按当前语言显示进度与剩余时间。`history` 只含确认完成记录。`PasteTo` 的目录来自本机前台查询，绑定本次粘贴令牌。`unlock` 仅向窗口提供操作提示、请求标识及可用性。会话退出后清空挑战状态。

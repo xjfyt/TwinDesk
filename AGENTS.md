@@ -1,4 +1,4 @@
-# TwinDesk Rust — 开发指引
+# TwinDesk — 开发指引
 
 > **维护提示** — 调整分支、模块职责、工具链和提交要求时更新本文
 > **最后验证** — 2026-12-17（源码核对）
@@ -15,8 +15,8 @@
 2. 系统助手只执行本机模块构建的命令。网络元数据不能直接当作系统命令或本机绝对路径。
 3. 使用独立配置目录。不得把真实设备密钥、剪贴板内容、用户文件、日志或本地产物提交到 Git。
 4. 平台接口发生变化时核对两端协议。不得将本机编译结果记为跨设备通过。
-5. Windows 使用 `scripts/package-windows.ps1` 和 Inno Setup 6.3+ 构建唯一安装包，默认包含[登录与 UAC](docs/04-modules/05-professional.md)组件。管理操作只能由本机窗口发起；安装文件和用户选择启用服务是两个独立步骤。机器节点只读已授权配对，仅允许键鼠。
-6. `rust` 分支代码和构建入口变更会触发 [Desktop build](.github/workflows/desktop.yml)。公开仓库该分支双平台成功后自动发布一条 Beta 预发布，含两个安装产物与校验清单。实际结果以对应提交的 Actions 和 Release 记录为准。
+5. Windows 使用 `scripts/package-windows.ps1` 和 Inno Setup 为 x64、ARM64 各构建一个统一安装包，默认包含[登录与 UAC](docs/04-modules/05-professional.md)组件。管理操作只能由本机窗口发起；安装文件和用户选择启用服务是两个独立步骤。机器节点只读已授权配对，仅允许键鼠。
+6. `rust` 分支代码和构建入口变更会触发 [Desktop build](.github/workflows/desktop.yml)。Windows x64 / ARM64、macOS Apple Silicon / Intel 全部成功后自动发布一条 Beta 预发布，含四个安装产物与校验清单。应用和包使用 TwinDesk；保留旧配置、应用标识和仓库路径以兼容升级。实际结果以对应提交的 Actions 和 Release 记录为准。
 
 ## 三、文档与提交
 

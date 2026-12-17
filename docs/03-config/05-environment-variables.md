@@ -25,6 +25,12 @@
 
 已保存的开关优先。「连接 → 一键开启」只启用上述共享方向，不重置目录、屏幕位置、速度、键位或剪贴板策略。删除配对与清空用户收到的文件是独立操作。
 
+`theme` 默认跟随系统（0），也可选浅色（1）、深色（2）。`simpleStyle` 默认关闭，使用玻璃风格；`accent` 默认跟随系统（13），0–12 为固定颜色。`language` 默认简体中文（0），英语为 1。`setupComplete` 记录首次引导是否已完成。
+
+`autoReconnect` 默认开启，仅使用已配对设备的凭据。`autoUpdate` 默认关闭，开启后在启动及每 12 小时[检查 Beta](../06-build/03-updates.md)，由用户选择下载。`recent` 默认在内存保留 20 条已同步内容，`recent.save` 默认关闭；[加密保留与清理规则](../04-modules/04-sharing.md)。
+
+`sharingPeer` 将 `folders` 和 `device` 的本机授权绑定到配对身份。默认不授予目录访问、远程快捷操作或通知转发。重新核对配对码并确认、遗忘或更换设备均撤销这些授权。
+
 「文件共享 → 设置 → 使用系统文件快捷键」对应 `fileShortcuts`，默认关闭。快捷键依赖剪贴板和相应文件方向；[使用方法](../04-modules/04-sharing.md)。
 
 `keepRunning`、`gestures`、`inputSource`、`saveHistory` 默认开启，`touchId` 默认关闭。`transfers.json` 保存最近 50 条完成记录，关闭记录时删除。Mac 的 `touch-id.json` 只记录已登记的设备与密钥标识，随附助手把硬件密钥封装保存在应用支持目录的 `TwinDesk-Rust/unlock/`。
