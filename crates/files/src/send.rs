@@ -5,8 +5,9 @@ use std::{
     collections::{HashSet, VecDeque},
     fs, io,
     path::PathBuf,
+    sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use twindesk_core::transfer::{self, Frame};
 use uuid::Uuid;
@@ -18,6 +19,18 @@ struct Source {
     path: PathBuf,
     rel: String,
     size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Source {
+    fn check_version(&self, file: &fs::File) -> io::Result<()> {
+        if let Some(expected) = self.modified
+            && file.metadata()?.modified()? != expected
+        {
+            return Err(io::Error::other("源文件已更改"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -87,7 +100,12 @@ impl Plan {
                     return Err("单个文件不能超过 16 TiB");
                 }
                 self.bytes += size;
-                self.files.push(Source { path, rel, size });
+                self.files.push(Source {
+                    path,
+                    rel,
+                    size,
+                    modified: meta.modified().ok(),
+                });
             }
         }
         Ok(())
@@ -133,11 +151,22 @@ impl Plan {
 
 pub(super) struct Offer {
     id: String,
-    rel: String,
-    size: u64,
+    // Keep the original enumeration for a v1 pause. Never re-walk a directory
+    // on resume: it could now contain files the user didn't select.
+    plan: Arc<Plan>,
     index: usize,
     count: usize,
     bytes: u64,
+}
+
+impl Offer {
+    fn position(&self) -> usize {
+        self.plan.files.len() - self.count + self.index
+    }
+
+    fn source(&self) -> &Source {
+        &self.plan.files[self.position()]
+    }
 }
 
 pub(super) enum Update {
@@ -150,30 +179,37 @@ pub(super) enum Update {
 // opens a source before accept and never writes directly to the session.
 enum Work {
     Paths(Vec<PathBuf>),
+    Resume {
+        plan: Arc<Plan>,
+        start: usize,
+        cont: String,
+    },
     Paste(String, Plan),
 }
 
 fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<bool>) {
-    let plan = match work {
+    let (plan, start) = match work {
         Work::Paths(paths) => match Plan::build(paths, &updates) {
-            Ok(plan) => plan,
+            Ok(plan) => (Arc::new(plan), 0),
             Err(e) => {
                 let _ = updates.send(Update::Error(e));
                 return;
             }
         },
-        Work::Paste(_, plan) => plan,
+        Work::Resume { plan, start, .. } => (plan, start),
+        Work::Paste(_, plan) => (Arc::new(plan), 0),
     };
-    let count = plan.files.len();
-    for (index, source) in plan.files.into_iter().enumerate() {
+    let files = &plan.files[start..];
+    let count = files.len();
+    let bytes = files.iter().map(|f| f.size).sum();
+    for (index, source) in files.iter().enumerate() {
         let id = Uuid::new_v4().to_string();
         let offer = Offer {
             id: id.clone(),
-            rel: source.rel,
-            size: source.size,
+            plan: plan.clone(),
             index,
             count,
-            bytes: plan.bytes,
+            bytes,
         };
         if updates.send(Update::Offer(offer)).is_err() {
             return;
@@ -184,7 +220,13 @@ fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<bool>) {
             _ => return,
         }
         let result = paths::open_source(&source.path, source.size).and_then(|file| {
-            transfer::stream(file, &id, source.size, |frame| {
+            source.check_version(&file)?;
+            transfer::stream(&file, &id, source.size, |frame| {
+                // A same-size edit during a long hold could otherwise yield
+                // a valid hash of a mixture of two versions.
+                if matches!(frame, Frame::End { .. }) {
+                    source.check_version(&file)?;
+                }
                 updates
                     .send(Update::Data(frame))
                     .map_err(|_| io::ErrorKind::Interrupted.into())
@@ -192,7 +234,7 @@ fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<bool>) {
         });
         if result.is_err()
             && updates
-                .send(Update::Error("读取失败或文件大小已更改"))
+                .send(Update::Error("读取失败或源文件已更改"))
                 .is_err()
         {
             return;
@@ -206,15 +248,19 @@ enum Phase {
     Offered,
     Streaming,
     Confirming,
+    Pasting,
 }
 
 struct Batch {
     id: String,
+    cont: Option<String>,
     kind: &'static str,
     updates: Receiver<Update>,
     accepted: Sender<bool>,
     phase: Phase,
     file: Option<Offer>,
+    last_id: Option<String>,
+    can_hold: bool,
     touched: Instant,
     progress: Instant,
     sent: u64,
@@ -223,9 +269,10 @@ struct Batch {
 
 impl Batch {
     fn start(work: Work) -> io::Result<Self> {
-        let (kind, id) = match &work {
-            Work::Paths(_) => ("send", Uuid::new_v4().to_string()),
-            Work::Paste(id, _) => ("paste", id.clone()),
+        let (kind, id, cont) = match &work {
+            Work::Paths(_) => ("send", Uuid::new_v4().to_string(), None),
+            Work::Resume { cont, .. } => ("send", Uuid::new_v4().to_string(), Some(cont.clone())),
+            Work::Paste(id, _) => ("paste", id.clone(), None),
         };
         let (tx, updates) = flume::bounded(2);
         let (accepted, rx) = flume::bounded(1);
@@ -234,11 +281,14 @@ impl Batch {
             .spawn(move || produce(work, tx, rx))?;
         Ok(Self {
             id,
+            cont,
             kind,
             updates,
             accepted,
             phase: Phase::Next,
             file: None,
+            last_id: None,
+            can_hold: false,
             touched: Instant::now(),
             progress: Instant::now(),
             sent: 0,
@@ -246,12 +296,36 @@ impl Batch {
         })
     }
 
+    fn suspended(&self, paused: bool) -> bool {
+        paused
+            && self.kind == "send"
+            && (self.phase == Phase::Streaming
+                || (self.phase == Phase::Next && self.last_id.is_none()))
+    }
+
     fn discard(&self, output: &mut Output, notify: bool) {
+        let mut id = self.last_id.as_ref();
         if let Some(f) = &self.file {
-            output.wire.retain(|m| m["id"] != f.id);
-            if notify {
-                output.push(json!({"t":"file.cancel", "id":f.id}));
-            }
+            id = Some(&f.id);
+            output.wire.retain(|m| {
+                if m["id"] == f.id && m["t"] == "file.offer" {
+                    // This offer hasn't reached the session. Only the previous
+                    // file, if any, can identify this batch to the peer.
+                    id = self.last_id.as_ref();
+                    return false;
+                }
+                m["id"] != f.id
+                    || !matches!(
+                        m["t"].as_str(),
+                        Some("file.chunk" | "file.end" | "file.hold")
+                    )
+            });
+        }
+        if notify && let Some(id) = id {
+            output.push(json!({"t":"file.cancel", "id":id, "batch":self.id, "stop":true}));
+        }
+        if notify && self.kind == "paste" {
+            output.push(json!({"t":"fclip.gone","id":self.id}));
         }
     }
 }
@@ -260,9 +334,62 @@ impl Batch {
 pub(super) struct Queue {
     pending: VecDeque<Work>,
     current: Option<Batch>,
+    paused: bool,
 }
 
 impl Queue {
+    pub fn state(&mut self) -> (bool, bool) {
+        let active = self.current.as_ref().is_some_and(|b| b.kind == "send")
+            || self.pending.iter().any(|w| !matches!(w, Work::Paste(..)));
+        self.paused &= active;
+        (active, self.paused)
+    }
+
+    pub fn pause(&mut self, on: bool, output: &mut Output) {
+        if !self.state().0 || on == self.paused {
+            return;
+        }
+        self.paused = on;
+        output.status(if on {
+            "已暂停文件发送"
+        } else {
+            "继续发送文件"
+        });
+        self.sync_pause(output);
+    }
+
+    // Offers and final acknowledgements still have deadlines. Once accepted
+    // the peer either holds this exact stream, or ends the old v1 batch. Never
+    // retry an unacknowledged file.end: it may already have been committed.
+    fn sync_pause(&mut self, output: &mut Output) {
+        let Some(b) = self.current.as_mut() else {
+            return;
+        };
+        if b.suspended(true) {
+            b.touched = Instant::now();
+        }
+        if b.kind != "send" || b.phase != Phase::Streaming {
+            return;
+        }
+        let f = b.file.as_ref().unwrap();
+        if b.can_hold {
+            output.push(json!({"t":"file.hold","id":f.id,"on":self.paused}));
+            if !self.paused {
+                output.progress(&f.source().rel, false, b.sent, f.source().size);
+            }
+        } else if self.paused {
+            b.discard(output, false);
+            output.push(json!({"t":"file.cancel","id":f.id,"pause":true}));
+            self.pending.push_front(Work::Resume {
+                plan: f.plan.clone(),
+                start: f.position(),
+                cont: b.cont.clone().unwrap_or_else(|| b.id.clone()),
+            });
+            self.current = None;
+            output.status("已暂停，对方使用旧版协议，继续时将重发当前文件");
+        }
+    }
+
     pub fn enqueue(&mut self, paths: Vec<PathBuf>, output: &Output) {
         if paths.is_empty() {
             return;
@@ -284,26 +411,54 @@ impl Queue {
         }
     }
 
+    pub fn is_pasting(&self, id: &str) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|b| b.kind == "paste" && b.id == id)
+            || self
+                .pending
+                .iter()
+                .any(|w| matches!(w, Work::Paste(key, _) if key == id))
+    }
+
     pub fn revoke_paste(&mut self, output: &mut Output) {
-        self.pending.retain(|w| matches!(w, Work::Paths(_)));
+        self.pending.retain(|w| {
+            if let Work::Paste(id, _) = w {
+                output.push(json!({"t":"fclip.gone","id":id}));
+                return false;
+            }
+            true
+        });
         if self.current.as_ref().is_some_and(|b| b.kind == "paste")
             && let Some(b) = self.current.take()
         {
             b.discard(output, true);
-            output.push(json!({"t":"fclip.gone","id":b.id}));
         }
     }
 
-    pub fn source(&mut self, output: &Output) -> Option<&Receiver<Update>> {
+    pub fn source(&mut self, output: &mut Output) -> Option<&Receiver<Update>> {
         while self.current.is_none() {
+            if self.paused && !matches!(self.pending.front(), Some(Work::Paste(..))) {
+                return None;
+            }
             let paths = self.pending.pop_front()?;
+            let paste = match &paths {
+                Work::Paste(id, _) => Some(id.clone()),
+                _ => None,
+            };
             match Batch::start(paths) {
                 Ok(batch) => self.current = Some(batch),
-                Err(_) => output.status("无法启动文件读取任务"),
+                Err(_) => {
+                    if let Some(id) = paste {
+                        output.push(json!({"t":"fclip.gone","id":id}));
+                    }
+                    output.status("无法启动文件读取任务");
+                }
             }
         }
         let b = self.current.as_ref()?;
-        matches!(b.phase, Phase::Next | Phase::Streaming).then_some(&b.updates)
+        (matches!(b.phase, Phase::Next | Phase::Streaming) && !b.suspended(self.paused))
+            .then_some(&b.updates)
     }
 
     pub fn owns(&self, message: &Value) -> bool {
@@ -318,24 +473,32 @@ impl Queue {
         b.touched = Instant::now();
         match result {
             Ok(Update::Offer(f)) => {
-                let name = f.rel.rsplit('/').next().unwrap();
-                output.push(json!({
-                    "t":"file.offer", "id":f.id, "name":name, "size":f.size,
-                    "drop":b.kind, "batch":b.id, "rel":f.rel, "index":f.index,
+                let source = f.source();
+                let name = source.rel.rsplit('/').next().unwrap();
+                let mut offer = json!({
+                    "t":"file.offer", "id":f.id, "name":name, "size":source.size,
+                    "drop":b.kind, "batch":b.id, "rel":source.rel, "index":f.index,
                     "count":f.count, "bytes":f.bytes,
-                }));
+                });
+                if b.kind == "send" {
+                    offer["hold"] = json!(1);
+                }
+                if let Some(cont) = &b.cont {
+                    offer["cont"] = json!(cont);
+                }
+                output.push(offer);
                 output.status(format!(
                     "等待对方接收（{}/{}）：{}",
                     f.index + 1,
                     f.count,
-                    f.rel
+                    source.rel
                 ));
                 b.phase = Phase::Offered;
                 b.file = Some(f);
                 b.sent = 0;
             }
             Ok(Update::Data(frame)) => {
-                let f = b.file.as_ref().unwrap();
+                let f = b.file.as_ref().unwrap().source();
                 match &frame {
                     Frame::Chunk { data, .. } => {
                         b.sent += crate::decoded_len(data);
@@ -349,8 +512,8 @@ impl Queue {
                 output.push(json!(frame));
             }
             Ok(Update::Error(reason)) => {
-                b.discard(output, true);
-                if b.file.is_some() {
+                if let Some(f) = &b.file {
+                    output.push(json!({"t":"file.cancel","id":f.id}));
                     self.advance(false, reason, output);
                 } else {
                     output.status(reason);
@@ -366,13 +529,17 @@ impl Queue {
     }
 
     pub fn answer(&mut self, message: &Value, output: &mut Output) {
+        if message["t"] == "files.done" && message["ok"] == false {
+            self.pending
+                .retain(|w| !matches!(w, Work::Paste(id, _) if message["batch"] == *id));
+        }
         let owns = self.owns(message);
         let Some(b) = &mut self.current else { return };
         let ok = message["ok"] == true;
         if message["t"] == "files.done" {
             // Some v1 receivers report the final batch before file.done.
             if message["batch"] == b.id {
-                if b.phase == Phase::Confirming
+                if matches!(b.phase, Phase::Confirming | Phase::Pasting)
                     && b.file.as_ref().is_some_and(|f| f.index + 1 == f.count)
                 {
                     self.advance(ok, "对方未能保存整批文件", output);
@@ -390,16 +557,25 @@ impl Queue {
         let Some(f) = b.file.as_ref() else { return };
         match message["t"].as_str() {
             Some("file.accept") if b.phase == Phase::Offered => {
+                b.can_hold = b.kind == "send" && message["hold"] == 1;
+                b.phase = Phase::Streaming;
+                if self.paused && b.kind == "send" && !b.can_hold {
+                    self.sync_pause(output);
+                    return;
+                }
                 if b.accepted.try_send(true).is_err() {
                     b.discard(output, true);
                     output.status("文件读取任务已中断");
                     self.current = None;
                     return;
                 }
-                b.phase = Phase::Streaming;
                 b.touched = Instant::now();
                 b.progress = b.touched;
-                output.progress(&f.rel, false, 0, f.size);
+                if self.paused && b.kind == "send" {
+                    self.sync_pause(output);
+                } else {
+                    output.progress(&f.source().rel, false, 0, f.source().size);
+                }
             }
             Some("file.refuse") if b.phase == Phase::Offered => {
                 if message["why"] == "not_allowed" {
@@ -416,10 +592,18 @@ impl Queue {
                 self.advance(false, reason, output);
             }
             Some("file.done") if b.phase == Phase::Confirming => {
-                self.advance(ok, "对方保存文件失败", output);
+                if ok && b.kind == "paste" && f.index + 1 == f.count {
+                    // Windows native paste acknowledges the staging file
+                    // before Explorer reports whether the paste succeeded.
+                    b.phase = Phase::Pasting;
+                    b.touched = Instant::now();
+                    output.status("文件已传输，等待对方完成粘贴");
+                } else {
+                    self.advance(ok, "对方保存文件失败", output);
+                }
             }
-            Some("file.done") if !ok && b.phase == Phase::Streaming => {
-                b.discard(output, false);
+            Some("file.done") if !ok && matches!(b.phase, Phase::Offered | Phase::Streaming) => {
+                b.discard(output, true);
                 output.status("对方接收失败，已停止发送此批文件");
                 self.current = None;
             }
@@ -437,7 +621,7 @@ impl Queue {
         let f = b.file.take().unwrap();
         if !ok {
             b.failed += 1;
-            output.status(format!("{reason}：{}", f.rel));
+            output.status(format!("{reason}：{}", f.source().rel));
         }
         if f.index + 1 == f.count {
             if b.failed == 0 {
@@ -447,13 +631,16 @@ impl Queue {
             }
             self.current = None;
         } else {
+            b.last_id = Some(f.id);
             b.phase = Phase::Next;
             b.touched = Instant::now();
         }
     }
 
     pub fn cancel(&mut self, output: &mut Output) {
+        self.revoke_paste(output);
         self.pending.clear();
+        self.paused = false;
         if let Some(b) = self.current.take() {
             b.discard(output, true);
             output.status("已停止文件发送");
@@ -462,16 +649,80 @@ impl Queue {
 
     pub fn expire(&mut self, output: &mut Output) {
         if let Some(b) = &self.current {
+            if b.suspended(self.paused) {
+                return;
+            }
             let limit = if b.phase == Phase::Offered {
                 ANSWER
             } else {
                 IDLE
             };
             if b.touched.elapsed() >= limit {
-                b.discard(output, true);
-                output.status("文件发送超时，已取消此批文件");
+                if b.phase == Phase::Pasting {
+                    output.status("文件已传输，未收到对方粘贴结果");
+                } else {
+                    b.discard(output, true);
+                    output.status("文件发送超时，已取消此批文件");
+                }
                 self.current = None;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_one(queue: &mut Queue, output: &mut Output) -> Value {
+        let event = queue
+            .source(output)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        queue.update(Ok(event), output);
+        output.wire.pop_front().unwrap()
+    }
+
+    #[test]
+    fn pause_during_accept_holds_or_reoffers_without_reading_a_new_selection() {
+        for hold in [true, false] {
+            let mut queue = Queue::default();
+            let mut output = Output::new(flume::bounded(16).0);
+            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            queue.enqueue(vec![manifest], &output);
+            let offer = read_one(&mut queue, &mut output);
+            queue.pause(true, &mut output);
+            let mut reply = json!({"t":"file.accept", "id":offer["id"]});
+            if hold {
+                reply["hold"] = json!(1);
+            }
+            queue.answer(&reply, &mut output);
+            assert!(queue.source(&mut output).is_none());
+            let pause = output.wire.pop_front().unwrap();
+            assert_eq!(pause["id"], offer["id"]);
+            queue.pause(false, &mut output);
+            if hold {
+                assert_eq!(pause["t"], "file.hold");
+                assert_eq!(pause["on"], true);
+                let resume = output.wire.pop_front().unwrap();
+                assert_eq!(resume["on"], false);
+                assert_eq!(resume["id"], offer["id"]);
+                let chunk = read_one(&mut queue, &mut output);
+                assert_eq!(chunk["t"], "file.chunk");
+                assert_eq!(chunk["id"], offer["id"]);
+            } else {
+                assert_eq!(pause["t"], "file.cancel");
+                assert_eq!(pause["pause"], true);
+                let resumed = read_one(&mut queue, &mut output);
+                assert_eq!(resumed["cont"], offer["batch"]);
+                assert_ne!(resumed["batch"], offer["batch"]);
+                assert_ne!(resumed["id"], offer["id"]);
+                assert_eq!(resumed["rel"], offer["rel"]);
+            }
+            queue.cancel(&mut output);
+            assert_eq!(queue.state(), (false, false));
+            assert!(queue.source(&mut output).is_none());
         }
     }
 }

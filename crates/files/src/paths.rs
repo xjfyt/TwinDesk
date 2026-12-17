@@ -191,6 +191,19 @@ impl Tree {
             }
         }
     }
+
+    // A v1 continuation may reuse only nonempty directories from this exact
+    // batch. Do not recreate removed directories or later try to delete old ones.
+    pub fn suspend(&mut self, root: &Path) {
+        self.cleanup(root);
+        self.created.clear();
+        self.dirs
+            .retain(|_, path| check_parent(root, path).is_ok() && directory(path).is_ok());
+    }
+
+    pub fn dir_count(&self) -> usize {
+        self.dirs.len()
+    }
 }
 
 fn unique(

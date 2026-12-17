@@ -23,6 +23,14 @@ pub struct Settings {
     pub directory: PathBuf,
 }
 
+impl Settings {
+    fn effective(mut self) -> Self {
+        self.copy &= self.send;
+        self.paste &= self.receive && self.directory.is_absolute();
+        self
+    }
+}
+
 #[derive(Debug)]
 pub enum Command {
     Settings(Settings),
@@ -30,6 +38,8 @@ pub enum Command {
     Send(Vec<PathBuf>),
     Copy(Vec<PathBuf>),
     Paste(String),
+    /// Pause/resume ordinary sends on this connection, including queued sends.
+    Pause(bool),
     Cancel,
 }
 
@@ -37,6 +47,10 @@ pub enum Command {
 pub enum Event {
     Status(String),
     Paste(Option<(String, usize)>),
+    SendState {
+        active: bool,
+        paused: bool,
+    },
     Progress {
         name: String,
         received: bool,
@@ -67,12 +81,25 @@ fn identifier(v: &Value) -> Option<&str> {
 
 struct Output {
     events: Sender<Event>,
+    sent_state: (bool, bool),
+    paste: Option<Event>,
     completed: VecDeque<PathBuf>,
     wire: VecDeque<Value>,
     stalled: Option<Instant>,
 }
 
 impl Output {
+    fn new(events: Sender<Event>) -> Self {
+        Self {
+            events,
+            sent_state: (false, false),
+            paste: None,
+            completed: VecDeque::new(),
+            wire: VecDeque::new(),
+            stalled: None,
+        }
+    }
+
     fn status(&self, text: impl Into<String>) {
         let _ = self.events.try_send(Event::Status(text.into()));
     }
@@ -92,7 +119,23 @@ impl Output {
 
     // At most one unsent data frame here. Keep servicing peer traffic and
     // cancellations even if the session writer or UI has stopped draining.
-    fn flush(&mut self, outgoing: &Sender<Value>) -> Result<()> {
+    fn flush(&mut self, outgoing: &Sender<Value>, state: (bool, bool)) -> Result<()> {
+        // Buttons need the latest state even if the bounded event queue was
+        // full at the transition. Coalesce changes instead of blocking here.
+        let (active, paused) = state;
+        if self.sent_state != state
+            && self
+                .events
+                .try_send(Event::SendState { active, paused })
+                .is_ok()
+        {
+            self.sent_state = state;
+        }
+        if let Some(event) = self.paste.take()
+            && let Err(TrySendError::Full(event)) = self.events.try_send(event)
+        {
+            self.paste = Some(event);
+        }
         // A busy UI may miss intermediate progress. Preserve the actual
         // saved paths without ever blocking the session router on itself.
         while let Some(path) = self.completed.pop_front() {
@@ -136,17 +179,13 @@ enum Input {
 /// queued commands too. The source reader owns no session handles; dropping
 /// its bounded receiver cancels it even when blocked on a full queue.
 pub fn run(
-    mut settings: Settings,
+    settings: Settings,
     commands: Receiver<Command>,
     events: Sender<Event>,
     outgoing: Sender<Value>,
 ) -> Result<()> {
-    let mut output = Output {
-        events,
-        completed: VecDeque::new(),
-        wire: VecDeque::new(),
-        stalled: None,
-    };
+    let mut settings = settings.effective();
+    let mut output = Output::new(events);
     let mut sending = send::Queue::default();
     let mut receiving = receive::Queue::default();
     let mut clipboard = paste::Clipboard::default();
@@ -158,16 +197,17 @@ pub fn run(
             clipboard.expire(&mut output);
             tick = Instant::now();
         }
-        output.flush(&outgoing)?;
+        let state = sending.state();
+        output.flush(&outgoing, state)?;
         let mut select = flume::Selector::new().recv(&commands, Input::Command);
         if let Some(preparing) = &clipboard.preparing {
             select = select.recv(preparing, Input::Prepared);
         }
         let wait = if output.wire.is_empty() {
-            if let Some(source) = sending.source(&output) {
+            if let Some(source) = sending.source(&mut output) {
                 select = select.recv(source, Input::Source);
             }
-            if output.completed.is_empty() {
+            if output.completed.is_empty() && output.paste.is_none() && output.sent_state == state {
                 Duration::from_secs(1)
             } else {
                 Duration::from_millis(20)
@@ -195,24 +235,22 @@ pub fn run(
         };
         match command {
             Command::Settings(next) => {
+                let next = next.effective();
                 if !next.send {
                     sending.cancel(&mut output);
-                }
-                if !next.copy {
+                } else if !next.copy {
                     sending.revoke_paste(&mut output);
                 }
-                clipboard.restrict(&next, &mut output);
-                if next.directory != settings.directory {
-                    clipboard.cancel(&mut output);
-                }
-                if !next.receive
-                    || next.directory != settings.directory
-                    || (settings.paste && !next.paste)
-                {
+                let changed = next.directory != settings.directory;
+                clipboard.restrict(&next, changed, &mut output);
+                if !next.receive || changed {
                     receiving.cancel(&mut output);
+                } else if !next.paste {
+                    receiving.revoke_paste(None, &mut output);
                 }
                 settings = next;
             }
+            Command::Pause(on) => sending.pause(on, &mut output),
             Command::Cancel => {
                 clipboard.cancel(&mut output);
                 sending.cancel(&mut output);
@@ -224,18 +262,21 @@ pub fn run(
             Command::Copy(paths) if settings.copy => clipboard.copy(paths, &mut output),
             Command::Paste(token) if settings.paste => clipboard.paste(token, &mut output),
             Command::Copy(_) | Command::Paste(_) => output.status("请先开启对应的文件与剪贴板权限"),
-            Command::Wire(mut m) => match m["t"].as_str() {
+            Command::Wire(m) => match m["t"].as_str() {
                 Some("fclip.offer" | "fclip.paste" | "fclip.gone") => {
+                    if m["t"] == "fclip.gone"
+                        && let Some(id) = identifier(&m["id"])
+                    {
+                        receiving.revoke_paste(Some(id), &mut output);
+                    }
                     clipboard.wire(&m, &settings, &mut sending, &mut output)
                 }
                 Some("file.offer") => {
                     if !sending.owns(&m) {
-                        if m["drop"] == "paste" && settings.paste && clipboard.consume(&m) {
-                            m["drop"] = Value::from("send");
-                        }
-                        receiving.offer(&m, &settings, &mut output);
+                        receiving.offer(&m, &settings, &mut clipboard, &mut output);
                     }
                 }
+                Some("file.hold") => receiving.hold(&m, &output),
                 Some("file.chunk" | "file.end") => receiving.data(m, &mut output),
                 Some("file.cancel") if !sending.owns(&m) => receiving.abort(&m, &mut output),
                 Some(

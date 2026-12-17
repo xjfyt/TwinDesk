@@ -58,7 +58,7 @@ jobs:
           key: desktop-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml') }}
       - run: cargo clippy --release --locked --workspace --target ${{ matrix.target }} -- -D warnings
       - name: Check crossing, clipboard and transfer invariants
-        run: cargo test --release --locked -p twindesk-core --test parity --target ${{ matrix.target }}
+        run: cargo test --release --locked -p twindesk-core -p twindesk-files -p twindesk-clipboard --lib --tests --target ${{ matrix.target }}
       - name: Bundle macOS app
         if: runner.os == 'macOS'
         run: sh scripts/package-macos.sh

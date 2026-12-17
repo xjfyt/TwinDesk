@@ -1,6 +1,6 @@
 //! File clipboard: publish metadata for an explicit local copy, then transfer
 //! the enumerated files only when the peer consumes this one-shot offer.
-use crate::{Event, MAX_FILES, MAX_SIZE, Output, Settings, identifier, paths, send};
+use crate::{Event, IDLE, MAX_FILES, MAX_SIZE, Output, Settings, identifier, paths, send};
 use flume::{Receiver, RecvError};
 use serde_json::{Value, json};
 use std::{
@@ -13,11 +13,10 @@ use uuid::Uuid;
 pub type Prepared = Result<send::Plan, &'static str>;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 
-struct Manifest {
+pub(super) struct Manifest {
     id: String,
     token: String,
-    entries: Vec<Option<(String, u64)>>,
-    remaining: usize,
+    entries: Vec<(String, u64)>,
     touched: Instant,
 }
 
@@ -36,7 +35,7 @@ impl Manifest {
             paths::relative(rel)?;
             let size = entry["size"].as_u64().filter(|n| *n <= MAX_SIZE)?;
             total = total.checked_add(size)?;
-            entries.push(Some((rel.to_owned(), size)));
+            entries.push((rel.to_owned(), size));
         }
         if m["bytes"].as_u64() != Some(total) {
             return None;
@@ -45,9 +44,20 @@ impl Manifest {
             id: id.into(),
             token: Uuid::new_v4().to_string(),
             entries,
-            remaining: list.len(),
             touched: Instant::now(),
         })
+    }
+
+    // The receiving batch owns the grant and rejects duplicate indices.
+    // Match the exact advertised slot, even when offers arrive out of order.
+    pub fn matches(&self, m: &Value) -> bool {
+        m["batch"] == self.id
+            && m["count"].as_u64() == Some(self.entries.len() as u64)
+            && m["index"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|i| self.entries.get(i))
+                .is_some_and(|(rel, size)| m["rel"] == *rel && m["size"] == *size)
     }
 }
 
@@ -63,22 +73,38 @@ impl Clipboard {
     fn clear_local(&mut self, output: &mut Output) {
         self.preparing = None;
         if let Some((id, _, _)) = self.local.take() {
+            output
+                .wire
+                .retain(|m| m["t"] != "fclip.offer" || m["id"] != id);
             output.push(json!({"t":"fclip.gone","id":id}));
         }
     }
 
-    fn clear_remote(&mut self, output: &Output) {
-        self.remote = None;
-        let _ = output.events.try_send(Event::Paste(None));
+    fn clear_remote(&mut self, output: &mut Output) {
+        if self.remote.take().is_some() {
+            output.paste = Some(Event::Paste(None));
+        }
     }
 
-    pub fn restrict(&mut self, settings: &Settings, output: &mut Output) {
+    fn revoke(&mut self, output: &mut Output) {
+        if let Some(m) = self.grant.take() {
+            let before = output.wire.len();
+            output
+                .wire
+                .retain(|v| v["t"] != "fclip.paste" || v["id"] != m.id);
+            if before == output.wire.len() {
+                output.push(json!({"t":"files.done","batch":m.id,"ok":false,"files":0}));
+            }
+        }
+    }
+
+    pub fn restrict(&mut self, settings: &Settings, changed: bool, output: &mut Output) {
         if !settings.copy {
             self.clear_local(output);
         }
-        if !settings.paste {
+        if !settings.paste || changed {
             self.clear_remote(output);
-            self.grant = None;
+            self.revoke(output);
         }
     }
 
@@ -100,9 +126,10 @@ impl Clipboard {
         if self
             .grant
             .as_ref()
-            .is_some_and(|m| m.touched.elapsed() > LIFETIME)
+            .is_some_and(|m| m.touched.elapsed() >= IDLE)
         {
-            self.grant = None;
+            self.revoke(output);
+            output.status("等待剪贴板文件超时");
         }
     }
 
@@ -153,9 +180,9 @@ impl Clipboard {
             Some("fclip.offer") if settings.paste => {
                 self.clear_remote(output);
                 if let Some(manifest) = Manifest::parse(m) {
-                    let _ = output.events.try_send(Event::Paste(Some((
+                    output.paste = Some(Event::Paste(Some((
                         manifest.token.clone(),
-                        manifest.remaining,
+                        manifest.entries.len(),
                     ))));
                     self.remote = Some(manifest);
                 }
@@ -166,9 +193,16 @@ impl Clipboard {
                 }
                 if self.grant.as_ref().is_some_and(|m| m.id == id) {
                     self.grant = None;
+                    output
+                        .wire
+                        .retain(|v| v["t"] != "fclip.paste" || v["id"] != id);
+                    output.status("对方的剪贴板文件已不可用");
                 }
             }
             Some("fclip.paste") => {
+                if queue.is_pasting(id) {
+                    return;
+                }
                 if settings.copy
                     && self
                         .local
@@ -186,6 +220,9 @@ impl Clipboard {
     }
 
     pub fn paste(&mut self, token: String, output: &mut Output) {
+        if self.grant.is_some() {
+            return output.status("正在等待上一批剪贴板文件");
+        }
         if self
             .remote
             .as_ref()
@@ -195,44 +232,22 @@ impl Clipboard {
             m.touched = Instant::now();
             output.push(json!({"t":"fclip.paste","id":m.id}));
             self.grant = Some(m);
-            self.clear_remote(output);
+            output.paste = Some(Event::Paste(None));
             output.status("等待对方发送剪贴板文件");
         } else {
             output.status("对方的文件清单已更换，请重新粘贴");
         }
     }
 
-    pub fn consume(&mut self, m: &Value) -> bool {
-        let Some(manifest) = self.grant.as_mut() else {
-            return false;
-        };
-        if m["batch"] != manifest.id || m["count"].as_u64() != Some(manifest.entries.len() as u64) {
-            return false;
-        }
-        let Some(index) = m["index"].as_u64().and_then(|n| usize::try_from(n).ok()) else {
-            return false;
-        };
-        let Some(slot) = manifest.entries.get_mut(index) else {
-            return false;
-        };
-        if !slot
-            .as_ref()
-            .is_some_and(|(rel, size)| m["rel"] == *rel && m["size"] == *size)
-        {
-            return false;
-        }
-        *slot = None;
-        manifest.remaining -= 1;
-        manifest.touched = Instant::now();
-        if manifest.remaining == 0 {
-            self.grant = None;
-        }
-        true
+    pub fn take_grant(&mut self, key: &str) -> Option<Manifest> {
+        self.grant
+            .take_if(|m| m.id == key)
+            .filter(|m| m.touched.elapsed() < IDLE)
     }
 
     pub fn cancel(&mut self, output: &mut Output) {
         self.clear_local(output);
         self.clear_remote(output);
-        self.grant = None;
+        self.revoke(output);
     }
 }
