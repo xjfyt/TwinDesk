@@ -3,6 +3,7 @@
 mod geometry;
 mod keyboard;
 mod native;
+pub mod professional;
 mod route;
 
 use anyhow::{Context, Result, bail};
@@ -65,6 +66,8 @@ pub enum Command {
 pub enum Event {
     Mode(Mode),
     Status(String),
+    #[cfg(windows)]
+    Service(bool),
     DragStart(String, Vec<PathBuf>),
     DragDrop,
     DragCancel,
@@ -103,6 +106,8 @@ impl Default for Peer {
 
 struct Worker {
     path: PathBuf,
+    #[cfg(windows)]
+    professional: bool,
     settings: Settings,
     events: Sender<Event>,
     outgoing: Sender<Value>,
@@ -131,6 +136,7 @@ enum Wake {
 /// ordered delivery of `k.*` / `kvm.*`, and translating disconnection into EOF.
 pub fn run(
     helper: PathBuf,
+    #[cfg(windows)] professional: bool,
     settings: Settings,
     commands: Receiver<Command>,
     events: Sender<Event>,
@@ -138,6 +144,8 @@ pub fn run(
 ) -> Result<()> {
     let mut worker = Worker {
         path: helper,
+        #[cfg(windows)]
+        professional,
         settings,
         events,
         outgoing,
@@ -310,6 +318,16 @@ impl Worker {
                 Ok(helper) => self.helper = Some(helper),
                 Err(error) => return self.failed(error),
             }
+            #[cfg(windows)]
+            if self.professional
+                && let Some(helper) = &mut self.helper
+            {
+                if let Err(error) = helper.attach_service() {
+                    self.stop();
+                    return self.failed(error);
+                }
+                self.status("正在连接 Windows 登录与 UAC 服务…");
+            }
             self.next_display_check = Instant::now();
         }
         if starting || changed_layout {
@@ -410,6 +428,12 @@ impl Worker {
                 }
                 if !was_ready && self.ready() {
                     self.policy()?;
+                    #[cfg(windows)]
+                    if self.professional {
+                        self.notify(Event::Service(true));
+                        self.status("键鼠共享已就绪 · 登录与 UAC");
+                        return Ok(());
+                    }
                     self.status("键鼠共享已就绪");
                 }
                 Ok(())
@@ -466,6 +490,10 @@ impl Worker {
     }
 
     fn stop(&mut self) {
+        #[cfg(windows)]
+        if self.professional {
+            self.notify(Event::Service(false));
+        }
         if self.route.is_some() {
             let _ = self.home(true, None);
         } else if self.helper.is_some() {
@@ -477,10 +505,21 @@ impl Worker {
     }
 
     fn failed(&mut self, error: anyhow::Error) -> Result<()> {
+        #[cfg(windows)]
+        let fallback = self.helper.as_ref().is_some_and(|h| h.via_service);
         self.stop();
         self.status(error.to_string());
         if self.outgoing.is_disconnected() {
             bail!("键鼠连接已断开");
+        }
+        #[cfg(windows)]
+        if fallback {
+            // Start a fresh ordinary helper, never carry pending input into it.
+            self.professional = false;
+            self.policy()?;
+            self.apply(self.settings)?;
+            self.status("登录与 UAC 服务不可用，已退回普通模式。请检查服务后重新连接");
+            return Ok(());
         }
         // Stay in the command loop so the user can retry after granting access.
         self.policy()

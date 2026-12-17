@@ -3,6 +3,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
+#[cfg(windows)]
+mod service;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
@@ -23,6 +25,8 @@ pub struct Helper {
     pub configuring: Option<Instant>,
     config_id: u64,
     ping: Option<Instant>,
+    #[cfg(windows)]
+    pub via_service: bool,
 }
 
 impl Helper {
@@ -49,6 +53,8 @@ impl Helper {
             configuring: None,
             config_id: FIRST_CONFIG,
             ping: None,
+            #[cfg(windows)]
+            via_service: false,
         };
         let stdin = helper.child.stdin.take().context("无法写入键鼠助手")?;
         let stdout = helper.child.stdout.take().context("无法读取键鼠助手")?;
@@ -61,6 +67,23 @@ impl Helper {
             .spawn(move || write(stdin, input))
             .context("无法启动键鼠助手写入线程")?;
         Ok(helper)
+    }
+
+    #[cfg(windows)]
+    pub fn attach_service(&mut self) -> Result<()> {
+        let local = self.tx.take().context("本机助手未启动")?;
+        let (tx, input) = flume::bounded(256);
+        let (output, messages) = flume::bounded(512);
+        let events = std::mem::replace(&mut self.messages, messages);
+        thread::Builder::new()
+            .name("input-full-kvm".into())
+            .spawn(move || {
+                // Closing either channel makes the worker release the route.
+                let _ = service::run(input, output, local, events);
+            })?;
+        self.tx = Some(tx);
+        self.via_service = true;
+        Ok(())
     }
 
     pub fn send(&self, message: Value) -> Result<()> {
@@ -100,9 +123,15 @@ impl Helper {
         self.send(json!({"cmd":"keepalive", "driven":driven}))?;
         // keepalive itself is fire-and-forget on macOS. A ping also verifies
         // that the UI thread which actually injects events is still running.
-        if self.ping.is_none() {
+        // During a Windows desktop transition the old agent can leave before
+        // replying. Probe its replacement without moving the original deadline.
+        #[cfg(windows)]
+        let retry = self.via_service;
+        #[cfg(not(windows))]
+        let retry = false;
+        if self.ping.is_none() || retry {
             self.send(json!({"cmd":"ping", "id":PING}))?;
-            self.ping = Some(Instant::now());
+            self.ping.get_or_insert_with(Instant::now);
         }
         Ok(())
     }
