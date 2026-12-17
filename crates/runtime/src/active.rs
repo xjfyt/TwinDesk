@@ -1,4 +1,4 @@
-//! One router and four bounded workers per authenticated connection. Only
+//! One router, four bounded workers and an optional LAN biometric worker. Only
 //! the input worker can write to the helper. Never pass a wire object to it
 //! as a local command, even if the object contains a `cmd` field.
 #[cfg(target_os = "macos")]
@@ -28,8 +28,8 @@ pub(super) struct Session {
 }
 
 pub(super) enum Request {
-    Save(Preferences),
-    Act(Action),
+    Save(Preferences, Option<files::ResumeEpoch>),
+    Act(Action, Option<files::ResumeEpoch>),
 }
 
 pub(super) struct Active {
@@ -370,8 +370,13 @@ fn serve(
                 Next::Stop => break,
                 Next::Failed => anyhow::bail!("共享服务退出"),
                 Next::Wire(m) => router.wire(m)?,
-                Next::Request(Request::Save(p)) => router.update(p)?,
-                Next::Request(Request::Act(action)) => match action {
+                Next::Request(Request::Save(p, epoch)) => {
+                    router.update(p)?;
+                    if let Some(epoch) = epoch {
+                        router.files.push(files::Command::Rearm(epoch))?;
+                    }
+                }
+                Next::Request(Request::Act(action, reset)) => match action {
                     #[cfg(target_os = "macos")]
                     Action::DeclineTouchId(rid) => {
                         if let Some(port) = &router.unlock
@@ -405,6 +410,9 @@ fn serve(
                     }
                     Action::CancelFiles => {
                         router.files.push(files::Command::Cancel)?;
+                        if let Some(epoch) = reset {
+                            router.files.push(files::Command::Rearm(epoch))?;
+                        }
                         router.drag.push(drag::Command::Cancel)?;
                     }
                     Action::Send(paths) => router.files.push(files::Command::Send(paths))?,

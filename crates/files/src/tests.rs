@@ -197,6 +197,32 @@ fn cancellation_and_forget_revoke_anonymous_receives_and_stale_writers() {
 }
 
 #[test]
+fn revoked_worker_can_only_checkpoint_after_processing_the_latest_reset() {
+    for race in [true, false] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        fs::write(&path, b"next").unwrap();
+        let store = ResumeStore::default();
+        let sender = Worker::start(dir.path(), &store, "peer");
+        sender.command(Command::Send(vec![path.clone()]));
+        sender.next("file.offer");
+        let first = store.clear();
+        // A second cancellation may reach the supervisor before the router
+        // has applied the first. An older acknowledgement must not undo it.
+        if race {
+            store.clear();
+        }
+        sender.command(Command::Cancel);
+        sender.command(Command::Rearm(first));
+        sender.command(Command::Send(vec![path]));
+        sender.next("file.cancel");
+        sender.next("file.offer");
+        sender.stop();
+        assert_eq!(store.take("peer").1.is_some(), !race);
+    }
+}
+
+#[test]
 fn paused_retry_waits_for_user_and_legacy_accept_cannot_duplicate_a_lost_ack() {
     let root = tempdir().unwrap();
     let src = root.path().join("item");

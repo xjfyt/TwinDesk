@@ -439,10 +439,19 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                     }
                 }
                 Command::Act(epoch, action) => {
+                    // Invalidate before dispatch: a disconnect can drop either queue
+                    // before the file worker sees the cancellation.
+                    let cancel = matches!(action, Action::CancelFiles) && epoch == generation;
+                    let reset = cancel.then(|| resume.clear());
                     if let Some(a) = &active
                         && epoch == generation
                     {
-                        if a.send(active::Request::Act(action)).is_err() {
+                        if a.send(active::Request::Act(action, reset)).is_err() {
+                            if cancel {
+                                send(link::Command::Disconnect);
+                                active.take();
+                                resume.clear();
+                            }
                             state.warn("会话繁忙或已结束");
                         }
                     } else {
@@ -470,13 +479,10 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                         });
                         continue;
                     }
-                    if active.is_none()
-                        && (prefs.directory != next.directory
-                            || !next.send_files
-                            || !next.receive_files)
-                    {
-                        resume.clear();
-                    }
+                    let reset = (prefs.directory != next.directory
+                        || prefs.send_files && !next.send_files
+                        || prefs.receive_files && !next.receive_files)
+                        .then(|| resume.clear());
                     let clear = prefs.save_history && !next.save_history;
                     prefs = next;
                     let helper_installed = settings::helper().is_file();
@@ -496,7 +502,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                         save_history();
                     }
                     if let Some(a) = &active
-                        && a.send(active::Request::Save(prefs.clone())).is_err()
+                        && a.send(active::Request::Save(prefs.clone(), reset)).is_err()
                     {
                         state.warn("设置同步失败，已中断会话");
                         send(link::Command::Disconnect);

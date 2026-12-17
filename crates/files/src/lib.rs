@@ -10,7 +10,7 @@ mod tests;
 
 use anyhow::{Result, bail};
 use flume::{Receiver, Sender, TrySendError};
-pub use resume::ResumeStore;
+pub use resume::{ResumeEpoch, ResumeStore};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -47,6 +47,8 @@ pub enum Command {
     /// Pause/resume ordinary sends on this connection, including queued sends.
     Pause(bool),
     Cancel,
+    /// Sent in FIFO order after the worker has applied a revocation.
+    Rearm(ResumeEpoch),
 }
 
 #[derive(Debug)]
@@ -267,7 +269,7 @@ pub fn run_with_resume(
     let mut output = Output::new(events);
     let mut sending = send::Queue::default();
     let mut receiving = receive::Queue::default();
-    let (generation, retry, partial) = resume.take(&peer_id);
+    let (mut generation, retry, partial) = resume.take(&peer_id);
     if settings.send
         && let Some(retry) = retry
     {
@@ -342,6 +344,7 @@ pub fn run_with_resume(
             Input::Command(Ok(command)) => command,
         };
         match command {
+            Command::Rearm(epoch) => generation = epoch,
             Command::Settings(next) => {
                 let next = next.effective();
                 if !next.send {

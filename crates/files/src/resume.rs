@@ -29,27 +29,31 @@ struct State {
 #[derive(Clone, Default)]
 pub struct ResumeStore(Arc<Mutex<State>>);
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResumeEpoch(u64);
+
 impl ResumeStore {
     /// Revoke all cached state on intentional disconnect, forget, or
     /// permission revocation. A concurrent older worker cannot refill it.
-    pub fn clear(&self) {
+    pub fn clear(&self) -> ResumeEpoch {
         let mut state = self.0.lock().unwrap();
         state.generation = state.generation.wrapping_add(1);
         state.entry = None;
+        ResumeEpoch(state.generation)
     }
 
-    pub(super) fn take(&self, peer: &str) -> (u64, Option<Retry>, Option<Parked>) {
+    pub(super) fn take(&self, peer: &str) -> (ResumeEpoch, Option<Retry>, Option<Parked>) {
         let mut state = self.0.lock().unwrap();
         let entry = state.entry.take_if(|e| e.peer == peer);
         match entry.filter(|e| e.at.elapsed() < TTL) {
-            Some(e) => (state.generation, e.retry, e.partial),
-            None => (state.generation, None, None),
+            Some(e) => (ResumeEpoch(state.generation), e.retry, e.partial),
+            None => (ResumeEpoch(state.generation), None, None),
         }
     }
 
     pub(super) fn save(
         &self,
-        generation: u64,
+        generation: ResumeEpoch,
         peer: String,
         retry: Option<Retry>,
         partial: Option<Parked>,
@@ -58,7 +62,7 @@ impl ResumeStore {
             return;
         }
         let mut state = self.0.lock().unwrap();
-        if generation != state.generation {
+        if generation.0 != state.generation {
             return;
         }
         // Repeated empty reconnects must not extend an untouched prefix.
