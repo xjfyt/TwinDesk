@@ -21,6 +21,8 @@
 
 默认目录为 macOS `~/Library/Application Support/TwinDesk-Rust`、Windows `%LOCALAPPDATA%\TwinDesk-Rust`。`desktop.lock` 防止重复打开同一配置。`settings.json` 通过同目录临时文件落盘后替换。配置损坏会提示错误，不自动打开权限。
 
-初始关闭鼠标、剪贴板、文件接收和跨屏拖放；键盘跟随依赖鼠标共享。文件接收位置默认在「下载」目录下的 `TwinDesk`，找不到下载目录时回退用户主目录。删除配对与清空用户收到的文件是独立操作。
+新配置默认开启双向鼠标控制、键盘跟随、文件发送、接收与跨屏拖放，仅在认证后启动共享。文件接收位置默认在「下载」目录下的 `TwinDesk`，找不到下载目录时回退到用户主目录的 `TwinDesk`。两者都不可用时，先关闭文件接收，待用户选择绝对路径。剪贴板默认关闭。
+
+已保存的开关优先。「连接 → 一键开启」只启用上述共享方向，不重置目录、屏幕位置、速度、键位或剪贴板策略。删除配对与清空用户收到的文件是独立操作。
 
 Windows [登录与 UAC](../04-modules/05-professional.md) 的服务状态来自系统。设置了 `TWINDESK_HELPER` 或 `TWINDESK_PROFILE` 时仅使用普通模式。服务自身的系统目录为 `%ProgramData%\TwinDesk`，与上游同名服务共用。

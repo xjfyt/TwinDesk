@@ -5,7 +5,7 @@
 
 ## 一、仓库与分支
 
-默认分支 `rust`，私有仓库 `xjfyt/TwinDesk-Rust`。接手先看 `git status -sb` 和 `git remote -v`。关联工作树可能共用其他远端；提交前确认当前目录和分支，推送前核对目标 URL。只有用户明确要求时才推送或创建 PR。
+默认分支 `rust`，公开仓库 `xjfyt/TwinDesk-Rust`。接手先看 `git status -sb` 和 `git remote -v`。关联工作树可能共用其他远端；本地历史远端名 `private` 不代表仓库可见性。提交前确认当前目录和分支，推送前核对目标 URL。只有用户明确要求时才推送或创建 PR。
 
 ## 二、工程约定
 
@@ -16,6 +16,7 @@
 3. 使用独立配置目录。不得把真实设备密钥、剪贴板内容、用户文件、日志或本地产物提交到 Git。
 4. 平台接口发生变化时核对两端协议。不得将本机编译结果记为跨设备通过。
 5. [Windows Professional](docs/04-modules/05-professional.md) 的管理操作只能由本机窗口发起。独立安装包使用 Inno Setup 6.3+；安装文件和用户选择启用服务是两个独立步骤。
+6. `rust` 分支代码和构建入口变更会触发 [Desktop build](.github/workflows/desktop.yml)。产物仅供开发验收，实际结果以对应提交的 Actions 记录为准。
 
 ## 三、文档与提交
 

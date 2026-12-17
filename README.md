@@ -9,6 +9,10 @@ Windows 与 macOS 之间的一对一桌面共享客户端。控制窗口使用 G
 
 ## 一、当前状态
 
+[![双平台构建](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)
+
+下载开发版：登录 GitHub，打开 [Desktop build](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)，选择成功的构建，在 **Artifacts** 下载 Windows Professional x64 安装包或 macOS Apple Silicon 应用。产物保留 14 天。
+
 当前为开发源码，尚未发布。两台真机之间的操作和界面对照留待后续验收。查看[迭代台账](docs/08-progress/04-iteration-ledger.md)与[实施计划](docs/09-archive/plans/2026-12-17-desktop.md)。
 
 ## 二、从源码运行
@@ -33,7 +37,7 @@ Windows Professional 的[登录与 UAC](docs/04-modules/05-professional.md)使�
 
 ### 3、连接两台电脑
 
-在两端打开「连接」，从一端选择附近的电脑，或输入对方的 IPv4 地址。核对六位配对码后在两端分别确认。在「鼠标」里设置对方屏幕位置，在「剪贴板」和「文件共享」里选择收发方向。详细设置见[桌面操作与限制](docs/11-hosts/01-desktop/01-overview.md)。
+在两端打开「连接」，从一端选择附近的电脑，或输入对方的 IPv4 地址。核对六位配对码后在两端分别确认。新配置默认开启双向键鼠、文件收发与跨屏拖放。默认 Mac 在左、Windows 在右，可在「鼠标」中改变位置。旧配置可在「连接」页点「一键开启」。剪贴板同步和 Windows 登录与 UAC 需单独启用。详见[桌面操作与限制](docs/11-hosts/01-desktop/01-overview.md)。
 
 ## 三、开发与许可
 

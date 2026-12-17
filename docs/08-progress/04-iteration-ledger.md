@@ -11,6 +11,7 @@
 |---|---|---|---|
 | TD-001 | 双平台一对一桌面共享 | 开发中，未发布 | [实施计划](../09-archive/plans/2026-12-17-desktop.md) · [模块](../04-modules/01-overview.md) · [验收矩阵](../05-maintenance/01-coding-standards.md) |
 | TD-002 | Windows Professional 登录与 UAC | 已登录模式已接线，未实测 | [实施计划](../09-archive/plans/2026-12-17-professional.md) · [通道与权限](../04-modules/05-professional.md) · [安装包](../06-build/01-local-build.md) |
+| TD-003 | 公开构建与开箱共享 | 已公开，已触发双平台构建 | [首次运行](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50022379682) · [默认配置](../03-config/05-environment-variables.md) |
 
 ## 二、当前证据与差距
 
