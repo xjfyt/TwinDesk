@@ -1,0 +1,35 @@
+# 本地构建
+
+> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/build-helper.sh`、`scripts/build-helper.ps1`
+>
+> **维护提示** — 依赖、Rust 版本、构建目录或助手查找规则变化时更新
+> **最后验证** — 2026-12-17（构建入口核对，未做安装包验收）
+
+## 一、环境
+
+Rustup 从根目录读取 `1.100.1`。工作区使用 edition 2024、resolver 3，默认包是 `twindesk-desktop`，固定 `gpui-kit = 1.0.0`。macOS 安装 Xcode 命令行工具；Windows 安装 MSVC C++ 工具和 Windows SDK。准备 CMake 用于编译 TLS 原生依赖 AWS-LC。Node.js 24 用于维护文档和提交说明，不参与桌面运行。
+
+## 二、命令
+
+在仓库根目录执行。要使用鼠标、键盘和跨屏拖动，先按[助手说明](02-native-helper.md)构建该平台的单设备助手。
+
+```sh
+cargo check --locked --workspace
+cargo build --locked
+cargo run --locked
+```
+
+开发产物位于 `target/debug`，助手位于 `target/helpers`。单独复制程序时应把助手随附在程序同目录的 `helpers/` 下。覆盖目录见[环境变量](../03-config/05-environment-variables.md)。
+
+## 三、维护命令
+
+文档核对、格式化、静态检查和测试分开记录。以下为命令参考，不代表已执行。
+
+```sh
+node scripts/check-docs.mjs
+cargo fmt --all --check
+cargo clippy --locked --workspace -- -D warnings
+cargo test --locked --workspace
+```
+
+GitHub Actions 的 [Desktop compile](../../.github/workflows/desktop.yml) 由维护者手动触发，分别在 macOS 和 Windows 构建桌面和助手。工作流只用于构建检查，双机交互需单独记录。
