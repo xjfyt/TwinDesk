@@ -28,7 +28,8 @@ use windows_sys::{
             Authorization::{ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
             DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, INHERIT_ONLY_ACE,
             IsValidAcl, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_ELEVATION,
-            TOKEN_QUERY, TokenElevation, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+            TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser, WinBuiltinAdministratorsSid,
+            WinLocalServiceSid, WinLocalSystemSid,
         },
         Storage::FileSystem::{
             DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
@@ -46,7 +47,7 @@ use windows_sys::{
                 CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
             },
         },
-        UI::Shell::{CSIDL_PROGRAM_FILES, SHGetFolderPathW},
+        UI::Shell::{CSIDL_COMMON_APPDATA, CSIDL_PROGRAM_FILES, SHGetFolderPathW},
     },
     core::{PCWSTR, w},
 };
@@ -58,11 +59,10 @@ const UNKNOWN: &str = "无法核实 Full KVM 服务归属，请稍后刷新";
 
 /// Bound even synchronous filesystem and local SCM queries. Never queue a
 /// second setup behind an outstanding approval or a stalled system call.
-pub(super) fn run(op: Operation) -> Status {
-    static GATE: Mutex<()> = Mutex::new(());
+pub(super) fn run(op: Operation, stage: Option<PathBuf>) -> Status {
     let budget = match op {
         Operation::Refresh => 15,
-        Operation::Enable | Operation::Disable => 210,
+        Operation::Enable | Operation::EnableSystem | Operation::Disable => 210,
     };
     let deadline = Instant::now() + Duration::from_secs(budget);
     let (tx, rx) = mpsc::sync_channel(1);
@@ -70,7 +70,7 @@ pub(super) fn run(op: Operation) -> Status {
         .name("fullkvm".into())
         .spawn(move || {
             let result = match GATE.try_lock() {
-                Ok(_guard) => manage(op, deadline),
+                Ok(_guard) => manage(op, stage.as_deref(), deadline),
                 Err(_) => Ok(Status {
                     message: "Full KVM 操作正在进行，请稍后刷新".into(),
                     ..Status::default()
@@ -90,16 +90,91 @@ pub(super) fn run(op: Operation) -> Status {
         })
 }
 
-fn manage(op: Operation, deadline: Instant) -> Result<Status> {
+static GATE: Mutex<()> = Mutex::new(());
+
+/// Check the node independently of the user-mode manager. An unavailable
+/// package or a failed --state must not be mistaken for revocation.
+pub fn machine_authorized() -> Result<bool> {
+    // SAFETY: local read-only SCM handle, closed by Service::drop.
+    let scm = Service(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) });
+    ensure!(!scm.0.is_null(), UNKNOWN);
+    let Some(node) = scm.open(w!("TwinDeskFullKvmNode"))? else {
+        return Ok(false);
+    };
+    let client = env::current_exe().context(UNKNOWN)?;
+    let manager = client
+        .parent()
+        .context(UNKNOWN)?
+        .join(r"windows\fullkvm\bin\twindesk-fullkvm.exe");
+    let image = node.command()?;
+    Ok(image.eq_ignore_ascii_case(&format!(
+        "\"{}\" --node \"{}\"",
+        manager.display(),
+        client.display()
+    )))
+}
+
+pub fn account() -> Result<String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetUserNameW(name: *mut u16, len: *mut u32) -> i32;
+    }
+    let mut name = [0u16; 257];
+    let mut len = name.len() as u32;
+    // SAFETY: capacity is in UTF-16 units and includes the final NUL.
+    ensure!(
+        unsafe { GetUserNameW(name.as_mut_ptr(), &mut len) } != 0 && len > 1,
+        UNKNOWN
+    );
+    Ok(String::from_utf16(&name[..len as usize - 1])?)
+}
+
+/// Called after a second local confirmation, never from a wire handler.
+/// A removal key comes from the validated service inventory.
+pub fn manage_key(stage: Option<&Path>, remove: Option<&str>) -> Result<()> {
+    let _guard = GATE
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("登录服务正忙"))?;
+    let package = Package::locate()?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    require_standard_process()?;
+    ensure!(package.state(deadline)?.active, "请先启用登录与 UAC 服务");
+    let mut command = package.command();
+    command.arg("--setup");
+    match (stage, remove) {
+        (Some(path), None) if path.is_absolute() && path.is_file() => {
+            command.arg("unlock-add").arg(path);
+        }
+        (None, Some(id))
+            if (8..=64).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+        {
+            command.arg("unlock-remove").arg(id);
+        }
+        _ => bail!("无效的登记操作"),
+    }
+    let (code, _) = invoke(&mut command, deadline, 175)?;
+    match code {
+        0 => Ok(()),
+        4 => bail!("Windows 未接受该账户密码，请使用密码而非 PIN"),
+        5 => bail!("未获得 Windows 管理员批准"),
+        _ => bail!("操作已取消或登记过期，请使用当前账户确认"),
+    }
+}
+
+fn manage(op: Operation, stage: Option<&Path>, deadline: Instant) -> Result<Status> {
     let package = Package::locate()?;
     let before = package.state(deadline)?;
     let mode = match op {
-        Operation::Enable if !before.enabled => "simple",
+        Operation::Enable if !before.enabled || before.system => "simple",
+        Operation::EnableSystem if !before.system && stage.is_some() => "system",
         Operation::Disable if before.enabled => "off",
         _ => return Ok(before),
     };
 
-    // Service.cs requires the settings slot but never uses it for simple/off.
+    // The settings slot is only consumed for a locally approved machine copy.
     // Only the bundled manager requests Windows approval, once per change.
     require_standard_process()?;
     let (code, _) = invoke(
@@ -107,14 +182,14 @@ fn manage(op: Operation, deadline: Instant) -> Result<Status> {
             .command()
             .args(["--setup", mode])
             .arg(&package.client)
-            .arg("")
+            .arg(stage.unwrap_or_else(|| Path::new("")))
             .arg(&package.client),
         deadline,
         180,
     )?;
     let mut after = package.state(deadline)?;
     match code {
-        0 if after.enabled == before.enabled => {
+        0 if after.enabled == before.enabled && after.system == before.system => {
             after.message = "Full KVM 状态尚未改变，请稍后刷新".into();
         }
         0 => {}
@@ -122,6 +197,59 @@ fn manage(op: Operation, deadline: Instant) -> Result<Status> {
         _ => after.message = format!("Full KVM 设置失败（退出码 {code}）"),
     }
     Ok(after)
+}
+
+/// The upstream service starts the approved executable with a fixed marker.
+/// The marker isn't a script to open. Check the OS account and derive the data
+/// path independently; a command line or environment variable grants no access.
+pub fn machine_directory() -> Result<PathBuf> {
+    let package = Package::locate()?;
+    let root = package.client.parent().context(PROTECTED)?;
+    let mut args = env::args_os().skip(1);
+    ensure!(
+        args.next().map(PathBuf::from) == Some(root.join(r"shared\fullkvm\headless.js"))
+            && args.next().is_none(),
+        UNKNOWN
+    );
+    let mut token = null_mut();
+    let mut len = 0;
+    #[repr(align(8))]
+    struct User([u8; 256]);
+    let mut user = User([0; 256]);
+    let mut dir = [0u16; MAX_PATH as usize];
+    // SAFETY: the aligned, bounded TOKEN_USER buffer owns its SID through
+    // the IsWellKnownSid call. The process token handle is closed on return.
+    unsafe {
+        ensure!(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0,
+            UNKNOWN
+        );
+        let token = OwnedHandle::from_raw_handle(token);
+        ensure!(
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                user.0.as_mut_ptr().cast(),
+                user.0.len() as u32,
+                &mut len
+            ) != 0,
+            UNKNOWN
+        );
+        let sid = (*user.0.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        ensure!(IsWellKnownSid(sid, WinLocalServiceSid) != 0, UNKNOWN);
+        ensure!(
+            SHGetFolderPathW(
+                null_mut(),
+                CSIDL_COMMON_APPDATA as i32,
+                null_mut(),
+                0,
+                dir.as_mut_ptr()
+            ) == 0,
+            UNKNOWN
+        );
+    }
+    let end = dir.iter().position(|&c| c == 0).context(UNKNOWN)?;
+    Ok(PathBuf::from(String::from_utf16(&dir[..end])?).join(r"TwinDesk\machine"))
 }
 
 fn require_standard_process() -> Result<()> {
@@ -194,9 +322,10 @@ impl Package {
         let manager = root.join(r"windows\fullkvm\bin\twindesk-fullkvm.exe");
         let agent = root.join(r"windows-helper\bin\macshare-winhelper-agent.exe");
         let helper = root.join(r"helpers\macshare-winhelper.exe");
+        let provider = root.join(r"windows\fullkvm\bin\TwinDeskUnlock.dll");
         let trusted = TrustedInstaller::new()?;
         trusted.check(&base, true)?;
-        for file in [&client, &manager, &agent, &helper] {
+        for file in [&client, &manager, &agent, &helper, &provider] {
             let mut path = base.clone();
             for part in file.strip_prefix(&base).context(PROTECTED)?.components() {
                 let Component::Normal(name) = part else {
@@ -263,24 +392,27 @@ impl Package {
         };
         ensure!(ok != 0 && read == available, UNKNOWN);
         let state: State = serde_json::from_slice(&buf[..read as usize]).context(UNKNOWN)?;
-        ensure!(!state.node && state.mode != "system", CONFLICT);
-        let enabled = self.registered()?;
+        let (enabled, system) = self.registered()?;
         ensure!(
             matches!(
-                (state.mode.as_str(), enabled),
-                ("off", false) | ("simple", true)
-            ) && (!state.active || enabled),
+                (state.mode.as_str(), enabled, system),
+                ("off", false, false) | ("simple", true, false) | ("system", true, true)
+            ) && (!state.active || enabled)
+                && (!state.node || system),
             UNKNOWN
         );
         Ok(Status {
             available: true,
             enabled,
+            system,
+            node_running: state.node,
             active: state.active,
             busy: false,
-            message: match (enabled, state.active) {
-                (false, _) => "已关闭",
-                (true, false) => "已启用已登录模式，服务未运行",
-                (true, true) => "已登录模式正在运行",
+            message: match (enabled, state.active, system) {
+                (false, _, _) => "已关闭",
+                (true, false, _) => "服务已安装，当前未运行",
+                (true, true, false) => "已登录模式正在运行",
+                (true, true, true) => "已启用登录屏幕和 UAC",
             }
             .into(),
         })
@@ -289,14 +421,31 @@ impl Package {
     // Both setup modes can remove the node, even when --state says "off".
     // Only ERROR_SERVICE_DOES_NOT_EXIST proves absence. Never parse a shell
     // command: the original installer stores exactly one quoted image path.
-    fn registered(&self) -> Result<bool> {
+    fn registered(&self) -> Result<(bool, bool)> {
         // SAFETY: local SCM, query-only handles, closed before any setup.
         let scm = Service(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) });
         ensure!(!scm.0.is_null(), UNKNOWN);
-        ensure!(scm.open(w!("TwinDeskFullKvmNode"))?.is_none(), CONFLICT);
+        let node = scm.open(w!("TwinDeskFullKvmNode"))?;
         let Some(service) = scm.open(w!("TwinDeskFullKvm"))? else {
-            return Ok(false);
+            ensure!(node.is_none(), CONFLICT);
+            return Ok((false, false));
         };
+        let manager = format!("\"{}\"", self.manager.display());
+        ensure!(service.command()? == manager, CONFLICT);
+        if let Some(node) = &node {
+            ensure!(
+                node.command()? == format!("{manager} --node \"{}\"", self.client.display()),
+                CONFLICT
+            );
+        }
+        Ok((true, node.is_some()))
+    }
+}
+
+struct Service(SC_HANDLE);
+
+impl Service {
+    fn command(&self) -> Result<String> {
         // QueryServiceConfigW has an 8 KiB upper bound, including strings.
         #[repr(align(8))]
         struct Buffer([u16; 4096]);
@@ -306,7 +455,7 @@ impl Package {
         // SAFETY: the aligned buffer holds the structure and all its strings.
         let image = unsafe {
             ensure!(
-                QueryServiceConfigW(service.0, config, 8192, &mut needed) != 0,
+                QueryServiceConfigW(self.0, config, 8192, &mut needed) != 0,
                 UNKNOWN
             );
             ensure!(
@@ -322,18 +471,8 @@ impl Package {
         ensure!(offset % 2 == 0, UNKNOWN);
         let words = buf.0.get(offset / 2..).context(UNKNOWN)?;
         let end = words.iter().position(|&c| c == 0).context(UNKNOWN)?;
-        let command = String::from_utf16(&words[..end]).context(UNKNOWN)?;
-        ensure!(
-            command == format!("\"{}\"", self.manager.display()),
-            CONFLICT
-        );
-        Ok(true)
+        String::from_utf16(&words[..end]).context(UNKNOWN)
     }
-}
-
-struct Service(SC_HANDLE);
-
-impl Service {
     fn open(&self, name: PCWSTR) -> Result<Option<Self>> {
         // SAFETY: callers supply static, nul-terminated service names.
         let handle = unsafe { OpenServiceW(self.0, name, SERVICE_QUERY_CONFIG) };

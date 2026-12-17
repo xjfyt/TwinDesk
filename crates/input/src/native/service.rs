@@ -1,4 +1,4 @@
-//! TwinDesk Professional's signed-in service. Only local input commands are
+//! TwinDesk Windows service. Only local input commands are
 //! eligible. The ordinary helper owns Explorer, the clipboard and local paths.
 use anyhow::{Context, Result, ensure};
 use flume::{Receiver, Sender};
@@ -123,6 +123,32 @@ enum Next {
     Agent(Value),
 }
 
+pub(super) fn machine(input: Receiver<Value>, output: Sender<Value>) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let mut pipe = timeout(Duration::from_secs(3), connect()).await??;
+        let mut bytes = Vec::new();
+        while !input.is_disconnected() {
+            tokio::select! {
+                cmd = input.recv_async() => {
+                    let cmd = cmd?;
+                    if input.is_disconnected() { break; }
+                    if matches!(cmd["cmd"].as_str(), Some("kvmConfig" | "capture" | "place" |
+                            "armReturn" | "inject" | "releaseAll" | "keepalive" | "ping" | "caps")) {
+                        write(&mut pipe, &cmd).await?;
+                    }
+                }
+                msg = read(&mut pipe, &mut bytes) => {
+                    let msg = msg?;
+                    if matches!(msg["event"].as_str(), None | Some("return" | "local" | "emergency" | "letGo" | "hotkey")) {
+                        ensure!(output.try_send(msg).is_ok(), "服务消息队列不可用");
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 async fn relay(
     input: Receiver<Value>,
     output: Sender<Value>,
@@ -171,7 +197,10 @@ async fn relay(
                     }
                     Some("capture") => strip["capturing"] = m["on"].clone(),
                     Some("place") => crossed(&mut strip),
-                    Some("keepalive" | "ping" | "caps" | "inject" | "releaseAll") => {
+                    Some(
+                        "keepalive" | "ping" | "caps" | "inject" | "releaseAll" | "unlockInfo"
+                        | "unlockReach" | "unlockChallenge" | "unlockSign" | "unlockNo",
+                    ) => {
                         write(&mut pipe, &m).await?;
                         continue;
                     }

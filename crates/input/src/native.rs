@@ -18,7 +18,7 @@ const PING: u64 = 2;
 const FIRST_CONFIG: u64 = 3;
 
 pub struct Helper {
-    child: Child,
+    child: Option<Child>,
     tx: Option<Sender<Value>>,
     pub messages: Receiver<Value>,
     pub ready: bool,
@@ -47,7 +47,7 @@ impl Helper {
         let (output, messages) = flume::bounded(512);
         let (ended, drag_ends) = flume::bounded(4);
         let mut helper = Self {
-            child,
+            child: Some(child),
             tx: Some(tx),
             messages,
             ready: false,
@@ -57,8 +57,9 @@ impl Helper {
             #[cfg(windows)]
             via_service: false,
         };
-        let stdin = helper.child.stdin.take().context("无法写入键鼠助手")?;
-        let stdout = helper.child.stdout.take().context("无法读取键鼠助手")?;
+        let child = helper.child.as_mut().unwrap();
+        let stdin = child.stdin.take().context("无法写入键鼠助手")?;
+        let stdout = child.stdout.take().context("无法读取键鼠助手")?;
         thread::Builder::new()
             .name("input-stdout".into())
             .spawn(move || read(stdout, output, ended))
@@ -68,6 +69,29 @@ impl Helper {
             .spawn(move || write(stdin, input, drag_ends))
             .context("无法启动键鼠助手写入线程")?;
         Ok(helper)
+    }
+
+    #[cfg(windows)]
+    pub fn machine() -> Result<Self> {
+        // Session 0 has no interactive desktop. Only the installed service
+        // can supply input here; never start the per-user helper.
+        let (tx, input) = flume::bounded(256);
+        let (output, messages) = flume::bounded(512);
+        thread::Builder::new()
+            .name("login-input".into())
+            .spawn(move || {
+                let _ = service::machine(input, output);
+            })?;
+        Ok(Self {
+            child: None,
+            tx: Some(tx),
+            messages,
+            ready: false,
+            configuring: None,
+            config_id: FIRST_CONFIG,
+            ping: None,
+            via_service: true,
+        })
     }
 
     #[cfg(windows)]
@@ -193,7 +217,10 @@ fn write(mut stdin: ChildStdin, input: Receiver<Value>, drag_ends: Receiver<Stri
     let mut bytes = Vec::with_capacity(512);
     let mut drag = None;
     while let Ok(message) = input.recv() {
-        if input.is_disconnected() && message["cmd"] != "dragCancel" {
+        if input.is_disconnected()
+            && message["cmd"] != "dragCancel"
+            && !(message["cmd"] == "gesture" && message["phase"] == "cancel")
+        {
             continue; // never replay queued input on shutdown
         }
         if message["cmd"] == "dragStart" || message["cmd"] == "dragLocal" {
@@ -222,6 +249,7 @@ fn write(mut stdin: ChildStdin, input: Receiver<Value>, drag_ends: Receiver<Stri
             "{\"cmd\":\"capture\",\"on\":false}\n",
             "{\"cmd\":\"armReturn\",\"on\":false}\n",
             "{\"cmd\":\"releaseAll\"}\n",
+            "{\"cmd\":\"selectInput\",\"restore\":true}\n",
             "{\"cmd\":\"emergencyActive\",\"on\":false}\n",
         )
         .as_bytes(),
@@ -240,17 +268,18 @@ fn write(mut stdin: ChildStdin, input: Receiver<Value>, drag_ends: Receiver<Stri
 impl Drop for Helper {
     fn drop(&mut self) {
         self.tx.take();
+        let Some(child) = &mut self.child else { return };
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
             // Keep stdout flowing until the native cleanup has run.
             self.messages.try_iter().take(512).for_each(drop);
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(_)) => return,
                 Ok(None) => thread::sleep(Duration::from_millis(10)),
                 Err(_) => break,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
