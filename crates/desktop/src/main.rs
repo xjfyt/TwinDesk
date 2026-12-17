@@ -2,8 +2,12 @@
 
 mod foreground;
 mod general;
+mod i18n;
+mod integration;
+mod permissions;
 mod resident;
 mod shortcuts;
+mod updates;
 mod view;
 
 use gpui_kit::{
@@ -19,6 +23,10 @@ use twindesk_runtime::{Action, Command, Preferences, Runtime, View};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Connection,
+    Overview,
+    Folders,
+    Notifications,
+    Diagnostics,
     General,
     Mouse,
     Keyboard,
@@ -37,6 +45,10 @@ enum Choose {
 struct Desktop {
     runtime: Runtime,
     resident: Option<resident::Resident>,
+    updates: updates::Updates,
+    integration: integration::Integration,
+    access: permissions::Access,
+    system_accent: u32,
     shortcuts: shortcuts::Shortcuts,
     state: View,
     address: Entity<InputState>,
@@ -49,6 +61,15 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn needs_setup(view: &View) -> bool {
+        view.pairing_loaded
+            && view.port != 0
+            && !view.settings.setup_complete
+            && view.paired.is_none()
+            && view.code.is_none()
+            && view.peer.is_none()
+    }
+
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runtime = Runtime::start();
         cx.on_app_quit(|app, cx| {
@@ -62,13 +83,59 @@ impl Desktop {
         .detach();
         let updates = runtime.updates.clone();
         let state = runtime.snapshot();
+        i18n::set(state.settings.language);
+        let page = if Self::needs_setup(&state) {
+            Page::Diagnostics
+        } else {
+            Page::Connection
+        };
         let mut shortcuts = shortcuts::Shortcuts::new(cx);
+        let handle = window.window_handle();
         shortcuts.sync(&state);
+        cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                app.system_accent = view::system_accent();
+                if app.page == Page::Diagnostics {
+                    app.refresh_access(cx);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             while updates.recv_async().await.is_ok() {
                 if this
                     .update(cx, |app, cx| {
                         let view = app.runtime.snapshot();
+                        if view.settings.language != app.state.settings.language {
+                            i18n::set(view.settings.language);
+                            if let Some(resident) = &app.resident {
+                                resident.localize();
+                            }
+                            let address = app.address.clone();
+                            let draft = app.draft.clone();
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    address.update(cx, |input, cx| {
+                                        input.set_placeholder(
+                                            i18n::tr("输入 IP 地址或 IP:端口"),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                    draft.update(cx, |input, cx| {
+                                        input.set_placeholder(
+                                            i18n::tr("输入要复制的文本"),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                });
+                            });
+                        }
+                        if !app.state.pairing_loaded && Self::needs_setup(&view) {
+                            app.page = Page::Diagnostics;
+                        }
                         #[cfg(windows)]
                         if view.already_running
                             && std::env::args_os().nth(1).as_deref()
@@ -108,17 +175,23 @@ impl Desktop {
         .detach();
         Self {
             runtime,
+            updates: updates::Updates::new(cx),
+            integration: integration::Integration::new(cx),
+            access: permissions::Access::start(cx),
+            system_accent: view::system_accent(),
             resident: resident::Resident::new(window, cx),
             shortcuts,
             state,
-            address: cx.new(|cx| InputState::new(window, cx).placeholder("输入 IP 地址或 IP:端口")),
+            address: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(i18n::tr("输入 IP 地址或 IP:端口"))
+            }),
             draft: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("输入要复制的文本")
+                    .placeholder(i18n::tr("输入要复制的文本"))
                     .rows(3)
                     .submit_on_enter(false)
             }),
-            page: Page::Connection,
+            page,
             message: String::new(),
             saving: false,
             forget: false,
@@ -127,7 +200,7 @@ impl Desktop {
     }
     fn submit(&mut self, cmd: Command, cx: &mut Context<Self>) {
         self.message.clear();
-        let save = matches!(cmd, Command::Save(_));
+        let save = matches!(cmd, Command::Save(..));
         if let Err(e) = self.runtime.submit(cmd) {
             self.message = e.to_string();
         } else if save {
@@ -142,7 +215,7 @@ impl Desktop {
         let mut settings = self.state.settings.clone();
         change(&mut settings);
         if settings != self.state.settings {
-            self.submit(Command::Save(settings), cx);
+            self.submit(Command::Save(self.state.session, Box::new(settings)), cx);
         }
     }
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -210,7 +283,7 @@ impl Desktop {
             directories: !matches!(kind, Choose::Files),
             files: matches!(kind, Choose::Files),
             multiple: !destination,
-            prompt: Some(if destination { "选择" } else { "发送" }.into()),
+            prompt: Some(i18n::tr(if destination { "选择" } else { "发送" }).into()),
         });
         cx.spawn(async move |this, cx| {
             let result = picker.await;
@@ -241,6 +314,9 @@ fn main() {
         }
         return;
     }
+    if integration::forward() {
+        return;
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
@@ -260,7 +336,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::centered(None, initial, cx)),
                 window_min_size: Some(minimum),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("TwinDesk · Rust".into()),
+                    title: Some("TwinDesk".into()),
                     appears_transparent: cfg!(target_os = "macos"),
                     ..Default::default()
                 }),

@@ -1,5 +1,6 @@
 use super::{
     Desktop,
+    i18n::tr,
     view::{card, row},
 };
 #[cfg(target_os = "macos")]
@@ -15,11 +16,27 @@ fn note(dark: bool, text: &'static str) -> Div {
     div()
         .text_size(px(12.))
         .text_color(rgb(if dark { 0xb5b5ba } else { 0x606069 }))
-        .child(text)
+        .child(tr(text))
 }
 
 impl Desktop {
-    pub(super) fn general(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn language_picker(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        self.choices(
+            dark,
+            "界面语言",
+            self.state.settings.language,
+            [("简体中文", 0), ("English", 1)],
+            |p, language| p.language = language,
+            cx,
+        )
+    }
+
+    pub(super) fn general(
+        &self,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> crate::view::Sections {
         let mut startup = card(dark);
         if let Some(resident) = &self.resident {
             startup = startup.child(resident.startup_row(cx)).child(self.toggle(
@@ -38,32 +55,36 @@ impl Desktop {
         let mut about =
             card(dark)
                 .child(row("本机名称").child(self.state.name.clone()))
-                .child(row("TwinDesk Rust").child(
+                .child(row("TwinDesk").child(
                     option_env!("TWINDESK_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
                 ));
         if !self.state.transport.is_empty() {
-            about = about.child(row("当前连接").child(self.state.transport.clone()));
+            about =
+                about.child(row("当前连接").child(crate::i18n::transport(&self.state.transport)));
         }
-        let body = div()
-            .v_flex()
-            .gap(px(12.))
-            .child("启动与窗口")
-            .child(startup)
-            .child(note(dark, placement))
-            .child("跨屏输入")
-            .child(
+        let group = || div().v_flex().w_full().gap(px(8.));
+        let mut sections =
+            vec![
+            ("外观", group()
+            .child(self.appearance(dark, cx))
+            .child(card(dark).child(self.language_picker(dark, cx)))),
+            ("启动与窗口", group()
+            .child(startup.child(self.toggle("自动重新连接", |p| &mut p.auto_reconnect, cx)))
+            .child(note(dark, placement))),
+            ("跨屏输入",
                 card(dark)
                     .child(self.toggle("共享触控板手势", |p| &mut p.gestures, cx))
                     .child(self.toggle("切换对方的输入法", |p| &mut p.input_source, cx)),
-            )
-            .child("文件共享")
+            ),
+            ("文件共享", group()
             .child(card(dark).child(self.toggle("保留最近的传输记录", |p| &mut p.save_history, cx)))
             .child(note(
                 dark,
                 "本机最多保留 50 条已完成的收发记录。关闭后清空记录，已接收的文件会保留。",
-            ));
+            ))),
+        ];
         #[cfg(target_os = "macos")]
-        let body = {
+        {
             let unlock = &self.state.unlock;
             let mut group = card(dark).child(self.toggle(
                 "用 Touch ID 解锁已配对的电脑",
@@ -78,28 +99,33 @@ impl Desktop {
                     "解锁…"
                 };
                 group = group.child(
-                    row(self.state.peer.clone().unwrap_or_else(|| "等待连接".into()))
-                        .when_some(id.clone(), |row, rid| {
-                            row.child(Button::new("decline-touch-id").label("拒绝").on_click(
-                                cx.listener(move |app, _, _, cx| {
-                                    app.action(
-                                        twindesk_runtime::Action::DeclineTouchId(rid.clone()),
-                                        cx,
-                                    )
-                                }),
-                            ))
-                        })
-                        .child(
-                            Button::new("touch-id")
-                                .label(label)
-                                .disabled(
-                                    (id.is_none() && !unlock.ready)
-                                        || self.state.mode != twindesk_core::Mode::Home,
+                    crate::view::literal_row(
+                        self.state
+                            .peer
+                            .clone()
+                            .unwrap_or_else(|| tr("等待连接").into()),
+                    )
+                    .when_some(id.clone(), |row, rid| {
+                        row.child(Button::new("decline-touch-id").label(tr("拒绝")).on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                app.action(
+                                    twindesk_runtime::Action::DeclineTouchId(rid.clone()),
+                                    cx,
                                 )
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.action(twindesk_runtime::Action::TouchId(id.clone()), cx)
-                                })),
-                        ),
+                            }),
+                        ))
+                    })
+                    .child(
+                        Button::new("touch-id")
+                            .label(tr(label))
+                            .disabled(
+                                (id.is_none() && !unlock.ready)
+                                    || self.state.mode != twindesk_core::Mode::Home,
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.action(twindesk_runtime::Action::TouchId(id.clone()), cx)
+                            })),
+                    ),
                 );
                 if !unlock.notice.is_empty() {
                     group = group.child(row(unlock.notice.clone()));
@@ -109,9 +135,14 @@ impl Desktop {
                     "仅支持局域网内已启用生物识别的兼容主机。先在对方的登录设置中添加此 Mac。",
                 ));
             }
-            body.child("生物识别").child(group)
-        };
-        body.child("关于").child(about)
+            sections.push(("生物识别", group));
+        }
+        sections.extend([
+            ("系统集成", self.integration(dark, window, cx)),
+            ("软件更新", self.updates(dark, window, cx)),
+            ("关于", about),
+        ]);
+        sections
     }
 
     pub(super) fn history(&self, dark: bool, cx: &mut Context<Self>) -> Div {
@@ -123,7 +154,7 @@ impl Desktop {
         section = section.child(
             row("最近传输").child(
                 Button::new("clear-history")
-                    .label("清空记录")
+                    .label(tr("清空记录"))
                     .disabled(list.is_empty())
                     .on_click(cx.listener(|app, _, _, cx| app.submit(Command::ClearHistory, cx))),
             ),
@@ -141,12 +172,7 @@ impl Desktop {
             .take(if self.history_expanded { list.len() } else { 5 })
         {
             let elapsed = now.saturating_sub(t.at);
-            let age = match elapsed {
-                0..60 => "刚刚".into(),
-                60..3600 => format!("{} 分钟前", elapsed / 60),
-                3600..86400 => format!("{} 小时前", elapsed / 3600),
-                _ => format!("{} 天前", elapsed / 86400),
-            };
+            let age = crate::i18n::age(elapsed);
             let direction = if t.received { "接收" } else { "发送" };
             records = records.child(
                 div()
@@ -157,7 +183,7 @@ impl Desktop {
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(if dark { 0x64b5ff } else { 0x0063c0 }))
-                            .child(direction),
+                            .child(tr(direction)),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(t.name.clone()))
                     .child(
@@ -169,13 +195,18 @@ impl Desktop {
         }
         if list.len() > 5 {
             records = records.child(
-                row(format!("共 {} 条", list.len())).child(
+                row(if self.state.settings.language == 1 {
+                    format!("{} transfers", list.len())
+                } else {
+                    format!("共 {} 条", list.len())
+                })
+                .child(
                     Button::new("expand-transfers")
-                        .label(if self.history_expanded {
+                        .label(tr(if self.history_expanded {
                             "收起"
                         } else {
                             "查看全部"
-                        })
+                        }))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.history_expanded = !app.history_expanded;
                             cx.notify();

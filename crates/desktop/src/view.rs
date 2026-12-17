@@ -1,8 +1,17 @@
+mod appearance;
+mod clipboard;
 mod connection;
 mod control;
+mod diagnostics;
+mod folders;
+mod notifications;
+mod overview;
 mod sharing;
 
 use super::{Choose, Desktop, Page};
+use crate::i18n::{self, tr};
+pub(super) use appearance::system_accent;
+use appearance::{ACCENT, rgb, rgba};
 use gpui_kit::{
     component::{
         Disableable, Sizable, StyledExt, Theme, button::*, scroll::ScrollableElement,
@@ -11,14 +20,25 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::sync::{Arc, LazyLock};
+use std::{
+    cell::Cell,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
 use twindesk_core::{Mode, crossing::Side};
 use twindesk_runtime::{Action, Command, Preferences, ProOperation, RETURN_KEYS};
 use twindesk_session::discovery::Platform;
 
 // TwinDesk 3.3.5 (C) 2026 inukaasith, GPL-3.0: mac/control.js, windows/ui-kit.js
 // and the tab definitions in ui-*.js. The last group sits below a rule.
-const TABS: [(Page, &str, u32, u32, &str); 7] = [
+const TABS: [(Page, &str, u32, u32, &str); 11] = [
+    (
+        Page::Overview,
+        "概览",
+        0x8e8e93,
+        0x636366,
+        "M3 9.5 10 4l7 5.5V17H3z M8 17v-4h4v4",
+    ),
     (
         Page::Connection,
         "连接",
@@ -41,13 +61,6 @@ const TABS: [(Page, &str, u32, u32, &str); 7] = [
         "M2.5 6h15v8h-15z M5.5 9h1 M8.5 9h1 M11.5 9h1 M14.5 9h0 M6.5 11.5h7",
     ),
     (
-        Page::Professional,
-        "登录与 UAC",
-        0x5ac8fa,
-        0x007aff,
-        "M1.5 8.5h11v8h-11z M4 11.3h1 M7 11.3h1 M10 11.3h0 M5 13.9h4 M14 5h4.5v4.5H14z M15.1 5V3.9a1.15 1.15 0 0 1 2.3 0V5",
-    ),
-    (
         Page::Clipboard,
         "剪贴板",
         0x64d2ff,
@@ -55,11 +68,39 @@ const TABS: [(Page, &str, u32, u32, &str); 7] = [
         "M6 4h8v13H6z M8 3h4v2.5H8z M8 9h4 M8 12h4",
     ),
     (
+        Page::Notifications,
+        "通知",
+        0xff6961,
+        0xff3b30,
+        "M5.5 13.5V9a4.5 4.5 0 0 1 9 0v4.5l1.5 1.5h-12z M8.5 16.5a1.5 1.5 0 0 0 3 0",
+    ),
+    (
         Page::Files,
         "文件共享",
         0x64d2ff,
         0x0a84ff,
         "M10 2.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15z M2.5 10h15 M10 2.5c-2.2 2.3-2.2 12.7 0 15 M10 2.5c2.2 2.3 2.2 12.7 0 15",
+    ),
+    (
+        Page::Folders,
+        "共享文件夹",
+        0x64d2ff,
+        0x32ade6,
+        "M2.5 5h5.5l1.5 2h8v9.5h-15z",
+    ),
+    (
+        Page::Professional,
+        "登录与 UAC",
+        0x5e5ce6,
+        0x3634a3,
+        "M1.5 8.5h11v8h-11z M4 11.3h1 M7 11.3h1 M10 11.3h0 M5 13.9h4 M14 5h4.5v4.5H14z M15.1 5V3.9a1.15 1.15 0 0 1 2.3 0V5",
+    ),
+    (
+        Page::Diagnostics,
+        "诊断",
+        0x8e8e93,
+        0x48484a,
+        "M7.2 6.5a2.8 2.8 0 0 1 5.6 0 M6.5 8h7v4.5a3.5 3.5 0 0 1-7 0z M10 8v8 M6.5 10.5H3.5 M13.5 10.5h3 M6.8 14l-2.3 1.6 M13.2 14l2.3 1.6 M7 7.2 5 5.5 M13 7.2l2-1.7",
     ),
     (
         Page::General,
@@ -85,6 +126,38 @@ fn icon(path: &str) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
 
+fn nav_icon(index: usize, dark: bool) -> Div {
+    let (_, _, top, bottom, _) = TABS[index];
+    // The glyph tiles keep their own colours even with a custom accent.
+    let tint = rgba(if dark { 0x0000000f } else { 0x0000000a });
+    let fill = linear_gradient(
+        180.,
+        linear_color_stop(gpui_kit::rgb(top).blend(tint), 0.),
+        linear_color_stop(gpui_kit::rgb(bottom).blend(tint), 1.),
+    );
+    div()
+        .h_flex()
+        .justify_center()
+        .flex_none()
+        .size(px(22.))
+        .child(
+            div()
+                .id(("tile", index))
+                .h_flex()
+                .justify_center()
+                .flex_none()
+                .size(px(22.))
+                .group_hover("nav-item", |s| s.size(px(23.)))
+                .group_active("nav-item", |s| s.size(px(21.)))
+                .rounded(px(6.))
+                .bg(fill)
+                .shadow(vec![
+                    BoxShadow::new(px(0.), px(1.), rgba(0xffffff38).into()).inset(),
+                ])
+                .child(img(TAB_ICONS[index].clone()).size(px(14.))),
+        )
+}
+
 // Reuse image identities during progress repaints.
 static TAB_ICONS: LazyLock<[Arc<Image>; TABS.len()]> =
     LazyLock::new(|| TABS.map(|tab| icon(tab.4)));
@@ -96,32 +169,56 @@ static LOGOS: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
     bytes.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec())))
 });
 
-const ACCENT: u32 = 0x0a84ff;
 type Flag = fn(&mut Preferences) -> &mut bool;
-type Sections = Vec<(&'static str, Div)>;
+pub(super) type Sections = Vec<(&'static str, Div)>;
 
-// Components (including text fields and scrollbars) use the Kit theme rather
-// than the surrounding Div's foreground. Kit starts in light mode.
-fn sync_theme(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
-    Theme::update(cx, |theme| {
-        let dark = theme.is_dark();
-        theme.radius = px(6.);
-        theme.primary = rgb(ACCENT).into();
-        theme.button_primary = theme.primary;
-        theme.button_primary_hover = rgb(0x2391ff).into();
-        theme.button_primary_active = rgb(0x0071e5).into();
-        theme.button_primary_foreground = rgb(0xffffff).into();
-        theme.switch_thumb = rgb(0xffffff).into();
-        theme.switch = rgba(if dark { 0xffffff29 } else { 0x0000001f }).into();
-        theme.button = rgba(if dark { 0xffffff10 } else { 0xffffff90 }).into();
-        theme.button_hover = rgba(if dark { 0xffffff20 } else { 0xffffffdc }).into();
-        theme.button_active = rgba(if dark { 0xffffff26 } else { 0x0000000f }).into();
-    });
+#[derive(Clone, Copy)]
+struct SectionMotion {
+    start: Instant,
+    from: Pixels,
+    to: Pixels,
+    last: Pixels,
+}
+
+impl SectionMotion {
+    fn new(scroll: &ScrollHandle, index: usize) -> Option<Self> {
+        let from = scroll.offset().y;
+        let top = scroll.bounds_for_item(index)?.top();
+        let to = (scroll.bounds().top() - top + px(10.)).clamp(-scroll.max_offset().y, px(0.));
+        Some(Self {
+            start: Instant::now(),
+            from,
+            to,
+            last: from,
+        })
+    }
+
+    fn step(mut self, scroll: &ScrollHandle, window: &mut Window, cx: &App) -> Option<Self> {
+        // A wheel gesture or a thumb drag takes precedence over the link.
+        if scroll.offset().y != self.last {
+            return None;
+        }
+        let t = if cx.reduce_motion() {
+            1.
+        } else {
+            (self.start.elapsed().as_secs_f32() / 0.25).min(1.)
+        };
+        self.last = self.to + (self.from - self.to) * (1. - t).powi(3);
+        scroll.set_offset(point(px(0.), self.last));
+        if t >= 1. {
+            return None;
+        }
+        window.request_animation_frame();
+        Some(self)
+    }
+}
+
+fn foreground(dark: bool) -> Rgba {
+    rgb(if dark { 0xf5f5f7 } else { 0x1d1d1f })
 }
 
 fn muted(dark: bool) -> Rgba {
-    rgb(if dark { 0xa9a9b1 } else { 0x62626a })
+    rgb(if dark { 0x98989d } else { 0x6e6e73 })
 }
 
 fn good(dark: bool) -> Rgba {
@@ -133,6 +230,10 @@ fn dot(color: Rgba, size: f32) -> Div {
 }
 
 fn hint(dark: bool, text: impl Into<SharedString>) -> Div {
+    literal_hint(dark, i18n::label(text))
+}
+
+fn literal_hint(dark: bool, text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(12.))
         .line_height(px(17.))
@@ -147,7 +248,7 @@ fn note(text: impl Into<SharedString>, warning: bool) -> Div {
         .py(px(10.))
         .px(px(14.))
         .bg(rgba(if warning { 0xe8a10c27 } else { 0x0a84ff20 }))
-        .child(text.into())
+        .child(i18n::label(text))
 }
 
 fn stack() -> Div {
@@ -164,20 +265,40 @@ fn titled(title: &'static str, body: Div) -> Div {
             div()
                 .px(px(2.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
+                .child(i18n::label(title)),
         )
         .child(body)
 }
 
 // Two inset edges and a very soft outer shadow, as in shared/ui-glass.css.
 fn glass(dark: bool, selected: bool) -> Div {
-    let (fill, light, shade, shadow) = match (dark, selected) {
-        (false, false) => (0xffffff80, 0xfffffff2, 0xffffff66, 0x0000000d),
-        (false, true) => (0x3299ff99, 0xfffffff2, 0xffffff66, 0x00000012),
-        (true, false) => (0xffffff06, 0xffffff21, 0xffffff0a, 0x0000002e),
-        (true, true) => (0x228eff74, 0xffffff33, 0xffffff0f, 0x00000033),
+    if appearance::SIMPLE.get() {
+        return if selected {
+            div().bg(rgb(ACCENT)).text_color(rgb(0xffffff))
+        } else {
+            div()
+                .border_1()
+                .border_color(rgba(if dark { 0xffffff18 } else { 0x00000012 }))
+                .bg(rgb(if dark { 0x29292a } else { 0xffffff }))
+        };
+    }
+    let (light, shade, shadow) = match (dark, selected) {
+        (false, false) => (0xfffffff2, 0xffffff66, 0x0000000d),
+        (false, true) => (0xfffffff2, 0xffffff66, 0x00000012),
+        (true, false) => (0xffffff21, 0xffffff0a, 0x0000002e),
+        (true, true) => (0xffffff33, 0xffffff0f, 0x00000033),
     };
-    div().bg(rgba(fill)).shadow(vec![
+    let fill = if selected {
+        // Composite the accent over the translucent white pane in a single pass.
+        let (tint, white) = if dark { (0.42, 0.06) } else { (0.50, 0.20) };
+        let alpha = tint + (1. - tint) * white;
+        rgb(0xffffff)
+            .blend(rgb(ACCENT).alpha(tint / alpha))
+            .alpha(alpha)
+    } else {
+        rgba(if dark { 0xffffff06 } else { 0xffffff80 })
+    };
+    div().bg(fill).shadow(vec![
         BoxShadow::new(px(1.), px(1.), rgba(light).into()).inset(),
         BoxShadow::new(px(-1.), px(-1.), rgba(shade).into()).inset(),
         BoxShadow::new(
@@ -223,24 +344,38 @@ fn line() -> Div {
 }
 
 pub(super) fn row(label: impl Into<SharedString>) -> Div {
+    literal_row(i18n::label(label))
+}
+
+pub(super) fn literal_row(label: impl Into<SharedString>) -> Div {
     line().child(div().flex_1().min_w_0().child(label.into()))
 }
 
 fn details(dark: bool, label: impl Into<SharedString>, help: impl Into<SharedString>) -> Div {
+    literal_details(dark, i18n::label(label), i18n::label(help))
+}
+
+fn literal_details(
+    dark: bool,
+    label: impl Into<SharedString>,
+    help: impl Into<SharedString>,
+) -> Div {
     div()
         .v_flex()
         .flex_1()
         .min_w_0()
         .gap(px(1.))
         .child(label.into())
-        .child(hint(dark, help))
+        .child(literal_hint(dark, help))
 }
 
 fn button(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Button {
     Button::new(id)
         .small()
-        .label(title)
+        .label(i18n::label(title))
         .flex_none()
+        .h(px(23.))
+        .px(px(9.))
         .text_size(px(12.))
 }
 
@@ -251,9 +386,10 @@ fn primary(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Button {
 fn segment(id: impl Into<ElementId>, title: &'static str, active: bool, dark: bool) -> Button {
     button(id, title)
         .ghost()
+        .h(px(24.))
         .aria_selected(active)
         .when(active, |b| {
-            b.bg(rgba(if dark { 0xffffff25 } else { 0xffffffcf }))
+            b.bg(rgba(if dark { 0xffffff18 } else { 0xffffffaa }))
                 .shadow_sm()
         })
 }
@@ -275,9 +411,13 @@ fn drag_region() -> Div {
 }
 
 impl Desktop {
+    pub(super) fn appearance(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        appearance::settings(self, dark, cx)
+    }
+
     fn switch(&self, label: &'static str, field: Flag, cx: &mut Context<Self>) -> Switch {
         Switch::new(label)
-            .accessibility_label(label)
+            .accessibility_label(tr(label))
             .color(rgb(ACCENT))
             .checked(*field(&mut self.state.settings.clone()))
             .disabled(self.saving || self.state.port == 0)
@@ -298,13 +438,14 @@ impl Desktop {
     }
 
     fn sidebar(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let compact = window.viewport_size().height < px(572.);
         let focus = window
             .use_keyed_state("nav-focus", cx, |_, cx| cx.focus_handle().tab_stop(true))
             .read(cx)
             .clone();
         let state = &self.state;
         let p = &state.settings;
-        let has_focus = focus.is_focused(window);
+        let has_focus = focus.is_focused(window) && window.last_input_was_keyboard();
         let status = if state.code.is_some() {
             "请核对配对码"
         } else if state.peer.is_some() {
@@ -328,11 +469,11 @@ impl Desktop {
             .pl(px(4.))
             .pr(px(8.))
             .pt(px(6.))
-            .pb(px(20.))
+            .pb(px(if compact { 12. } else { 20. }))
             .child(
                 img(LOGOS[usize::from(dark)].clone())
                     .flex_none()
-                    .size(px(60.)),
+                    .size(px(if compact { 48. } else { 60. })),
             )
             .child(
                 div()
@@ -355,8 +496,11 @@ impl Desktop {
                             .child(hint(dark, status.to_owned()).min_w_0().truncate()),
                     ),
             );
-        let mut nav = div().v_flex().track_focus(&focus).on_key_down(cx.listener(
-            |app, event: &KeyDownEvent, _, cx| {
+        let mut nav = div()
+            .v_flex()
+            .flex_none()
+            .track_focus(&focus)
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
                 let pages: Vec<_> = TABS
                     .iter()
                     .map(|t| t.0)
@@ -372,22 +516,29 @@ impl Desktop {
                 };
                 app.navigate(pages[i], cx);
                 cx.stop_propagation();
-            },
-        ));
-        for (index, (page, label, a, b, _)) in TABS.into_iter().enumerate() {
+            }));
+        for (index, (page, label, ..)) in TABS.into_iter().enumerate() {
             if page == Page::Professional && !cfg!(windows) {
                 continue;
             }
             if matches!(page, Page::Mouse | Page::Clipboard) {
-                nav = nav.child(div().flex_none().h(px(10.)));
-            } else if page == Page::General {
+                nav = nav.child(div().flex_none().h(px(if compact { 6. } else { 10. })));
+            } else if page == Page::Professional || (page == Page::Diagnostics && !cfg!(windows)) {
                 nav = nav.child(divider(dark).m(px(8.)));
             }
             let enabled = match page {
                 Page::Mouse => p.mouse,
                 Page::Keyboard => p.keyboard,
                 Page::Clipboard => p.clipboard,
-                Page::Files => p.receive_files,
+                Page::Notifications => {
+                    p.device.send_notifications || p.device.receive_notifications
+                }
+                Page::Files => p.send_files || p.receive_files,
+                Page::Folders => {
+                    p.send_files
+                        && (p.folders.directory(false).is_some()
+                            || (p.receive_files && p.folders.directory(true).is_some()))
+                }
                 Page::Professional => state.professional.active,
                 _ => false,
             };
@@ -395,10 +546,13 @@ impl Desktop {
             let handle = focus.clone();
             let item = if active { glass(dark, true) } else { div() };
             nav = nav.child(
-                item.id(label)
+                item.id(("nav", index))
+                    .group("nav-item")
+                    .aria_selected(active)
+                    .aria_label(tr(label))
                     .h_flex()
                     .flex_none()
-                    .h(px(30.))
+                    .h(px(if compact { 28. } else { 30. }))
                     .gap(px(8.))
                     .px(px(8.))
                     .rounded(px(7.))
@@ -413,21 +567,18 @@ impl Desktop {
                         handle.focus(window, cx);
                         app.navigate(page, cx);
                     }))
-                    .child(
-                        div()
-                            .h_flex()
-                            .justify_center()
-                            .flex_none()
-                            .size(px(22.))
-                            .rounded(px(6.))
-                            .bg(gradient(a, b, 180.))
-                            .shadow(vec![
-                                BoxShadow::new(px(0.), px(1.), rgba(0xffffff38).into()).inset(),
-                            ])
-                            .child(img(TAB_ICONS[index].clone()).size(px(14.))),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(enabled, |el| el.child(dot(good(dark), 6.)))
+                    .child(nav_icon(index, dark))
+                    .child(div().flex_1().min_w_0().truncate().child(tr(label)))
+                    .when(enabled, |el| {
+                        el.child(dot(
+                            if active && appearance::SIMPLE.get() {
+                                rgb(0xffffff)
+                            } else {
+                                good(dark)
+                            },
+                            6.,
+                        ))
+                    })
                     .when(
                         page == Page::Connection && state.discovery_error.is_some(),
                         |el| {
@@ -442,61 +593,42 @@ impl Desktop {
             );
         }
         div()
+            .v_flex()
             .flex_none()
             .w(px(220.))
             .h_full()
-            .bg(rgba(if dark { 0xffffff03 } else { 0xffffff4d }))
+            .bg(if appearance::SIMPLE.get() {
+                rgb(if dark { 0x2c2c2d } else { 0xe8e8eb })
+            } else {
+                rgba(if dark { 0xffffff03 } else { 0xffffff4d })
+            })
             .border_r_1()
             .border_color(rgba(if dark { 0xffffff12 } else { 0x00000014 }))
+            .shadow(vec![
+                BoxShadow::new(
+                    px(-1.),
+                    px(0.),
+                    rgba(if dark { 0xffffff12 } else { 0xffffffe6 }).into(),
+                )
+                .inset(),
+            ])
+            .child(drag_region().flex_none().h(px(if cfg!(windows) {
+                16.
+            } else if compact {
+                36.
+            } else {
+                46.
+            })))
             .child(
                 div()
                     .v_flex()
-                    .size_full()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .px(px(10.))
-                    .pb(px(12.))
-                    .child(
-                        drag_region()
-                            .flex_none()
-                            .h(px(if cfg!(windows) { 16. } else { 46. })),
-                    )
+                    .pb(px(if compact { 6. } else { 12. }))
                     .child(brand)
-                    .when_some(state.peer.as_ref(), |sidebar, peer| {
-                        let status = if state.transport.is_empty() {
-                            "已连接".to_owned()
-                        } else {
-                            state.transport.clone()
-                        };
-                        sidebar.child(
-                            glass(dark, true)
-                                .id("active-peer")
-                                .h_flex()
-                                .flex_none()
-                                .gap(px(10.))
-                                .px(px(8.))
-                                .h(px(58.))
-                                .rounded(px(9.))
-                                .mb(px(12.))
-                                .cursor_pointer()
-                                .on_click(
-                                    cx.listener(|app, _, _, cx| app.navigate(Page::Connection, cx)),
-                                )
-                                .child(connection::device(dark, cfg!(windows), false))
-                                .child(
-                                    div()
-                                        .v_flex()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(peer.clone()),
-                                        )
-                                        .child(hint(dark, status).truncate().text_size(px(11.))),
-                                )
-                                .child(dot(good(dark), 7.)),
-                        )
-                    })
+                    .children(self.peer_tile(dark, compact, cx))
                     .child(nav)
                     .overflow_y_scrollbar()
                     .id("sidebar"),
@@ -504,12 +636,14 @@ impl Desktop {
     }
 
     fn header(&self, dark: bool, cx: &mut Context<Self>) -> Div {
-        let title = TABS.iter().find(|t| t.0 == self.page).unwrap().1;
+        let title = tr(TABS.iter().find(|t| t.0 == self.page).unwrap().1);
         let description = match self.page {
             Page::Mouse => "将指针移出屏幕边缘，切换到另一台电脑。",
             Page::Keyboard => "在指针所在的电脑上输入。",
             Page::Clipboard => "在一台电脑上复制，在另一台电脑上粘贴。",
+            Page::Notifications => "在这里查看来自另一台电脑的通知。",
             Page::Files => "在两台电脑间拖放文件，或选择文件和文件夹发送。",
+            Page::Folders => "选择要与已配对电脑共享的文件夹。",
             _ => "",
         };
         let master: Option<(&str, Flag)> = match self.page {
@@ -520,9 +654,10 @@ impl Desktop {
         };
         div()
             .h_flex()
+            .items_start()
             .flex_none()
             .gap(px(16.))
-            .pb(px(12.))
+            .pb(px(14.))
             .child(
                 drag_region()
                     .v_flex()
@@ -537,18 +672,16 @@ impl Desktop {
                             .child(title),
                     )
                     .when(!description.is_empty(), |el| {
-                        el.child(div().text_color(muted(dark)).child(description))
+                        el.child(
+                            div()
+                                .max_w(px(520.))
+                                .text_color(muted(dark))
+                                .child(tr(description)),
+                        )
                     }),
             )
             .when_some(master, |el, (label, field)| {
                 el.child(self.switch(label, field, cx))
-            })
-            .when(self.page == Page::Connection, |el| {
-                el.child(
-                    hint(dark, self.state.connection.clone())
-                        .max_w(relative(0.65))
-                        .text_right(),
-                )
             })
     }
 
@@ -603,9 +736,9 @@ impl Desktop {
                 cx.listener(move |app, _, _, cx| app.submit(Command::Professional(node_op), cx)),
             );
         let mut body = stack()
-            .child("使用另一台电脑的键鼠操作管理员窗口、UAC 提示和锁屏，或按 Ctrl+Alt+Del。")
-            .child(rows(dark, [row(pro.message.clone()).child(refresh), row("当前键鼠通道").child(route)]))
-            .child(note("开启后，允许控制本机的已配对电脑也能确认管理员提示。启用和关闭都需要在本机获得管理员批准。", true))
+            .child(tr("使用另一台电脑的键鼠操作管理员窗口、UAC 提示和锁屏，或按 Ctrl+Alt+Del。"))
+            .child(rows(dark, [row(pro.message.clone()).child(refresh), row("当前键鼠通道").child(tr(route))]))
+            .child(note(tr("开启后，允许控制本机的已配对电脑也能确认管理员提示。启用和关闭都需要在本机获得管理员批准。"), true))
             .child(rows(dark, [
                 row("登录与 UAC 服务").child(change),
                 row("重启或注销后的登录屏幕").child(node),
@@ -626,7 +759,7 @@ impl Desktop {
             body = body.child(note(format!("允许后，Windows 将保留「{}」的机器级配对副本。即使桌面应用未启动，这台设备也能在登录屏幕操作键鼠。",peer.name), true));
         }
         if connected {
-            body = body.child("更改模式前，请先到「连接」页断开连接或取消配对。");
+            body = body.child(tr("更改模式前，请先到「连接」页断开连接或取消配对。"));
         }
         if !state.input.is_empty() {
             body = body.child(state.input.clone());
@@ -675,7 +808,7 @@ impl Desktop {
                     group = group.child(hint(dark, unlock.notice.clone()).pb(px(10.)));
                 }
             }
-            body = body.child("生物识别").child(group);
+            body = body.child(titled("生物识别", group));
         }
         body.child(hint(
             dark,
@@ -698,9 +831,26 @@ impl Desktop {
                     .h(px(if cfg!(windows) { 26. } else { 30. })),
             );
         if let Some((name, code)) = &self.state.code {
-            content = content.child(self.pairing(dark, name, code, cx).mx(px(inset)).mb(px(8.)));
+            content = content.child(
+                self.pairing(dark, name, code, cx)
+                    .mx(px(inset))
+                    .mb(px(8.))
+                    .with_animation(
+                        "pairing-banner",
+                        Animation::new(Duration::from_millis(350)),
+                        |el, t| {
+                            el.relative()
+                                .top(px(-10. * (1. - t).powi(4)))
+                                .opacity((t * 3.).min(1.))
+                        },
+                    ),
+            );
         }
-        content = content.child(self.header(dark, cx).mx(px(inset)));
+        content = content.child(self.header(dark, cx).mx(px(inset)).with_animation(
+            ("page-heading", self.page as usize),
+            Animation::new(Duration::from_millis(320)),
+            rise,
+        ));
         if !self.state.warning.is_empty() || !self.message.is_empty() {
             let messages = [&self.state.warning, &self.message]
                 .into_iter()
@@ -720,18 +870,22 @@ impl Desktop {
         }
         let mut settings = false;
         let sections = match self.page {
+            Page::Overview => vec![("", self.overview(dark, window, cx))],
             Page::Connection => self.connection(dark, window, cx),
             Page::Mouse => self.mouse(dark, window, cx),
             Page::Keyboard => vec![("", self.keyboard(dark, cx))],
             Page::Professional => vec![("", self.professional(dark, cx))],
-            Page::Clipboard => vec![("", self.clipboard(dark, cx))],
+            Page::Clipboard => vec![("", self.clipboard(dark, window, cx))],
+            Page::Notifications => vec![("", self.notifications(dark, window, cx))],
+            Page::Folders => vec![("", self.folders(dark, window, cx))],
+            Page::Diagnostics => vec![("", self.diagnostics(dark, window, cx))],
             Page::Files => {
                 let tab = window.use_keyed_state("file-settings", cx, |_, _| false);
                 settings = *tab.read(cx);
                 content = content.child(self.file_tabs(dark, tab, cx).mx(px(inset)).mb(px(10.)));
                 vec![("", self.files(dark, settings, cx))]
             }
-            Page::General => vec![("", self.general(dark, cx))],
+            Page::General => self.general(dark, window, cx),
         };
         // Only the groups are scroll children. This keeps the title, switches and
         // pending confirmation in reach, including when a new code arrives.
@@ -740,27 +894,50 @@ impl Desktop {
             .use_keyed_state(("page-scroll", id), cx, |_, _| ScrollHandle::new())
             .read(cx)
             .clone();
-        let mut body = div().flex().flex_1().min_h_0().pl(px(inset - 10.));
-        if width > px(760.) && sections.len() > 1 {
+        let mut body = div().flex().flex_1().min_h_0().pl(px(inset));
+        // Keep a usable card column even with the two translated address actions.
+        if width >= px(820.) && sections.len() > 1 {
+            let movement = window.use_keyed_state(("section-motion", id), cx, |_, _| {
+                Cell::new(None::<SectionMotion>)
+            });
+            let current = movement.read(cx);
+            if let Some(motion) = current.take() {
+                current.set(motion.step(&scroll, window, cx));
+            }
             let active = if scroll.max_offset().y > px(0.)
                 && -scroll.offset().y >= scroll.max_offset().y - px(2.)
             {
                 sections.len() - 1
             } else {
-                scroll.top_item()
+                let threshold = scroll.bounds().top() - scroll.offset().y + px(40.);
+                (0..sections.len())
+                    .rfind(|&i| {
+                        scroll
+                            .bounds_for_item(i)
+                            .is_some_and(|bounds| bounds.top() <= threshold)
+                    })
+                    .unwrap_or(0)
             };
             let mut links = div()
                 .v_flex()
                 .flex_none()
-                .pt(px(14.))
+                .pt(px(22.))
                 .gap(px(2.))
-                .w(px(if width >= px(980.) { 168. } else { 96. }));
+                .w((width - px(744.)).clamp(px(96.), px(168.)));
+            let mut ink = Hsla::from(rgb(ACCENT));
+            ink.l = if dark {
+                (ink.l * 1.2).clamp(0.62, 0.78)
+            } else {
+                (ink.l * 0.9).min(0.40)
+            };
             for (i, (title, _)) in sections.iter().enumerate() {
                 let target = scroll.clone();
+                let movement = movement.clone();
                 links = links.child(
                     div()
                         .id(("group", i))
                         .h_flex()
+                        .flex_none()
                         .h(px(28.))
                         .px(px(10.))
                         .rounded(px(7.))
@@ -768,56 +945,66 @@ impl Desktop {
                         .text_color(muted(dark))
                         .when(i == active, |el| {
                             el.bg(rgba(if dark { 0x0a84ff38 } else { 0x0a84ff1f }))
-                                .text_color(rgb(if dark { 0x71baff } else { 0x0069cf }))
+                                .text_color(ink)
                                 .font_weight(FontWeight::SEMIBOLD)
                         })
                         .when(i != active, |el| el.hover(|s| s.bg(rgba(0x8080801c))))
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            target.scroll_to_top_of_item(i);
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            movement.read(cx).set(SectionMotion::new(&target, i));
                             cx.notify();
-                            // ScrollHandle applies the request during prepaint.
-                            cx.on_next_frame(window, |_, _, cx| cx.notify());
                         }))
-                        .child(*title),
+                        .child(div().min_w_0().truncate().child(tr(title))),
                 );
             }
-            body = body.child(links).gap(px(12.));
+            body = body.child(links).gap(px(22.));
         }
         let groups = div()
             .id(("content", id))
             .v_flex()
             .size_full()
-            .pl(px(10.))
+            .pl(px(16.))
             .pr(px(inset))
             .pb(px(24.))
             .track_scroll(&scroll)
             .overflow_y_scroll()
-            .children(sections.into_iter().map(|(title, group)| {
-                div()
-                    .v_flex()
-                    .flex_none()
-                    .w_full()
-                    .pt(px(4.))
-                    .pb(px(12.))
-                    .gap(px(6.))
-                    .when(!title.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px(px(2.))
-                                .text_size(px(15.))
-                                .line_height(px(21.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                    })
-                    .child(group)
-            }));
+            .children(
+                sections
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (title, group))| {
+                        let delay = index.min(4) as u64 * 40;
+                        div()
+                            .v_flex()
+                            .flex_none()
+                            .w_full()
+                            .pt(px(4.))
+                            .pb(px(18.))
+                            .gap(px(4.))
+                            .when(!title.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(2.))
+                                        .text_size(px(15.))
+                                        .line_height(px(21.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(tr(title)),
+                                )
+                            })
+                            .child(group)
+                            .with_animation(
+                                ("page-group", index),
+                                Animation::new(Duration::from_millis(420 + delay)),
+                                move |el, t| rise(el, (t - (1. - t) * delay as f32 / 420.).max(0.)),
+                            )
+                    }),
+            );
         content.child(
             body.child(
                 div()
                     .relative()
                     .flex_1()
                     .min_w_0()
+                    .ml(px(-16.))
                     .h_full()
                     .child(groups)
                     .vertical_scrollbar(&scroll),
@@ -826,29 +1013,15 @@ impl Desktop {
     }
 }
 
+fn rise(el: Div, progress: f32) -> Div {
+    let offset = (1. - progress).powi(5);
+    el.relative().top(px(8. * offset)).opacity(1. - offset)
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.use_keyed_state("system-appearance", cx, |window, cx| {
-            sync_theme(window, cx);
-            window.observe_window_appearance(sync_theme)
-        });
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
-        // Opposite corner tints fade into the neutral base independently.
-        let (base, blue, violet) = if dark {
-            (0x151518, 0x0a84ff1a, 0x9c32ff13)
-        } else {
-            (0xf2f2f5, 0x0a84ff33, 0x0a47ff1f)
-        };
-        let glow = |angle, color| {
-            div().absolute().inset_0().bg(linear_gradient(
-                angle,
-                linear_color_stop(rgba(color), 0.),
-                linear_color_stop(rgba(color & 0xffffff00), 0.64),
-            ))
-        };
+        let (dark, backdrop) =
+            appearance::sync(&self.state.settings, self.system_accent, window, cx);
         div()
             .relative()
             .flex()
@@ -856,15 +1029,18 @@ impl Render for Desktop {
             .text_size(px(13.))
             .line_height(px(18.))
             .when(cfg!(windows), |el| el.font_family("Segoe UI"))
-            .text_color(rgb(if dark { 0xf5f5f7 } else { 0x1d1d1f }))
-            .bg(rgb(base))
-            .child(glow(135., blue))
-            .child(glow(315., violet))
+            .text_color(foreground(dark))
+            .bg(rgb(if dark { 0x1e1e1f } else { 0xf2f2f5 }))
+            .when(!self.state.settings.simple_style, |el| {
+                el.child(
+                    img(backdrop)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
+                )
+            })
             .child(self.sidebar(dark, window, cx))
-            .child(self.content(dark, window, cx).with_animation(
-                ("page-enter", self.page as usize),
-                Animation::new(std::time::Duration::from_millis(140)),
-                |panel, delta| panel.opacity(1. - 0.42 * (1. - delta).powi(2)),
-            ))
+            .child(self.content(dark, window, cx))
     }
 }
