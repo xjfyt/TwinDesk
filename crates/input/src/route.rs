@@ -22,6 +22,15 @@ const REFRESH_LAYOUT: Duration = Duration::from_millis(400);
 // Reserve queue space for releases, clicks and heartbeats during bulk sends.
 const MOVE_BACKLOG: usize = 8;
 
+// The Linux C helper echoes numeric IDs only. Use a local sequence, never
+// a peer-supplied route ID. Reserve a range away from config and ping IDs.
+#[cfg(target_os = "linux")]
+fn next_layout_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(super) struct Route {
     pub mode: Mode,
     id: u64,
@@ -61,6 +70,9 @@ impl Route {
             keyboard,
             keys: Keys::default(),
             refresh_at: None,
+            #[cfg(target_os = "linux")]
+            layout_generation: next_layout_id(),
+            #[cfg(not(target_os = "linux"))]
             layout_generation: 0,
             gestures: None,
             swap: false,
@@ -103,6 +115,12 @@ impl Route {
         if self.pending { ACCEPT } else { SILENCE }
     }
 
+    #[cfg(target_os = "linux")]
+    fn layout_request(&self) -> u64 {
+        self.layout_generation
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn layout_request(&self) -> String {
         format!(
             "layout:{:?}:{}:{}",
@@ -149,7 +167,7 @@ impl Worker {
         if let Some(route) = &self.route
             && route.keyboard
         {
-            if route.mode == Mode::Driving {
+            if route.mode == Mode::Driving && !cfg!(target_os = "linux") {
                 self.native(json!({"cmd":"caps", "id":format!("caps:{}", route.id)}))?;
             }
             self.native(json!({"cmd":"keyLayout", "id":route.layout_request()}))?;
@@ -187,6 +205,9 @@ impl Worker {
     }
 
     fn locks(&mut self, m: &Value) -> Result<()> {
+        if cfg!(target_os = "linux") {
+            return Ok(());
+        }
         let Some(r) = self
             .route
             .as_mut()
@@ -268,7 +289,14 @@ impl Worker {
             && route.refresh_at.is_some_and(|t| now >= t)
         {
             route.refresh_at = None;
-            route.layout_generation += 1;
+            #[cfg(target_os = "linux")]
+            {
+                route.layout_generation = next_layout_id();
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                route.layout_generation += 1;
+            }
             let id = route.layout_request();
             self.native(json!({"cmd":"keyLayout", "id":id}))?;
         }

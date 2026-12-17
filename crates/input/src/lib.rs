@@ -102,8 +102,10 @@ pub enum Event {
 
 const OS: &str = if cfg!(target_os = "macos") {
     "mac"
-} else {
+} else if cfg!(windows) {
     "win"
+} else {
+    "linux"
 };
 const DISPLAY_INTERVAL: Duration = Duration::from_secs(3);
 const QUEUE_WAIT: Duration = Duration::from_millis(10);
@@ -527,7 +529,7 @@ impl Worker {
             if let Some(displays) = geometry::local_displays() {
                 self.display_change(displays)?;
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
             self.native(json!({"cmd":"displays", "id":native::DISPLAYS}))?;
         }
         self.tick_route(commands)
@@ -566,7 +568,11 @@ impl Worker {
                 self.notify(Event::Biometric(message));
                 Ok(())
             }
-            None if message["id"].is_string() => self.keyboard_reply(&message),
+            None if message["id"].is_string()
+                || (cfg!(target_os = "linux") && message["layout"].is_object()) =>
+            {
+                self.keyboard_reply(&message)
+            }
             None if message["id"] == native::DISPLAYS && message["ok"] == true => {
                 if let Some(displays) = geometry::helper_displays(&message["displays"]) {
                     self.display_change(displays)?;

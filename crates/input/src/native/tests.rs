@@ -156,3 +156,32 @@ fn explicit_switch_skips_corners_but_respects_policy_and_shake_preference() {
     assert!(driver.worker.route.is_none());
     assert_eq!(driver.wire.try_recv().unwrap()["t"], "kvm.release");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_numeric_layout_reply_is_scoped_to_this_route() {
+    let mut driver = desktop(false);
+    let mut peer = desktop(false);
+    driver.worker.helper_event("hotkey", &Value::Null).unwrap();
+    peer.worker.wire(driver.wire.try_recv().unwrap()).unwrap();
+    driver.worker.wire(peer.wire.try_recv().unwrap()).unwrap();
+    let request = driver
+        .native
+        .drain()
+        .find(|m| m["cmd"] == "keyLayout")
+        .unwrap();
+    let id = request["id"].as_u64().unwrap();
+    for (reply, letter) in [(id, "z"), (id - 1, "y")] {
+        driver
+            .worker
+            .native_message(json!({
+                "id":reply,"ok":true,"layout":{"KeyY":letter},"type":true
+            }))
+            .unwrap();
+    }
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"KeyY"}}))
+        .unwrap();
+    assert_eq!(driver.wire.try_recv().unwrap()["ch"], "z");
+}

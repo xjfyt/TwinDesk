@@ -25,6 +25,7 @@ pub(super) struct Session {
     pub local_id: String,
     pub peer_id: String,
     pub resume: files::ResumeStore,
+    #[cfg(any(target_os = "macos", windows))]
     pub lan: bool,
 }
 

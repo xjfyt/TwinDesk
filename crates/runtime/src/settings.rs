@@ -137,7 +137,7 @@ impl Default for Preferences {
             instant: true,
             send_files: true,
             receive_files: directory.is_absolute(),
-            edge_drag: true,
+            edge_drag: !cfg!(target_os = "linux"),
             file_shortcuts: false,
             directory,
         }
@@ -160,7 +160,7 @@ impl Preferences {
             && self.driven
             && self.send_files
             && self.receive_files
-            && self.edge_drag
+            && (cfg!(target_os = "linux") || self.edge_drag)
     }
 
     pub fn enable_recommended_sharing(&mut self) {
@@ -170,7 +170,7 @@ impl Preferences {
         self.driven = true;
         self.send_files = true;
         self.receive_files = self.directory.is_absolute();
-        self.edge_drag = true;
+        self.edge_drag = !cfg!(target_os = "linux");
     }
 
     pub(crate) fn input(&self) -> twindesk_input::Settings {
@@ -241,15 +241,21 @@ impl Preferences {
         twindesk_files::Settings {
             send: self.send_files,
             receive: self.receive_files,
-            copy: self.send_files && self.clipboard && self.send_clip,
-            paste: self.receive_files && self.clipboard && self.receive_clip,
+            copy: !cfg!(target_os = "linux") && self.send_files && self.clipboard && self.send_clip,
+            paste: !cfg!(target_os = "linux")
+                && self.receive_files
+                && self.clipboard
+                && self.receive_clip,
             directory: self.directory.clone(),
         }
     }
     pub(crate) fn drag(&self) -> twindesk_drag::Settings {
         // A one-way mouse route can carry files in both directions: the
         // driver can pick up files on the driven desktop on the way home.
-        let enabled = self.edge_drag && self.mouse && (self.drive || self.driven);
+        let enabled = !cfg!(target_os = "linux")
+            && self.edge_drag
+            && self.mouse
+            && (self.drive || self.driven);
         twindesk_drag::Settings {
             send: enabled && self.send_files,
             receive: enabled && self.receive_files,
@@ -333,6 +339,8 @@ pub(crate) fn helper() -> PathBuf {
     }
     let name = if cfg!(windows) {
         "macshare-winhelper.exe"
+    } else if cfg!(target_os = "linux") {
+        "macshare-linuxhelper"
     } else {
         "macshare-helper"
     };

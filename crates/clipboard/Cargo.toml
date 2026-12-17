@@ -10,11 +10,12 @@ anyhow.workspace = true
 flume.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
 tempfile.workspace = true
 twindesk-core.workspace = true
 base64 = "0.22"
 png = "0.18"
-image = { version = "0.25", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

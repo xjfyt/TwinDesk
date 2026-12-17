@@ -713,6 +713,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                             local_id: own_id.clone(),
                             peer_id: id,
                             resume: resume.clone(),
+                            #[cfg(any(target_os = "macos", windows))]
                             lan,
                         },
                         prefs.clone(),
@@ -759,6 +760,62 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_file_session_survives_unsupported_desktop_messages() {
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let profile = tempfile::tempdir().unwrap();
+        let prefs = Preferences {
+            directory: profile.path().to_owned(),
+            receive_files: true,
+            mouse: false,
+            keyboard: false,
+            // Even imported settings must not advertise unavailable features.
+            clipboard: true,
+            edge_drag: true,
+            ..Preferences::default()
+        };
+        let state = State {
+            view: Arc::new(Mutex::new(View::default())),
+            changed: flume::bounded(1).0,
+            history_dirty: flume::bounded(1).0,
+        };
+        let (incoming, rx) = flume::bounded(8);
+        let (tx, outgoing) = flume::bounded(32);
+        let active = Active::start(
+            active::Session {
+                profile: profile.path().to_owned(),
+                local_id: "one".into(),
+                peer_id: "two".into(),
+                resume: Default::default(),
+            },
+            prefs,
+            state,
+            tx,
+            rx,
+        );
+        for message in [
+            json!({"t":"clip","text":"ignored"}),
+            json!({"t":"device.hello","desktop":1}),
+            json!({"t":"file.offer","id":"probe","name":"item","size":3}),
+        ] {
+            incoming.send(message).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let message = outgoing.recv_deadline(deadline).unwrap();
+            if message["t"] == "file.accept" {
+                assert_eq!(message["id"], "probe");
+                break;
+            }
+        }
+        drop(active);
+        assert!(outgoing.is_disconnected());
+        assert_eq!(std::fs::read_dir(profile.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn pairing_replacement_clears_grants_across_restart_without_resetting_local_choices() {

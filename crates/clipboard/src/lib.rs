@@ -69,7 +69,11 @@ pub fn run_with_profile(
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = (id, settings, commands, events, outgoing, profile);
-        anyhow::bail!("剪贴板同步仅支持 Windows 和 macOS")
+        // The session router treats a disconnected worker as a fatal error.
+        // Keep its event port live and discard unsupported clipboard frames.
+        let _ = (id, settings, outgoing, profile);
+        let _ = events.try_send(Event::Status("剪贴板同步仅支持 Windows 和 macOS".into()));
+        while commands.recv().is_ok() {}
+        Ok(())
     }
 }
