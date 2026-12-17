@@ -14,6 +14,7 @@
 | TD-003 | 公开构建与开箱共享 | 已公开，首轮两端打包成功 | [首次运行](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50022379682) · [默认配置](../03-config/05-environment-variables.md) |
 | TD-004 | 一对一共享补齐与稳定性复查 | 开发中，待双机验收 | [连接](../04-modules/02-link.md) · [键鼠与拖放](../04-modules/03-input.md) · [剪贴板与传输](../04-modules/04-sharing.md) |
 | TD-005 | 六项桌面增强与 Windows 统一安装包 | Mac 本机打包通过，待 Windows 构建及真机验收 | [常驻与界面](../11-hosts/01-desktop/01-overview.md) · [快速通道](../04-modules/02-link.md) · [文件协作](../04-modules/04-sharing.md) · [登录与 UAC](../04-modules/05-professional.md) |
+| TD-006 | 断点撤销复查与双平台 Beta 自动发布 | 本地检查通过，待云端构建 | [构建说明](../06-build/01-local-build.md) · [预发布](https://github.com/xjfyt/TwinDesk-Rust/releases) |
 
 ## 二、当前证据与差距
 
@@ -28,6 +29,8 @@ TD-004 的 `c2db0157` 已通过[双平台构建](https://github.com/xjfyt/TwinDe
 TD-005 在 macOS ARM64 通过工作区检查、全目标 Clippy 及 34 项测试（核心 5、文件 9、输入 9、会话 9、运行时 2）。回环测试以临时身份配对，实际经过 TLS 和双向 fx2，核对分段与完整摘要；另用本机 UDP 验证移动与按键顺序及可靠副本去重。生物识别测试覆盖拒绝登记和服务失联时的状态清理，未调用指纹硬件。
 
 本机用上游固定提交执行 `CARGO_PROFILE_RELEASE_LTO=false sh scripts/package-macos.sh --source-root ../TwinDesk`，生成 Apple Silicon ZIP，`plutil` 和临时签名校验通过。Windows 目标的输入、会话、文件和运行时使用跳过 AWS-LC 原生构建的配置完成 Rust 交叉静态检查；已核对固定源码的七处替换，未验证 Windows 桌面链接、原生组件编译、安装或登录。
+
+TD-006 在 macOS ARM64 通过格式检查、工作区全目标 Clippy 和 35 项自动测试。文件模块新增连续撤销与恢复后新任务的回归。Windows 四个模块沿用上述交叉静态检查。工作流通过 actionlint 1.7.12，版本分配覆盖空标签与多位序号。
 
 ## 三、待验证
 

@@ -11,9 +11,9 @@ Windows 与 macOS 之间的一对一桌面共享客户端。控制窗口使用 G
 
 [![双平台构建](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)
 
-下载开发版：登录 GitHub，打开 [Desktop build](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)，选择成功的构建，在 **Artifacts** 下载 Windows x64 安装包或 macOS Apple Silicon 应用。产物保留 14 天。请核对构建提交，旧包的名称和功能可能不同。
+从 [GitHub Releases](https://github.com/xjfyt/TwinDesk-Rust/releases) 下载同一条 **Beta 预发布** 下的两个包。Windows x64 选 `-x64.exe`；macOS 13 及以上的 Apple Silicon 选 `-macOS-arm64.zip`。可用 `SHA256SUMS.txt` 核对下载内容。[首次连接](docs/02-getting-started/01-first-connection.md)
 
-上轮 [Windows 与 macOS 构建](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50031152009)已通过。本轮统一安装包、登录屏幕和 Touch ID 的验证进展见[迭代台账](docs/08-progress/04-iteration-ledger.md)。开发包尚未正式发布，两台真机之间的操作和界面对照留待后续验收。
+Beta 供开发验收。Windows 安装包未签名，Mac 应用为临时签名、未公证。Windows 升级前请先在「登录与 UAC」关闭并移除已启用的服务，再从托盘退出。双机操作、登录屏幕、Touch ID 和界面对照的验证进展见[迭代台账](docs/08-progress/04-iteration-ledger.md)。
 
 ## 二、从源码运行
 

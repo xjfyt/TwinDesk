@@ -7,7 +7,7 @@
 
 ## 一、配对
 
-在两台电脑上分别下载同一次 [Actions 构建](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)的开发包，解压后在 Windows 运行安装程序，在 Mac 解开内层 ZIP，保留完整的 `.app`。也可按[本地构建](../06-build/01-local-build.md)准备程序。确保局域网可达；如已安装原版，请先退出原版，避免占用 TCP 47800、UDP 47801。
+在 [Releases](https://github.com/xjfyt/TwinDesk-Rust/releases) 选择同一版 Beta。Windows x64 运行 EXE 安装包；Apple Silicon Mac（macOS 13+）解压 `-macOS-arm64.zip`，将完整的 `.app` 移到「应用程序」。也可按[本地构建](../06-build/01-local-build.md)准备程序。确保局域网可达；如已安装原版，请先退出原版，避免占用 TCP 47800、UDP 47801。
 
 1. 两端打开「连接」。在其中一端点击附近设备的「连接」，另一端保持等待。
 2. 若广播不可达，输入对方的 IPv4 地址和可选的 `:端口`。如 `192.168.1.8:47800`。
