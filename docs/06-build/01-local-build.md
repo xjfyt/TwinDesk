@@ -1,6 +1,6 @@
 # 本地构建
 
-> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/build-helper.sh`、`scripts/build-helper.ps1`、`scripts/package-professional.ps1`、`scripts/professional.iss`、`scripts/package-macos.sh`、`.github/workflows/desktop.yml`
+> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/build-helper.sh`、`scripts/build-helper.ps1`、`scripts/package-windows.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`.github/workflows/desktop.yml`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录或助手查找规则变化时更新
 > **最后验证** — 2026-12-17（构建入口核对，未做安装包验收）
@@ -21,22 +21,22 @@ cargo run --locked
 
 开发产物位于 `target/debug`，助手位于 `target/helpers`。单独复制程序时应把助手随附在程序同目录的 `helpers/` 下。覆盖目录见[环境变量](../03-config/05-environment-variables.md)。
 
-## 三、Windows Professional 安装包
+## 三、Windows 统一安装包
 
 在 Windows 安装 [Inno Setup 6.3 或更高版本](https://jrsoftware.org/isinfo.php) 和 [Windows 助手工具链](02-native-helper.md)。执行：
 
 ```powershell
 rustup target add x86_64-pc-windows-msvc
-.\scripts\package-professional.ps1
+.\scripts\package-windows.ps1
 ```
 
-构建入口读取 Cargo 版本，以 release 模式编译 x64 桌面，调用 `build-helper.ps1 -Professional`，最后用 ISCC 生成 `target/installer/TwinDesk-Rust-Professional-<版本>-x64.exe`。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向包含上游固定提交的本地 Git 仓库。包内只列出指定的桌面、助手、服务和许可文件。构建不运行安装程序，不启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。签名与实机安装待验证。
+构建入口读取 Cargo 版本，以 release 模式编译 x64 桌面，调用 `build-helper.ps1`，最后用 ISCC 生成 `target/installer/TwinDesk-Rust-<版本>-x64.exe`。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向包含上游固定提交的本地 Git 仓库。默认包含桌面、助手、Agent、服务、凭据提供程序和许可文件。保留旧 AppId 以便原位升级。构建和安装都不启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。签名与实机安装待验证。
 
 ## 四、macOS 与 GitHub Actions
 
-在 Apple Silicon 的 Mac 上执行 `sh scripts/package-macos.sh`。脚本构建 ARM64 桌面和原生助手，装入 `TwinDesk Rust.app`，使用本机临时签名并验证签名结构，再用 `ditto` 生成 `target/installer/TwinDesk-Rust-<版本>-macOS-arm64.zip`。开发包尚未使用 Developer ID 签名和公证。
+在 Apple Silicon 的 Mac 上执行 `sh scripts/package-macos.sh`。可传 `--source-root /path/to/TwinDesk` 从本地上游 3.3.5 检出读取助手和图标。脚本构建 ARM64 桌面和原生助手，装入 `TwinDesk Rust.app`，使用本机临时签名并验证签名结构，再用 `ditto` 生成 `target/installer/TwinDesk-Rust-<版本>-macOS-arm64.zip`。开发包尚未使用 Developer ID 签名和公证。
 
-[Desktop build](../../.github/workflows/desktop.yml) 支持手动触发。向 `rust` 推送工作区代码、根 Cargo 文件、工具链、脚本或工作流变更时也会触发。相同分支仅保留最新构建运行，纯文档改动不触发。两个平台分别执行文档、格式、Clippy 检查和核心、文件、剪贴板模块的自动测试，然后打包，成功的任务将产物上传至 [Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)，保留 14 天。为缩短迭代时间，CI 使用 release 配置并关闭 LTO。实际安装、启动与双机交互需单独记录。
+[Desktop build](../../.github/workflows/desktop.yml) 支持手动触发。向 `rust` 推送工作区代码、根 Cargo 文件、工具链、脚本或工作流变更时也会触发。相同分支仅保留最新构建运行，纯文档改动不触发。两个平台分别执行文档、格式、Clippy 检查和核心、文件、剪贴板、输入、会话、运行时模块的自动测试，然后打包，成功的任务将产物上传至 [Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)，保留 14 天。为缩短迭代时间，CI 使用 release 配置并关闭 LTO。实际安装、启动与双机交互需单独记录。
 
 ## 五、维护命令
 

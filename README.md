@@ -11,9 +11,9 @@ Windows 与 macOS 之间的一对一桌面共享客户端。控制窗口使用 G
 
 [![双平台构建](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)
 
-下载开发版：登录 GitHub，打开 [Desktop build](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)，选择成功的构建，在 **Artifacts** 下载 Windows Professional x64 安装包或 macOS Apple Silicon 应用。产物保留 14 天。
+下载开发版：登录 GitHub，打开 [Desktop build](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)，选择成功的构建，在 **Artifacts** 下载 Windows x64 安装包或 macOS Apple Silicon 应用。产物保留 14 天。请核对构建提交，旧包的名称和功能可能不同。
 
-首轮 [Windows 与 macOS 构建](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50022379682)已通过。开发包尚未正式发布，两台真机之间的操作和界面对照留待后续验收。查看[迭代台账](docs/08-progress/04-iteration-ledger.md)与[实施计划](docs/09-archive/plans/2026-12-17-desktop.md)。
+上轮 [Windows 与 macOS 构建](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50031152009)已通过。本轮统一安装包、登录屏幕和 Touch ID 的验证进展见[迭代台账](docs/08-progress/04-iteration-ledger.md)。开发包尚未正式发布，两台真机之间的操作和界面对照留待后续验收。
 
 ## 二、从源码运行
 
@@ -33,13 +33,13 @@ cargo run --locked
 cargo run --locked
 ```
 
-Windows Professional 的[登录与 UAC](docs/04-modules/05-professional.md)使用独立安装布局。按[构建说明](docs/06-build/01-local-build.md)运行 `.\scripts\package-professional.ps1` 生成 x64 安装包，再从 Windows 应用内启用已登录模式。服务和安装包尚未在 Windows 实机验证。
+Windows 只有一个版本，默认包含原 Pro 的[登录与 UAC](docs/04-modules/05-professional.md)组件。按[构建说明](docs/06-build/01-local-build.md)运行 `.\scripts\package-windows.ps1` 生成 x64 安装包。安装后，在本机应用内选择已登录模式或登录前控制，由 Windows 请求管理员授权。登录屏幕交接尚待真机验证。
 
 ### 3、连接两台电脑
 
 在两端打开「连接」，从一端选择附近的电脑，或输入对方的 IPv4 地址。核对六位配对码后在两端分别确认。新配置默认开启双向键鼠、文件收发与跨屏拖放。默认 Mac 在左、Windows 在右，可在「鼠标」中改变位置。旧配置可在「连接」页点「一键开启」。剪贴板同步和 Windows 登录与 UAC 需单独启用。详见[桌面操作与限制](docs/11-hosts/01-desktop/01-overview.md)。
 
-文件可以直接跨屏拖动，也可在「文件共享」选择发送，使用「暂停发送」和「继续发送」控制当前队列。需要用快捷键复制文件时，请先阅读[文件剪贴板](docs/04-modules/04-sharing.md)的启用条件。
+关闭窗口后可从菜单栏或托盘重新打开。在「通用」设置登录启动、常驻、触控板手势、输入法和传输记录。连接后自动协商 tdv2 输入及 fx/fx2 文件通道。「文件共享」分方向显示进度、速度和预计剩余时间，支持暂停及同进程内与同一设备重连续传。启用[文件快捷键](docs/04-modules/04-sharing.md)后，直接在 Finder 或资源管理器选中文件按 `Ctrl+Alt+C`，在对方目标文件夹按 `Ctrl+Alt+V`。Mac 上 Alt 对应 Option。
 
 ## 三、开发与许可
 

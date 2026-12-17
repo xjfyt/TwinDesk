@@ -25,6 +25,10 @@
 
 已保存的开关优先。「连接 → 一键开启」只启用上述共享方向，不重置目录、屏幕位置、速度、键位或剪贴板策略。删除配对与清空用户收到的文件是独立操作。
 
-「文件共享 → 使用系统文件快捷键」对应 `fileShortcuts`，默认关闭。快捷键依赖剪贴板和相应文件方向；[使用方法](../04-modules/04-sharing.md)。
+「文件共享 → 设置 → 使用系统文件快捷键」对应 `fileShortcuts`，默认关闭。快捷键依赖剪贴板和相应文件方向；[使用方法](../04-modules/04-sharing.md)。
+
+`keepRunning`、`gestures`、`inputSource`、`saveHistory` 默认开启，`touchId` 默认关闭。`transfers.json` 保存最近 50 条完成记录，关闭记录时删除。Mac 的 `touch-id.json` 只记录已登记的设备与密钥标识，随附助手把硬件密钥封装保存在应用支持目录的 `TwinDesk-Rust/unlock/`。
+
+登录时启动由系统管理，默认不注册。macOS 13+ 使用已打包应用的 `SMAppService`；Windows 使用当前账户的 `Run` 项，以 `--login` 启动并在托盘就绪后隐藏窗口。可在「通用」撤销，若系统阻止则按页面提示处理。
 
 Windows [登录与 UAC](../04-modules/05-professional.md) 的服务状态来自系统。设置了 `TWINDESK_HELPER` 或 `TWINDESK_PROFILE` 时仅使用普通模式。服务自身的系统目录为 `%ProgramData%\TwinDesk`，与上游同名服务共用。

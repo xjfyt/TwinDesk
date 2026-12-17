@@ -15,7 +15,7 @@
 2. 系统助手只执行本机模块构建的命令。网络元数据不能直接当作系统命令或本机绝对路径。
 3. 使用独立配置目录。不得把真实设备密钥、剪贴板内容、用户文件、日志或本地产物提交到 Git。
 4. 平台接口发生变化时核对两端协议。不得将本机编译结果记为跨设备通过。
-5. [Windows Professional](docs/04-modules/05-professional.md) 的管理操作只能由本机窗口发起。独立安装包使用 Inno Setup 6.3+；安装文件和用户选择启用服务是两个独立步骤。
+5. Windows 使用 `scripts/package-windows.ps1` 和 Inno Setup 6.3+ 构建唯一安装包，默认包含[登录与 UAC](docs/04-modules/05-professional.md)组件。管理操作只能由本机窗口发起；安装文件和用户选择启用服务是两个独立步骤。机器节点只读已授权配对，仅允许键鼠。
 6. `rust` 分支代码和构建入口变更会触发 [Desktop build](.github/workflows/desktop.yml)。产物仅供开发验收，实际结果以对应提交的 Actions 记录为准。
 
 ## 三、文档与提交
