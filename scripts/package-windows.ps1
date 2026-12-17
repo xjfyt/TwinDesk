@@ -10,7 +10,7 @@ if ($env:OS -ne 'Windows_NT' -or -not (Test-Path -LiteralPath $Iscc -PathType Le
     throw 'Build on Windows with Inno Setup 6.3 or newer. Pass -Iscc for a custom compiler location.'
 }
 $compiler = (Resolve-Path -LiteralPath $Iscc).ProviderPath
-$options = @{ Professional = $true }
+$options = @{}
 if ($SourceRoot) { $options.SourceRoot = (Resolve-Path -LiteralPath $SourceRoot).ProviderPath }
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
@@ -21,7 +21,7 @@ try {
     & cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target -p twindesk-desktop
     if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
     & "$PSScriptRoot\build-helper.ps1" @options
-    & $compiler "/DDesktopVersion=$version" "$PSScriptRoot\professional.iss"
+    & $compiler "/DDesktopVersion=$version" "$PSScriptRoot\windows.iss"
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }
 } finally {
     Pop-Location

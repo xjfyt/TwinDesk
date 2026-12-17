@@ -48,7 +48,8 @@ if [ -z "$source_root" ]; then
     git -C "$source_root" remote add origin https://github.com/InukaAsith/TwinDesk.git
     git -C "$source_root" fetch --depth=1 --no-tags --filter=blob:none origin "$revision"
     git -C "$source_root" sparse-checkout set --no-cone \
-        /LICENSE /mac-helper/Sources/macshare-helper/ /mac-helper/Sources/VirtualDisplayBridge/include/
+        /LICENSE /mac-helper/Sources/macshare-helper/ /mac-helper/Sources/VirtualDisplayBridge/include/ \
+        /shared/icon/teindesk.icns
     git -C "$source_root" checkout -q --detach "$revision"
 fi
 
@@ -63,6 +64,10 @@ for file in "$helper/main.swift" "$helper/Info.plist" "$bridge/module.modulemap"
 done
 
 cp "$helper/Info.plist" "$work/Info.plist"
+mkdir "$work/swift"
+cp "$helper"/*.swift "$work/swift/"
+sed -i '' 's|"TwinDesk/unlock"|"TwinDesk-Rust/unlock"|' "$work/swift/Unlock.swift"
+grep -q '"TwinDesk-Rust/unlock"' "$work/swift/Unlock.swift"
 plutil -replace CFBundleIdentifier -string org.twindesk.rust.helper "$work/Info.plist"
 plutil -replace CFBundleName -string "TwinDesk Rust Helper" "$work/Info.plist"
 xcrun --sdk macosx swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
@@ -72,6 +77,7 @@ xcrun --sdk macosx swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
     -framework CoreBluetooth -framework CoreWLAN -framework CoreLocation \
     -framework LocalAuthentication -framework CryptoKit -lsqlite3 \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" \
-    "$helper"/*.swift -o "$work/macshare-helper"
+    "$work/swift"/*.swift -o "$work/macshare-helper"
 mv -f "$work/macshare-helper" "$out/macshare-helper"
+cp "$source_root/shared/icon/teindesk.icns" "$out/TwinDesk.icns"
 echo "Built $out/macshare-helper ($arch)"

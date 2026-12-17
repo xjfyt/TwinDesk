@@ -29,7 +29,7 @@ jobs:
             target: aarch64-apple-darwin
             artifact: target/installer/*.zip
           - os: windows-2025
-            name: Windows-Professional-x64
+            name: Windows-x64
             target: x86_64-pc-windows-msvc
             artifact: target/installer/*.exe
     runs-on: ${{ matrix.os }}
@@ -58,14 +58,14 @@ jobs:
           key: desktop-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml') }}
       - run: cargo clippy --release --locked --workspace --target ${{ matrix.target }} -- -D warnings
       - name: Check crossing, clipboard and transfer invariants
-        run: cargo test --release --locked -p twindesk-core -p twindesk-files -p twindesk-clipboard --lib --tests --target ${{ matrix.target }}
+        run: cargo test --release --locked -p twindesk-core -p twindesk-files -p twindesk-clipboard -p twindesk-input -p twindesk-session -p twindesk-runtime --lib --tests --target ${{ matrix.target }}
       - name: Bundle macOS app
         if: runner.os == 'macOS'
         run: sh scripts/package-macos.sh
-      - name: Package Windows Professional
+      - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .\scripts\package-professional.ps1
+        run: .\scripts\package-windows.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TwinDesk-Rust-${{ matrix.name }}-${{ github.run_number }}

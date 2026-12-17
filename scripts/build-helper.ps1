@@ -4,8 +4,7 @@
 [CmdletBinding()]
 param(
     [ValidateNotNullOrEmpty()][string]$SourceRoot,
-    [ValidatePattern('^10\.\d+\.\d+\.\d+$')][string]$SdkVersion,
-    [switch]$Professional
+    [ValidatePattern('^10\.\d+\.\d+\.\d+$')][string]$SdkVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,28 +49,24 @@ function Build-Executable {
 }
 
 $target = Join-Path (Split-Path -Parent $PSScriptRoot) 'target'
-$out = if ($Professional) { Join-Path $target 'professional' } else { $target }
 $work = Join-Path $target "helper.$([guid]::NewGuid().ToString('N'))"
 [void][IO.Directory]::CreateDirectory($work)
 try {
-    if (-not $SourceRoot -or $Professional) {
-        # Professional always uses the pinned commit, including with a local Git source.
-        $revision = '3f1671592f6dd94fff7ad9b9904aca481a447766'
-        $origin = if ($SourceRoot) {
-            (Resolve-Path -LiteralPath $SourceRoot).ProviderPath
-        } else {
-            'https://github.com/InukaAsith/TwinDesk.git'
-        }
-        $paths = @('/LICENSE', '/windows-helper/src/')
-        if ($Professional) { $paths += '/windows/fullkvm/service/' }
-        $SourceRoot = Join-Path $work 'src'
-        [void][IO.Directory]::CreateDirectory($SourceRoot)
-        Invoke-SourceGit init -q
-        Invoke-SourceGit remote add origin $origin
-        Invoke-SourceGit fetch --depth=1 --no-tags --filter=blob:none origin $revision
-        Invoke-SourceGit sparse-checkout set --no-cone @paths
-        Invoke-SourceGit checkout -q --detach $revision
+    # Always use the pinned commit, including with a local Git source.
+    $revision = '3f1671592f6dd94fff7ad9b9904aca481a447766'
+    $origin = if ($SourceRoot) {
+        (Resolve-Path -LiteralPath $SourceRoot).ProviderPath
+    } else {
+        'https://github.com/InukaAsith/TwinDesk.git'
     }
+    $paths = @('/LICENSE', '/windows-helper/src/', '/windows/fullkvm/service/', '/windows/fullkvm/unlock/', '/windows/installer/icon.ico')
+    $SourceRoot = Join-Path $work 'src'
+    [void][IO.Directory]::CreateDirectory($SourceRoot)
+    Invoke-SourceGit init -q
+    Invoke-SourceGit remote add origin $origin
+    Invoke-SourceGit fetch --depth=1 --no-tags --filter=blob:none origin $revision
+    Invoke-SourceGit sparse-checkout set --no-cone @paths
+    Invoke-SourceGit checkout -q --detach $revision
 
     $src = Join-Path $SourceRoot 'windows-helper\src'
     if (-not (Test-Path -LiteralPath (Join-Path $src 'Program.cs') -PathType Leaf)) {
@@ -88,24 +83,64 @@ try {
 
     $helper = 'helpers\macshare-winhelper.exe'
     Build-Executable $helper $src $references
-    $artifacts = @($helper)
-    if ($Professional) {
-        # Service.cs: Paths.AppRoot walks up three directories from the service's bin.
-        $agent = 'windows-helper\bin\macshare-winhelper-agent.exe'
-        $service = 'windows\fullkvm\bin\twindesk-fullkvm.exe'
-        Build-Executable $agent $src ($references + '/define:MULTI;FULLKVM')
-        Build-Executable $service (Join-Path $SourceRoot 'windows\fullkvm\service') @(
-            '/r:System.ServiceProcess.dll', '/r:System.Web.Extensions.dll', '/r:System.Core.dll'
-        )
-        $artifacts += $agent, $service
+    # Service.cs: Paths.AppRoot walks up three directories from the service's bin.
+    $agent = 'windows-helper\bin\macshare-winhelper-agent.exe'
+    $service = 'windows\fullkvm\bin\twindesk-fullkvm.exe'
+    Build-Executable $agent $src ($references + '/define:MULTI;FULLKVM')
+    # Adapt only the temporary checkout. The native setup dialog supplies the
+    # account locally; never accept a password in the staged enrollment.
+    $serviceSrc = Join-Path $SourceRoot 'windows\fullkvm\service'
+    Copy-Item -LiteralPath "$PSScriptRoot\Enrollment.cs" -Destination $serviceSrc
+    # Enrollment writes the key inventory, not the console configuration.
+    # Invalidate pending approvals without tearing down the active input pipe.
+    $manager = Join-Path $serviceSrc 'Service.cs'
+    $source = [IO.File]::ReadAllText($manager)
+    $marker = 'if (command == 128) { cfg = Config.Read();'
+    if (!$source.Contains($marker)) { throw 'Unexpected Full KVM service commands.' }
+    $source = $source.Replace($marker, 'if (command == 129) { if (unlock != null) unlock.ClientGone(); return; } ' + $marker)
+    [IO.File]::WriteAllText($manager, $source)
+    $unlock = Join-Path $serviceSrc 'Unlock.cs'
+    $text = [IO.File]::ReadAllText($unlock)
+    $edits = [ordered]@{
+        'Win.Json.DeserializeObject(File.ReadAllText(stage)) as Dictionary<string, object>' = 'Enrollment.Read(stage)'
+        'public long added = 0;' = 'public string peer = ""; public long added = 0;'
+        'k["id"] = v.Value.id;' = 'k["peer"] = v.Value.peer; k["id"] = v.Value.id;'
+        'nk.vault = UnlockCrypto.Seal' = 'nk.peer = Str(s, "peer"); nk.vault = UnlockCrypto.Seal'
+        'sc.ExecuteCommand(128);' = 'sc.ExecuteCommand(129);'
+        'open.Clear();' = 'open.Clear(); approved.Clear();'
     }
+    foreach ($match in $edits.Keys) {
+        if (-not $text.Contains($match)) { throw 'Unexpected Full KVM enrollment source.' }
+        $text = $text.Replace($match, $edits[$match])
+    }
+    [IO.File]::WriteAllText($unlock, $text)
+    Build-Executable $service $serviceSrc @(
+        '/r:System.ServiceProcess.dll', '/r:System.Web.Extensions.dll', '/r:System.Core.dll', '/r:System.Security.dll'
+    )
+    $provider = 'windows\fullkvm\bin\TwinDeskUnlock.dll'
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (-not $vs) { throw 'Install Visual Studio with x64 C++ tools.' }
+    $env:TD_VCVARS = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+    Push-Location (Join-Path $SourceRoot 'windows\fullkvm\unlock')
+    try {
+        & cmd.exe /d /c 'call "%TD_VCVARS%" && cl /nologo /LD /O2 /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE TwinDeskUnlock.cpp /Fe:TwinDeskUnlock.dll /link /DEF:TwinDeskUnlock.def'
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot build the x64 credential provider.' }
+        Move-Item -LiteralPath 'TwinDeskUnlock.dll' -Destination (Join-Path $work $provider)
+    } finally {
+        Pop-Location
+        Remove-Item Env:TD_VCVARS
+    }
+    $icon = 'helpers\TwinDesk.ico'
+    Copy-Item -LiteralPath "$SourceRoot\windows\installer\icon.ico" -Destination (Join-Path $work $icon)
+    $artifacts = @($helper, $agent, $service, $provider, $icon)
 
     # Publish only after every requested executable has compiled.
     foreach ($artifact in $artifacts) {
-        $destination = Join-Path $out $artifact
+        $destination = Join-Path $target $artifact
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
         Move-Item -LiteralPath (Join-Path $work $artifact) -Destination $destination -Force
-        Write-Host "Built $destination (AnyCPU, SDK $SdkVersion)"
+        Write-Host "Built $destination (SDK $SdkVersion)"
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force

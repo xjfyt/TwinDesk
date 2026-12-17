@@ -6,13 +6,13 @@ target=aarch64-apple-darwin
 version=$(cargo metadata --locked --no-deps --format-version 1 |
     node -pe 'JSON.parse(require("fs").readFileSync(0)).packages.find(p => p.name === "twindesk-desktop").version')
 cargo build --release --locked --target "$target" --target-dir target -p twindesk-desktop
-./scripts/build-helper.sh --arch arm64
+./scripts/build-helper.sh "$@" --arch arm64
 work=$(mktemp -d target/mac-package.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 app="$work/TwinDesk Rust.app"
 bin="$app/Contents/MacOS"
 mkdir -p "$bin/helpers" "$app/Contents/Resources" target/installer
-cp LICENSE NOTICE "$app/Contents/Resources/"
+cp LICENSE NOTICE target/helpers/TwinDesk.icns "$app/Contents/Resources/"
 cp "target/$target/release/twindesk-desktop" "$bin/"
 cp target/helpers/macshare-helper "$bin/helpers/"
 cat >"$app/Contents/Info.plist" <<EOF
@@ -22,12 +22,14 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>org.twindesk.rust</string>
   <key>CFBundleExecutable</key><string>twindesk-desktop</string>
   <key>CFBundleName</key><string>TwinDesk Rust</string>
+  <key>CFBundleIconFile</key><string>TwinDesk.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>发现并连接局域网中的已配对电脑，以共享键鼠和文件。</string>
+  <key>NSAppleEventsUsageDescription</key><string>按下文件复制或粘贴快捷键时，读取 Finder 中选中的文件或当前文件夹。</string>
 </dict></plist>
 EOF
 plutil -lint "$app/Contents/Info.plist"
