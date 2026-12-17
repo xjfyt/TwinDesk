@@ -10,11 +10,11 @@ use gpui_kit::{
 };
 use std::sync::Arc;
 use twindesk_core::{Mode, crossing::Side};
-use twindesk_runtime::{Action, Command, Preferences};
+use twindesk_runtime::{Action, Command, Preferences, ProOperation};
 use twindesk_session::discovery::Platform;
 
 // Original paths and tile colours: mac/control.js and mac/ui-*.js.
-const TABS: [(Page, &str, u32, u32, &str); 5] = [
+const TABS: [(Page, &str, u32, u32, &str); 6] = [
     (
         Page::Connection,
         "连接",
@@ -35,6 +35,13 @@ const TABS: [(Page, &str, u32, u32, &str); 5] = [
         0xd1d1d6,
         0x8e8e93,
         "M2.5 6h15v8h-15z M5.5 9h1 M8.5 9h1 M11.5 9h1 M14.5 9h0 M6.5 11.5h7",
+    ),
+    (
+        Page::Professional,
+        "登录与 UAC",
+        0x5ac8fa,
+        0x007aff,
+        "M10 2.5l6 2v5q0 5-6 8-6-3-6-8v-5z M7.5 9.5l2 2 3.5-4",
     ),
     (
         Page::Clipboard,
@@ -391,6 +398,55 @@ impl Desktop {
         body.child(state.input.clone())
     }
 
+    fn professional(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let state = &self.state;
+        let pro = &state.professional;
+        let connected = state.peer.is_some() || state.code.is_some();
+        let (operation, label) = if pro.enabled {
+            (ProOperation::Disable, "关闭并移除服务")
+        } else {
+            (ProOperation::Enable, "启用已登录模式")
+        };
+        let route = if state.via_service {
+            "已连接 Full KVM"
+        } else if state.peer.is_none() {
+            "等待设备连接"
+        } else if !state.settings.mouse || !(state.settings.drive || state.settings.driven) {
+            "未开启鼠标共享或控制方向"
+        } else if pro.active {
+            "尚未接通服务，请检查状态后重连"
+        } else {
+            "普通模式"
+        };
+        let refresh = Button::new("pro-refresh")
+            .label("刷新")
+            .disabled(pro.busy || state.port == 0)
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.submit(Command::Professional(ProOperation::Refresh), cx)
+            }));
+        let change = Button::new("pro-change")
+            .label(label)
+            .disabled(pro.busy || !pro.available || connected || state.port == 0)
+            .on_click(
+                cx.listener(move |app, _, _, cx| app.submit(Command::Professional(operation), cx)),
+            );
+        let mut body = div().v_flex().gap(px(14.))
+            .child("TwinDesk Professional · Windows")
+            .child("登录 Windows 后，使用另一台电脑的键鼠操作管理员窗口、UAC 提示和锁屏，或按 Ctrl+Alt+Del。")
+            .child(card(dark)
+                .child(row(pro.message.clone()).child(refresh))
+                .child(row("当前键鼠通道").child(route)))
+            .child("开启后，允许控制本机的已配对电脑也能确认管理员提示。启用和关闭都需要在本机获得管理员批准。")
+            .child(card(dark).child(row("已登录模式").child(change)));
+        if connected {
+            body = body.child("更改模式前，请先到「连接」页断开连接或取消配对。");
+        }
+        if !state.input.is_empty() {
+            body = body.child(state.input.clone());
+        }
+        body.child("重启或注销后，需先在本机登录 Windows 并打开 TwinDesk。")
+    }
+
     fn clipboard(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let p = &self.state.settings;
         div()
@@ -571,6 +627,7 @@ impl Desktop {
         content.child(match self.page {
             Page::Connection => self.connection(dark, cx),
             Page::Mouse | Page::Keyboard => self.control(dark, cx),
+            Page::Professional => self.professional(dark, cx),
             Page::Clipboard => self.clipboard(dark, cx),
             Page::Files => self.files(dark, cx),
         })
@@ -643,6 +700,9 @@ impl Render for Desktop {
                     ),
             );
         for (page, label, a, b, path) in TABS {
+            if page == Page::Professional && !cfg!(windows) {
+                continue;
+            }
             if matches!(page, Page::Mouse | Page::Clipboard) {
                 sidebar = sidebar.child(div().h(px(10.)));
             }

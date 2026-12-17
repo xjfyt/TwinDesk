@@ -17,6 +17,7 @@ enum Page {
     Connection,
     Mouse,
     Keyboard,
+    Professional,
     Clipboard,
     Files,
 }
