@@ -10,3 +10,5 @@ twindesk-core.workspace = true
 twindesk-runtime.workspace = true
 twindesk-session.workspace = true
 gpui-kit = "=1.0.0"
+global-hotkey = "=0.11.0"
+flume.workspace = true
