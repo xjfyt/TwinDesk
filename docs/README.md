@@ -13,7 +13,7 @@
 | 01 概览 | [整体架构](01-overview/02-architecture.md) |
 | 02 入门 | [首次连接](02-getting-started/01-first-connection.md) |
 | 03 配置 | [环境变量与数据目录](03-config/05-environment-variables.md) |
-| 04 模块 | [模块总览](04-modules/01-overview.md) · [连接](04-modules/02-link.md) · [键鼠与拖放](04-modules/03-input.md) · [剪贴板与传输](04-modules/04-sharing.md) |
+| 04 模块 | [模块总览](04-modules/01-overview.md) · [连接](04-modules/02-link.md) · [键鼠与拖放](04-modules/03-input.md) · [剪贴板与传输](04-modules/04-sharing.md) · [Windows 登录与 UAC](04-modules/05-professional.md) |
 | 05 维护 | [开发与验收](05-maintenance/01-coding-standards.md) |
 | 06 构建 | [本地构建](06-build/01-local-build.md) · [原生助手](06-build/02-native-helper.md) |
 | 07 借鉴 | [MiWork 工程实践](07-inspired/projects/miwork.md) |

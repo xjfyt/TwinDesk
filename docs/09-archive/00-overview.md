@@ -8,3 +8,4 @@
 `CURRENT` 表示当前采用的规划。功能现状以[模块文档](../04-modules/01-overview.md)和[台账](../08-progress/04-iteration-ledger.md)为准。
 
 - `CURRENT` [2026-12-17 双平台一对一桌面共享](plans/2026-12-17-desktop.md)
+- `CURRENT` [2026-12-17 Windows Professional 登录与 UAC](plans/2026-12-17-professional.md)

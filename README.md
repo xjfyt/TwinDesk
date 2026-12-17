@@ -29,6 +29,8 @@ cargo run --locked
 cargo run --locked
 ```
 
+Windows Professional 的[登录与 UAC](docs/04-modules/05-professional.md)使用独立安装布局。按[构建说明](docs/06-build/01-local-build.md)运行 `.\scripts\package-professional.ps1` 生成 x64 安装包，再从 Windows 应用内启用已登录模式。服务和安装包尚未在 Windows 实机验证。
+
 ### 3、连接两台电脑
 
 在两端打开「连接」，从一端选择附近的电脑，或输入对方的 IPv4 地址。核对六位配对码后在两端分别确认。在「鼠标」里设置对方屏幕位置，在「剪贴板」和「文件共享」里选择收发方向。详细设置见[桌面操作与限制](docs/11-hosts/01-desktop/01-overview.md)。

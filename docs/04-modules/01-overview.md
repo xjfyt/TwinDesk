@@ -13,7 +13,7 @@
 |---|---|
 | `crates/core` | 跨屏几何、输入模式、复制时间顺序、流式分块与临时文件 |
 | `crates/session` | [局域网发现、配对和加密会话](02-link.md) |
-| `crates/input` | [助手进程与输入所有权](03-input.md) |
+| `crates/input` | [助手进程与输入所有权](03-input.md)、[Windows Professional 服务管理和输入通道](05-professional.md) |
 | `crates/drag` | [跨屏文件清单、投放和系统拖动](03-input.md) |
 | `crates/clipboard` | [系统剪贴板与同步策略](04-sharing.md) |
 | `crates/files` | [普通发送、目录批次与接收](04-sharing.md) |
