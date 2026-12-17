@@ -1,0 +1,21 @@
+[package]
+name = "twindesk-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flume.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+dirs = "7"
+hostname = "0.4"
+twindesk-core.workspace = true
+twindesk-input.workspace = true
+twindesk-clipboard.workspace = true
+twindesk-files.workspace = true
+twindesk-drag.workspace = true
+twindesk-session.workspace = true

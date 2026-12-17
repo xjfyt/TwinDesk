@@ -1,0 +1,24 @@
+# 环境变量与数据目录
+
+> **对应代码** — `crates/runtime/src/settings.rs`、`crates/runtime/src/lib.rs`、`crates/session/src/discovery.rs`
+>
+> **维护提示** — 环境变量、存储位置、默认值和接收权限变化时更新
+> **最后验证** — 2026-12-17（源码核对）
+
+## 一、启动参数
+
+启动前在当前进程环境配置，默认值适用于局域网一对一连接。
+
+| 名称 | 默认 | 用途 |
+|---|---|---|
+| `TWINDESK_PROFILE` | 系统本地数据目录下的 `TwinDesk-Rust` | 绝对路径，隔离身份、配对和设置 |
+| `TWINDESK_NAME` | 主机名 | 对外广播的显示名称 |
+| `TWINDESK_PORT` | `47800` | WSS 监听端口，手工拨号未填写端口时使用 47800 |
+| `TWINDESK_DISCOVERY_PORT` | `47801` | UDP 广播、发现和响应，两端须一致 |
+| `TWINDESK_HELPER` | 可执行文件同级 `helpers/`，开发构建回退到 `target/helpers/` | 本地助手的绝对路径 |
+
+## 二、持久化
+
+默认目录为 macOS `~/Library/Application Support/TwinDesk-Rust`、Windows `%LOCALAPPDATA%\TwinDesk-Rust`。`desktop.lock` 防止重复打开同一配置。`settings.json` 通过同目录临时文件落盘后替换。配置损坏会提示错误，不自动打开权限。
+
+初始关闭鼠标、剪贴板、文件接收和跨屏拖放；键盘跟随依赖鼠标共享。文件接收位置默认在「下载」目录下的 `TwinDesk`，找不到下载目录时回退用户主目录。删除配对与清空用户收到的文件是独立操作。

@@ -1,0 +1,22 @@
+# 桌面命令与事件
+
+> **对应代码** — `crates/runtime/src/lib.rs`、`crates/runtime/src/active.rs`、`crates/desktop/src/main.rs`
+>
+> **维护提示** — 命令、权限、取消语义或视图字段变化时更新
+> **最后验证** — 2026-12-17（接口核对）
+
+## 一、进程内命令
+
+`Runtime::submit` 只表示命令进入队列。同步失败立即返回错误，实际连接、保存、传输结果由 `View` 反馈。
+
+| 命令 | 语义 |
+|---|---|
+| `Refresh`、`Connect` | 请求再次广播发现、连接指定 IPv4 地址和端口 |
+| `Confirm`、`Cancel` | 确认当前展示的配对码、取消进行中的协商 |
+| `Disconnect`、`Forget` | 断开当前会话、移除本地保存的配对 |
+| `Save` | 验证并保存完整设置，通知受影响的工作线程 |
+| `Act(session, action)` | 仅接受当前会话的 `Send`、`Copy`、`CopyFiles`、`PasteFiles`、`CancelFiles` 和 `Home` |
+
+## 二、状态通知
+
+`updates` 只表示快照发生变化。读取 `snapshot()` 获得当前连接、已保存的设备、本机地址、发现列表、功能开关和最近状态。`paste` 只携带本地生成的一次性标识和文件数。断开使当前动作失效。`shutdown()` 关闭命令入口，返回供退出路径等待的线程句柄。业务队列与窗口刷新分离。
