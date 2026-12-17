@@ -7386,9 +7386,15 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "png",
+ "ring",
+ "security-framework",
+ "serde",
  "serde_json",
+ "tempfile",
  "twindesk-core",
  "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -7406,13 +7412,25 @@ dependencies = [
 name = "twindesk-desktop"
 version = "0.1.0-beta.1"
 dependencies = [
+ "dirs 6.0.0",
  "flume 0.11.1",
  "global-hotkey",
  "gpui-kit",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-service-management",
  "raw-window-handle",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
  "tray-icon",
  "twindesk-core",
  "twindesk-runtime",
@@ -7442,12 +7460,16 @@ name = "twindesk-files"
 version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "flume 0.11.1",
  "libc",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "twindesk-core",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
