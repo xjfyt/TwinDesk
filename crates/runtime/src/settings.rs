@@ -7,8 +7,8 @@ use std::{
 };
 use twindesk_core::crossing::Side;
 
-/// Sharing is opt-in. A fresh profile can pair without enabling system input
-/// monitoring, clipboard reads or writes to a download directory.
+/// Preferences apply only to an authenticated peer. Stored choices override
+/// the defaults, including explicit `false` values from older profiles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
@@ -37,8 +37,12 @@ pub struct Preferences {
 
 impl Default for Preferences {
     fn default() -> Self {
+        let directory = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .map(|p| p.join("TwinDesk"))
+            .unwrap_or_default();
         Self {
-            mouse: false,
+            mouse: true,
             keyboard: true,
             drive: true,
             driven: true,
@@ -60,17 +64,34 @@ impl Default for Preferences {
             pictures: false,
             instant: true,
             send_files: true,
-            receive_files: false,
-            edge_drag: false,
-            directory: dirs::download_dir()
-                .or_else(dirs::home_dir)
-                .map(|p| p.join("TwinDesk"))
-                .unwrap_or_default(),
+            receive_files: directory.is_absolute(),
+            edge_drag: true,
+            directory,
         }
     }
 }
 
 impl Preferences {
+    pub fn recommended_sharing(&self) -> bool {
+        self.mouse
+            && self.keyboard
+            && self.drive
+            && self.driven
+            && self.send_files
+            && self.receive_files
+            && self.edge_drag
+    }
+
+    pub fn enable_recommended_sharing(&mut self) {
+        self.mouse = true;
+        self.keyboard = true;
+        self.drive = true;
+        self.driven = true;
+        self.send_files = true;
+        self.receive_files = self.directory.is_absolute();
+        self.edge_drag = true;
+    }
+
     pub(crate) fn input(&self) -> twindesk_input::Settings {
         twindesk_input::Settings {
             enabled: self.mouse,
