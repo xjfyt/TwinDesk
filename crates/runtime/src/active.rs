@@ -276,7 +276,10 @@ fn serve(
                         .input
                         .push(input::Command::ArmDrag { wire_id, command })?,
                     drag::Event::Helper(m) => router.input.push(input::Command::DragHelper(m))?,
-                    drag::Event::Policy(on) => router.input.push(input::Command::DragPolicy(on))?,
+                    drag::Event::Policy(on) => {
+                        router.input.push(input::Command::DragPolicy(on))?;
+                        state.edit(|v| v.can_drag_to_peer = on);
+                    }
                     drag::Event::Status(text) => state.edit(|v| v.drag = text),
                 },
                 Next::Files(e) => state.edit(|v| {
@@ -300,7 +303,11 @@ fn serve(
                             let percent = bytes.saturating_mul(100).checked_div(total).unwrap_or(0);
                             format!("{direction} {name} · {percent}%")
                         }
-                        files::Event::Done(path) => format!("已完成：{}", path.display()),
+                        files::Event::Done(path) => {
+                            let message = format!("已接收：{}", path.display());
+                            v.last_received = Some(path);
+                            message
+                        }
                     }
                 }),
             }

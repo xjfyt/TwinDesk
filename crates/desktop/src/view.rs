@@ -6,6 +6,7 @@ use gpui_kit::{
         input::{Input, Textarea},
         switch::Switch,
     },
+    prelude::FluentBuilder,
     *,
 };
 use std::sync::Arc;
@@ -126,6 +127,13 @@ impl Desktop {
                     .py(px(16.))
                     .child(format!("与 {name} 配对"))
                     .child("请核对两台电脑上显示的六位数字。如果数字相同，在两边确认。")
+                    .when(state.settings.mouse && state.settings.driven, |card| {
+                        card.child(if state.professional.active {
+                            "配对后对方可控制本机，包括管理员窗口和 UAC 提示。"
+                        } else {
+                            "配对后对方可使用键鼠控制本机。"
+                        })
+                    })
                     .child(
                         div()
                             .text_size(px(32.))
@@ -212,6 +220,24 @@ impl Desktop {
                         )),
                 ),
             );
+        }
+        if state.port > 0 {
+            let p = &state.settings;
+            let sharing = if p.recommended_sharing() {
+                row("双向键鼠、文件收发与跨屏拖放").child("已开启")
+            } else if !p.directory.is_absolute() {
+                row("请先在「文件共享」中选择接收目录")
+            } else {
+                row("双向键鼠、文件收发与跨屏拖放").child(
+                    Button::new("recommended-sharing")
+                        .label("一键开启")
+                        .disabled(self.saving)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.save(Preferences::enable_recommended_sharing, cx)
+                        })),
+                )
+            };
+            body = body.child(card(dark).child(sharing));
         }
         let mut local = card(dark).child(row("这台电脑").child(state.name.clone()));
         if state.port > 0 {
@@ -571,10 +597,18 @@ impl Desktop {
             .child(card(dark).child(paste).child(div().pb(px(10.)).text_size(px(12.)).child(
                 "开启文件和剪贴板的对应方向后，可将系统剪贴板里的文件复制给对方。对方点击粘贴后，文件才传到接收目录。"
             )))
-            .child(if p.edge_drag && !p.mouse {
-                "跨屏拖放需要先开启鼠标共享。"
+            .child(if !p.edge_drag {
+                "跨屏拖放已关闭，仍可使用上方发送区。"
+            } else if !p.mouse || !p.drive || !p.send_files {
+                "拖到对方需开启共享鼠标、使用本机控制对方和发送文件。"
+            } else if !state.helper_installed {
+                "跨屏拖放需要安装原生助手。"
+            } else if state.peer.is_none() {
+                "连接后，按住文件拖过屏幕边缘即可发送。"
+            } else if !state.can_drag_to_peer {
+                "对方尚未允许拖入，请检查对方的鼠标控制、接收文件和跨屏拖放设置。"
             } else {
-                "跨屏拖放需要两台电脑都开启对应的文件收发方向。"
+                "对方已允许拖入。按住文件拖过屏幕边缘，在目标文件夹松开。"
             })
             .child(
                 card(dark).child(
@@ -591,7 +625,14 @@ impl Desktop {
                                 cx.listener(|app, _, _, cx| app.action(Action::CancelFiles, cx)),
                             ),
                     ),
-                ),
+                ).when_some(state.last_received.clone(), |card, path| {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    card.child(row(format!("最近接收：{name}")).child(
+                        Button::new("reveal-received")
+                            .label("在文件夹中显示")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path))),
+                    ))
+                }),
             )
             .child(state.drag.clone())
     }

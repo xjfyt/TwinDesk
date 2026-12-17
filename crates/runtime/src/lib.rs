@@ -39,6 +39,8 @@ pub struct View {
     pub input: String,
     pub clipboard: String,
     pub files: String,
+    pub last_received: Option<PathBuf>,
+    pub can_drag_to_peer: bool,
     pub paste: Option<(String, usize)>,
     pub drag: String,
     pub warning: String,
@@ -141,6 +143,8 @@ impl Runtime {
                     v.connection = "服务已停止".into();
                     v.port = 0;
                     v.peer = None;
+                    v.last_received = None;
+                    v.can_drag_to_peer = false;
                     v.via_service = false;
                     v.code = None;
                     v.mode = Mode::Home;
@@ -293,6 +297,9 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                     }
                     prefs = next;
                     state.edit(|v| {
+                        if v.settings.directory != prefs.directory {
+                            v.last_received = None;
+                        }
                         v.settings = prefs.clone();
                         v.warning.clear();
                         v.helper_installed = settings::helper().is_file()
@@ -359,6 +366,8 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                         v.peer = Some(name);
                         v.connection = "已连接".into();
                         v.session = generation;
+                        v.last_received = None;
+                        v.can_drag_to_peer = false;
                         v.via_service = false;
                         v.mode = Mode::Home;
                         v.warning.clear();
@@ -382,6 +391,8 @@ fn supervise(commands: Receiver<Command>, state: &State) -> Result<()> {
                     state.edit(|v| {
                         v.code = None;
                         v.peer = None;
+                        v.last_received = None;
+                        v.can_drag_to_peer = false;
                         v.via_service = false;
                         v.mode = Mode::Home;
                         v.connection = text;
