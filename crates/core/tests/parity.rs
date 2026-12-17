@@ -1,8 +1,48 @@
 use std::{fs, path::Path};
 use twindesk_core::{
     clipboard::{Latest, Stamp},
+    crossing::{Crossing, Display, Side},
     transfer::{Frame, Incoming, drag_path, stream},
 };
+
+#[test]
+fn shifted_multi_screen_crossing_round_trips_only_on_touching_edges() {
+    // The lower display is recessed, so the remote desktop touches only
+    // the upper one despite spanning both monitors vertically.
+    let upper = Display {
+        x: -1200,
+        y: -800,
+        w: 1200,
+        h: 800,
+    };
+    let lower = Display {
+        x: -1200,
+        y: 0,
+        w: 960,
+        h: 800,
+    };
+    let remote = [Display {
+        x: 400,
+        y: -100,
+        w: 1920,
+        h: 1080,
+    }];
+    let local = [upper, lower];
+    let out = Crossing::new(&local, &remote, Side::Right, 200).unwrap();
+    let back = Crossing::new(&remote, &local, Side::Left, -200).unwrap();
+    assert_eq!(out.helper_zones(), "0.1250-0.5000");
+    let landing = out.map_offset(0.375);
+    assert!((landing - 400. / 1080.).abs() < 1e-9);
+    assert!((back.map_offset(landing) - 0.375).abs() < 1e-9);
+    assert_eq!(out.map_offset(0.8), out.map_offset(0.5));
+    assert_eq!(
+        Crossing::new(&local, &remote, Side::Bottom, 1200)
+            .unwrap()
+            .helper_zones(),
+        "none"
+    );
+    assert!(Crossing::new(&local, &[], Side::Bottom, 0).is_none());
+}
 
 #[test]
 fn clipboard_causality_legacy_and_echo() {
