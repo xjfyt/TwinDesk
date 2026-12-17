@@ -19,3 +19,9 @@ twindesk-clipboard.workspace = true
 twindesk-files.workspace = true
 twindesk-drag.workspace = true
 twindesk-session.workspace = true
+
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+aws-lc-rs = "1"
+zeroize = "1"
