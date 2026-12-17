@@ -47,6 +47,7 @@ pub(super) struct Store {
     path: PathBuf,
     profile: Profile,
     pub fp: [u8; 32],
+    machine: bool,
 }
 
 impl Store {
@@ -111,6 +112,44 @@ impl Store {
             path,
             fp: sha256(&profile.cert),
             profile,
+            machine: false,
+        })
+    }
+
+    pub fn is_machine(&self) -> bool {
+        self.machine
+    }
+
+    #[cfg(windows)]
+    pub fn machine(base: &Path) -> Result<Self> {
+        // Only the service-created snapshot. Never generate an identity, use
+        // a user profile or accept pairing at the sign-in screen.
+        let path = base.join("identity").join("session.bin");
+        for p in [base, path.parent().unwrap(), &path] {
+            check_permissions(&fs::symlink_metadata(p)?)?;
+        }
+        let mut bytes = Vec::new();
+        File::open(&path)?
+            .take(MAX_PROFILE + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= MAX_PROFILE, "机器授权过大");
+        let mut data = dpapi(bytes, false)?;
+        let profile = serde_json::from_slice::<Profile>(&data);
+        data.fill(0);
+        let profile = profile?;
+        let peer = profile.peer.as_ref().context("需要先配对设备")?;
+        ensure!(
+            Uuid::parse_str(&profile.id).is_ok()
+                && crate::valid_id(&peer.id)
+                && peer.id != profile.id
+                && (peer.token_hash.is_some() || peer.pin.is_some()),
+            "机器授权无效"
+        );
+        Ok(Self {
+            path,
+            fp: sha256(&profile.cert),
+            profile,
+            machine: true,
         })
     }
 
@@ -127,6 +166,10 @@ impl Store {
     }
 
     pub fn remember(&mut self, id: &str, update: impl FnOnce(&mut Peer)) -> Result<()> {
+        if self.machine {
+            ensure!(self.peer().is_some_and(|p| p.id == id), "设备身份不符");
+            return Ok(());
+        }
         let mut peer = self.peer().cloned().unwrap_or_else(|| Peer {
             id: id.to_owned(),
             name: String::new(),
@@ -147,12 +190,44 @@ impl Store {
     }
 
     pub fn forget(&mut self) -> Result<()> {
+        ensure!(!self.machine, "只能在本机桌面撤销机器授权");
         // Revoke in memory even if the disk is full. A later Forget can retry the write.
         self.profile.peer = None;
         self.profile
             .write(&self.path, false)
             .context("未能从磁盘删除配对信息，请重试")
     }
+}
+
+/// The Windows manager opens the one-use request under the same account.
+/// Neither the request nor the desktop handles a Windows password.
+#[cfg(windows)]
+pub fn stage_enrollment(dir: &Path, request: &[u8]) -> Result<tempfile::TempPath> {
+    ensure!(request.len() <= 4096, "登记请求过大");
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(&dpapi(request.to_vec(), true)?)?;
+    file.as_file().sync_all()?;
+    Ok(file.into_temp_path())
+}
+
+/// Called only from the local administration flow. The manager copies the
+/// `identity` directory to its ACL-protected machine directory after approval.
+#[cfg(windows)]
+pub fn stage_machine(dir: &Path) -> Result<tempfile::TempDir> {
+    let store = Store::open(dir)?;
+    let peer = store.peer().context("启用登录屏幕前请先配对设备")?;
+    ensure!(
+        peer.token_hash.is_some() || peer.pin.is_some(),
+        "需要有效配对"
+    );
+    let stage = tempfile::Builder::new().prefix("login-").tempdir_in(dir)?;
+    let identity = stage.path().join("identity");
+    fs::create_dir(&identity)?;
+    let sealed = protect(serde_json::to_vec(&store.profile)?, true, true)?;
+    let mut file = File::create_new(identity.join("session.bin"))?;
+    file.write_all(&sealed)?;
+    file.sync_all()?;
+    Ok(stage)
 }
 
 impl Profile {
@@ -202,12 +277,18 @@ fn check_permissions(meta: &fs::Metadata) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn dpapi(mut bytes: Vec<u8>, protect: bool) -> Result<Vec<u8>> {
+fn dpapi(bytes: Vec<u8>, seal: bool) -> Result<Vec<u8>> {
+    protect(bytes, seal, false)
+}
+
+#[cfg(windows)]
+fn protect(mut bytes: Vec<u8>, seal: bool, machine: bool) -> Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
+            CryptProtectData, CryptUnprotectData,
         },
     };
     let input = CRYPT_INTEGER_BLOB {
@@ -218,14 +299,19 @@ fn dpapi(mut bytes: Vec<u8>, protect: bool) -> Result<Vec<u8>> {
     // SAFETY: input lives through the synchronous call; on success DPAPI returns
     // cbData bytes in a LocalAlloc buffer, which we copy before releasing it.
     unsafe {
-        let ok = if protect {
+        let ok = if seal {
             CryptProtectData(
                 &input,
                 null(),
                 null(),
                 null(),
                 null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
+                CRYPTPROTECT_UI_FORBIDDEN
+                    | if machine {
+                        CRYPTPROTECT_LOCAL_MACHINE
+                    } else {
+                        0
+                    },
                 &mut output,
             )
         } else {
@@ -239,11 +325,14 @@ fn dpapi(mut bytes: Vec<u8>, protect: bool) -> Result<Vec<u8>> {
                 &mut output,
             )
         };
+        bytes.fill(0);
         ensure!(
             ok != 0 && !output.pbData.is_null(),
             "无法使用当前 Windows 账户保护或读取身份文件"
         );
-        let copy = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let returned = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let copy = returned.to_vec();
+        returned.fill(0);
         LocalFree(output.pbData.cast());
         Ok(copy)
     }

@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::AsyncBufReadExt,
     net::{TcpListener, TcpStream},
     task::JoinSet,
     time::{sleep, timeout},
@@ -123,7 +124,10 @@ fn options() -> WebSocketConfig {
         .max_frame_size(Some(MAX_PAYLOAD))
 }
 
-pub(super) async fn dial(addr: SocketAddrV4, pin: Option<[u8; 32]>) -> Result<(Socket, [u8; 32])> {
+pub(super) async fn tls(
+    addr: SocketAddrV4,
+    pin: Option<[u8; 32]>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let provider = default_provider();
     let verifier = Verifier {
         pin,
@@ -164,6 +168,16 @@ pub(super) async fn dial(addr: SocketAddrV4, pin: Option<[u8; 32]>) -> Result<(S
                 anyhow!("无法建立安全连接，请检查对方证书和协议版本")
             }
         })?;
+        Ok(tls)
+    })
+    .await
+    .map_err(|_| Interrupted)
+    .context("连接超时")?
+}
+
+pub(super) async fn dial(addr: SocketAddrV4, pin: Option<[u8; 32]>) -> Result<(Socket, [u8; 32])> {
+    timeout(OPEN_TIMEOUT, async {
+        let tls = tls(addr, pin).await?;
         let leaf = tls
             .get_ref()
             .1
@@ -210,7 +224,12 @@ impl Listener {
                 PrivatePkcs8KeyDer::from(key.to_vec()).into(),
             )
             .context("本机证书或私钥无效")?;
-        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+        let bind = if cfg!(test) {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let tcp = TcpListener::bind((bind, port))
             .await
             .with_context(|| format!("无法监听会话端口 {port}"))?;
         Ok(Self {
@@ -225,7 +244,7 @@ impl Listener {
     }
 
     // A stalled TLS handshake or empty socket must not reserve the only session.
-    pub async fn next(&mut self) -> Incoming {
+    pub async fn next(&mut self, files: Option<&flume::Sender<super::fx::Request>>) -> Incoming {
         loop {
             tokio::select! {
                 result = self.pending.join_next(), if !self.pending.is_empty() => {
@@ -240,17 +259,18 @@ impl Listener {
                     };
                     let std::net::SocketAddr::V4(addr) = addr else { continue };
                     let acceptor = self.acceptor.clone();
+                    let files = files.cloned();
                     self.pending.spawn(async move {
-                        timeout(OPEN_TIMEOUT, accept(acceptor, tcp, *addr.ip())).await.ok()?.ok()
+                        timeout(OPEN_TIMEOUT, accept(acceptor, tcp, *addr.ip(), files)).await.ok()?.ok()?
                     });
                 }
             }
         }
     }
 
-    pub async fn busy(&mut self) {
+    pub async fn busy(&mut self, files: flume::Sender<super::fx::Request>) {
         loop {
-            let mut incoming = self.next().await;
+            let mut incoming = self.next(Some(&files)).await;
             finish(
                 &mut incoming.socket,
                 Some(error("busy", "正在与另一台设备连接")),
@@ -260,9 +280,24 @@ impl Listener {
     }
 }
 
-async fn accept(acceptor: TlsAcceptor, tcp: TcpStream, ip: Ipv4Addr) -> Result<Incoming> {
+async fn accept(
+    acceptor: TlsAcceptor,
+    tcp: TcpStream,
+    ip: Ipv4Addr,
+    files: Option<flume::Sender<super::fx::Request>>,
+) -> Result<Option<Incoming>> {
     tcp.set_nodelay(true)?;
-    let tls = acceptor.accept(tcp).await?;
+    let mut tls = acceptor.accept(tcp).await?;
+    // Both HTTPS endpoints can share the WSS port and certificate. A guest
+    // never supplies an address; the paired TCP endpoint is authoritative.
+    if let Some(files) = files {
+        let head = tls.fill_buf().await?;
+        if head.starts_with(b"PUT ") || head.starts_with(b"GET /t") {
+            let request = super::fx::Request::read(tls, ip).await?;
+            let _ = files.try_send(request);
+            return Ok(None);
+        }
+    }
     let mut socket = accept_hdr_async_with_config(
         TlsStream::Server(tls),
         |request: &Request, response: Response| {
@@ -282,7 +317,7 @@ async fn accept(acceptor: TlsAcceptor, tcp: TcpStream, ip: Ipv4Addr) -> Result<I
         finish(&mut socket, Some(error("bad_message", "需要先配对或登录"))).await;
         bail!("无效的首条消息");
     }
-    Ok(Incoming { socket, first, ip })
+    Ok(Some(Incoming { socket, first, ip }))
 }
 
 pub(super) fn kind(value: &Value) -> &str {
@@ -307,6 +342,7 @@ fn message_limit(t: &str) -> Option<usize> {
             || t.starts_with("clip.")
             || t.starts_with("drag.")
             || t.starts_with("fclip.")
+            || t.starts_with("unlock.")
             || !super::business(t) =>
         {
             MAX_AUTH
@@ -351,9 +387,20 @@ pub(super) async fn recv(
     socket: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
     online: bool,
 ) -> Result<Value> {
+    receive(socket, online, false).await
+}
+
+pub(super) async fn receive(
+    socket: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
+    online: bool,
+    binary: bool,
+) -> Result<Value> {
     loop {
         let text = match socket.next().await {
             Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Binary(bytes))) if online && binary => {
+                return super::binary::decode(&bytes);
+            }
             // Tungstenite queues and flushes control-frame pongs on the next read.
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             Some(Ok(Message::Close(Some(frame))))
@@ -405,13 +452,26 @@ pub(super) async fn send(
     socket: &mut (impl Sink<Message, Error = WsError> + Unpin),
     value: &Value,
 ) -> Result<()> {
+    transmit(socket, value, false).await
+}
+
+pub(super) async fn transmit(
+    socket: &mut (impl Sink<Message, Error = WsError> + Unpin),
+    value: &Value,
+    binary: bool,
+) -> Result<()> {
     ensure!(!kind(value).is_empty(), "消息缺少类型");
-    let text = serde_json::to_string(value).map_err(|_| anyhow!("无法编码消息"))?;
-    ensure!(
-        text.len() <= message_limit(kind(value)).unwrap_or(MAX_PAYLOAD),
-        "消息超过该类型的大小限制"
-    );
-    timeout(SILENCE, socket.send(Message::Text(text.into())))
+    let frame = if binary && let Some(bytes) = super::binary::encode(value) {
+        Message::Binary(bytes.into())
+    } else {
+        let text = serde_json::to_string(value).map_err(|_| anyhow!("无法编码消息"))?;
+        ensure!(
+            text.len() <= message_limit(kind(value)).unwrap_or(MAX_PAYLOAD),
+            "消息超过该类型的大小限制"
+        );
+        Message::Text(text.into())
+    };
+    timeout(SILENCE, socket.send(frame))
         .await
         .map_err(|_| Interrupted)
         .context("发送消息超时")?
@@ -426,4 +486,23 @@ pub(super) async fn finish(socket: &mut Socket, last: Option<Value>) {
         let _ = socket.close(None).await;
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream::iter;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn binary_requires_both_login_and_opt_in() {
+        let msg = json!({"t":"k.kd","code":"KeyA","route":4});
+        let frame = Message::Binary(super::super::binary::encode(&msg).unwrap().into());
+        for (online, enabled) in [(false, false), (false, true), (true, false)] {
+            let mut input = iter([Ok(frame.clone())]);
+            assert!(receive(&mut input, online, enabled).await.is_err());
+        }
+        let mut input = iter([Ok(frame), Ok(Message::Text(msg.to_string().into()))]);
+        assert_eq!(receive(&mut input, true, true).await.unwrap(), msg);
+        assert_eq!(receive(&mut input, true, true).await.unwrap(), msg);
+    }
 }

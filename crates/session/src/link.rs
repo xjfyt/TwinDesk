@@ -2,7 +2,14 @@
 //! `Connect` dials as guest; otherwise the worker listens as host. Each
 //! `Connected` event owns fresh, bounded channels for business messages.
 mod auth;
+mod binary;
+mod fx;
+mod lane;
 mod store;
+#[cfg(windows)]
+pub use store::{stage_enrollment, stage_machine};
+#[cfg(test)]
+mod loopback;
 mod wire;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -23,7 +30,7 @@ use tokio::{
 
 use auth::{Attempts, Remote};
 use store::Store;
-use wire::{Incoming, Listener, SILENCE, Socket, error, kind, recv, send};
+use wire::{Incoming, Listener, SILENCE, Socket, error, kind};
 
 pub struct Config {
     pub dir: PathBuf,
@@ -60,6 +67,10 @@ pub enum Event {
     Connected {
         name: String,
         id: String,
+        lan: bool,
+        binary: bool,
+        input_lane: bool,
+        fast_files: Option<&'static str>,
         outgoing: Sender<Value>,
         incoming: Receiver<Value>,
     },
@@ -70,6 +81,25 @@ pub enum Event {
 /// listening and interrupts any dial, pairing, authentication or active session.
 pub fn run(config: Config, commands: Receiver<Command>, events: Sender<Event>) -> Result<()> {
     let store = Store::open(&config.dir)?;
+    run_with_store(config, commands, events, store)
+}
+
+#[cfg(windows)]
+pub fn run_machine(
+    config: Config,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+) -> Result<()> {
+    let store = Store::machine(&config.dir)?;
+    run_with_store(config, commands, events, store)
+}
+
+fn run_with_store(
+    config: Config,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    store: Store,
+) -> Result<()> {
     let mut worker = Worker {
         name: crate::display_name(&config.name, "TwinDesk"),
         store,
@@ -161,7 +191,31 @@ impl Worker {
     }
 
     async fn listen(&mut self, port: u16) -> Result<()> {
-        let mut listener = Listener::bind(port, &self.store).await?;
+        // During the Windows login handoff the outgoing node can still own
+        // the listener until the console service notices the new user.
+        let mut attempts = if cfg!(windows) && port == 47800 {
+            12
+        } else {
+            0
+        };
+        let mut listener = loop {
+            match Listener::bind(port, &self.store).await {
+                Ok(listener) => break listener,
+                Err(err)
+                    if attempts > 0
+                        && err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
+                {
+                    if self.commands.is_disconnected() {
+                        return Ok(());
+                    }
+                    attempts -= 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         emit(
             &self.events,
             Event::Ready {
@@ -205,7 +259,7 @@ impl Worker {
                     }
                     Ok(Command::Confirm(_)) => continue,
                 },
-                incoming = listener.next() => Start::Host(Box::new(incoming)),
+                incoming = listener.next(None) => Start::Host(Box::new(incoming)),
                 addr = async {
                     let (addr,at)=pending.unwrap();
                     tokio::time::sleep_until(at).await;
@@ -215,9 +269,10 @@ impl Worker {
                     Start::Guest(addr)
                 }
             };
+            let (files, requests) = flume::bounded(16);
             tokio::select! {
-                stop = self.drive(start) => if stop? { return Ok(()); },
-                () = listener.busy() => unreachable!(),
+                stop = self.drive(start,requests) => if stop? { return Ok(()); },
+                () = listener.busy(files) => unreachable!(),
             }
         }
     }
@@ -229,7 +284,7 @@ impl Worker {
         }
     }
 
-    async fn drive(&mut self, start: Start) -> Result<bool> {
+    async fn drive(&mut self, start: Start, requests: Receiver<fx::Request>) -> Result<bool> {
         let address = match &start {
             Start::Guest(addr) => Some(*addr),
             Start::Host(_) => None,
@@ -250,6 +305,10 @@ impl Worker {
             let session = async {
                 let remote = match start {
                     Start::Guest(addr) => {
+                        ensure!(
+                            !self.store.is_machine() || local_network(*addr.ip()),
+                            "登录屏幕仅支持局域网"
+                        );
                         control.status("正在连接对方设备");
                         let pin = self.store.peer().and_then(|p| p.pin.as_ref()).map(|p| p.fp);
                         let (ws, fp) = wire::dial(addr, pin).await?;
@@ -261,6 +320,10 @@ impl Worker {
                             first,
                             ip,
                         } = *incoming;
+                        ensure!(
+                            !self.store.is_machine() || local_network(ip),
+                            "登录屏幕仅支持局域网"
+                        );
                         auth::host(
                             socket.insert(ws),
                             &control,
@@ -294,7 +357,13 @@ impl Worker {
                 .await?;
                 control.phase.set(Phase::Online);
                 online_since = Some(Instant::now());
-                relay(socket.as_mut().context("连接已关闭")?, &control, remote).await
+                relay(
+                    socket.as_mut().context("连接已关闭")?,
+                    &control,
+                    remote,
+                    requests,
+                )
+                .await
             };
             tokio::pin!(session);
             loop {
@@ -386,6 +455,10 @@ impl Worker {
     }
 }
 
+fn local_network(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+
 fn business(kind: &str) -> bool {
     !matches!(
         kind,
@@ -405,15 +478,67 @@ fn business(kind: &str) -> bool {
     )
 }
 
-async fn relay(socket: &mut Socket, control: &Control<'_>, remote: Remote) -> Result<()> {
+// A small look-ahead avoids queueing a key-up behind a burst of file chunks.
+// Keep the entire input stream ordered (including take, caps and release).
+async fn dispatch(
+    outbox: Receiver<Value>,
+    keys: Sender<Value>,
+    bulk: tokio::sync::mpsc::Sender<Value>,
+) -> Result<()> {
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        tokio::select! {
+            msg=outbox.recv_async(), if pending.len()<24 => {
+                let msg=msg.context("发送消息通道已关闭")?;
+                let t=kind(&msg);
+                ensure!(business(t), "不能通过业务通道发送会话控制消息");
+                if t.starts_with("k.") || t.starts_with("kvm.") {
+                    timeout(SILENCE,keys.send_async(msg)).await?.context("键鼠发送队列已关闭")?;
+                } else {
+                    pending.push_back(msg);
+                }
+            }
+            slot=bulk.reserve(), if !pending.is_empty() => {
+                slot.context("文件发送队列已关闭")?.send(pending.pop_front().expect("nonempty"));
+            }
+        }
+    }
+}
+
+async fn relay(
+    socket: &mut Socket,
+    control: &Control<'_>,
+    remote: Remote,
+    requests: Receiver<fx::Request>,
+) -> Result<()> {
     let (outgoing, outbox) = flume::bounded(64);
     let (inbox, incoming) = flume::bounded(16);
-    let (pong, pongs) = flume::bounded(8);
+    let (key_tx, keys) = flume::bounded(64);
+    let (bulk_tx, bulk) = tokio::sync::mpsc::channel(4);
+    let (urgent, priority) = flume::bounded(64);
+    let (normal, messages) = flume::bounded(8);
+    let fast_files = remote
+        .files
+        .as_ref()
+        .map(|peer| if peer.v2() { "fx2" } else { "fx" });
+    let bridge = fx::Bridge::new(remote.files, normal, inbox.clone());
+    let binary = remote.binary;
+    let mut lane = remote.lane;
+    let lan = socket
+        .get_ref()
+        .get_ref()
+        .0
+        .peer_addr()
+        .is_ok_and(|addr| matches!(addr.ip(), std::net::IpAddr::V4(ip) if local_network(ip)));
     emit(
         control.events,
         Event::Connected {
             name: remote.name,
             id: remote.id,
+            lan,
+            binary,
+            input_lane: lane.is_some(),
+            fast_files,
             outgoing,
             incoming,
         },
@@ -424,55 +549,95 @@ async fn relay(socket: &mut Socket, control: &Control<'_>, remote: Remote) -> Re
     // not leave both peers waiting for the other one's socket to drain.
     let (mut write, mut read) = socket.split();
     let receive = async {
+        let mut downloads = fx::Downloads::default();
+        let mut deadline = Instant::now() + SILENCE;
+        let mut ready = Vec::new();
         loop {
-            let msg = timeout(SILENCE, recv(&mut read, true))
-                .await
-                .map_err(|_| wire::Interrupted)
-                .context("对方响应超时")??;
-            let kind = kind(&msg);
-            match kind {
-                "ping" | "pong" => {
-                    if kind == "ping" {
-                        let ts = msg["ts"].as_u64().context("心跳时间戳无效")?;
-                        pong.try_send(ts).map_err(|_| anyhow!("对方心跳过于频繁"))?;
-                    }
-                    // Legacy KVM routes use these beats instead of kvm.keepalive.
-                    if let Err(flume::TrySendError::Disconnected(_)) =
-                        inbox.try_send(json!({"t":kind}))
-                    {
-                        bail!("接收消息通道已关闭");
+            tokio::select! {
+                result = tokio::time::timeout_at(deadline,wire::receive(&mut read,true,binary)) => {
+                    let msg=result.map_err(|_|wire::Interrupted).context("对方响应超时")??;
+                    deadline=Instant::now()+SILENCE;
+                    match kind(&msg) {
+                        t @ ("ping"|"pong") => {
+                            if t=="ping" {
+                                let ts=msg["ts"].as_u64().context("心跳时间戳无效")?;
+                                urgent.try_send(json!({"t":"pong","ts":ts})).map_err(|_|anyhow!("对方心跳过于频繁"))?;
+                            }
+                            // Legacy KVM routes use these beats instead of kvm.keepalive.
+                            if let Err(flume::TrySendError::Disconnected(_))=inbox.try_send(json!({"t":t})) {
+                                bail!("接收消息通道已关闭");
+                            }
+                        }
+                        "idle"=>{}
+                        t if t.starts_with("file.") => {
+                            if let Some(msg)=downloads.incoming(&bridge,msg)? {ready.push(msg);}
+                        }
+                        t if business(t) => {
+                            if let Some(lane)=&mut lane {lane.incoming(msg,&mut ready)?;}
+                            else {ready.push(msg);}
+                        }
+                        _=>bail!("已登录的连接收到意外的认证消息"),
                     }
                 }
-                "idle" => continue,
-                t if business(t) => timeout(SILENCE, inbox.send_async(msg))
+                msg=keys.recv_async() => {
+                    let mut msg=msg.context("键鼠通道已关闭")?;
+                    let send=if let Some(lane)=&mut lane {lane.outgoing(&mut msg)?} else {true};
+                    if send {
+                        timeout(SILENCE,urgent.send_async(msg)).await
+                            .context("键鼠发送队列已满")?.context("键鼠通道已关闭")?;
+                    }
+                }
+                result = async {lane.as_mut().unwrap().next(&mut ready).await}, if lane.is_some() => {
+                    if let Some(msg)=result? {
+                        urgent.try_send(msg).map_err(|_|anyhow!("键鼠发送队列已满"))?;
+                    }
+                }
+                result = downloads.next(&bridge,&requests) => result?,
+            }
+            if let Some(reply) = downloads.take_reply() {
+                if kind(&reply) == "file.cancel" {
+                    ready.push(reply.clone());
+                }
+                timeout(SILENCE, urgent.send_async(reply))
+                    .await
+                    .context("文件控制队列已满")?
+                    .context("文件通道已关闭")?;
+            }
+            for msg in ready.drain(..) {
+                timeout(SILENCE, inbox.send_async(msg))
                     .await
                     .context("接收消息队列已满")?
-                    .map_err(|_| anyhow!("接收消息通道已关闭"))?,
-                _ => bail!("已登录的连接收到意外的认证消息"),
+                    .map_err(|_| anyhow!("接收消息通道已关闭"))?;
             }
         }
     };
     let transmit = async {
         let mut beat = interval(Duration::from_secs(1));
         beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut burst = 0;
         loop {
             let msg = tokio::select! {
+                biased;
                 _ = beat.tick() => {
                     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                     json!({"t": "ping", "ts": ts})
                 }
-                ts = pongs.recv_async() => json!({"t": "pong", "ts": ts.context("心跳通道已关闭")?}),
-                msg = outbox.recv_async() => {
-                    let msg = msg.context("发送消息通道已关闭")?;
-                    ensure!(business(kind(&msg)), "不能通过业务通道发送会话控制消息");
-                    msg
+                msg=priority.recv_async(), if burst<16 || messages.is_empty() => {
+                    burst+=1;
+                    msg.context("键鼠通道已关闭")?
+                }
+                msg=messages.recv_async() => {
+                    burst=0;
+                    msg.context("发送消息通道已关闭")?
                 }
             };
-            send(&mut write, &msg).await?;
+            wire::transmit(&mut write, &msg, binary).await?;
         }
     };
     tokio::select! {
         result = receive => result,
         result = transmit => result,
+        result = dispatch(outbox,key_tx,bulk_tx) => result,
+        result = bridge.send(bulk) => result,
     }
 }

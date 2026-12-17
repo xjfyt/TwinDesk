@@ -1,6 +1,8 @@
 //! v1 numeric comparison, followed by the same hello exchange as a reconnect.
 use super::{
     Control, Event, Phase,
+    fx::Endpoint,
+    lane::{self, Lane},
     store::{Pin, Store, sha256},
     wire::{Interrupted, Socket, error, kind, recv, send},
 };
@@ -25,6 +27,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(4);
 pub(super) struct Remote {
     pub name: String,
     pub id: String,
+    pub lane: Option<Lane>,
+    pub files: Option<Endpoint>,
+    pub binary: bool,
 }
 
 fn field<'a>(msg: &'a Value, key: &str) -> &'a str {
@@ -102,6 +107,9 @@ pub(super) async fn host(
 ) -> Result<Remote> {
     check_version(socket, &first).await?;
     let hello = if kind(&first) == "pair.start" {
+        if store.is_machine() {
+            return Err(refuse(socket, "pair_refused", "机器节点仅接受已配对设备").await);
+        }
         control.phase.set(Phase::Pair);
         if !attempts.allow(ip) {
             return Err(refuse(socket, "pair_refused", "配对失败次数过多，请稍后重试").await);
@@ -131,16 +139,43 @@ pub(super) async fn host(
     if !authenticated {
         return Err(refuse(socket, "bad_token", "配对凭据无效").await);
     }
-    send(
-        socket,
-        &json!({
-            "t": "welcome", "v": 1, "macId": store.id(), "macName": control.name, "os": OS
-        }),
-    )
-    .await?;
+    let mut welcome =
+        json!({"t":"welcome","v":1,"macId":store.id(),"macName":control.name,"os":OS});
+    let binary = hello["rustBin"] == 1;
+    if binary {
+        welcome["rustBin"] = 1.into();
+    }
+    let mut lane = None;
+    if let Some(target) = lane::port(&hello["il"])
+        && let Some((udp, port)) = lane::bind().await
+        && let Ok(key) = random::<32>()
+        && let Some(active) = Lane::new(udp, ip, target, &key, true)
+    {
+        welcome["il"] = json!({"v":1,"port":port,"key":hex::encode(key)});
+        lane = Some(active);
+    }
+    let files = if !store.is_machine()
+        && hello["fx"] == 1
+        && let Ok(bytes) = random::<16>()
+    {
+        let token = hex::encode(bytes);
+        welcome["fx"] = json!(token);
+        let fx2 = hello["fx2"] == 1;
+        if fx2 {
+            let port = socket.get_ref().get_ref().0.local_addr()?.port();
+            welcome["fx2"] = json!({"port":port});
+        }
+        Some(Endpoint::Host { ip, token, fx2 })
+    } else {
+        None
+    };
+    send(socket, &welcome).await?;
     Ok(Remote {
         name: display_name(field(&hello, "name"), peer.map_or("对方设备", |p| &p.name)),
         id: id.to_owned(),
+        lane,
+        files,
+        binary,
     })
 }
 
@@ -233,6 +268,7 @@ pub(super) async fn guest(
 ) -> Result<Remote> {
     ensure!(fp != store.fp, "不能连接到本机");
     if store.peer().and_then(|p| p.pin.as_ref()).is_none() {
+        ensure!(!store.is_machine(), "机器节点仅连接已配对设备");
         control.phase.set(Phase::Pair);
         match timeout(
             PAIR_TIMEOUT,
@@ -251,14 +287,19 @@ pub(super) async fn guest(
     let peer = store.peer().context("缺少配对记录")?;
     let pin = peer.pin.as_ref().context("缺少对方证书指纹")?;
     ensure!(pin.fp == fp, "对方证书与配对记录不符");
-    send(
-        socket,
-        &json!({
+    let udp = lane::bind().await;
+    let mut hello = json!({
             "t": "hello", "v": 1, "id": store.id(), "name": control.name, "os": OS,
-            "token": pin.token
-        }),
-    )
-    .await?;
+            "token": pin.token,"rustBin":1
+    });
+    if !store.is_machine() {
+        hello["fx"] = 1.into();
+        hello["fx2"] = 1.into();
+    }
+    if let Some((_, port)) = &udp {
+        hello["il"] = json!({"v":1,"port":port});
+    }
+    send(socket, &hello).await?;
     let welcome = timeout(HELLO_TIMEOUT, recv(socket, false))
         .await
         .map_err(|_| Interrupted)
@@ -271,9 +312,32 @@ pub(super) async fn guest(
         field(&welcome, "macId") == peer.id,
         "对方设备身份与配对记录不符"
     );
+    let il = &welcome["il"];
+    let lane = udp.and_then(|(socket, _)| {
+        let key = field(il, "key");
+        if key.len() != 64 || !lower_hex(key) {
+            return None;
+        }
+        let secret = hex::decode(key).ok()?.try_into().ok()?;
+        Lane::new(socket, *address.ip(), lane::port(il)?, &secret, false)
+    });
+    let token = field(&welcome, "fx");
+    let files =
+        (!store.is_machine() && token.len() == 32 && lower_hex(token)).then(|| Endpoint::Guest {
+            addr: address,
+            fp,
+            token: token.to_owned(),
+            fx2: welcome["fx2"]["port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p != 0),
+        });
     Ok(Remote {
         id: peer.id.clone(),
         name: display_name(field(&welcome, "macName"), &peer.name),
+        binary: welcome["rustBin"] == 1,
+        lane,
+        files,
     })
 }
 
