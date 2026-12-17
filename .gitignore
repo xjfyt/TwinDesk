@@ -1,0 +1,14 @@
+/target/
+**/.DS_Store
+.idea/
+.vscode/
+.dev-data/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.dmp
+*.tmp

@@ -1,0 +1,10 @@
+TwinDesk Rust — GPL-3.0-only
+
+Control artwork, protocol definitions and portions of the sharing logic
+adapted from TwinDesk 3.3.5, Copyright (C) 2026 inukaasith, Erdoğan Yeşil
+and contributors, https://github.com/InukaAsith/TwinDesk
+revision 3f1671592f6dd94fff7ad9b9904aca481a447766.
+The upstream native input helpers include adaptations from Beamer,
+Copyright (C) Kalkman Code, GPL-3.0. See the helpers' source notices.
+Rust desktop implementation and adaptations: 2026-12-17.
+See LICENSE for the GNU General Public License, version 3.
