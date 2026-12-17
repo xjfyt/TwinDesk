@@ -9,9 +9,9 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use twindesk_core::{Mode, crossing::Side};
-use twindesk_runtime::{Action, Command, Preferences, ProOperation};
+use twindesk_runtime::{Action, Command, Preferences, ProOperation, RETURN_KEYS};
 use twindesk_session::discovery::Platform;
 
 // Original paths and tile colours: mac/control.js and mac/ui-*.js.
@@ -75,6 +75,40 @@ fn icon(path: &str) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
 
+// Transfer progress can repaint the whole window many times a second.
+// Reuse the decoded image identities instead of invalidating GPUI's cache.
+static TAB_ICONS: LazyLock<[Arc<Image>; 6]> = LazyLock::new(|| TABS.map(|tab| icon(tab.4)));
+static LOGOS: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
+    let bytes: [&[u8]; 2] = [
+        include_bytes!("../assets/sidebar-icon-light@2x.png"),
+        include_bytes!("../assets/sidebar-icon@2x.png"),
+    ];
+    bytes.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec())))
+});
+
+#[derive(Clone)]
+struct PeerScreen;
+
+fn screen_tile() -> Div {
+    div()
+        .h_flex()
+        .justify_center()
+        .w(px(106.))
+        .h(px(40.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgba(0x80808055))
+}
+
+impl Render for PeerScreen {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        screen_tile()
+            .bg(rgb(0x0874d1))
+            .text_color(rgb(0xffffff))
+            .child("对方")
+    }
+}
+
 fn card(dark: bool) -> Div {
     div()
         .v_flex()
@@ -94,7 +128,7 @@ fn row(label: impl Into<SharedString>) -> Div {
         .min_h(px(44.))
         .gap(px(12.))
         .justify_between()
-        .child(div().flex_1().child(label.into()))
+        .child(div().flex_1().min_w_0().child(label.into()))
 }
 
 impl Desktop {
@@ -130,9 +164,14 @@ impl Desktop {
                     .when(state.settings.mouse && state.settings.driven, |card| {
                         card.child(if state.professional.active {
                             "配对后对方可控制本机，包括管理员窗口和 UAC 提示。"
+                        } else if !state.settings.keyboard {
+                            "配对后对方可使用鼠标控制本机。"
                         } else {
                             "配对后对方可使用键鼠控制本机。"
                         })
+                    })
+                    .when(state.settings.receive_files, |card| {
+                        card.child("配对后对方可发送文件到本机接收目录。")
                     })
                     .child(
                         div()
@@ -330,9 +369,77 @@ impl Desktop {
         control
     }
 
+    fn arrangement(&self, cx: &mut Context<Self>) -> Div {
+        let enabled = !self.saving && self.state.port != 0;
+        let slot = |side: Side, label: &'static str| {
+            let tile = screen_tile().id(label);
+            if side == self.state.settings.side {
+                tile.bg(rgb(0x0874d1))
+                    .text_color(rgb(0xffffff))
+                    .child(format!("对方 · {label}"))
+                    .when(enabled, |tile| {
+                        tile.cursor_move()
+                            .on_drag(PeerScreen, |_, _, _, cx| cx.new(|_| PeerScreen))
+                    })
+            } else {
+                tile.child(label).when(enabled, |tile| {
+                    tile.cursor_pointer()
+                        .hover(|style| style.bg(rgba(0x0a84ff22)))
+                        .drag_over::<PeerScreen>(|style, _, _, _| style.bg(rgba(0x0a84ff44)))
+                        .on_click(cx.listener(move |app, _, _, cx| app.save(|p| p.side = side, cx)))
+                        .on_drop(cx.listener(move |app, _: &PeerScreen, _, cx| {
+                            app.save(|p| p.side = side, cx)
+                        }))
+                })
+            }
+        };
+        div()
+            .v_flex()
+            .items_center()
+            .gap(px(6.))
+            .child(slot(Side::Top, "上方"))
+            .child(
+                div()
+                    .h_flex()
+                    .gap(px(6.))
+                    .child(slot(Side::Left, "左侧"))
+                    .child(screen_tile().bg(rgba(0x80808022)).child("本机"))
+                    .child(slot(Side::Right, "右侧")),
+            )
+            .child(slot(Side::Bottom, "下方"))
+    }
+
+    fn choices<T: Copy + Eq + 'static>(
+        &self,
+        label: &'static str,
+        current: T,
+        options: impl IntoIterator<Item = (&'static str, T)>,
+        apply: impl Fn(&mut Preferences, T) + Copy + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut line = row(label);
+        for (index, (title, option)) in options.into_iter().enumerate() {
+            line = line.child(
+                Button::new((label, index))
+                    .label(title)
+                    .when(current == option, |button| button.primary())
+                    .disabled(self.saving || self.state.port == 0)
+                    .on_click(cx.listener(move |app, _, _, cx| app.save(|p| apply(p, option), cx))),
+            );
+        }
+        line
+    }
+
     fn control(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let p = &state.settings;
+        let (family, side) = p.return_key().unwrap_or_default();
+        let keys = if cfg!(windows) {
+            ["Alt", "Ctrl", "Shift", "Win"]
+        } else {
+            ["Option", "Control", "Shift", "Command"]
+        };
+        let sides = ["右侧", "左侧", "左右均可"];
         let mut body = div().v_flex().gap(px(14.));
         if self.page == Page::Mouse {
             body = body.child("将指针移出屏幕边缘，切换到另一台电脑。").child(
@@ -341,29 +448,16 @@ impl Desktop {
                     .child(self.toggle("使用本机控制对方", |p| &mut p.drive, cx))
                     .child(self.toggle("允许对方控制本机", |p| &mut p.driven, cx)),
             );
-            let mut side = row("对方电脑的位置");
-            for (label, value) in [
-                ("左侧", Side::Left),
-                ("右侧", Side::Right),
-                ("上方", Side::Top),
-                ("下方", Side::Bottom),
-            ] {
-                let button = Button::new(label)
-                    .label(label)
-                    .disabled(self.saving)
-                    .on_click(cx.listener(move |app, _, _, cx| app.save(|p| p.side = value, cx)));
-                side = side.child(if p.side == value {
-                    button.primary()
-                } else {
-                    button
-                });
-            }
-            let mut offset = row(format!("沿边偏移 · {} 点", p.along));
+            let axis = match p.side {
+                Side::Left | Side::Right => "垂直偏移（向下为正）",
+                Side::Top | Side::Bottom => "水平偏移（向右为正）",
+            };
+            let mut offset = row(format!("{axis} · {}", p.along));
             for (label, step) in [("− 20", -20), ("归零", 0), ("+ 20", 20)] {
                 offset = offset.child(
                     Button::new(label)
                         .label(label)
-                        .disabled(self.saving)
+                        .disabled(self.saving || state.port == 0)
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.save(
                                 |p| {
@@ -378,9 +472,21 @@ impl Desktop {
                         })),
                 );
             }
-            body = body.child(card(dark).child(side).child(offset));
             body = body.child(
                 card(dark)
+                    .child(row("拖动蓝色屏幕或点击方位，设置对方电脑的位置。"))
+                    .child(self.arrangement(cx))
+                    .child(offset),
+            );
+            body = body.child(
+                card(dark)
+                    .child(self.choices(
+                        "边缘阻力",
+                        p.resistance_px,
+                        [("无", 0), ("轻", 60), ("默认", 120), ("强", 240)],
+                        |p, value| p.resistance_px = value,
+                        cx,
+                    ))
                     .child(self.speed("本机指针速度", |p| &mut p.speed, cx))
                     .child(self.speed("本机滚动速度", |p| &mut p.scroll_speed, cx))
                     .child(self.toggle("反转滚动方向", |p| &mut p.reverse_scroll, cx))
@@ -388,20 +494,39 @@ impl Desktop {
                     .child(self.toggle("操作本机鼠标时收回控制权", |p| &mut p.take_back, cx)),
             );
         } else {
-            body = body.child("在指针所在的电脑上输入。").child(
-                card(dark)
-                    .child(self.toggle("共享键盘", |p| &mut p.keyboard, cx))
-                    .child(self.toggle(
-                        "跨系统时交换 Ctrl 与 Command",
-                        |p| &mut p.swap_ctrl_cmd,
-                        cx,
-                    ))
-                    .child(row("鼠标共享").child(if p.mouse {
-                        "已开启"
-                    } else {
-                        "请在「鼠标」中开启"
-                    })),
-            );
+            body = body
+                .child("在指针所在的电脑上输入。")
+                .child(
+                    card(dark)
+                        .child(self.toggle("共享键盘", |p| &mut p.keyboard, cx))
+                        .child(self.toggle(
+                            "跨系统时交换 Ctrl 与 Command",
+                            |p| &mut p.swap_ctrl_cmd,
+                            cx,
+                        ))
+                        .child(row("鼠标共享").child(if p.mouse {
+                            "已开启"
+                        } else {
+                            "请在「鼠标」中开启"
+                        })),
+                )
+                .child(
+                    card(dark)
+                        .child(self.choices(
+                            "双击返回本机",
+                            family,
+                            keys.into_iter().zip(0..),
+                            move |p, i| p.hotkey = RETURN_KEYS[i][side].into(),
+                            cx,
+                        ))
+                        .child(self.choices(
+                            "返回键位置",
+                            side,
+                            sides.into_iter().zip(0..),
+                            move |p, i| p.hotkey = RETURN_KEYS[family][i].into(),
+                            cx,
+                        )),
+                );
         }
         let mode = match state.mode {
             Mode::Home => "在本机",
@@ -420,6 +545,16 @@ impl Desktop {
         );
         if !state.helper_installed {
             body = body.child("请安装原生助手，并在系统设置中授予输入控制权限。");
+        } else if p.mouse {
+            let emergency = if cfg!(windows) {
+                "Ctrl+Alt+Win+Esc"
+            } else {
+                "Control+Option+Command+Esc"
+            };
+            body = body.child(format!(
+                "双击 {} 键（{}）返回本机；紧急停止请按 {emergency}。",
+                keys[family], sides[side]
+            ));
         }
         body.child(state.input.clone())
     }
@@ -586,27 +721,42 @@ impl Desktop {
             .child(
                 card(dark)
                     .child(self.toggle("发送文件", |p| &mut p.send_files, cx))
-                    .child(self.toggle("接收对方的文件", |p| &mut p.receive_files, cx))
+                    .child(if p.directory.is_absolute() {
+                        self.toggle("接收对方的文件", |p| &mut p.receive_files, cx)
+                    } else {
+                        row("请先选择接收文件夹，再开启文件接收")
+                    })
                     .child(row(format!("保存到：{}", p.directory.display())).child(
-                        Button::new("directory").label("更改…").on_click(
+                        Button::new("directory").label("更改…").disabled(self.saving || state.port == 0).on_click(
                             cx.listener(|app, _, _, cx| app.choose(Choose::Destination, cx)),
                         ),
                     ))
                     .child(self.toggle("在电脑间拖动文件", |p| &mut p.edge_drag, cx)),
             )
-            .child(card(dark).child(paste).child(div().pb(px(10.)).text_size(px(12.)).child(
-                "开启文件和剪贴板的对应方向后，可将系统剪贴板里的文件复制给对方。对方点击粘贴后，文件才传到接收目录。"
-            )))
+            .child(card(dark).child(paste)
+                .child(self.toggle("使用系统文件快捷键", |p| &mut p.file_shortcuts, cx))
+                .child(div().pb(px(10.)).text_size(px(12.)).child(if !p.clipboard {
+                    "请先在「剪贴板」开启共享，并允许相应的文件和剪贴板方向。"
+                } else if p.file_shortcuts {
+                    "在本机复制文件后，按 Ctrl+Alt+C 共享清单；收到清单后，按 Ctrl+Alt+V 粘贴到接收目录。Mac 上 Alt 为 Option。仅在键鼠位于本机时生效。"
+                } else {
+                    "先在系统中复制文件，再点「复制给对方」。对方点击粘贴后，文件才传到接收目录。"
+                }))
+                .when_some(self.shortcuts.error, |card, message| card.child(row(message))))
             .child(if !p.edge_drag {
                 "跨屏拖放已关闭，仍可使用上方发送区。"
-            } else if !p.mouse || !p.drive || !p.send_files {
-                "拖到对方需开启共享鼠标、使用本机控制对方和发送文件。"
+            } else if !p.mouse || !(p.drive || p.driven) {
+                "请开启共享鼠标，并至少选择一个控制方向。"
+            } else if !p.send_files {
+                "拖到对方需开启发送文件。"
             } else if !state.helper_installed {
                 "跨屏拖放需要安装原生助手。"
             } else if state.peer.is_none() {
                 "连接后，按住文件拖过屏幕边缘即可发送。"
             } else if !state.can_drag_to_peer {
                 "对方尚未允许拖入，请检查对方的鼠标控制、接收文件和跨屏拖放设置。"
+            } else if !p.drive {
+                "对方控制本机时，可以选中本机文件并拖回对方屏幕。"
             } else {
                 "对方已允许拖入。按住文件拖过屏幕边缘，在目标文件夹松开。"
             })
@@ -617,9 +767,17 @@ impl Desktop {
                     } else {
                         state.files.clone()
                     })
+                    .when(state.sending, |row| {
+                        let pause = !state.paused;
+                        row.child(Button::new("pause-files")
+                            .label(if pause { "暂停发送" } else { "继续发送" })
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.action(Action::PauseFiles(pause), cx)
+                            })))
+                    })
                     .child(
                         Button::new("cancel-files")
-                            .label("取消传输")
+                            .label("取消全部传输")
                             .disabled(state.peer.is_none())
                             .on_click(
                                 cx.listener(|app, _, _, cx| app.action(Action::CancelFiles, cx)),
@@ -681,11 +839,6 @@ impl Render for Desktop {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let logo: &[u8] = if dark {
-            include_bytes!("../assets/sidebar-icon@2x.png")
-        } else {
-            include_bytes!("../assets/sidebar-icon-light@2x.png")
-        };
         let mut sidebar = div()
             .v_flex()
             .flex_shrink_0()
@@ -708,10 +861,7 @@ impl Render for Desktop {
                     .pl(px(4.))
                     .pt(px(6.))
                     .pb(px(20.))
-                    .child(
-                        img(Arc::new(Image::from_bytes(ImageFormat::Png, logo.to_vec())))
-                            .size(px(60.)),
-                    )
+                    .child(img(LOGOS[usize::from(dark)].clone()).size(px(60.)))
                     .child(
                         div()
                             .v_flex()
@@ -740,7 +890,7 @@ impl Render for Desktop {
                             ),
                     ),
             );
-        for (page, label, a, b, path) in TABS {
+        for (index, (page, label, a, b, _)) in TABS.into_iter().enumerate() {
             if page == Page::Professional && !cfg!(windows) {
                 continue;
             }
@@ -772,7 +922,7 @@ impl Render for Desktop {
                             .size(px(22.))
                             .rounded(px(6.))
                             .bg(gradient(a, b, 180.))
-                            .child(img(icon(path)).size(px(14.))),
+                            .child(img(TAB_ICONS[index].clone()).size(px(14.))),
                     )
                     .child(label),
             );

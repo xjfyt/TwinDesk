@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod shortcuts;
 mod view;
 
 use gpui_kit::{
@@ -31,6 +32,7 @@ enum Choose {
 
 struct Desktop {
     runtime: Runtime,
+    shortcuts: shortcuts::Shortcuts,
     state: View,
     address: Entity<InputState>,
     draft: Entity<TextareaState>,
@@ -54,6 +56,8 @@ impl Desktop {
         .detach();
         let updates = runtime.updates.clone();
         let state = runtime.snapshot();
+        let mut shortcuts = shortcuts::Shortcuts::new(cx);
+        shortcuts.sync(&state);
         cx.spawn(async move |this, cx| {
             while updates.recv_async().await.is_ok() {
                 if this
@@ -67,9 +71,10 @@ impl Desktop {
                             app.message.clear();
                             app.forget = false;
                         }
-                        if view.settings != app.state.settings || !view.warning.is_empty() {
+                        if view.save_revision != app.state.save_revision || view.port == 0 {
                             app.saving = false;
                         }
+                        app.shortcuts.sync(&view);
                         app.state = view;
                         cx.notify();
                     })
@@ -82,6 +87,7 @@ impl Desktop {
         .detach();
         Self {
             runtime,
+            shortcuts,
             state,
             address: cx.new(|cx| InputState::new(window, cx).placeholder("输入 IP 地址或 IP:端口")),
             draft: cx.new(|cx| {
@@ -98,20 +104,21 @@ impl Desktop {
     }
     fn submit(&mut self, cmd: Command, cx: &mut Context<Self>) {
         self.message.clear();
+        let save = matches!(cmd, Command::Save(_));
         if let Err(e) = self.runtime.submit(cmd) {
-            self.saving = false;
             self.message = e.to_string();
+        } else if save {
+            self.saving = true;
         }
         cx.notify();
     }
     fn save(&mut self, change: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
-        if self.saving {
+        if self.saving || self.state.port == 0 {
             return;
         }
         let mut settings = self.state.settings.clone();
         change(&mut settings);
         if settings != self.state.settings {
-            self.saving = true;
             self.submit(Command::Save(settings), cx);
         }
     }
@@ -144,9 +151,15 @@ impl Desktop {
         }
     }
     fn send(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.state.settings.send_files && !paths.is_empty() {
+        if !self.state.settings.send_files {
+            self.message = "请先开启发送文件".into();
+        } else if paths.len() > 10_000 {
+            self.message = "一次最多选择 10000 项，请分批发送".into();
+        } else if !paths.is_empty() {
             self.action(Action::Send(paths), cx);
+            return;
         }
+        cx.notify();
     }
     fn copy_files(&mut self, cx: &mut Context<Self>) {
         let paths = cx.read_from_clipboard().and_then(|item| {
