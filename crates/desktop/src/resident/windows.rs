@@ -41,15 +41,28 @@ pub(super) fn show(hwnd: HWND) {
 }
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const NAME: &str = "TwinDesk Rust";
+// The original Electron client owns its own startup item. Keep using the
+// previous value name on upgrades so Task Manager's disabled state survives.
+const NAME: &str = "xjfyt.TwinDesk";
+const LEGACY_NAME: &str = "TwinDesk Rust";
+
+fn login_entry() -> io::Result<(&'static str, OsString)> {
+    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_QUERY_VALUE)?;
+    match key.get_value(NAME) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            key.get_value(LEGACY_NAME).map(|value| (LEGACY_NAME, value))
+        }
+        result => result.map(|value| (NAME, value)),
+    }
+}
 
 // Task Manager can block a registered item without deleting the Run value.
 // Only interpret known disabled states; Windows owns the approval record.
-fn blocked_by_windows() -> bool {
+fn blocked_by_windows(name: &str) -> bool {
     let approved = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(approved, KEY_QUERY_VALUE)
-        .and_then(|key| key.get_raw_value(NAME))
+        .and_then(|key| key.get_raw_value(name))
         .is_ok_and(|value| matches!(value.bytes.as_ref(), [3 | 7, 0, 0, 0, ..]))
 }
 
@@ -61,17 +74,14 @@ fn command() -> io::Result<OsString> {
 }
 
 pub(super) fn login() -> Result<(bool, Option<&'static str>), String> {
-    let entry = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(RUN, KEY_QUERY_VALUE)
-        .and_then(|key| key.get_value::<OsString, _>(NAME));
-    match entry {
+    match login_entry() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((false, None)),
         Err(e) => Err(format!("无法读取登录启动项：{e}")),
-        Ok(value) => {
+        Ok((name, value)) => {
             let current = command().map_err(|e| e.to_string())?;
             let hint = if value != current {
                 Some("登录项指向其他路径。关闭后重新开启可改用当前程序。")
-            } else if blocked_by_windows() {
+            } else if blocked_by_windows(name) {
                 Some(
                     "已注册，但 Windows 已禁用。请在「任务管理器 → 启动应用」中允许，或关闭此开关撤销。",
                 )
@@ -85,17 +95,23 @@ pub(super) fn login() -> Result<(bool, Option<&'static str>), String> {
 
 pub(super) fn set_login(enabled: bool) -> Result<(), String> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
+    let name = match login_entry() {
+        Ok((name, _)) => name,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && enabled => NAME,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("无法读取登录启动项：{e}")),
+    };
     if enabled {
         let command = command().map_err(|e| e.to_string())?;
         if command.encode_wide().count() > 260 {
             return Err("程序路径超过 Windows 启动项长度限制。".into());
         }
         user.create_subkey_with_flags(RUN, KEY_SET_VALUE)
-            .and_then(|(key, _)| key.set_value(NAME, &command))
+            .and_then(|(key, _)| key.set_value(name, &command))
     } else {
         match user
             .open_subkey_with_flags(RUN, KEY_SET_VALUE)
-            .and_then(|key| key.delete_value(NAME))
+            .and_then(|key| key.delete_value(name))
         {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,

@@ -13,17 +13,22 @@ enum Command {
     Quit,
 }
 
-pub(super) fn install(window: &Window, cx: &Context<Desktop>) -> Option<TrayIcon> {
-    let menu = Menu::with_items(&[
-        &MenuItem::with_id("show", "显示 TwinDesk", true, None),
-        &MenuItem::with_id("general", "通用设置…", true, None),
+pub(super) fn menu() -> Option<Menu> {
+    use crate::i18n::tr;
+    Menu::with_items(&[
+        &MenuItem::with_id("show", tr("显示 TwinDesk"), true, None),
+        &MenuItem::with_id("general", tr("通用设置…"), true, None),
         &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("quit", "退出 TwinDesk", true, None),
+        &MenuItem::with_id("quit", tr("退出 TwinDesk"), true, None),
     ])
-    .ok()?;
+    .ok()
+}
+
+pub(super) fn install(window: &Window, cx: &Context<Desktop>) -> Option<TrayIcon> {
+    let menu = menu()?;
     let builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("TwinDesk Rust");
+        .with_tooltip("TwinDesk");
     #[cfg(target_os = "macos")]
     let builder = builder.with_icon_templated(icon()?);
     #[cfg(windows)]

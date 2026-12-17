@@ -1,0 +1,242 @@
+use super::*;
+use crate::i18n::tr;
+use twindesk_runtime::transfer_size;
+
+fn status(dark: bool, ok: bool, yes: &'static str, no: &'static str) -> Div {
+    div()
+        .h_flex()
+        .gap(px(7.))
+        .child(dot(if ok { good(dark) } else { rgb(0xe8a10c) }, 7.))
+        .child(tr(if ok { yes } else { no }))
+}
+
+fn system_settings(id: &'static str, url: &'static str) -> Button {
+    button(id, "打开设置").on_click(move |_, _, cx| cx.open_url(url))
+}
+
+impl Desktop {
+    pub(super) fn diagnostics(&self, dark: bool, _: &mut Window, cx: &mut Context<Self>) -> Div {
+        let v = &self.state;
+        let english = v.settings.language == 1;
+        let mut body = stack();
+        if !v.settings.setup_complete {
+            let help = if english {
+                "Check local access, then open TwinDesk on the other computer on this network. Select it under Connection and confirm the same six digits on both screens."
+            } else {
+                "先检查这台电脑的权限，再在同一网络的另一台电脑打开 TwinDesk。进入「连接」选择对方，核对两块屏幕上的六位数字后分别确认。"
+            };
+            body = body.child(titled(
+                "首次使用",
+                card(dark)
+                    .child(self.language_picker(dark, cx))
+                    .child(divider(dark))
+                    .child(hint(dark, help).pt(px(10.)))
+                    .child(
+                        line().justify_end().child(
+                            primary("start-pairing", "开始连接")
+                                .disabled(self.saving || v.port == 0)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.save(|p| p.setup_complete = true, cx);
+                                    app.navigate(Page::Connection, cx);
+                                })),
+                        ),
+                    ),
+            ));
+        }
+        let access = &self.access;
+        let mut checks = card(dark).child(
+            row("原生助手")
+                .child(if access.busy {
+                    div().child("…")
+                } else {
+                    status(dark, access.helper, "已安装", "未安装")
+                })
+                .child(
+                    button("recheck", "刷新")
+                        .disabled(access.busy)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.refresh_access(cx);
+                            app.submit(Command::Refresh, cx);
+                            #[cfg(windows)]
+                            app.submit(Command::Professional(ProOperation::Refresh), cx);
+                        })),
+                ),
+        );
+        #[cfg(target_os = "macos")]
+        {
+            for (name, allowed, url) in [
+                (
+                    "辅助功能",
+                    access.accessibility,
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                ),
+                (
+                    "输入监控",
+                    access.input_monitoring,
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+                ),
+            ] {
+                checks = checks.child(divider(dark)).child(
+                    row(name)
+                        .when(!access.busy, |line| {
+                            line.child(status(dark, allowed, "已允许", "未授权"))
+                        })
+                        .child(system_settings(name, url)),
+                );
+            }
+            checks = checks.child(hint(dark, if english {
+                "These are the app’s current permissions. Allow TwinDesk and its helper if listed. Restart after changes if macOS asks."
+            } else {
+                "此处检测主应用权限。请允许 TwinDesk 及系统列出的助手；若系统提示重新启动，请从菜单栏退出后重开。"
+            }).pb(px(10.)));
+        }
+        #[cfg(windows)]
+        {
+            checks = checks
+                .child(divider(dark))
+                .child(
+                    row(if english { "Process" } else { "运行身份" }).child(if access.busy {
+                        "…"
+                    } else if access.elevated {
+                        if english {
+                            "Administrator · restart as a regular user"
+                        } else {
+                            "已提权 · 请以普通用户重开"
+                        }
+                    } else if english {
+                        "Standard user"
+                    } else {
+                        "普通用户"
+                    }),
+                )
+                .child(divider(dark))
+                .child(
+                    row("登录与 UAC")
+                        .child(status(dark, v.professional.active, "已开启", "已关闭"))
+                        .child(
+                            button("sign-in", "设置").on_click(cx.listener(|app, _, _, cx| {
+                                app.navigate(Page::Professional, cx);
+                            })),
+                        ),
+                )
+                .child(divider(dark))
+                .child(
+                    row(if english { "Firewall" } else { "防火墙" })
+                        .child(system_settings("firewall", "windowsdefender://network")),
+                );
+        }
+        body = body.child(titled("系统权限", checks));
+        let ips = v
+            .addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let mut network = card(dark)
+            .child(
+                row("本机地址").child(div().min_w_0().child(if ips.is_empty() {
+                    "—".to_owned()
+                } else {
+                    ips
+                })),
+            )
+            .child(divider(dark))
+            .child(row(format!("TCP  {}", v.port)).child(status(
+                dark,
+                v.port != 0,
+                "正在监听",
+                "未就绪",
+            )))
+            .child(divider(dark))
+            .child(
+                row("附近的设备").child(v.nearby.len().to_string()).child(
+                    button("refresh-network", "刷新")
+                        .on_click(cx.listener(|app, _, _, cx| app.submit(Command::Refresh, cx))),
+                ),
+            )
+            .child(divider(dark))
+            .child(self.toggle("自动重新连接", |p| &mut p.auto_reconnect, cx));
+        if let Some(error) = &v.discovery_error {
+            network = network.child(note(error.clone(), true).mb(px(12.)));
+        }
+        let mut metrics = card(dark);
+        if v.peer.is_none() {
+            metrics = metrics.child(row("连接后显示"));
+        } else {
+            metrics = metrics.child(row("当前连接").child(i18n::transport(&v.transport)));
+            let s = &v.stats;
+            let fallback = if english {
+                " (fallback)"
+            } else {
+                "（已回退）"
+            };
+            let input = if s.input_udp { "tdv2 / UDP" } else { "WSS" };
+            for (key, value) in [
+                (
+                    if english {
+                        "Input path"
+                    } else {
+                        "实际键鼠通道"
+                    },
+                    format!("{input}{}", if s.input_fallback { fallback } else { "" }),
+                ),
+                (
+                    if english {
+                        "Last file path"
+                    } else {
+                        "最近文件通道"
+                    },
+                    format!(
+                        "{}{}",
+                        s.file_channel.unwrap_or("—"),
+                        if s.file_fallback { fallback } else { "" }
+                    ),
+                ),
+                (
+                    "往返延迟",
+                    s.rtt_ms
+                        .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms")),
+                ),
+                ("发送速率", format!("{}/s", transfer_size(s.tx_bps))),
+                ("接收速率", format!("{}/s", transfer_size(s.rx_bps))),
+                ("累计发送", transfer_size(s.tx_bytes)),
+                ("累计接收", transfer_size(s.rx_bytes)),
+            ] {
+                metrics = metrics.child(divider(dark)).child(row(key).child(value));
+            }
+        }
+        let summary = format!(
+            "TwinDesk {} · {} {}\nTCP ready: {} · discovery error: {} · local address count: {}\nHelper: {} · connected: {} · service: {}\nRTT (ms): {} · UDP: {} · file: {} · tx/rx (B/s): {}/{}",
+            option_env!("TWINDESK_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            v.port != 0,
+            v.discovery_error.is_some(),
+            v.addresses.len(),
+            v.helper_installed,
+            v.peer.is_some(),
+            v.via_service,
+            v.stats
+                .rtt_ms
+                .map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
+            v.stats.input_udp,
+            v.stats.file_channel.unwrap_or("-"),
+            v.stats.tx_bps,
+            v.stats.rx_bps
+        );
+        metrics = metrics.child(line().justify_end().child(
+            button("copy-summary", "复制诊断摘要").on_click(cx.listener(move |app, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(summary.clone()));
+                app.message = if english {
+                    "Diagnostics copied"
+                } else {
+                    "已复制诊断摘要"
+                }
+                .into();
+                cx.notify();
+            })),
+        ));
+        body.child(titled("网络", network))
+            .child(titled("连接诊断", metrics))
+    }
+}

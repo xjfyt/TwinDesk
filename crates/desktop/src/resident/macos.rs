@@ -51,7 +51,7 @@ fn with_service<T>(f: impl FnOnce(&SMAppService) -> Result<T, String>) -> Result
                 .bundleIdentifier()
                 .is_none_or(|id| id.to_string() != "org.twindesk.rust")
         {
-            return Err("请从打包的 TwinDesk Rust.app 中设置登录启动。".into());
+            return Err("请从打包的 TwinDesk.app 中设置登录启动。".into());
         }
         // SAFETY: ServiceManagement's main-app APIs require macOS 13+ and
         // the calling app's bundle. The retained object stays on this thread.

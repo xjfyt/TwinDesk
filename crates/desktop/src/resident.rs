@@ -19,7 +19,7 @@ mod tray;
 
 pub(super) struct Resident {
     #[cfg(any(target_os = "macos", windows))]
-    _icon: tray_icon::TrayIcon,
+    icon: tray_icon::TrayIcon,
     registered: Option<bool>,
     hint: Option<String>,
     busy: bool,
@@ -62,7 +62,7 @@ impl Resident {
                 app.sync_login(None, cx);
             });
             Some(Self {
-                _icon: icon,
+                icon,
                 registered: None,
                 hint: None,
                 busy: false,
@@ -78,17 +78,29 @@ impl Resident {
         }
     }
 
+    pub(super) fn localize(&self) {
+        #[cfg(any(target_os = "macos", windows))]
+        if let Some(menu) = tray::menu() {
+            self.icon.set_menu(Some(Box::new(menu)));
+        }
+    }
+
     pub(super) fn startup_row(&self, cx: &mut Context<Desktop>) -> Div {
         let label = "登录时启动 TwinDesk";
         let toggle = Switch::new(label)
-            .accessibility_label(label)
+            .accessibility_label(crate::i18n::tr(label))
             .color(rgb(0x0a84ff))
             .checked(self.registered.unwrap_or(false))
             .disabled(self.busy || self.registered.is_none())
             .on_click(cx.listener(|app, on: &bool, _, cx| app.set_launch_at_login(*on, cx)));
         let mut group = div().v_flex().child(row(label).child(toggle));
         if let Some(hint) = &self.hint {
-            group = group.child(div().text_size(px(12.)).pb(px(8.)).child(hint.clone()));
+            group = group.child(
+                div()
+                    .text_size(px(12.))
+                    .pb(px(8.))
+                    .child(crate::i18n::label(hint.clone())),
+            );
         }
         group
     }
