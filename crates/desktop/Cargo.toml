@@ -1,0 +1,12 @@
+[package]
+name = "twindesk-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+twindesk-core.workspace = true
+twindesk-runtime.workspace = true
+twindesk-session.workspace = true
+gpui-kit = "=1.0.0"
