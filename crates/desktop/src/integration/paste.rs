@@ -236,7 +236,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{destination, valid_receipt};
-    use std::fs;
+    use std::{fs, path::MAIN_SEPARATOR_STR};
 
     #[test]
     fn require_distinct_confirmed_paths_under_this_grants_directory() {
@@ -245,13 +245,20 @@ mod tests {
         let root = destination(&directory).unwrap();
         let other = destination(&directory).unwrap();
         let first = root.join("first.txt");
-        let second = root.join("sub/second.txt");
+        let second = root.join("sub").join("second.txt");
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(&first, "a").unwrap();
         fs::write(&second, "b").unwrap();
         fs::write(other.join("third.txt"), "c").unwrap();
         assert!(!valid_receipt(&root, 1, &[other.join("third.txt")]));
-        assert!(!valid_receipt(&root, 1, &[root.join("sub/../first.txt")]));
+        // PathBuf::join resolves `..` under Windows verbatim roots. Keep the
+        // raw components so the validator sees the same input on both OSes.
+        let mut traversal = root.join("sub").into_os_string();
+        traversal.push(MAIN_SEPARATOR_STR);
+        traversal.push("..");
+        traversal.push(MAIN_SEPARATOR_STR);
+        traversal.push("first.txt");
+        assert!(!valid_receipt(&root, 1, &[traversal.into()]));
         assert!(!valid_receipt(&root, 2, std::slice::from_ref(&first)));
         assert!(!valid_receipt(&root, 2, &[first.clone(), first.clone()]));
         assert!(valid_receipt(&root, 2, &[first, second]));
