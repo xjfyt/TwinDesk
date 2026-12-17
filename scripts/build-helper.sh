@@ -1,6 +1,6 @@
 #!/bin/sh
 # TwinDesk — Copyright (C) 2026 inukaasith. GPL-3.0, see LICENSE.
-# Adapted from TwinDesk 3.3.5 mac-helper/build.sh for the single-device JSONL helper.
+# Adapted from TwinDesk 3.3.5 mac-helper/build.sh and linux-helper/build.sh.
 set -eu
 
 usage() {
@@ -28,11 +28,15 @@ case "$arch" in
     arm64|aarch64) arch=arm64 ;;
     *) usage >&2; exit 2 ;;
 esac
-if [ "$(uname -s)" != Darwin ]; then
-    echo "Run this script on macOS with Xcode or Command Line Tools." >&2
-    exit 1
-fi
-xcrun --sdk macosx --find swiftc >/dev/null
+case "$(uname -s)" in
+    Darwin) xcrun --sdk macosx --find swiftc >/dev/null ;;
+    Linux)
+        case "$arch:$(uname -m)" in
+            arm64:aarch64|x86_64:x86_64) ;;
+            *) echo "Linux helper requires a native $arch host." >&2; exit 1 ;;
+        esac ;;
+    *) echo "Run this script on macOS or Linux." >&2; exit 1 ;;
+esac
 
 root=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)
 out="$root/target/helpers"
@@ -47,10 +51,23 @@ if [ -z "$source_root" ]; then
     git init -q "$source_root"
     git -C "$source_root" remote add origin https://github.com/InukaAsith/TwinDesk.git
     git -C "$source_root" fetch --depth=1 --no-tags --filter=blob:none origin "$revision"
-    git -C "$source_root" sparse-checkout set --no-cone \
-        /LICENSE /mac-helper/Sources/macshare-helper/ /mac-helper/Sources/VirtualDisplayBridge/include/ \
-        /shared/icon/teindesk.icns
+    if [ "$(uname -s)" = Linux ]; then
+        git -C "$source_root" sparse-checkout set --no-cone /LICENSE /linux-helper/src/
+    else
+        git -C "$source_root" sparse-checkout set --no-cone \
+            /LICENSE /mac-helper/Sources/macshare-helper/ /mac-helper/Sources/VirtualDisplayBridge/include/ \
+            /shared/icon/teindesk.icns
+    fi
     git -C "$source_root" checkout -q --detach "$revision"
+fi
+
+if [ "$(uname -s)" = Linux ]; then
+    # Only the ordinary user-session helper. Rust handles the network lane.
+    "${CC:-cc}" -O2 -Wall -Wextra -std=gnu11 "$source_root"/linux-helper/src/*.c \
+        -o "$work/macshare-linuxhelper" -lX11 -lXi -lXtst -lXext -lXrandr -lXfixes -lm -pthread
+    mv -f "$work/macshare-linuxhelper" "$out/macshare-linuxhelper"
+    echo "Built $out/macshare-linuxhelper ($arch)"
+    exit 0
 fi
 
 sources="$source_root/mac-helper/Sources"

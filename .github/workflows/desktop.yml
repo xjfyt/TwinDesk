@@ -62,6 +62,16 @@ jobs:
             arch: arm64
             target: aarch64-pc-windows-msvc
             suffix: arm64.exe
+          - os: ubuntu-24.04
+            name: Linux-x64
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+            suffix: Linux-x64.tar.gz
+          - os: ubuntu-24.04-arm
+            name: Linux-arm64
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+            suffix: Linux-arm64.tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -100,6 +110,14 @@ jobs:
       - name: Set the macOS deployment target
         if: runner.os == 'macOS'
         run: echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
+      - name: Install Linux desktop and helper dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+            libx11-dev libxi-dev libxtst-dev libxext-dev libxrandr-dev libxfixes-dev libxcb1-dev \
+            libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype-dev libvulkan1 \
+            mesa-vulkan-drivers xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk
       - run: cargo fmt --all --check
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -120,6 +138,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: .\scripts\package-windows.ps1 -Arch ${{ matrix.arch }}
+      - name: Package Linux and start the desktop and helper on X11
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sh scripts/package-linux.sh --arch ${{ matrix.arch }}
+          mkdir -p target/linux-check
+          tar -xzf "target/installer/TwinDesk-$TWINDESK_BUILD_VERSION-${{ matrix.suffix }}" -C target/linux-check
+          xvfb-run -a dbus-run-session -- python3 scripts/check-linux.py target/linux-check/TwinDesk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TwinDesk-${{ env.TWINDESK_BUILD_VERSION }}-${{ matrix.name }}-${{ github.run_id }}

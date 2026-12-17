@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tomllib
 import zipfile
 
@@ -26,6 +27,20 @@ def next_version(version, tags):
     return f"{base}-beta.{number}"
 
 
+def verify_linux(path, arch):
+    machine = {"x64": 62, "arm64": 183}[arch]  # EM_X86_64, EM_AARCH64
+    with tarfile.open(path, "r:gz") as archive:
+        for binary in ("TwinDesk/TwinDesk", "TwinDesk/helpers/macshare-linuxhelper"):
+            member = archive.getmember(binary)
+            if not member.isfile() or member.mode != 0o755:
+                raise ValueError(f"Invalid executable: {path} / {binary}")
+            with archive.extractfile(member) as stream:
+                header = stream.read(64)
+                if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+                        or int.from_bytes(header[18:20], "little") != machine):
+                    raise ValueError(f"Wrong architecture: {path} / {binary}")
+
+
 def verify_packages(version):
     packages = []
     for arch, cpu in (("x64", 0x01000007), ("arm64", 0x0100000C)):
@@ -42,7 +57,9 @@ def verify_packages(version):
                 with archive.open(f"TwinDesk.app/Contents/MacOS/{binary}") as stream:
                     if stream.read(8) != b"\xcf\xfa\xed\xfe" + cpu.to_bytes(4, "little"):
                         raise ValueError(f"Wrong architecture: {mac} / {binary}")
-        packages.extend([win, mac])
+        linux = Path(f"TwinDesk-{version}-Linux-{arch}.tar.gz")
+        verify_linux(linux, arch)
+        packages.extend([win, mac, linux])
     manifest = Path("SHA256SUMS.txt")
     with manifest.open("w") as out:
         for package in packages:
@@ -89,6 +106,7 @@ def main(command):
     assets = verify_packages(version)
     notes = f"""**Windows**：按系统架构下载 x64 或 ARM64 安装包。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。升级前请在应用内关闭并移除已启用的登录与 UAC 服务，再退出应用。
 **macOS 13+**：Apple Silicon 选 arm64，Intel 选 x64。解压后将 TwinDesk.app 放入「应用程序」。若已有原版同名应用，请放入单独的子目录，避免覆盖。此包使用临时签名，未公证。
+**Linux（实验性，Ubuntu 24.04）**：x86_64 选 x64，aarch64 选 arm64。解压 tar.gz 后以普通用户运行 `./TwinDesk/TwinDesk`，保留 helpers 目录。键鼠共享建议使用 X11；剪贴板、跨屏拖放、通知和托盘暂未接入。
 
 首次使用请在同一局域网内连接并核对配对码。建议两端安装同一版本。双机、登录屏幕和 Touch ID 仍需实测。
 
@@ -103,4 +121,7 @@ def main(command):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "verify-linux":
+        verify_linux(sys.argv[2], sys.argv[3])
+    else:
+        main(sys.argv[1])
