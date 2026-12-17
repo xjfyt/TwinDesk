@@ -1,0 +1,16 @@
+[package]
+name = "twindesk-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flume.workspace = true
+uuid = { version = "1", features = ["v4"] }
+serde_json.workspace = true
+twindesk-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
