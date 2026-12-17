@@ -17,11 +17,13 @@ try {
     $metadata = & cargo metadata --locked --no-deps --format-version 1
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read workspace metadata.' }
     $version = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'twindesk-desktop').version
-    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric desktop version.' }
+    if ($null -ne $env:TWINDESK_BUILD_VERSION) { $version = $env:TWINDESK_BUILD_VERSION }
+    if ($version -cnotmatch '^\d+\.\d+\.\d+(-beta\.[1-9]\d*)?\z') { throw 'Invalid desktop version.' }
+    $numeric = $version -replace '-beta\.', '.'
     & cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target -p twindesk-desktop
     if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
     & "$PSScriptRoot\build-helper.ps1" @options
-    & $compiler "/DDesktopVersion=$version" "$PSScriptRoot\windows.iss"
+    & $compiler "/DDesktopVersion=$version" "/DNumericVersion=$numeric" "$PSScriptRoot\windows.iss"
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }
 } finally {
     Pop-Location

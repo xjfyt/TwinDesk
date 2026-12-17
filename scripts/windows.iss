@@ -4,6 +4,8 @@
 AppId=TwinDesk-Rust-Professional
 AppName=TwinDesk Rust
 AppVersion={#DesktopVersion}
+VersionInfoVersion={#NumericVersion}
+VersionInfoProductTextVersion={#DesktopVersion}
 AppPublisher=TwinDesk Rust
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

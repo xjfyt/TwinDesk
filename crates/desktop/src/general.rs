@@ -35,9 +35,12 @@ impl Desktop {
         } else {
             "从菜单栏打开窗口或退出 TwinDesk。"
         };
-        let mut about = card(dark)
-            .child(row("本机名称").child(self.state.name.clone()))
-            .child(row("TwinDesk Rust").child(env!("CARGO_PKG_VERSION")));
+        let mut about =
+            card(dark)
+                .child(row("本机名称").child(self.state.name.clone()))
+                .child(row("TwinDesk Rust").child(
+                    option_env!("TWINDESK_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+                ));
         if !self.state.transport.is_empty() {
             about = about.child(row("当前连接").child(self.state.transport.clone()));
         }
