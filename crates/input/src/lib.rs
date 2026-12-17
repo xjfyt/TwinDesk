@@ -1,11 +1,15 @@
-//! One ordered tdv1 input stream per authenticated desktop connection.
+//! One ordered input stream per authenticated desktop connection.
 //! Drop all command senders on disconnect, even if queued input remains.
 mod drag;
 mod geometry;
+mod gesture;
 mod keyboard;
+mod motion;
 mod native;
 pub mod professional;
 mod route;
+#[cfg(target_os = "macos")]
+pub mod touch_id;
 
 use anyhow::{Context, Result, bail};
 use flume::{Receiver, Sender};
@@ -23,6 +27,8 @@ use twindesk_core::{Mode, crossing::Side};
 pub struct Settings {
     pub enabled: bool,
     pub keyboard: bool,
+    pub gestures: bool,
+    pub input_source: bool,
     pub drive: bool,
     pub driven: bool,
     /// Where the peer sits, as seen from this desktop.
@@ -53,6 +59,8 @@ impl Settings {
 
 #[derive(Debug)]
 pub enum Command {
+    #[cfg(windows)]
+    Biometric(professional::Biometric),
     Settings(Settings),
     Wire(Value),
     Home,
@@ -71,6 +79,8 @@ pub enum Event {
     Status(String),
     #[cfg(windows)]
     Service(bool),
+    #[cfg(windows)]
+    Biometric(Value),
     DragStart(String, Vec<PathBuf>),
     DragDrop,
     DragCancel,
@@ -108,7 +118,7 @@ impl Default for Peer {
 }
 
 struct Worker {
-    path: PathBuf,
+    path: Option<PathBuf>,
     #[cfg(windows)]
     professional: bool,
     settings: Settings,
@@ -144,8 +154,40 @@ pub fn run(
     events: Sender<Event>,
     outgoing: Sender<Value>,
 ) -> Result<()> {
+    serve(
+        Some(helper),
+        #[cfg(windows)]
+        professional,
+        settings,
+        commands,
+        events,
+        outgoing,
+    )
+}
+
+#[cfg(windows)]
+pub fn run_machine(
+    mut settings: Settings,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    outgoing: Sender<Value>,
+) -> Result<()> {
+    settings.drive = false;
+    settings.gestures = false;
+    settings.input_source = false;
+    serve(None, true, settings, commands, events, outgoing)
+}
+
+fn serve(
+    path: Option<PathBuf>,
+    #[cfg(windows)] professional: bool,
+    settings: Settings,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    outgoing: Sender<Value>,
+) -> Result<()> {
     let mut worker = Worker {
-        path: helper,
+        path,
         #[cfg(windows)]
         professional,
         settings,
@@ -176,7 +218,7 @@ impl Worker {
         self.notify(Event::Mode(Mode::Home));
         self.apply(self.settings)?;
         while !self.disconnected(commands) {
-            if let Err(error) = self.tick() {
+            if let Err(error) = self.tick(commands) {
                 self.failed(error)?;
             }
             let mut timeout = self
@@ -214,6 +256,14 @@ impl Worker {
                 Some(Wake::Exited) => Err(anyhow::anyhow!("键鼠助手已退出")),
                 Some(Wake::Native(message)) => self.native_message(message),
                 Some(Wake::Command(command)) => match command {
+                    #[cfg(windows)]
+                    Command::Biometric(request) => {
+                        if self.path.is_some() && self.professional && self.ready() {
+                            self.native(request.message())
+                        } else {
+                            Ok(())
+                        }
+                    }
                     Command::Settings(next) => self.apply(next),
                     Command::Home => self.bring_home(),
                     Command::Wire(m) if m["t"] == "bye" => break,
@@ -287,6 +337,16 @@ impl Worker {
             && self.helper.as_ref().is_some_and(|helper| helper.ready)
     }
 
+    // The Windows service and the ordinary desktop can use different
+    // injectors. Layout selection and its keystroke must go to the same one.
+    fn ordinary_desktop(&self) -> bool {
+        #[cfg(windows)]
+        if self.helper.as_ref().is_some_and(|h| h.via_service) {
+            return false;
+        }
+        !self.secure_desktop
+    }
+
     fn policy(&self) -> Result<()> {
         // Unlike kvm.link in the JS app, this is advisory. It never switches
         // on the other machine's helper or modifies its persisted preferences.
@@ -309,6 +369,8 @@ impl Worker {
         }
         if self.route.as_ref().is_some_and(|r| {
             old.keyboard != next.keyboard
+                || old.gestures != next.gestures
+                || old.input_source != next.input_source
                 || old.hotkey != next.hotkey
                 || old.swap_ctrl_cmd != next.swap_ctrl_cmd
                 || match r.mode {
@@ -322,12 +384,20 @@ impl Worker {
         self.settings = next;
         let starting = self.helper.is_none();
         if starting {
-            match Helper::start(&self.path) {
+            let started = match &self.path {
+                Some(path) => Helper::start(path),
+                #[cfg(windows)]
+                None => Helper::machine(),
+                #[cfg(not(windows))]
+                None => bail!("缺少本机助手"),
+            };
+            match started {
                 Ok(helper) => self.helper = Some(helper),
                 Err(error) => return self.failed(error),
             }
             #[cfg(windows)]
             if self.professional
+                && self.path.is_some()
                 && let Some(helper) = &mut self.helper
             {
                 if let Err(error) = helper.attach_service() {
@@ -352,6 +422,8 @@ impl Worker {
     }
 
     fn configure(&mut self) -> Result<()> {
+        let keyboard = self.settings.keyboard && self.peer.keyboard;
+        let gestures = self.settings.gestures && keyboard && self.ordinary_desktop();
         let Some(helper) = &mut self.helper else {
             return Ok(());
         };
@@ -363,10 +435,10 @@ impl Worker {
             && !self.emergency;
         helper.configure(json!({
             "cmd":"kvmConfig", "side":layout.side, "zones":self.monitors.zones(layout),
-            "driveOther":drive, "keyboard":self.settings.keyboard && self.peer.keyboard,
+            "driveOther":drive, "keyboard":keyboard,
             "hotkey":self.settings.hotkey, "emergencyKeys":"Control+Alt+Command+Escape",
             "resistancePx":self.settings.resistance_px, "deadmanMs":1500, "doubleTapMs":400,
-            "cooldownMs":250, "dwellMs":150, "takeBack":self.settings.take_back, "gestures":false,
+            "cooldownMs":250, "dwellMs":150, "takeBack":self.settings.take_back, "gestures":gestures,
             "stayFullscreen":self.settings.stay_fullscreen,
             "crossingModifier":"", "dragFiles":self.drag_files,
         }))
@@ -381,7 +453,7 @@ impl Worker {
         Ok(())
     }
 
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self, commands: &Receiver<Command>) -> Result<()> {
         let Some(helper) = &self.helper else {
             return Ok(());
         };
@@ -395,7 +467,7 @@ impl Worker {
             #[cfg(not(target_os = "macos"))]
             self.native(json!({"cmd":"displays", "id":native::DISPLAYS}))?;
         }
-        self.tick_route()
+        self.tick_route(commands)
     }
 
     fn native_message(&mut self, message: Value) -> Result<()> {
@@ -420,6 +492,17 @@ impl Worker {
                 self.policy()
             }
             Some(name) => self.helper_event(name, &message),
+            #[cfg(windows)]
+            None if self.professional
+                && self.path.is_some()
+                && matches!(
+                    message["id"].as_str(),
+                    Some("bio.info" | "bio.ask" | "bio.sign")
+                ) =>
+            {
+                self.notify(Event::Biometric(message));
+                Ok(())
+            }
             None if message["id"].is_string() => self.keyboard_reply(&message),
             None if message["id"] == native::DISPLAYS && message["ok"] == true => {
                 if let Some(displays) = geometry::helper_displays(&message["displays"]) {
@@ -476,6 +559,10 @@ impl Worker {
         self.status(error.to_string());
         if self.outgoing.is_disconnected() {
             bail!("键鼠连接已断开");
+        }
+        #[cfg(windows)]
+        if self.path.is_none() {
+            bail!("登录屏幕输入通道已停止");
         }
         #[cfg(windows)]
         if fallback {

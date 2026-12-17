@@ -1,6 +1,13 @@
 //! Route ownership and the ordered relative-input stream. A native edge has
 //! already captured locally. Buffer until the peer accepts, then send in order.
-use super::{Event, Mode, Peer, Worker, drag::local_paths, geometry::Layout, keyboard::Keys};
+use super::{
+    Command, Event, Mode, Peer, Worker,
+    drag::local_paths,
+    geometry::Layout,
+    gesture::{self, Gestures},
+    keyboard::{self, Keys},
+    motion::{self, Motion},
+};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -11,7 +18,9 @@ use std::{
 const ACCEPT: Duration = Duration::from_secs(1);
 const SILENCE: Duration = Duration::from_secs(2);
 const BEAT: Duration = Duration::from_millis(400);
-const MOVE_INTERVAL: Duration = Duration::from_millis(2);
+const REFRESH_LAYOUT: Duration = Duration::from_millis(400);
+// Reserve queue space for releases, clicks and heartbeats during bulk sends.
+const MOVE_BACKLOG: usize = 8;
 
 pub(super) struct Route {
     pub mode: Mode,
@@ -20,6 +29,9 @@ pub(super) struct Route {
     mouse: bool,
     keyboard: bool,
     keys: Keys,
+    refresh_at: Option<Instant>,
+    layout_generation: u64,
+    gestures: Option<Gestures>,
     locks_until: Option<Instant>,
     swap: bool,
     modifiers: bool,
@@ -27,7 +39,8 @@ pub(super) struct Route {
     pending: bool,
     last_rx: Instant,
     next_beat: Instant,
-    flush_at: Option<Instant>,
+    motion: Motion,
+    holding_drag: bool,
     queued: Vec<Value>,
     // Only an edge reported by our own helper can supply these paths.
     held_drag: Option<(String, Vec<PathBuf>)>,
@@ -47,6 +60,9 @@ impl Route {
             mouse: true,
             keyboard,
             keys: Keys::default(),
+            refresh_at: None,
+            layout_generation: 0,
+            gestures: None,
             swap: false,
             locks_until: keyboard.then_some(now + Duration::from_secs(3)),
             modifiers: false,
@@ -54,7 +70,8 @@ impl Route {
             pending: mode == Mode::Driving,
             last_rx: now,
             next_beat: now,
-            flush_at: None,
+            motion: Motion::default(),
+            holding_drag: false,
             queued: Vec::new(),
             held_drag: None,
             left_down: false,
@@ -67,8 +84,17 @@ impl Route {
     pub fn wait(&self) -> Duration {
         let now = Instant::now();
         let mut deadline = self.next_beat.min(self.last_rx + self.timeout());
-        if let Some(flush) = self.flush_at {
+        if !self.pending
+            && !self.holding_drag
+            && let Some(flush) = self.motion.deadline()
+        {
             deadline = deadline.min(flush);
+        }
+        if let Some(refresh) = self.refresh_at {
+            deadline = deadline.min(refresh);
+        }
+        if let Some(end) = self.gestures.as_ref().and_then(Gestures::deadline) {
+            deadline = deadline.min(end);
         }
         deadline.saturating_duration_since(now)
     }
@@ -78,40 +104,46 @@ impl Route {
     }
 
     fn layout_request(&self) -> String {
-        format!("layout:{:?}:{}", self.mode, self.id)
+        format!(
+            "layout:{:?}:{}:{}",
+            self.mode, self.id, self.layout_generation
+        )
     }
 
-    fn enqueue(&mut self, mut event: Value) -> Result<()> {
-        let moving = event["t"] == "k.mm";
-        if moving && let Some(last) = self.queued.last_mut().filter(|m| m["t"] == "k.mm") {
-            // Only consecutive moves combine. A click or key is a fence.
-            for axis in ["dx", "dy"] {
-                last[axis] = json!(
-                    (last[axis].as_f64().unwrap_or(0.) + event[axis].as_f64().unwrap_or(0.))
-                        .clamp(-65536., 65536.)
-                );
-            }
-            return Ok(());
-        }
+    fn enqueue(&mut self, event: Value) -> Result<()> {
+        // Only used while waiting for accept or for the native drag to arm.
+        self.queue_motion()?;
         ensure!(self.queued.len() < 128, "等待对端确认时键鼠输入过多");
-        event["route"] = json!(self.id);
         self.queued.push(event);
-        if self.mode == Mode::Driving && !self.pending {
-            self.flush_at = Some(if moving {
-                Instant::now() + MOVE_INTERVAL
-            } else {
-                Instant::now()
-            });
+        Ok(())
+    }
+
+    fn queue_motion(&mut self) -> Result<()> {
+        if let Some([dx, dy]) = self.motion.take() {
+            ensure!(self.queued.len() < 128, "等待对端确认时键鼠输入过多");
+            self.queued.push(json!({"t":"k.mm", "dx":dx, "dy":dy}));
         }
         Ok(())
     }
 
     pub(super) fn discard_drag_input(&mut self) {
         self.queued.clear();
+        self.holding_drag = false;
+        self.motion = Motion::default();
     }
 }
 
 impl Worker {
+    fn route_features(&self, route: &mut Route) {
+        if route.keyboard && self.ordinary_desktop() {
+            route.keys.input_source = self.settings.input_source;
+            // A semantic gesture can become a key combination at the peer.
+            if route.mouse && self.settings.gestures {
+                route.gestures = Some(Gestures::default());
+            }
+        }
+    }
+
     fn refresh_keyboard(&self) -> Result<()> {
         if let Some(route) = &self.route
             && route.keyboard
@@ -133,7 +165,7 @@ impl Worker {
             return Ok(());
         };
         if message["id"] == route.layout_request() {
-            route.keys.set_layout(&message["layout"]);
+            route.keys.set_layout(message);
         } else if route.mode == Mode::Driving
             && message["id"] == format!("caps:{}", route.id)
             && route
@@ -148,7 +180,7 @@ impl Worker {
             } else if let Some(num) = message["num"].as_bool() {
                 locks["num"] = json!(num);
             }
-            route.enqueue(locks)?;
+            self.drive_event(locks)?;
         }
         Ok(())
     }
@@ -196,7 +228,7 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) fn tick_route(&mut self) -> Result<()> {
+    pub(super) fn tick_route(&mut self, commands: &flume::Receiver<Command>) -> Result<()> {
         self.expire_route()?;
         let Some(route) = self.route.as_mut() else {
             return Ok(());
@@ -214,27 +246,66 @@ impl Worker {
                 self.send(json!({"t":"kvm.keepalive", "route":id}))?;
             }
         }
-        if self
-            .route
-            .as_ref()
-            .and_then(|r| r.flush_at)
-            .is_some_and(|t| now >= t)
+        let Some(route) = self.route.as_mut() else {
+            return Ok(());
+        };
+        if !route.pending && !route.holding_drag && route.motion.deadline().is_some() {
+            let driving = route.mode == Mode::Driving;
+            let busy = if driving {
+                self.helper.as_ref().is_some_and(|h| !h.messages.is_empty())
+            } else {
+                !commands.is_empty()
+            };
+            if route
+                .motion
+                .due(now, busy, driving && self.outgoing.len() >= MOVE_BACKLOG)
+            {
+                self.flush_motion()?;
+            }
+        }
+        if let Some(route) = &mut self.route
+            && route.refresh_at.is_some_and(|t| now >= t)
         {
-            self.flush()?;
+            route.refresh_at = None;
+            route.layout_generation += 1;
+            let id = route.layout_request();
+            self.native(json!({"cmd":"keyLayout", "id":id}))?;
+        }
+        if let Some(gestures) = self.route.as_mut().and_then(|r| r.gestures.as_mut())
+            && let Some(command) = gestures.expire(now)
+        {
+            self.native(command)?;
         }
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<()> {
+    fn flush_motion(&mut self) -> Result<()> {
         let Some(route) = &mut self.route else {
             return Ok(());
         };
-        route.flush_at = None;
-        let queued = std::mem::take(&mut route.queued);
-        for event in queued {
-            self.send(event)?;
+        if !route.pending
+            && !route.holding_drag
+            && let Some([dx, dy]) = route.motion.take()
+        {
+            if route.mode == Mode::Driven {
+                return self.inject_move(dx, dy);
+            }
+            let id = route.id;
+            self.send(json!({"t":"k.mm", "route":id, "dx":dx, "dy":dy}))?;
         }
         Ok(())
+    }
+
+    fn drive_event(&mut self, mut event: Value) -> Result<()> {
+        let Some(route) = &mut self.route else {
+            return Ok(());
+        };
+        if route.pending {
+            return route.enqueue(event);
+        }
+        event["route"] = json!(route.id);
+        self.flush_motion()?;
+        self.send(event)
     }
 
     pub(super) fn wire(&mut self, message: Value) -> Result<()> {
@@ -266,7 +337,10 @@ impl Worker {
                 }
             }
             "kvm.policy" | "kvm.link" => self.peer_policy(m)?,
-            "kvm.caps" if current || legacy => self.locks(m)?,
+            "kvm.caps" if (current || legacy) && self.mode() == Mode::Driven => {
+                self.flush_motion()?;
+                self.locks(m)?;
+            }
             "kvm.take" => {
                 if let Some(id) = id {
                     self.take(id, m)?;
@@ -370,6 +444,14 @@ impl Worker {
         match name {
             "edge" => self.edge(m)?,
             "ev" if self.mode() == Mode::Driving => {
+                if m["ev"]["t"] == "k.mm" {
+                    if let Some(route) = self.route.as_mut().filter(|r| r.mouse)
+                        && let Some(delta) = motion::delta(&m["ev"])
+                    {
+                        route.motion.add(delta, Instant::now());
+                    }
+                    return Ok(());
+                }
                 if let Some(r) = &mut self.route
                     && let Some(event) = checked_event(&m["ev"], r)
                 {
@@ -389,8 +471,9 @@ impl Worker {
                     } else if event["t"] == "k.md" && event["b"] == 0 {
                         r.left_down = true;
                     }
-                    r.enqueue(event)?;
-                    if released && r.held_drag.take().is_some() {
+                    let drop_drag = released && r.held_drag.take().is_some();
+                    self.drive_event(event)?;
+                    if drop_drag {
                         self.drag_event(Event::DragDrop)?;
                     }
                 }
@@ -452,6 +535,7 @@ impl Worker {
         });
         let paths = local_paths(m);
         let mut route = Route::new(Mode::Driving, id, layout, keyboard);
+        self.route_features(&mut route);
         let drag = (!paths.is_empty()).then(|| uuid::Uuid::new_v4().to_string());
         if let Some(tag) = &drag {
             take["drag"] = json!({"count":paths.len(), "id":tag});
@@ -487,10 +571,17 @@ impl Worker {
         r.last_rx = Instant::now();
         r.heartbeat = m["heartbeat"] == true;
         r.modifiers = r.keyboard && m["crossingModifierV1"] == true;
+        r.queue_motion()?;
+        let queued = std::mem::take(&mut r.queued);
+        let id = r.id;
         if r.modifiers {
             self.native(json!({"cmd":"crossingWatch"}))?;
         }
-        self.flush()
+        for mut event in queued {
+            event["route"] = json!(id);
+            self.send(event)?;
+        }
+        Ok(())
     }
 
     fn take(&mut self, id: u64, m: &Value) -> Result<()> {
@@ -529,6 +620,7 @@ impl Worker {
         }
         let mut route = Route::new(Mode::Driven, id, layout, keyboard);
         route.mouse = mouse;
+        self.route_features(&mut route);
         route.swap = self.settings.swap_ctrl_cmd && swap(m, self.peer);
         route.heartbeat = m["heartbeat"] == true;
         let modifiers = keyboard && m["crossingModifierV1"] == true;
@@ -550,6 +642,9 @@ impl Worker {
         self.drag_event(Event::Mode(Mode::Driven))?;
         if mouse {
             self.expect_drag(m)?;
+            if let Some(route) = &mut self.route {
+                route.holding_drag = self.incoming_drag.is_some();
+            }
         }
         Ok(())
     }
@@ -573,6 +668,18 @@ impl Worker {
         let Some(route) = self.route.as_mut().filter(|r| r.mode == Mode::Driven) else {
             return Ok(());
         };
+        if m["t"] == "k.mm" {
+            if route.mouse
+                && let Some(delta) = motion::delta(m)
+            {
+                let now = Instant::now();
+                if !route.heartbeat {
+                    route.last_rx = now;
+                }
+                route.motion.add(delta, now);
+            }
+            return Ok(());
+        }
         let Some(event) = checked_event(m, route) else {
             return Ok(());
         };
@@ -588,20 +695,19 @@ impl Worker {
             }
             return Ok(());
         }
-        if self
-            .incoming_drag
-            .as_ref()
-            .is_some_and(|d| d.waiting.is_some())
-        {
+        if route.holding_drag {
             // A fast button-up may beat the manifest, or the Mac panel's
             // mouseDown. Keep it behind the moves that chose the drop target.
             return route.enqueue(event);
         }
+        self.flush_motion()?;
         self.inject_event(event)
     }
 
     pub(super) fn flush_drag(&mut self) -> Result<()> {
         if let Some(route) = self.route.as_mut().filter(|r| r.mode == Mode::Driven) {
+            route.holding_drag = false;
+            route.queue_motion()?;
             for event in std::mem::take(&mut route.queued) {
                 self.inject_event(event)?;
             }
@@ -609,24 +715,30 @@ impl Worker {
         Ok(())
     }
 
+    // Common path: construct just the final helper message, once per burst.
+    fn inject_move(&self, dx: f64, dy: f64) -> Result<()> {
+        let scale = f64::from(self.settings.speed) / 100.;
+        self.native(json!({"cmd":"inject","ev":{"t":"k.mm","dx":dx*scale,"dy":dy*scale}}))
+    }
+
     fn inject_event(&mut self, mut event: Value) -> Result<()> {
         let Some(route) = self.route.as_mut() else {
             return Ok(());
         };
-        if event["t"] == "k.mm" || event["t"] == "k.wh" {
-            let wheel = event["t"] == "k.wh";
+        if event["t"] == "k.mm" {
+            let Some([dx, dy]) = motion::delta(&event) else {
+                return Ok(());
+            };
+            return self.inject_move(dx, dy);
+        }
+        if event["t"] == "k.wh" {
             let lines = event["mode"] == "line";
-            if wheel && lines != route.wheel_lines {
+            if lines != route.wheel_lines {
                 route.wheel = [0.; 2];
                 route.wheel_lines = lines;
             }
-            let speed = if wheel {
-                self.settings.scroll_speed
-            } else {
-                self.settings.speed
-            };
-            let factor = f64::from(speed) / 100.
-                * if wheel && self.settings.reverse_scroll {
+            let factor = f64::from(self.settings.scroll_speed) / 100.
+                * if self.settings.reverse_scroll {
                     -1.
                 } else {
                     1.
@@ -635,7 +747,7 @@ impl Worker {
                 let mut delta = event[*key].as_f64().unwrap_or_default() * factor;
                 // The macOS injector consumes whole wheel units; Windows
                 // accumulates sub-notch deltas inside its native injector.
-                if cfg!(target_os = "macos") && wheel {
+                if cfg!(target_os = "macos") {
                     delta += route.wheel[i];
                     route.wheel[i] = delta.fract();
                     delta = delta.trunc();
@@ -648,6 +760,20 @@ impl Worker {
         }
         if event["t"] == "k.mod" {
             return self.native(json!({"cmd":"crossingFlags", "flags":event["flags"]}));
+        }
+        if event["t"] == "k.kd" || event["t"] == "k.ku" {
+            for command in route.keys.receive(&event, route.swap)? {
+                self.native(command)?;
+            }
+            return Ok(());
+        }
+        if event["t"] == "k.ge" {
+            if let Some(gestures) = &mut route.gestures {
+                for command in gestures.handle(&event, &route.keys, Instant::now()) {
+                    self.native(command)?;
+                }
+            }
+            return Ok(());
         }
         let dropped = event["t"] == "k.mu" && event["b"] == 0;
         self.native(json!({"cmd":"inject", "ev":event}))?;
@@ -698,12 +824,20 @@ impl Worker {
         // Cancel OLE before releasing injected buttons: an up can otherwise
         // turn a return, timeout or disconnect into a drop.
         let mut result = self.clear_drag();
+        if let Some(gestures) = r.gestures {
+            for command in gestures.cancel() {
+                result = result.and(self.native(command));
+            }
+        }
         result = result.and(self.native(capture));
         for command in [
             json!({"cmd":"armReturn", "on":false}),
             json!({"cmd":"releaseAll"}),
             json!({"cmd":"emergencyActive", "on":false}),
         ] {
+            result = result.and(self.native(command));
+        }
+        if let Some(command) = r.keys.restore() {
             result = result.and(self.native(command));
         }
         if tell_peer {
@@ -741,20 +875,12 @@ fn swap(m: &Value, peer: Peer) -> bool {
 fn checked_event(m: &Value, route: &mut Route) -> Option<Value> {
     let kind = m["t"].as_str()?;
     let event = match kind {
-        "k.mm" | "k.wh" if route.mouse => {
-            let delta = |key: &str| {
-                m[key]
-                    .as_f64()
-                    .filter(|v| v.is_finite() && v.abs() <= 65536.)
-            };
-            let (dx, dy) = (delta("dx")?, delta("dy")?);
-            if kind == "k.wh" {
-                let mode = if m["mode"] == "line" { "line" } else { "pixel" };
-                json!({"t":kind, "dx":dx, "dy":dy, "mode":mode})
-            } else {
-                json!({"t":kind, "dx":dx, "dy":dy})
-            }
+        "k.wh" if route.mouse => {
+            let [dx, dy] = motion::delta(m)?;
+            let mode = if m["mode"] == "line" { "line" } else { "pixel" };
+            json!({"t":kind, "dx":dx, "dy":dy, "mode":mode})
         }
+        "k.ge" if route.gestures.is_some() => gesture::checked(m)?,
         "k.md" | "k.mu" if route.mouse => {
             let b = m["b"].as_u64().filter(|b| *b <= 4)?;
             json!({"t":kind, "b":b})
@@ -766,11 +892,69 @@ fn checked_event(m: &Value, route: &mut Route) -> Option<Value> {
         "k.kd" | "k.ku" if route.keyboard => {
             // A late lock snapshot must never undo a real key press.
             route.locks_until = None;
-            route
-                .keys
-                .event(m, route.mode == Mode::Driven, route.swap)?
+            let event = route.keys.checked(m, route.mode == Mode::Driving)?;
+            if kind == "k.ku" && keyboard::switch_key(event["code"].as_str()?) {
+                route.refresh_at = Some(Instant::now() + REFRESH_LAYOUT);
+            }
+            event
         }
         _ => return None,
     };
     Some(event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use twindesk_core::crossing::Side;
+
+    #[test]
+    fn pending_accept_and_drag_hold_preserve_fences_and_cancel_drops_motion() {
+        let now = Instant::now();
+        for mode in [Mode::Driving, Mode::Driven] {
+            let mut r = Route::new(
+                mode,
+                1,
+                Layout {
+                    side: Side::Left,
+                    along: 0,
+                },
+                true,
+            );
+            r.holding_drag = mode == Mode::Driven;
+            r.motion.add([1., 0.], now);
+            r.motion.add([2., -1.], now);
+            r.enqueue(json!({"t":"k.md","b":0})).unwrap();
+            r.motion.add([-1., 3.], now);
+            r.enqueue(json!({"t":"k.ku","code":"KeyA"})).unwrap();
+            assert_eq!(
+                r.queued,
+                [
+                    json!({"t":"k.mm","dx":3.,"dy":-1.}),
+                    json!({"t":"k.md","b":0}),
+                    json!({"t":"k.mm","dx":-1.,"dy":3.}),
+                    json!({"t":"k.ku","code":"KeyA"}),
+                ]
+            );
+            r.motion.add([99., 0.], now);
+            r.discard_drag_input();
+            assert!(r.queued.is_empty() && r.motion.take().is_none());
+        }
+    }
+
+    #[test]
+    fn mouse_only_route_rejects_keyboard_and_gesture_input() {
+        let mut r = Route::new(
+            Mode::Driven,
+            1,
+            Layout {
+                side: Side::Left,
+                along: 0,
+            },
+            false,
+        );
+        assert!(checked_event(&json!({"t":"k.ge","g":"overview"}), &mut r).is_none());
+        assert!(checked_event(&json!({"t":"k.kd","code":"KeyA","im":"ja"}), &mut r).is_none());
+        assert!(checked_event(&json!({"t":"k.md","b":0}), &mut r).is_some());
+    }
 }
