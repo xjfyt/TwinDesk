@@ -73,6 +73,45 @@ pub fn sequence() -> Option<u64> {
     raw::seq_num().map(|n| u64::from(n.get()))
 }
 
+pub fn excluded(settings: &crate::recent::Settings) -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::{
+            DataExchange::GetClipboardOwner,
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        },
+        UI::WindowsAndMessaging::GetWindowThreadProcessId,
+    };
+    let mut pid = 0;
+    let mut path = vec![0u16; 32768];
+    let mut len = path.len() as u32;
+    // SAFETY: Win32 owns the HWND. OpenProcess grants query access only;
+    // the UTF-16 output buffer holds `len` code units and we close our handle.
+    unsafe {
+        let owner = GetClipboardOwner();
+        if owner.is_null() || GetWindowThreadProcessId(owner, &mut pid) == 0 {
+            return true;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return true;
+        }
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 {
+            return true;
+        }
+    }
+    let Ok(path) = String::from_utf16(&path[..len as usize]) else {
+        return true;
+    };
+    path.rsplit('\\')
+        .next()
+        .is_none_or(|name| name.is_empty() || settings.excludes(name))
+}
+
 fn format(name: &str) -> ClipResult<u32> {
     raw::register_format(name)
         .map(|n| n.get())
@@ -145,10 +184,19 @@ fn rendered_sequence(expected: u64) -> ClipResult<Option<u64>> {
     Ok(current)
 }
 
-pub fn read(pictures: bool, _explicit: bool, expected: u64) -> ClipResult<Option<(Item, u64)>> {
+pub fn read(
+    pictures: bool,
+    _explicit: bool,
+    expected: u64,
+    settings: &crate::recent::Settings,
+) -> ClipResult<Option<(Item, u64)>> {
     // Hold the same OpenClipboard lock for the privacy flags and payload.
     let clipboard = Clipboard::new_attempts(10).map_err(|_| READ_FAILED)?;
-    if sequence() != Some(expected) || has(CF_HDROP) || private()? {
+    if sequence() != Some(expected)
+        || has(CF_HDROP)
+        || private()?
+        || (!settings.skip_apps.is_empty() && excluded(settings))
+    {
         return Ok(None);
     }
     if has(CF_UNICODETEXT) {

@@ -1,5 +1,6 @@
 use crate::{
     Command, Event, Settings, picture, platform,
+    recent::{Action, History, Record},
     wire::{self, Incoming, Origin, Outgoing},
 };
 use flume::{Receiver, RecvTimeoutError, Sender};
@@ -88,6 +89,7 @@ impl Local {
 
 struct Pending {
     offer: Outgoing,
+    record: Option<Record>,
     signature: u64,
     trigger: Trigger,
 }
@@ -104,6 +106,7 @@ struct Session {
     local: Local,
     latest: Latest,
     recent: VecDeque<Origin>,
+    history: History,
     key: RandomState,
     echo: Option<(u64, Instant)>,
     incoming: Option<Incoming>,
@@ -149,18 +152,31 @@ impl Session {
     }
 
     fn configure(&mut self, settings: Settings) {
-        let old = self.settings;
-        self.settings = settings;
+        let old = &self.settings;
+        self.policy_due |= old.enabled != settings.enabled
+            || old.receive != settings.receive
+            || old.pictures != settings.pictures;
+        self.history.configure(&old.recent, &settings.recent);
+        let policy_changed = old.recent.skip_apps != settings.recent.skip_apps
+            || old.recent.max_kb != settings.recent.max_kb;
         // watch() already tracks the current sequence in switch mode. Keep
         // its stamp and any in-flight switch when instant mode is selected.
-        if settings.enabled && (!old.enabled || (!old.send && !old.receive)) {
+        if policy_changed || (settings.enabled && (!old.enabled || (!old.send && !old.receive))) {
             self.local = Local::baseline();
+            // With exclusions we cannot attribute a pre-existing copy.
+            self.local.offered = !settings.recent.skip_apps.is_empty();
+            self.outgoing = None;
+        }
+        if !settings.recent.recording()
+            && let Some(pending) = &mut self.outgoing
+        {
+            pending.record = None;
         }
         if old.pictures && !settings.pictures {
             self.request_due = false;
         }
+        self.settings = settings;
         self.restrict();
-        self.policy_due = true;
     }
 
     fn watch(&mut self) {
@@ -181,10 +197,16 @@ impl Session {
         self.local = Local::at(seq);
         if fresh {
             self.local.stamp = Some(self.latest.copied(now_ms()));
-            if self.can_schedule() && self.settings.instant {
-                self.local.instant_copy = true;
-                self.local.trigger = Some(Trigger::Change);
-            }
+        }
+        if !self.settings.recent.skip_apps.is_empty()
+            && (!fresh || !self.settings.send || platform::excluded(&self.settings.recent))
+        {
+            self.local.offered = true;
+            return;
+        }
+        if fresh && self.can_schedule() && self.settings.instant {
+            self.local.instant_copy = true;
+            self.local.trigger = Some(Trigger::Change);
         }
     }
 
@@ -220,7 +242,12 @@ impl Session {
             return Ok(());
         }
         let pictures = self.settings.pictures && self.peer_images;
-        let read = platform::read(pictures, trigger == Trigger::Switch, expected);
+        let read = platform::read(
+            pictures,
+            trigger == Trigger::Switch,
+            expected,
+            &self.settings.recent,
+        );
         if matches!(read, Err(READ_FAILED)) {
             // A switch can occur hours after the copy. Measure contention
             // from the first failed read, not from the copy itself.
@@ -248,19 +275,27 @@ impl Session {
             .stamp
             .clone()
             .unwrap_or_else(|| next.copied(now_ms()));
-        let offer = match item {
+        let record = self.settings.recent.recording();
+        let (offer, record) = match item {
             Item::Text(text) => {
                 validate(&text)?;
-                Outgoing::text(text, stamp)
+                if text.len() > self.settings.recent.max_kb.min(256) * 1024 {
+                    return Err(TOO_LARGE);
+                }
+                let record = record.then(|| Record::text(&text, false, now_ms()));
+                (Outgoing::text(text, stamp), record)
             }
             Item::Image(mut image) => {
                 // The peer may echo the *resized* image, not the original pixels.
                 let original = image.dimensions();
                 let png = picture::for_peer(&mut image)?;
+                let record = record
+                    .then(|| Record::image(&image, png.0.clone(), false, now_ms()).ok())
+                    .flatten();
                 if image.dimensions() != original {
                     signature = Item::Image(image).fingerprint(&self.key);
                 }
-                Outgoing::image(png, stamp)
+                (Outgoing::image(png, stamp), record)
             }
         };
         if platform::sequence() != self.local.sequence {
@@ -269,6 +304,7 @@ impl Session {
         self.latest = next;
         self.outgoing = Some(Pending {
             offer,
+            record,
             signature,
             trigger,
         });
@@ -302,23 +338,27 @@ impl Session {
             .then_some(next)
     }
 
-    fn write(&self, item: Item, remote: bool) -> ClipResult<Option<u64>> {
+    fn write(&self, item: Item, private: bool, expected: Option<u64>) -> ClipResult<Option<u64>> {
         // Recheck after image conversion, immediately before replacing the
         // clipboard. On Windows this runs inside the OpenClipboard lock.
-        platform::write(item, remote, || {
+        platform::write(item, private, || {
             if self.commands.is_disconnected() || self.tx.is_disconnected() {
                 return Err("剪贴板会话已结束");
             }
-            if remote
-                && (self.local.sequence.is_none() || platform::sequence() != self.local.sequence)
-            {
+            if private && (expected.is_none() || platform::sequence() != expected) {
                 return Err("本机剪贴板已更新，已跳过旧内容");
             }
             Ok(())
         })
     }
 
-    fn apply(&mut self, item: Item, origin: Origin, next: Latest) -> ClipResult<()> {
+    fn apply(
+        &mut self,
+        item: Item,
+        origin: Origin,
+        next: Latest,
+        png: Option<Vec<u8>>,
+    ) -> ClipResult<()> {
         let signature = item.fingerprint(&self.key);
         if origin.stamp.is_none() && self.is_echo(signature) {
             return Ok(());
@@ -330,7 +370,17 @@ impl Session {
             Item::Text(_) => "已接收剪贴板文本",
             Item::Image(_) => "已接收剪贴板图片",
         };
-        let sequence = self.write(item, true)?;
+        let record = if self.settings.recent.recording() {
+            match &item {
+                Item::Text(text) => Some(Record::text(text, true, now_ms())),
+                Item::Image(pixels) => {
+                    png.and_then(|png| Record::image(pixels, png, true, now_ms()).ok())
+                }
+            }
+        } else {
+            None
+        };
+        let sequence = self.write(item, true, self.local.sequence)?;
         self.latest = next;
         if origin.identifiable() {
             // Keep the original (unclamped) stamp too: re-clamping a future
@@ -340,14 +390,21 @@ impl Session {
             }
             self.recent.push_back(origin);
         }
+        self.private_write(signature, sequence);
+        if let Some(record) = record {
+            self.history.add(record, &self.settings.recent);
+        }
+        self.status(message);
+        Ok(())
+    }
+
+    fn private_write(&mut self, signature: u64, sequence: Option<u64>) {
         self.echo = Some((signature, Instant::now()));
         self.local = Local::at(sequence);
         self.local.offered = true;
         self.incoming = None;
         self.outgoing = None;
         self.request_due = false;
-        self.status(message);
-        Ok(())
     }
 
     fn image(&mut self, image: Incoming) -> ClipResult<()> {
@@ -355,7 +412,7 @@ impl Session {
             self.incoming = Some(image);
         } else if let Some(next) = self.candidate(&image.origin) {
             let pixels = picture::decode(&image.png)?;
-            self.apply(Item::Image(pixels), image.origin, next)?;
+            self.apply(Item::Image(pixels), image.origin, next, Some(image.png))?;
         }
         Ok(())
     }
@@ -399,7 +456,7 @@ impl Session {
                 };
                 if let Value::String(text) = m["text"].take() {
                     validate(&text)?;
-                    self.apply(Item::Text(text), origin, next)?;
+                    self.apply(Item::Text(text), origin, next, None)?;
                 }
             }
             Some("clip.image") if self.settings.pictures => {
@@ -421,14 +478,39 @@ impl Session {
         Ok(())
     }
 
+    fn edit_recent(&mut self, action: Action) -> ClipResult<()> {
+        match action {
+            Action::Copy(id) => {
+                let expected = platform::sequence();
+                let item = self.history.item(id)?;
+                let signature = item.fingerprint(&self.key);
+                // Reuse the private OS formats even across a restart. Do not
+                // take CopyText's ordinary synchronization path for history.
+                let sequence = self.write(item, true, expected)?;
+                self.latest.copied(now_ms());
+                self.private_write(signature, sequence);
+                self.history.notify("已复制到本机剪贴板");
+            }
+            Action::Pin(id, on) => self.history.pin(id, on, self.settings.recent.size)?,
+            Action::Remove(id) => self.history.remove(id)?,
+            Action::Clear => self.history.clear(),
+        }
+        Ok(())
+    }
+
     fn command(&mut self, command: Command) -> ClipResult<()> {
         match command {
             Command::Settings(settings) => self.configure(settings),
             Command::Wire(m) => self.wire(m)?,
             Command::Switch => self.switch(),
+            Command::Recent(action) => {
+                if let Err(e) = self.edit_recent(action) {
+                    self.history.notify(e);
+                }
+            }
             Command::CopyText(text) => {
                 validate(&text)?;
-                self.write(Item::Text(text), false)?;
+                self.write(Item::Text(text), false, None)?;
                 self.status("已写入本机剪贴板");
                 self.watch();
             }
@@ -463,6 +545,9 @@ impl Session {
                 };
                 self.echo = Some((pending.signature, Instant::now()));
                 self.local.offered = true;
+                if let Some(record) = pending.record.take() {
+                    self.history.add(record, &self.settings.recent);
+                }
                 self.outgoing = None;
                 self.status(message);
             }
@@ -492,6 +577,15 @@ impl Session {
             }
             if self.commands.is_empty() {
                 self.pump();
+            }
+            if self.history.dirty
+                && !self.events.is_full()
+                && self
+                    .events
+                    .try_send(Event::Recent(self.history.view()))
+                    .is_ok()
+            {
+                self.history.dirty = false;
             }
             let wait = if (self.outgoing.is_some() && self.incoming.is_none())
                 || self.policy_due
@@ -529,9 +623,13 @@ pub fn run(
     commands: Receiver<Command>,
     events: Sender<Event>,
     outgoing: Sender<Value>,
+    profile: std::path::PathBuf,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(wire::valid_id(&id), "本机剪贴板设备标识无效");
+    let mut local = Local::baseline();
+    local.offered = !settings.recent.skip_apps.is_empty();
     Session {
+        history: History::new(profile, id.clone(), &settings.recent),
         settings,
         commands,
         events,
@@ -540,7 +638,7 @@ pub fn run(
         request_due: false,
         peer_accepts: None,
         peer_images: false,
-        local: Local::baseline(),
+        local,
         latest: Latest::new(id),
         recent: VecDeque::new(),
         key: RandomState::new(),
@@ -550,4 +648,68 @@ pub fn run(
     }
     .process();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_recopy_replaces_pending_offer_and_cannot_be_pulled() {
+        let (_command, commands) = flume::bounded(1);
+        let (events, _event) = flume::bounded(4);
+        let (tx, network) = flume::bounded(4);
+        let mut session = Session {
+            settings: Settings {
+                enabled: true,
+                send: true,
+                receive: true,
+                pictures: true,
+                instant: true,
+                recent: Default::default(),
+            },
+            commands,
+            events,
+            tx,
+            policy_due: false,
+            request_due: true,
+            peer_accepts: Some(true),
+            peer_images: true,
+            local: Local::at(Some(1)),
+            latest: Latest::new("here".into()),
+            recent: VecDeque::new(),
+            history: History::default(),
+            key: RandomState::new(),
+            echo: None,
+            incoming: None,
+            outgoing: Some(Pending {
+                offer: Outgoing::text(
+                    "old".into(),
+                    Stamp {
+                        ts: 1,
+                        o: "here".into(),
+                    },
+                ),
+                signature: 1,
+                trigger: Trigger::Change,
+                record: Some(Record::text("old", false, 1)),
+            }),
+        };
+        session.history.add(
+            Record::text("local-only", true, 2),
+            &session.settings.recent,
+        );
+        session.local.instant_copy = true;
+        session.private_write(42, Some(2));
+        session.wire(json!({"t":"clip.request"})).unwrap();
+        session
+            .wire(json!({"t":"clip.recent","cmd":"clear"}))
+            .unwrap();
+        session.switch();
+        session.pump();
+        assert!(network.is_empty());
+        assert!(session.local.trigger.is_none());
+        assert_eq!(session.history.view().entries.len(), 1);
+        assert!(session.is_echo(42));
+    }
 }

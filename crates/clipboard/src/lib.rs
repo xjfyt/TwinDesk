@@ -1,15 +1,18 @@
-//! One authenticated peer, one blocking worker. No clipboard history or
-//! offline queue: only the current transfer lives for the duration of `run`.
+//! One authenticated peer, one blocking worker. Recent items are local only.
 use flume::{Receiver, Sender};
 use serde_json::Value;
+use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub mod recent;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub enabled: bool,
     pub send: bool,
     pub receive: bool,
     pub pictures: bool,
     pub instant: bool,
+    pub recent: recent::Settings,
 }
 
 pub enum Command {
@@ -17,10 +20,12 @@ pub enum Command {
     Wire(Value),
     Switch,
     CopyText(String),
+    Recent(recent::Action),
 }
 
 pub enum Event {
     Status(String),
+    Recent(recent::View),
 }
 
 #[cfg(target_os = "macos")]
@@ -46,13 +51,25 @@ pub fn run(
     events: Sender<Event>,
     outgoing: Sender<Value>,
 ) -> anyhow::Result<()> {
+    run_with_profile(id, settings, commands, events, outgoing, PathBuf::new())
+}
+
+/// Supply the local, exclusively held profile directory for encrypted storage.
+pub fn run_with_profile(
+    id: String,
+    settings: Settings,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    outgoing: Sender<Value>,
+    profile: PathBuf,
+) -> anyhow::Result<()> {
     #[cfg(any(target_os = "macos", windows))]
     {
-        worker::run(id, settings, commands, events, outgoing)
+        worker::run(id, settings, commands, events, outgoing, profile)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = (id, settings, commands, events, outgoing);
+        let _ = (id, settings, commands, events, outgoing, profile);
         anyhow::bail!("剪贴板同步仅支持 Windows 和 macOS")
     }
 }
