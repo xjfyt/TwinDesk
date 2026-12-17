@@ -1,20 +1,132 @@
 //! Only register the two explicit file shortcuts while the local desktop
 //! owns input. The system callback never reads the clipboard or waits on UI.
 use super::{Desktop, foreground};
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{Code, HotKey, Modifiers},
-};
-use gpui_kit::Context;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+use gpui_kit::{Context, FocusHandle, Keystroke, Subscription, Window};
 use std::sync::{Arc, Mutex};
 use twindesk_core::Mode;
-use twindesk_runtime::{Action, View};
+use twindesk_runtime::{Action, Preferences, View};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shortcut {
+    Copy,
+    Paste,
+    Emergency,
+}
+
+impl Shortcut {
+    fn value(self, p: &Preferences) -> &str {
+        match self {
+            Self::Copy => &p.copy_shortcut,
+            Self::Paste => &p.paste_shortcut,
+            Self::Emergency => &p.emergency_keys,
+        }
+    }
+
+    pub fn label(self, p: &Preferences) -> String {
+        let value = self.value(p);
+        let value = if parse(value).is_some() {
+            value
+        } else if self == Self::Emergency {
+            "Control+Alt+Command+Escape"
+        } else {
+            return "无效组合".into();
+        };
+        let label = value.replace("Escape", "Esc");
+        if cfg!(windows) {
+            label.replace("Control", "Ctrl").replace("Command", "Win")
+        } else {
+            label.replace("Alt", "Option")
+        }
+    }
+
+    fn check(self, p: &Preferences, key: &Keystroke) -> Result<String, &'static str> {
+        let m = key.modifiers;
+        let mut parts = Vec::new();
+        for (pressed, name) in [
+            (m.control, "Control"),
+            (m.alt, "Alt"),
+            (m.shift, "Shift"),
+            (m.platform, "Command"),
+        ] {
+            if pressed {
+                parts.push(name);
+            }
+        }
+        let main = key.key.to_ascii_uppercase();
+        parts.push(match main.as_str() {
+            "ESCAPE" => "Escape",
+            "SPACE" => "Space",
+            _ => &main,
+        });
+        let value = parts.join("+");
+        let new = parse(&value).ok_or("请按至少两个修饰键和一个字母、数字、F1–F12、空格或 Esc")?;
+        if [Self::Copy, Self::Paste, Self::Emergency]
+            .into_iter()
+            .any(|other| self != other && parse(other.value(p)) == Some(new))
+        {
+            return Err("该组合已用于另一项快捷键，请换一个");
+        }
+        Ok(value)
+    }
+}
+
+// A canonical subset understood both by global-hotkey and by both helpers.
+// Reject unmodified keys, duplicate modifiers and edited profiles that would
+// intercept ordinary typing/copy/paste.
+fn parse(value: &str) -> Option<HotKey> {
+    let (mods, key) = value.rsplit_once('+')?;
+    let mut bits = 0u8;
+    for name in mods.split('+') {
+        let bit = match name {
+            "Control" => 1,
+            "Alt" => 2,
+            "Shift" => 4,
+            "Command" => 8,
+            _ => return None,
+        };
+        if bits & bit != 0 {
+            return None;
+        }
+        bits |= bit;
+    }
+    let supported = matches!(key.as_bytes(), [b'A'..=b'Z' | b'0'..=b'9'] | [b'F', b'1'..=b'9'] | [b'F', b'1', b'0'..=b'2'])
+        || matches!(key, "Escape" | "Space");
+    if !supported || bits.count_ones() < 2 {
+        return None;
+    }
+    value.parse().ok()
+}
+
+pub(crate) fn file_hint(p: &Preferences) -> String {
+    let copy = Shortcut::Copy.label(p);
+    let paste = Shortcut::Paste.label(p);
+    if p.language == 1 {
+        let manager = if cfg!(windows) {
+            "File Explorer"
+        } else {
+            "Finder"
+        };
+        return format!(
+            "In {manager}, press {copy} to share selected files or {paste} to paste into the current folder. Change these shortcuts in Keyboard."
+        );
+    }
+    let manager = if cfg!(windows) {
+        "文件资源管理器"
+    } else {
+        "Finder"
+    };
+    format!(
+        "在 {manager} 中，按 {copy} 共享选中的文件，按 {paste} 将对方的文件粘贴到当前文件夹。在「键盘」中可更改快捷键。"
+    )
+}
 
 #[derive(Default, Clone, PartialEq)]
 struct Bindings {
     session: u64,
-    copy: bool,
-    paste: Option<String>,
+    copy: Option<HotKey>,
+    paste: Option<(HotKey, String)>,
+    invalid: bool,
 }
 
 impl Bindings {
@@ -23,20 +135,37 @@ impl Bindings {
         if view.peer.is_none() || view.mode != Mode::Home || !p.file_shortcuts || !p.clipboard {
             return Self::default();
         }
+        let copy = parse(&p.copy_shortcut);
+        let paste = parse(&p.paste_shortcut);
+        let emergency = parse(&p.emergency_keys);
+        if copy.is_none()
+            || paste.is_none()
+            || copy == paste
+            || copy == emergency
+            || paste == emergency
+        {
+            return Self {
+                invalid: true,
+                ..Self::default()
+            };
+        }
         Self {
             session: view.session,
-            copy: p.send_files && p.send_clip,
+            copy: copy.filter(|_| p.send_files && p.send_clip),
             paste: view
                 .paste
                 .as_ref()
                 .filter(|_| p.receive_files && p.receive_clip)
-                .map(|(token, _)| token.clone()),
+                .and_then(|(token, _)| paste.map(|key| (key, token.clone()))),
+            invalid: false,
         }
     }
 }
 
-fn key(code: Code) -> HotKey {
-    HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), code)
+struct Recording {
+    shortcut: Shortcut,
+    focus: FocusHandle,
+    _subscriptions: [Subscription; 2],
 }
 
 pub(super) struct Shortcuts {
@@ -44,6 +173,7 @@ pub(super) struct Shortcuts {
     current: Bindings,
     registered: Vec<HotKey>,
     callback: Arc<Mutex<Bindings>>,
+    recording: Option<Recording>,
     pub error: Option<&'static str>,
 }
 
@@ -62,9 +192,9 @@ impl Shortcuts {
         cx.spawn(async move |this, cx| {
             while let Ok((id, pressed)) = rx.recv_async().await {
                 // Never queue a second focus lookup behind a slow OS dialog.
-                let copy = id == key(Code::KeyC).id && pressed.copy;
+                let copy = pressed.copy.is_some_and(|key| key.id == id);
                 if pressed.session == 0
-                    || !(copy || id == key(Code::KeyV).id && pressed.paste.is_some())
+                    || !(copy || pressed.paste.as_ref().is_some_and(|(key, _)| key.id == id))
                 {
                     continue;
                 }
@@ -77,7 +207,7 @@ impl Shortcuts {
                         if copy {
                             foreground::selection().map(|s| s.map(Action::CopyFiles))
                         } else {
-                            let token = token.unwrap();
+                            let (_, token) = token.unwrap();
                             foreground::folder().map(|dir| {
                                 Some(match dir {
                                     Some(path) => Action::PasteTo(token, path),
@@ -97,6 +227,7 @@ impl Shortcuts {
                             return;
                         }
                         match result {
+                            Ok(Some(Action::PasteFiles(token))) => app.paste_into_app(token, cx),
                             Ok(Some(action)) => app.action(action, cx),
                             Ok(None) => app.copy_files(cx),
                             Err(message) => {
@@ -117,25 +248,36 @@ impl Shortcuts {
             current: Bindings::default(),
             registered: Vec::new(),
             callback,
+            recording: None,
             error: None,
         }
     }
 
     pub fn sync(&mut self, view: &View) {
-        let next = Bindings::for_view(view);
+        if view.mode != Mode::Home || view.port == 0 {
+            self.recording = None;
+        }
+        let next = if self.recording.is_some() {
+            Bindings::default()
+        } else {
+            Bindings::for_view(view)
+        };
         if self.current == next {
             return;
         }
         self.current = next;
         *self.callback.lock().unwrap() = Bindings::default();
         let mut wanted = Vec::new();
-        if self.current.copy {
-            wanted.push(key(Code::KeyC));
+        if let Some(key) = self.current.copy {
+            wanted.push(key);
         }
-        if self.current.paste.is_some() {
-            wanted.push(key(Code::KeyV));
+        if let Some((key, _)) = &self.current.paste {
+            wanted.push(*key);
         }
-        self.error = None;
+        self.error = self
+            .current
+            .invalid
+            .then_some("文件快捷键无效或重复，请在「键盘」中重新设置。");
         if self.manager.is_none() && !wanted.is_empty() {
             self.manager = GlobalHotKeyManager::new().ok();
             if self.manager.is_none() {
@@ -158,19 +300,89 @@ impl Shortcuts {
                     if manager.register(k).is_ok() {
                         self.registered.push(k);
                     } else {
-                        self.error =
-                            Some("快捷键被占用，请使用文件剪贴板按钮，或关闭冲突应用后重新开启。");
+                        self.error = Some(if self.current.copy == Some(k) {
+                            "无法注册「共享所选文件」快捷键，请在「键盘」中更换组合。"
+                        } else {
+                            "无法注册「粘贴对方文件」快捷键，请在「键盘」中更换组合。"
+                        });
                     }
                 }
             }
             *self.callback.lock().unwrap() = self.current.clone();
         }
     }
+
+    pub fn recording(&self, shortcut: Shortcut) -> Option<&FocusHandle> {
+        self.recording
+            .as_ref()
+            .filter(|r| r.shortcut == shortcut)
+            .map(|r| &r.focus)
+    }
+}
+
+impl Desktop {
+    pub(crate) fn record_shortcut(
+        &mut self,
+        shortcut: Shortcut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = cx.focus_handle();
+        let blur = cx.on_blur(&focus, window, |app, _, cx| app.end_recording(cx));
+        let inactive = cx.observe_window_activation(window, |app, _, cx| app.end_recording(cx));
+        focus.focus(window, cx);
+        self.shortcuts.recording = Some(Recording {
+            shortcut,
+            focus,
+            _subscriptions: [blur, inactive],
+        });
+        self.shortcuts.sync(&self.state);
+        self.message.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn end_recording(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts.recording = None;
+        self.shortcuts.sync(&self.state);
+        self.message.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn save_shortcut(
+        &mut self,
+        shortcut: Shortcut,
+        key: &Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shortcuts.recording(shortcut).is_none() {
+            return;
+        }
+        if key.key == "escape" && key.modifiers == Default::default() {
+            return self.end_recording(cx);
+        }
+        match shortcut.check(&self.state.settings, key) {
+            Err(message) => {
+                self.message = message.into();
+                cx.notify();
+            }
+            Ok(value) => {
+                self.end_recording(cx);
+                self.save(
+                    |p| match shortcut {
+                        Shortcut::Copy => p.copy_shortcut = value,
+                        Shortcut::Paste => p.paste_shortcut = value,
+                        Shortcut::Emergency => p.emergency_keys = value,
+                    },
+                    cx,
+                );
+            }
+        }
+    }
 }
 
 impl Bindings {
     fn current(&self, app: &Desktop) -> bool {
-        *self == Self::for_view(&app.state) && *self == Self::for_view(&app.runtime.snapshot())
+        *self == app.shortcuts.current && *self == Self::for_view(&app.runtime.snapshot())
     }
 }
 
@@ -180,5 +392,61 @@ impl Drop for Shortcuts {
         if let Some(manager) = &self.manager {
             let _ = manager.unregister_all(&self.registered);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorder_rejects_typing_and_conflicts_and_formats_the_active_keys() {
+        let mut p = Preferences::default();
+        for value in ["A", "Shift+B", "Control+C", "Alt+Alt+V", "Shift+Alt+F21"] {
+            assert!(parse(value).is_none());
+        }
+        assert!(parse(&p.emergency_keys).is_some());
+        let mut key = Keystroke::default();
+        key.modifiers.control = true;
+        key.modifiers.alt = true;
+        key.key = "v".into();
+        assert!(Shortcut::Copy.check(&p, &key).is_err());
+        key.key = "f9".into();
+        p.copy_shortcut = Shortcut::Copy.check(&p, &key).unwrap();
+        assert_eq!(p.copy_shortcut, "Control+Alt+F9");
+        assert!(file_hint(&p).contains("+F9"));
+        assert!(Shortcut::Emergency.check(&p, &key).is_err());
+    }
+
+    #[test]
+    fn file_bindings_follow_permissions_session_offer_and_key_changes() {
+        let mut view = View {
+            peer: Some("peer".into()),
+            session: 7,
+            ..View::default()
+        };
+        let p = &mut view.settings;
+        p.file_shortcuts = true;
+        p.clipboard = true;
+        p.receive_files = true;
+        p.copy_shortcut = "Alt+Shift+B".into();
+        let initial = Bindings::for_view(&view);
+        assert_eq!(initial.copy, parse("Alt+Shift+B"));
+        assert!(initial.paste.is_none());
+        view.paste = Some(("token".into(), 3));
+        let with_offer = Bindings::for_view(&view);
+        assert_eq!(
+            with_offer.paste.as_ref().unwrap().0,
+            parse("Control+Alt+V").unwrap()
+        );
+        view.settings.paste_shortcut = "Shift+Command+K".into();
+        assert!(Bindings::for_view(&view) != with_offer);
+        view.settings.send_clip = false;
+        assert!(Bindings::for_view(&view).copy.is_none());
+        view.mode = Mode::Driving;
+        assert!(Bindings::for_view(&view) == Bindings::default());
+        view.mode = Mode::Home;
+        view.settings.paste_shortcut = "Shift+Alt+B".into();
+        assert!(Bindings::for_view(&view).invalid);
     }
 }
