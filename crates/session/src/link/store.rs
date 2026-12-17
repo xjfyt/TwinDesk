@@ -337,3 +337,23 @@ fn protect(mut bytes: Vec<u8>, seal: bool, machine: bool) -> Result<Vec<u8>> {
         Ok(copy)
     }
 }
+
+#[test]
+fn machine_snapshot_never_arms_the_desktop_dialler() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .remember("peer", |p| {
+            p.pin = Some(Pin {
+                fp: [0; 32],
+                token: "ab".repeat(32),
+                address: Some("10.0.0.2:47800".parse().unwrap()),
+            });
+        })
+        .unwrap();
+    assert!(super::Recovery::new(&store, true).deadline().is_some());
+    store.machine = true;
+    let mut r = super::Recovery::new(&store, true);
+    r.enable(true);
+    assert!(r.deadline().is_none());
+}

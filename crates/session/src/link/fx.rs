@@ -5,7 +5,7 @@ mod http;
 mod receive;
 mod send;
 
-use super::{binary::CHUNK, wire::kind};
+use super::{binary::CHUNK, stats::Traffic, wire::kind};
 use anyhow::{Context, Result, ensure};
 use flume::Sender;
 pub(super) use http::Request;
@@ -15,6 +15,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
     net::{Ipv4Addr, SocketAddrV4},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{sync::watch, time::timeout};
@@ -166,6 +167,7 @@ impl State {
 }
 
 pub(super) struct Bridge {
+    pub traffic: Arc<Traffic>,
     endpoint: Option<Endpoint>,
     // Both halves run on the same task. Never hold this borrow across I/O.
     state: RefCell<State>,
@@ -177,6 +179,7 @@ pub(super) struct Bridge {
 impl Bridge {
     pub fn new(endpoint: Option<Endpoint>, wire: Sender<Value>, inbox: Sender<Value>) -> Self {
         Self {
+            traffic: Arc::default(),
             endpoint,
             wire,
             inbox,

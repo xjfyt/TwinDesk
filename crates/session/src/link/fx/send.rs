@@ -18,6 +18,7 @@ struct Upload {
 // PUT/GET response is draining. One such upload per session, <= RANGE_BUDGET
 // total outstanding bytes. Dropping the set aborts every range writer.
 struct Parallel {
+    traffic: Arc<Traffic>,
     ranges: Vec<Range>,
     writers: JoinSet<Result<()>>,
     buf: Vec<u8>,
@@ -43,9 +44,11 @@ impl Parallel {
                 let buf = std::mem::take(&mut self.buf);
                 self.hashes.push(hex::encode(sha256(&buf)));
                 let host = self.host;
+                let traffic = self.traffic.clone();
                 self.writers.spawn(async move {
                     for part in buf.chunks(CHUNK) {
                         timeout(IDLE, stream.write_all(part)).await??;
+                        traffic.https(true, part.len(), true);
                     }
                     finish_stream(&mut stream, host).await
                 });
@@ -112,6 +115,7 @@ impl Bridge {
                 streams.reverse();
                 let parallel = (ranges.len() > 1).then(|| {
                     Box::new(Parallel {
+                        traffic: self.traffic.clone(),
                         ranges,
                         writers: JoinSet::new(),
                         buf: Vec::new(),
@@ -192,7 +196,10 @@ impl Bridge {
                     }
                 }
                 if let Some(upload) = sending.get_mut(&id) {
-                    if let Some(Err(_)) = self.while_active(&id, upload.chunk(&msg)).await {
+                    if let Some(Err(_)) = self
+                        .while_active(&id, upload.chunk(&msg, &self.traffic))
+                        .await
+                    {
                         sending.remove(&id);
                         self.fail(&id).await?;
                     }
@@ -226,7 +233,7 @@ impl Bridge {
 }
 
 impl Upload {
-    async fn chunk(&mut self, msg: &Value) -> Result<()> {
+    async fn chunk(&mut self, msg: &Value, traffic: &Traffic) -> Result<()> {
         ensure!(msg["seq"] == self.seq, "文件分块顺序无效");
         let raw = msg["data"].as_str().context("缺少文件数据")?;
         ensure!(raw.len() <= CHUNK.div_ceil(3) * 4, "文件分块过大");
@@ -239,6 +246,7 @@ impl Upload {
             parallel.push(&mut self.streams, &bytes)?;
         } else {
             timeout(IDLE, self.streams[0].write_all(&bytes)).await??;
+            traffic.https(true, bytes.len(), self.v2);
         }
         self.remaining -= bytes.len() as u64;
         self.seq += 1;

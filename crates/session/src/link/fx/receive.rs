@@ -60,6 +60,7 @@ impl Downloads {
         );
         let id = id.to_owned();
         let inbox = bridge.inbox.clone();
+        let traffic = bridge.traffic.clone();
         self.jobs.spawn(async move {
             let transfer = async {
                 let ranges = plan(&id, size, v2);
@@ -75,7 +76,7 @@ impl Downloads {
                     return Done::Retry;
                 };
                 let mut data = Sink::new(&inbox, &id, hold);
-                let result = data.read(streams, &ranges, peer.host()).await;
+                let result = data.read(streams, &ranges, peer.host(), &traffic).await;
                 if result.is_err() {
                     return Done::Failed;
                 }
@@ -268,6 +269,7 @@ impl<'a> Sink<'a> {
         mut streams: Vec<http::Stream>,
         ranges: &[Range],
         host: bool,
+        traffic: &Traffic,
     ) -> Result<()> {
         if streams.len() == 1 {
             let mut s = streams.pop().context("缺少文件连接")?;
@@ -277,6 +279,7 @@ impl<'a> Sink<'a> {
             while remaining > 0 {
                 let n = remaining.min(CHUNK as u64) as usize;
                 gated(self.hold.clone(), s.read_exact(&mut buf[..n])).await??;
+                traffic.https(false, n, r.v2);
                 self.chunk(&buf[..n], r.v2).await?;
                 remaining -= n as u64;
             }
@@ -296,6 +299,7 @@ impl<'a> Sink<'a> {
                         let mut buf = vec![0; r.len as usize];
                         for chunk in buf.chunks_mut(CHUNK) {
                             gated(hold.clone(), s.read_exact(chunk)).await??;
+                            traffic.https(false, chunk.len(), r.v2);
                         }
                         if host {
                             timeout(OPEN, http::ok(&mut s, 0)).await??;

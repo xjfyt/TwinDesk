@@ -5,6 +5,8 @@ mod auth;
 mod binary;
 mod fx;
 mod lane;
+mod recovery;
+mod stats;
 mod store;
 #[cfg(windows)]
 pub use store::{stage_enrollment, stage_machine};
@@ -17,7 +19,7 @@ use flume::{Receiver, Sender};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     net::SocketAddrV4,
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -29,6 +31,8 @@ use tokio::{
 };
 
 use auth::{Attempts, Remote};
+use recovery::Recovery;
+pub use stats::Stats;
 use store::Store;
 use wire::{Incoming, Listener, SILENCE, Socket, error, kind};
 
@@ -36,10 +40,14 @@ pub struct Config {
     pub dir: PathBuf,
     pub name: String,
     pub port: u16,
+    pub auto_reconnect: bool,
 }
 
 pub enum Command {
     Connect(SocketAddrV4),
+    /// Full, untrusted discovery snapshot, including removals.
+    Discovered(Vec<crate::discovery::Nearby>),
+    AutoReconnect(bool),
     Confirm(String),
     Cancel,
     Disconnect,
@@ -75,6 +83,7 @@ pub enum Event {
         incoming: Receiver<Value>,
     },
     Disconnected(String),
+    Stats(Stats),
 }
 
 /// Run on a dedicated worker thread. Dropping the last command sender stops
@@ -102,12 +111,12 @@ fn run_with_store(
 ) -> Result<()> {
     let mut worker = Worker {
         name: crate::display_name(&config.name, "TwinDesk"),
+        recovery: Recovery::new(&store, config.auto_reconnect),
         store,
         attempts: Attempts::default(),
         commands,
         events,
-        retry: None,
-        retries: 0,
+        manual: None,
     };
     Builder::new_current_thread()
         .enable_all()
@@ -122,12 +131,15 @@ struct Worker {
     attempts: Attempts,
     commands: Receiver<Command>,
     events: Sender<Event>,
-    retry: Option<(SocketAddrV4, Instant)>,
-    retries: usize,
+    recovery: Recovery,
+    manual: Option<SocketAddrV4>,
 }
 
 enum Start {
-    Guest(SocketAddrV4),
+    Guest {
+        address: SocketAddrV4,
+        automatic: bool,
+    },
     Host(Box<Incoming>),
 }
 
@@ -154,6 +166,7 @@ struct Control<'a> {
     phase: Cell<Phase>,
     confirm: Cell<Option<(String, oneshot::Sender<()>)>>,
     prompted: Cell<bool>,
+    machine: bool,
 }
 
 impl Control<'_> {
@@ -226,47 +239,51 @@ impl Worker {
         )
         .await?;
         self.report_pair().await?;
-        // Only a previously authenticated dialler has an address and a pin.
-        // A peer with both credentials elects a single side to redial on boot.
-        if let Some(peer) = self.store.peer()
-            && (peer.token_hash.is_none() || self.store.id() < peer.id.as_str())
-            && let Some(addr) = peer.pin.as_ref().and_then(|p| p.address)
-        {
-            self.retry = Some((addr, Instant::now() + Duration::from_secs(1)));
-        }
         loop {
-            let pending = self.retry;
+            let pending = self.recovery.deadline();
             let start = tokio::select! {
                 biased;
                 cmd = self.commands.recv_async() => match cmd {
                     Err(_) => return Ok(()),
-                    Ok(Command::Connect(addr)) => {
-                        self.retry=None;
-                        self.retries=0;
-                        Start::Guest(addr)
+                    Ok(Command::Discovered(devices)) => {
+                        self.recovery.discovered(self.store.peer().map(|p| p.id.as_str()), devices);
+                        continue;
+                    }
+                    Ok(Command::AutoReconnect(enabled)) => {
+                        self.recovery.enable(enabled);
+                        if !enabled && pending.is_some() {
+                            emit(&self.events, Event::Status("等待连接".into())).await?;
+                        }
+                        continue;
+                    }
+                    Ok(Command::Connect(_)) if self.store.is_machine() => continue,
+                    Ok(Command::Connect(address)) => {
+                        self.manual = None;
+                        self.recovery.stop();
+                        Start::Guest { address, automatic: false }
                     }
                     Ok(Command::Forget) => {
-                        self.retry=None;
+                        self.manual = None;
                         let message = self.forget();
                         self.report_pair().await?;
                         emit(&self.events, Event::Status(message)).await?;
                         continue;
                     }
                     Ok(Command::Cancel|Command::Disconnect) => {
-                        self.retry=None;
+                        self.manual = None;
+                        self.recovery.stop();
                         emit(&self.events, Event::Status("等待连接".into())).await?;
                         continue;
                     }
                     Ok(Command::Confirm(_)) => continue,
                 },
+                () = std::future::ready(()), if self.manual.is_some() => {
+                    Start::Guest { address: self.manual.take().unwrap(), automatic: false }
+                }
                 incoming = listener.next(None) => Start::Host(Box::new(incoming)),
-                addr = async {
-                    let (addr,at)=pending.unwrap();
-                    tokio::time::sleep_until(at).await;
-                    addr
-                }, if pending.is_some() => {
-                    self.retry=None;
-                    Start::Guest(addr)
+                () = async {tokio::time::sleep_until(pending.unwrap()).await}, if pending.is_some() => {
+                    let Some(address) = self.recovery.dial(&self.store) else { continue };
+                    Start::Guest { address, automatic: true }
                 }
             };
             let (files, requests) = flume::bounded(16);
@@ -278,6 +295,8 @@ impl Worker {
     }
 
     fn forget(&mut self) -> String {
+        self.recovery.stop();
+        self.recovery.discovered(None, Vec::new());
         match self.store.forget() {
             Ok(()) => "已忘记配对设备".to_owned(),
             Err(err) => err.to_string(),
@@ -285,10 +304,14 @@ impl Worker {
     }
 
     async fn drive(&mut self, start: Start, requests: Receiver<fx::Request>) -> Result<bool> {
-        let address = match &start {
-            Start::Guest(addr) => Some(*addr),
-            Start::Host(_) => None,
+        let (address, automatic) = match &start {
+            Start::Guest { address, automatic } => (Some(*address), *automatic),
+            Start::Host(_) => (None, false),
         };
+        let paired_id = OnceCell::new();
+        if let Some(peer) = self.store.peer() {
+            let _ = paired_id.set(peer.id.clone());
+        }
         let guest = address.is_some();
         let control = Control {
             name: &self.name,
@@ -296,6 +319,7 @@ impl Worker {
             phase: Cell::new(Phase::Login),
             confirm: Cell::new(None),
             prompted: Cell::new(false),
+            machine: self.store.is_machine(),
         };
         let mut socket = None;
         let mut online_since = None;
@@ -304,13 +328,14 @@ impl Worker {
             // disconnect can send the appropriate last v1 message.
             let session = async {
                 let remote = match start {
-                    Start::Guest(addr) => {
+                    Start::Guest { address: addr, .. } => {
                         ensure!(
                             !self.store.is_machine() || local_network(*addr.ip()),
                             "登录屏幕仅支持局域网"
                         );
                         control.status("正在连接对方设备");
                         let pin = self.store.peer().and_then(|p| p.pin.as_ref()).map(|p| p.fp);
+                        ensure!(!automatic || pin.is_some(), "自动恢复需要配对凭据");
                         let (ws, fp) = wire::dial(addr, pin).await?;
                         auth::guest(socket.insert(ws), &control, &mut self.store, fp, addr).await?
                     }
@@ -335,7 +360,7 @@ impl Worker {
                         .await?
                     }
                 };
-                self.retry = None;
+                paired_id.get_or_init(|| remote.id.clone());
                 if self.store.peer().is_some_and(|p| {
                     p.name != remote.name
                         || (address.is_some() && p.pin.as_ref().and_then(|p| p.address) != address)
@@ -371,6 +396,15 @@ impl Worker {
                     biased;
                     cmd = self.commands.recv_async() => match cmd {
                         Err(_) => break End::Stop,
+                        Ok(Command::Discovered(devices)) => {
+                            self.recovery.discovered(paired_id.get().map(String::as_str), devices);
+                        }
+                        Ok(Command::AutoReconnect(enabled)) => {
+                            self.recovery.enable(enabled);
+                            if !enabled && automatic && control.phase.get() == Phase::Login {
+                                break End::Cancel;
+                            }
+                        }
                         Ok(Command::Confirm(shown)) => {
                             if let Some((digits,tx)) = control.confirm.take() {
                                 if shown==digits {let _ = tx.send(());}
@@ -404,22 +438,23 @@ impl Worker {
             (End::Forget, false, _) => Some(error("bad_token", "已忘记配对")),
             (_, false, _) => Some(error("released", "连接已断开")),
         };
-        if let Some(mut ws) = socket {
+        // A heartbeat timeout on the host must not turn into a clean,
+        // user-requested close on the dialler.
+        if let Some(mut ws) = socket
+            && !matches!(&end, End::Lost(err) if err.is::<wire::Interrupted>())
+        {
             wire::finish(&mut ws, last).await;
         }
         let message = match end {
             End::Stop => return Ok(true),
             End::Redial(addr) => {
-                self.retries = 0;
-                self.retry = Some((addr, Instant::now()));
+                self.recovery.stop();
+                self.manual = Some(addr);
                 return Ok(false);
             }
-            End::Forget => {
-                self.retry = None;
-                self.forget()
-            }
+            End::Forget => self.forget(),
             End::Cancel => {
-                self.retry = None;
+                self.recovery.stop();
                 if phase == Phase::Pair {
                     "已取消配对"
                 } else {
@@ -430,23 +465,13 @@ impl Worker {
             // Ignore unauthenticated probes which never reached the user.
             End::Lost(_) if !visible => return Ok(false),
             End::Lost(err) => {
-                // A welcome followed by an immediate reset or the first
-                // unanswered heartbeat window isn't a recovery.
-                if online_since.is_some_and(|at| at.elapsed() >= SILENCE * 2) {
-                    self.retries = 0;
-                }
-                if let Some(addr) = address
-                    && err.is::<wire::Interrupted>()
-                    && self.retries < 5
-                    && self.store.peer().and_then(|p| p.pin.as_ref()?.address) == Some(addr)
-                {
-                    self.retries += 1;
-                    let delay = Duration::from_secs(self.retries.min(3) as u64);
-                    self.retry = Some((addr, Instant::now() + delay));
-                    format!("{err}，准备重连（{}/5）", self.retries)
-                } else {
-                    err.to_string()
-                }
+                let pin = self.store.peer().and_then(|p| p.pin.as_ref());
+                let eligible = !self.store.is_machine()
+                    && guest
+                    && pin.is_some_and(|pin| automatic || pin.address == address)
+                    && phase != Phase::Pair;
+                let stable = online_since.is_some_and(|at| at.elapsed() >= SILENCE * 2);
+                self.recovery.lost(err, eligible, stable)
             }
         };
         self.report_pair().await?;
@@ -548,20 +573,28 @@ async fn relay(
     // Poll both directions independently: simultaneous large transfers must
     // not leave both peers waiting for the other one's socket to drain.
     let (mut write, mut read) = socket.split();
+    let heartbeat = stats::Heartbeat::default();
     let receive = async {
+        let mut sampler = stats::Sampler::new();
         let mut downloads = fx::Downloads::default();
         let mut deadline = Instant::now() + SILENCE;
         let mut ready = Vec::new();
         loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(sampler.deadline()), if !control.machine => {
+                    sampler.publish(control.events, &bridge.traffic, &heartbeat, lane.as_ref(), fast_files);
+                }
                 result = tokio::time::timeout_at(deadline,wire::receive(&mut read,true,binary)) => {
-                    let msg=result.map_err(|_|wire::Interrupted).context("对方响应超时")??;
+                    let (msg,len)=result.map_err(|_|wire::Interrupted).context("对方响应超时")??;
+                    bridge.traffic.wss(false, len, kind(&msg));
                     deadline=Instant::now()+SILENCE;
                     match kind(&msg) {
                         t @ ("ping"|"pong") => {
                             if t=="ping" {
                                 let ts=msg["ts"].as_u64().context("心跳时间戳无效")?;
                                 urgent.try_send(json!({"t":"pong","ts":ts})).map_err(|_|anyhow!("对方心跳过于频繁"))?;
+                            } else if let Some(ts) = msg["ts"].as_u64() {
+                                heartbeat.pong(ts);
                             }
                             // Legacy KVM routes use these beats instead of kvm.keepalive.
                             if let Err(flume::TrySendError::Disconnected(_))=inbox.try_send(json!({"t":t})) {
@@ -620,6 +653,7 @@ async fn relay(
                 biased;
                 _ = beat.tick() => {
                     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                    heartbeat.ping(ts);
                     json!({"t": "ping", "ts": ts})
                 }
                 msg=priority.recv_async(), if burst<16 || messages.is_empty() => {
@@ -631,7 +665,8 @@ async fn relay(
                     msg.context("发送消息通道已关闭")?
                 }
             };
-            wire::transmit(&mut write, &msg, binary).await?;
+            let len = wire::transmit(&mut write, &msg, binary).await?;
+            bridge.traffic.wss(true, len, kind(&msg));
         }
     };
     tokio::select! {

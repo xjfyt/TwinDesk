@@ -25,6 +25,7 @@ impl EndPoint {
                     dir: dir.path().into(),
                     name,
                     port: 0,
+                    auto_reconnect: true,
                 },
                 rx,
                 tx,
@@ -64,6 +65,24 @@ impl EndPoint {
                     assert!(binary);
                     assert_eq!(fast_files, Some("fx2"));
                     return Session(outgoing, incoming);
+                }
+                Event::Disconnected(s) => panic!("{s}"),
+                _ => {}
+            }
+        }
+    }
+
+    fn stats(&self, tx: u64, rx: u64) -> Stats {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            match self.events.recv_deadline(deadline).unwrap() {
+                Event::Stats(s)
+                    if s.tx_bytes >= tx
+                        && s.rx_bytes >= rx
+                        && s.input_udp
+                        && s.rtt_ms.is_some() =>
+                {
+                    return s;
                 }
                 Event::Disconnected(s) => panic!("{s}"),
                 _ => {}
@@ -144,8 +163,95 @@ fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
     host.cmd.send(Command::Confirm(code.clone())).unwrap();
     guest.cmd.send(Command::Confirm(code)).unwrap();
     let (a, b) = (host.session(), guest.session());
+    for msg in [
+        json!({"t":"folder.page","entries":["x".repeat(150_000)]}),
+        json!({"t":"device.hello","desktop":1}),
+        json!({"t":"notify.policy","receive":false}),
+    ] {
+        a.send(msg.clone());
+        assert_eq!(b.next(kind(&msg)), msg);
+    }
     transfer(&a, &b, "pull", 9 * 1024 * 1024 + 31);
     transfer(&b, &a, "put", binary::CHUNK + 9);
+    let sent = 9 * 1024 * 1024 + 31 + 150_000;
+    let received = binary::CHUNK as u64 + 9;
+    for stats in [host.stats(sent, received), guest.stats(received, sent)] {
+        assert_eq!(stats.file_channel, Some("fx2"));
+        assert!(!stats.file_fallback && !stats.input_fallback);
+    }
     host.stop();
     guest.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn candidate_must_prove_both_certificate_and_welcome_before_address_changes() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let host = Store::open(host_dir.path()).unwrap();
+    let mut listener = Listener::bind(0, &host).await.unwrap();
+    let candidate = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.port().unwrap());
+    let old = "192.168.1.12:47800".parse().unwrap();
+    for (certificate, identity) in [(false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .remember(host.id(), |p| {
+                p.pin = Some(store::Pin {
+                    fp: if certificate { host.fp } else { [0; 32] },
+                    address: Some(old),
+                    token: "ab".repeat(32),
+                });
+            })
+            .unwrap();
+        let (_cmd, commands) = flume::bounded(4);
+        let (events, rx) = flume::bounded(16);
+        let mut worker = Worker {
+            name: "guest".into(),
+            recovery: Recovery::new(&store, true),
+            store,
+            attempts: Attempts::default(),
+            commands,
+            events,
+            manual: None,
+        };
+        let server = async {
+            let mut incoming = listener.next(None).await;
+            assert!(certificate, "a different certificate received a hello");
+            assert_eq!(kind(&incoming.first), "hello");
+            let id = if identity {
+                host.id()
+            } else {
+                "not-the-paired-id"
+            };
+            wire::send(
+                &mut incoming.socket,
+                &json!({"t":"welcome","v":1,"macId":id}),
+            )
+            .await
+            .unwrap();
+            wire::finish(&mut incoming.socket, Some(error("released", "done"))).await;
+            std::future::pending::<()>().await;
+        };
+        let (_tx, requests) = flume::bounded(1);
+        let start = Start::Guest {
+            address: candidate,
+            automatic: true,
+        };
+        tokio::select! {
+            result = timeout(WAIT, worker.drive(start, requests)) => assert!(!result.unwrap().unwrap()),
+            () = server => unreachable!(),
+        }
+        let ok = certificate && identity;
+        let events = rx.drain().collect::<Vec<_>>();
+        assert!(!events.iter().any(|e| matches!(e, Event::Code { .. })));
+        assert_eq!(
+            events.iter().any(|e| matches!(e, Event::Connected { .. })),
+            ok
+        );
+        assert!(worker.recovery.deadline().is_none());
+        let saved = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            saved.peer().unwrap().pin.as_ref().unwrap().address,
+            Some(if ok { candidate } else { old })
+        );
+    }
 }

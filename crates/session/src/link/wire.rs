@@ -50,6 +50,14 @@ impl std::fmt::Display for Interrupted {
     }
 }
 impl std::error::Error for Interrupted {}
+#[derive(Debug)]
+pub(super) struct Asleep;
+impl std::fmt::Display for Asleep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("对方设备正在休眠")
+    }
+}
+impl std::error::Error for Asleep {}
 pub(super) const SILENCE: Duration = Duration::from_secs(8);
 
 // Only transport failures are eligible for redial. A filesystem error or a
@@ -162,6 +170,9 @@ pub(super) async fn tls(
                     | std::io::ErrorKind::UnexpectedEof
                     | std::io::ErrorKind::BrokenPipe
                     | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::NetworkDown
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
             ) {
                 Interrupted.into()
             } else {
@@ -336,7 +347,15 @@ fn message_limit(t: &str) -> Option<usize> {
         "clip.image.part" => 512 * 1024,
         "clip" | "clip.text" | "drag.start" | "fclip.offer" => 2 * 1024 * 1024,
         "clip.queue" => return None, // not negotiated by our clip.policy
-        t if t.starts_with("file.") || t.starts_with("files.") => MAX_FILE_MESSAGE,
+        "folder.page" => 2 * 1024 * 1024,
+        t if t.starts_with("file.")
+            || t.starts_with("files.")
+            || t.starts_with("folder.")
+            || t.starts_with("device.")
+            || t.starts_with("notify.") =>
+        {
+            MAX_FILE_MESSAGE
+        }
         t if t.starts_with("k.")
             || t.starts_with("kvm.")
             || t.starts_with("clip.")
@@ -387,19 +406,19 @@ pub(super) async fn recv(
     socket: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
     online: bool,
 ) -> Result<Value> {
-    receive(socket, online, false).await
+    Ok(receive(socket, online, false).await?.0)
 }
 
 pub(super) async fn receive(
     socket: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
     online: bool,
     binary: bool,
-) -> Result<Value> {
+) -> Result<(Value, usize)> {
     loop {
         let text = match socket.next().await {
             Some(Ok(Message::Text(text))) => text,
             Some(Ok(Message::Binary(bytes))) if online && binary => {
-                return super::binary::decode(&bytes);
+                return Ok((super::binary::decode(&bytes)?, bytes.len()));
             }
             // Tungstenite queues and flushes control-frame pongs on the next read.
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -428,6 +447,7 @@ pub(super) async fn receive(
             "" => bail!("消息缺少类型"),
             "bye" => bail!("对方已断开连接"),
             "pair.cancel" => bail!("对方已取消配对"),
+            "error" if value["code"] == "asleep" => return Err(Asleep.into()),
             "error" => bail!(
                 "{}",
                 match value["code"].as_str().unwrap_or_default() {
@@ -438,12 +458,11 @@ pub(super) async fn receive(
                     "busy" => "对方正在与其他设备连接",
                     "replaced" => "其他设备已接管连接",
                     "released" => "对方已断开连接",
-                    "asleep" => "对方设备正在休眠",
                     "bad_message" => "对方无法识别消息",
                     _ => "对方拒绝了连接",
                 }
             ),
-            _ => return Ok(value),
+            _ => return Ok((value, text.len())),
         }
     }
 }
@@ -452,14 +471,14 @@ pub(super) async fn send(
     socket: &mut (impl Sink<Message, Error = WsError> + Unpin),
     value: &Value,
 ) -> Result<()> {
-    transmit(socket, value, false).await
+    transmit(socket, value, false).await.map(|_| ())
 }
 
 pub(super) async fn transmit(
     socket: &mut (impl Sink<Message, Error = WsError> + Unpin),
     value: &Value,
     binary: bool,
-) -> Result<()> {
+) -> Result<usize> {
     ensure!(!kind(value).is_empty(), "消息缺少类型");
     let frame = if binary && let Some(bytes) = super::binary::encode(value) {
         Message::Binary(bytes.into())
@@ -471,11 +490,13 @@ pub(super) async fn transmit(
         );
         Message::Text(text.into())
     };
+    let len = frame.len();
     timeout(SILENCE, socket.send(frame))
         .await
         .map_err(|_| Interrupted)
         .context("发送消息超时")?
-        .map_err(socket_error)
+        .map_err(socket_error)?;
+    Ok(len)
 }
 
 pub(super) async fn finish(socket: &mut Socket, last: Option<Value>) {
@@ -494,6 +515,24 @@ mod tests {
     use futures_util::stream::iter;
 
     #[tokio::test(flavor = "current_thread")]
+    async fn only_sleep_waits_for_an_invite_and_no_refusal_is_a_transport_failure() {
+        for code in [
+            "asleep",
+            "busy",
+            "bad_token",
+            "released",
+            "pair_refused",
+            "replaced",
+            "version_mismatch",
+        ] {
+            let frame = Message::Text(error(code, "test").to_string().into());
+            let err = recv(&mut iter([Ok(frame)]), true).await.unwrap_err();
+            assert_eq!(err.is::<Asleep>(), code == "asleep");
+            assert!(!err.is::<Interrupted>());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn binary_requires_both_login_and_opt_in() {
         let msg = json!({"t":"k.kd","code":"KeyA","route":4});
         let frame = Message::Binary(super::super::binary::encode(&msg).unwrap().into());
@@ -502,7 +541,13 @@ mod tests {
             assert!(receive(&mut input, online, enabled).await.is_err());
         }
         let mut input = iter([Ok(frame), Ok(Message::Text(msg.to_string().into()))]);
-        assert_eq!(receive(&mut input, true, true).await.unwrap(), msg);
-        assert_eq!(receive(&mut input, true, true).await.unwrap(), msg);
+        for expected in [
+            super::super::binary::encode(&msg).unwrap().len(),
+            msg.to_string().len(),
+        ] {
+            let (value, n) = receive(&mut input, true, true).await.unwrap();
+            assert_eq!(value, msg);
+            assert_eq!(n, expected);
+        }
     }
 }

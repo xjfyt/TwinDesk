@@ -115,6 +115,8 @@ pub(super) struct Lane {
     start: Instant,
     ping: Instant,
     pong: Option<Instant>,
+    tx_bytes: u64,
+    rx_bytes: u64,
     last_move: Option<Instant>,
     pending: Option<Instant>,
     moves: Tail,
@@ -141,6 +143,8 @@ impl Lane {
             start,
             ping: start,
             pong: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
             last_move: None,
             pending: None,
             moves: Tail::default(),
@@ -148,6 +152,10 @@ impl Lane {
             history: VecDeque::new(),
             bundle: Vec::new(),
         })
+    }
+
+    pub(super) fn stats(&self) -> (u64, u64, bool) {
+        (self.tx_bytes, self.rx_bytes, self.pong.is_some())
     }
 
     fn interval(&self) -> Duration {
@@ -164,7 +172,9 @@ impl Lane {
         let mut buf = [0; MAX];
         if let Some(len) = self.codec.seal(ty, b, &mut buf) {
             // This copy is expendable: a newer total or the WSS copy covers it.
-            let _ = self.socket.try_send_to(&buf[..len], self.peer);
+            if let Ok(n) = self.socket.try_send_to(&buf[..len], self.peer) {
+                self.tx_bytes += n as u64;
+            }
         }
     }
 
@@ -326,6 +336,7 @@ impl Lane {
             return Ok(None);
         };
         if let Some((ty, body)) = self.codec.open(&mut buf[..len]) {
+            self.rx_bytes += len as u64;
             self.peer = addr;
             match ty {
                 PING if body.len() == 8 => self.send(PONG, body),

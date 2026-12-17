@@ -160,6 +160,13 @@ pub fn watch(
                 network_changed = true;
                 addresses = local;
                 seen.clear();
+                // Publish route removal before recv_from: the first reply
+                // on a new interface can have exactly the previous address.
+                if !previous.is_empty() {
+                    previous.clear();
+                    changed(Vec::new(), addresses.iter().copied().collect());
+                    network_changed = false;
+                }
             }
             for ip in targets {
                 let _ = socket.send_to(&beacon, (ip, port));
@@ -210,6 +217,19 @@ pub fn watch(
                 ) =>
             {
                 // Expire silently departed computers even if the network is quiet.
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NetworkDown
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                // A disappearing interface can fail recv_from immediately.
+                // Keep aging routes and re-enumerating interfaces after wake.
+                std::thread::sleep(Duration::from_millis(300));
             }
             Err(e) => return Err(e),
         }
