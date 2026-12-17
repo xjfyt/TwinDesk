@@ -69,7 +69,7 @@ cp "$helper"/*.swift "$work/swift/"
 sed -i '' 's|"TwinDesk/unlock"|"TwinDesk-Rust/unlock"|' "$work/swift/Unlock.swift"
 grep -q '"TwinDesk-Rust/unlock"' "$work/swift/Unlock.swift"
 plutil -replace CFBundleIdentifier -string org.twindesk.rust.helper "$work/Info.plist"
-plutil -replace CFBundleName -string "TwinDesk Rust Helper" "$work/Info.plist"
+plutil -replace CFBundleName -string "TwinDesk Helper" "$work/Info.plist"
 xcrun --sdk macosx swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
     -I "$bridge" \
     -framework CoreGraphics -framework AppKit -framework ApplicationServices \

@@ -22,26 +22,21 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.beta.outputs.version }}
+      published: ${{ steps.beta.outputs.published }}
+      toolchain: ${{ steps.beta.outputs.toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: beta
-        name: Allocate the next beta for both platforms
-        shell: python
-        run: |
-          import os, pathlib, re, subprocess, tomllib
-          version = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['workspace']['package']['version']
-          base, first = re.fullmatch(r'(\d+\.\d+\.\d+)-beta\.([1-9]\d*)', version).groups()
-          prefix = f'v{base}-beta.'
-          refs = subprocess.check_output(['git', 'ls-remote', '--tags', '--refs', 'origin', prefix + '*'], text=True)
-          numbers = [int(ref.split(prefix)[-1]) for ref in refs.splitlines() if ref.split(prefix)[-1].isdigit()]
-          number = max([int(first) - 1, *numbers]) + 1
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              print(f'version={base}-beta.{number}', file=out)
+        name: Allocate one beta for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/desktop-beta.py version
 
   desktop:
     needs: version
+    if: needs.version.outputs.published != 'true'
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
@@ -49,12 +44,24 @@ jobs:
         include:
           - os: macos-15
             name: macOS-arm64
+            arch: arm64
             target: aarch64-apple-darwin
             suffix: macOS-arm64.zip
+          - os: macos-15-intel
+            name: macOS-x64
+            arch: x64
+            target: x86_64-apple-darwin
+            suffix: macOS-x64.zip
           - os: windows-2025
             name: Windows-x64
+            arch: x64
             target: x86_64-pc-windows-msvc
             suffix: x64.exe
+          - os: windows-11-arm
+            name: Windows-arm64
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+            suffix: arm64.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -69,8 +76,30 @@ jobs:
         with:
           node-version: 24
       - run: node scripts/check-docs.mjs
-      - run: rustup show active-toolchain
-      - run: rustup component add rustfmt clippy
+      - name: Use the native toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="${{ needs.version.outputs.toolchain }}-${{ matrix.target }}"
+          rustup toolchain install "$toolchain" --force-non-host --profile minimal --component rustfmt,clippy --target "${{ matrix.target }}"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          rustc +"$toolchain" -vV
+      - name: Check MSVC, SDK and native dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          . .\scripts\windows-tools.ps1
+          $tools = Get-WindowsTools -Arch '${{ matrix.arch }}'
+          if ($tools.Target -ne '${{ matrix.target }}') { throw 'Windows target mismatch.' }
+          "GPUI_FXC_PATH=$($tools.Fxc)" >> $env:GITHUB_ENV
+          cmake --version
+          if ($tools.Arch -eq 'arm64') {
+            clang-cl --version
+            clang --version
+          }
+      - name: Set the macOS deployment target
+        if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -79,22 +108,22 @@ jobs:
             ~/.cargo/registry/cache
             target/release
             target/${{ matrix.target }}/release
-          key: desktop-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml') }}
-          restore-keys: desktop-${{ matrix.target }}-
+          key: desktop-v2-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', 'scripts/windows-tools.ps1', '.github/workflows/desktop.yml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: desktop-v2-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', 'scripts/windows-tools.ps1', '.github/workflows/desktop.yml') }}-
       - run: cargo clippy --release --locked --workspace --target ${{ matrix.target }} -- -D warnings
-      - name: Check crossing, clipboard and transfer invariants
-        run: cargo test --release --locked -p twindesk-core -p twindesk-files -p twindesk-clipboard -p twindesk-input -p twindesk-session -p twindesk-runtime --lib --tests --target ${{ matrix.target }}
+      - name: Test desktop integration, sessions and sharing
+        run: cargo test --release --locked --workspace --target ${{ matrix.target }}
       - name: Bundle macOS app
         if: runner.os == 'macOS'
-        run: sh scripts/package-macos.sh
+        run: sh scripts/package-macos.sh --arch ${{ matrix.arch }}
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .\scripts\package-windows.ps1
+        run: .\scripts\package-windows.ps1 -Arch ${{ matrix.arch }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: TwinDesk-Rust-${{ matrix.name }}-${{ github.run_number }}
-          path: target/installer/TwinDesk-Rust-${{ env.TWINDESK_BUILD_VERSION }}-${{ matrix.suffix }}
+          name: TwinDesk-${{ env.TWINDESK_BUILD_VERSION }}-${{ matrix.name }}-${{ github.run_id }}
+          path: target/installer/TwinDesk-${{ env.TWINDESK_BUILD_VERSION }}-${{ matrix.suffix }}
           if-no-files-found: error
           overwrite: true
           retention-days: 14
@@ -102,40 +131,23 @@ jobs:
 
   release:
     needs: [version, desktop]
-    if: github.ref == 'refs/heads/rust' && github.repository == 'xjfyt/TwinDesk-Rust'
+    if: github.ref == 'refs/heads/rust' && github.repository == 'xjfyt/TwinDesk-Rust' && needs.version.outputs.published != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: TwinDesk-Rust-*-${{ github.run_number }}
+          pattern: TwinDesk-${{ needs.version.outputs.version }}-*-${{ github.run_id }}
           merge-multiple: true
           path: packages
       - name: Verify packages and publish one prerelease
-        working-directory: packages
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          mac="TwinDesk-Rust-$VERSION-macOS-arm64.zip"
-          win="TwinDesk-Rust-$VERSION-x64.exe"
-          unzip -tq "$mac"
-          test "$(head -c 2 "$win")" = MZ
-          sha256sum "$mac" "$win" > SHA256SUMS.txt
-          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          cat > notes.md <<EOF
-          **Windows x64**：下载 EXE 安装包，默认包含登录与 UAC 组件。已启用服务的用户请先在应用中关闭并移除服务，再退出升级。
-          **macOS 13+（Apple Silicon）**：下载 ZIP，解压后将应用移入「应用程序」。此包为临时签名，未公证。
-
-          首次使用请在同一局域网内连接并核对配对码。建议两端安装同一版本。Beta 已通过构建与自动测试，双机、登录屏幕和 Touch ID 仍需实测。
-
-          [更新日志]($repo/blob/$GITHUB_SHA/docs/08-progress/01-changelog.md) · [连接说明]($repo/blob/$GITHUB_SHA/docs/02-getting-started/01-first-connection.md) · [构建记录]($repo/actions/runs/$GITHUB_RUN_ID)
-          EOF
-          gh release create "v$VERSION" "$mac" "$win" SHA256SUMS.txt \
-            --target "$GITHUB_SHA" --title "TwinDesk Rust v$VERSION" \
-            --prerelease --latest=false --notes-file notes.md
+        run: python3 scripts/desktop-beta.py publish

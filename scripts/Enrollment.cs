@@ -48,7 +48,7 @@ namespace TwinDesk.FullKvm
             string account = Environment.UserDomainName + "\\" + Environment.UserName;
             Prompt prompt = new Prompt();
             prompt.size = Marshal.SizeOf(typeof(Prompt));
-            prompt.caption = "TwinDesk Rust · 登记 Touch ID";
+            prompt.caption = "TwinDesk · 登记 Touch ID";
             prompt.message = "允许配对的 Mac 使用 Touch ID 解锁 " + account +
                 "。请输入该账户的 Windows 密码（不是 PIN）。密钥指纹：" +
                 UnlockCrypto.Fingerprint((string)data["pub"]);
@@ -58,7 +58,7 @@ namespace TwinDesk.FullKvm
             const int DoNotPersist = 2, AlwaysShow = 128, Generic = 0x40000, KeepUser = 0x100000;
             try
             {
-                if (CredUIPromptForCredentialsW(ref prompt, "TwinDesk Rust", IntPtr.Zero,
+                if (CredUIPromptForCredentialsW(ref prompt, "TwinDesk", IntPtr.Zero,
                     0, name, name.Capacity, password, password.Length, ref save,
                     DoNotPersist | AlwaysShow | Generic | KeepUser) != 0 ||
                     name.ToString() != account || DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= expires ||

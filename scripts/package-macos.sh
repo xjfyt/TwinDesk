@@ -1,8 +1,23 @@
 #!/bin/sh
-# Build an Apple Silicon development bundle, preserving executable modes.
+# Build a single-architecture bundle, preserving executable modes.
 set -eu
 cd "$(dirname "$0")/.."
-target=aarch64-apple-darwin
+arch=$(uname -m)
+source_root=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --arch) arch=${2:?missing architecture} ;;
+        --source-root) source_root=${2:?missing source root} ;;
+        *) echo "Usage: $0 [--arch arm64|x64] [--source-root PATH]" >&2; exit 2 ;;
+    esac
+    shift 2
+done
+case "$arch" in
+    arm64|aarch64) arch=arm64; cpu=arm64; target=aarch64-apple-darwin ;;
+    x64|x86_64) arch=x64; cpu=x86_64; target=x86_64-apple-darwin ;;
+    *) echo "Unsupported macOS architecture: $arch" >&2; exit 2 ;;
+esac
+export MACOSX_DEPLOYMENT_TARGET=13.0
 version=$(cargo metadata --locked --no-deps --format-version 1 |
     node -pe 'const pkg = JSON.parse(require("fs").readFileSync(0)).packages.find(p => p.name === "twindesk-desktop");
     const version = process.env.TWINDESK_BUILD_VERSION ?? pkg.version;
@@ -11,27 +26,35 @@ version=$(cargo metadata --locked --no-deps --format-version 1 |
 short=${version%%-*}
 build=${version##*-beta.}
 cargo build --release --locked --target "$target" --target-dir target -p twindesk-desktop
-./scripts/build-helper.sh "$@" --arch arm64
+set -- --arch "$arch"
+if [ -n "$source_root" ]; then set -- "$@" --source-root "$source_root"; fi
+./scripts/build-helper.sh "$@"
 work=$(mktemp -d target/mac-package.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
-app="$work/TwinDesk Rust.app"
+app="$work/TwinDesk.app"
 bin="$app/Contents/MacOS"
 mkdir -p "$bin/helpers" "$app/Contents/Resources" target/installer
 cp LICENSE NOTICE target/helpers/TwinDesk.icns "$app/Contents/Resources/"
-cp "target/$target/release/twindesk-desktop" "$bin/"
+cp "target/$target/release/twindesk-desktop" "$bin/TwinDesk"
 cp target/helpers/macshare-helper "$bin/helpers/"
+for file in "$bin/TwinDesk" "$bin/helpers/macshare-helper"; do
+    if [ "$(lipo -archs "$file")" != "$cpu" ]; then
+        echo "Expected $cpu in $file" >&2
+        exit 1
+    fi
+done
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>org.twindesk.rust</string>
-  <key>CFBundleExecutable</key><string>twindesk-desktop</string>
-  <key>CFBundleName</key><string>TwinDesk Rust</string>
+  <key>CFBundleExecutable</key><string>TwinDesk</string>
+  <key>CFBundleName</key><string>TwinDesk</string>
   <key>CFBundleIconFile</key><string>TwinDesk.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$short</string>
   <key>CFBundleVersion</key><string>$build</string>
-  <key>CFBundleGetInfoString</key><string>TwinDesk Rust $version</string>
+  <key>CFBundleGetInfoString</key><string>TwinDesk $version</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>发现并连接局域网中的已配对电脑，以共享键鼠和文件。</string>
@@ -42,4 +65,5 @@ plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$bin/helpers/macshare-helper"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
-ditto -c -k --keepParent "$app" "target/installer/TwinDesk-Rust-$version-macOS-arm64.zip"
+ditto -c -k --keepParent "$app" "$work/package.zip"
+mv -f "$work/package.zip" "target/installer/TwinDesk-$version-macOS-$arch.zip"

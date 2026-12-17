@@ -2,28 +2,36 @@
 [Setup]
 ; Keep the original upgrade identity so earlier installs do not get a second uninstaller.
 AppId=TwinDesk-Rust-Professional
-AppName=TwinDesk Rust
+AppName=TwinDesk
 AppVersion={#DesktopVersion}
 VersionInfoVersion={#NumericVersion}
 VersionInfoProductTextVersion={#DesktopVersion}
-AppPublisher=TwinDesk Rust
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+AppPublisher=TwinDesk
+#if DesktopArch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+MinVersion=10.0.22000
+#elif DesktopArch == "x64"
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+#else
+  #error Unsupported Windows architecture
+#endif
 PrivilegesRequired=admin
-DefaultDirName={autopf}\TwinDesk Rust
+DefaultDirName={autopf}\xjfyt\TwinDesk
 DisableDirPage=yes
-UsePreviousAppDir=no
+UsePreviousAppDir=yes
 DisableProgramGroupPage=yes
 SetupIconFile=..\target\helpers\TwinDesk.ico
 UninstallDisplayIcon={app}\TwinDesk.ico
 LicenseFile=..\LICENSE
 OutputDir=..\target\installer
-OutputBaseFilename=TwinDesk-Rust-{#DesktopVersion}-x64
+OutputBaseFilename=TwinDesk-{#DesktopVersion}-{#DesktopArch}
 Compression=lzma2
 SolidCompression=yes
 
 [Files]
-Source: "..\target\x86_64-pc-windows-msvc\release\twindesk-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\{#RustTarget}\release\twindesk-desktop.exe"; DestDir: "{app}"; DestName: "TwinDesk.exe"; Flags: ignoreversion
 Source: "..\target\helpers\macshare-winhelper.exe"; DestDir: "{app}\helpers"; Flags: ignoreversion
 Source: "..\target\helpers\TwinDesk.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\windows-helper\bin\macshare-winhelper-agent.exe"; DestDir: "{app}\windows-helper\bin"; Flags: ignoreversion
@@ -34,11 +42,18 @@ Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 Type: files; Name: "{commonprograms}\TwinDesk Rust Professional.lnk"
+Type: files; Name: "{commonprograms}\TwinDesk Rust.lnk"
+Type: files; Name: "{app}\twindesk-desktop.exe"
 
 [Icons]
-Name: "{commonprograms}\TwinDesk Rust"; Filename: "{app}\twindesk-desktop.exe"; IconFilename: "{app}\TwinDesk.ico"
+Name: "{commonprograms}\xjfyt\TwinDesk"; Filename: "{app}\TwinDesk.exe"; IconFilename: "{app}\TwinDesk.ico"; AppUserModelID: "org.twindesk.rust"
 
 [Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  LegacyName = 'TwinDesk Rust';
+  LoginName = 'xjfyt.TwinDesk';
+
 function UsesManager(const Name: String): Boolean;
 var
   Key, Image, Manager: String;
@@ -57,31 +72,70 @@ begin
   Result := UsesManager('TwinDeskFullKvm') or UsesManager('TwinDeskFullKvmNode');
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+procedure UpdateLogin(const Name: String; Uninstall: Boolean);
 var
-  Key, Command: String;
+  Command, OldPath, NewPath: String;
 begin
-  if CurUninstallStep = usUninstall then
-  begin
-    Key := 'Software\Microsoft\Windows\CurrentVersion\Run';
-    if RegQueryStringValue(HKCU, Key, 'TwinDesk Rust', Command) and
-       (CompareText(Command, ExpandConstant('"{app}\twindesk-desktop.exe" --login')) = 0) then
-      RegDeleteValue(HKCU, Key, 'TwinDesk Rust');
+  if not RegQueryStringValue(HKCU, RunKey, Name, Command) then Exit;
+  OldPath := ExpandConstant('"{app}\twindesk-desktop.exe" --login');
+  NewPath := ExpandConstant('"{app}\TwinDesk.exe" --login');
+  if Uninstall then begin
+    if (CompareText(Command, OldPath) = 0) or (CompareText(Command, NewPath) = 0) then
+      RegDeleteValue(HKCU, RunKey, Name);
+  end else if CompareText(Command, OldPath) = 0 then
+    { Keep the value name: Windows tracks disabled startup items by name. }
+    RegWriteStringValue(HKCU, RunKey, Name, NewPath);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then begin
+    UpdateLogin(LegacyName, False);
+    UpdateLogin(LoginName, False);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then begin
+    UpdateLogin(LegacyName, True);
+    UpdateLogin(LoginName, True);
   end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Folder, Previous: String;
+  Upgrade: Boolean;
+#if DesktopArch == "arm64"
+  Framework: Cardinal;
+#endif
 begin
   Result := '';
-  if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\TwinDesk Rust')) <> 0 then
+  Folder := ExpandConstant('{app}');
+  Upgrade := RegQueryStringValue(HKLM64,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\TwinDesk-Rust-Professional_is1',
+    'Inno Setup: App Path', Previous) and (CompareText(Folder, Previous) = 0);
+  if (CompareText(Folder, ExpandConstant('{autopf}\xjfyt\TwinDesk')) <> 0) and
+     not (Upgrade and (CompareText(Folder, ExpandConstant('{autopf}\TwinDesk Rust')) = 0)) then
     Result := 'Use the default Program Files folder.'
+  else if ((not Upgrade) and (FileExists(Folder + '\TwinDesk.exe') or
+           FileExists(Folder + '\twindesk-desktop.exe'))) or
+          DirExists(Folder + '\resources\app') or FileExists(Folder + '\resources\app.asar') or
+          FileExists(Folder + '\Uninstall TwinDesk.exe') then
+    Result := 'Another installation already uses this folder.'
+#if DesktopArch == "arm64"
+  else if not RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full',
+                                 'Release', Framework) or (Framework < 533320) then
+    Result := 'Install .NET Framework 4.8.1 or later for native Arm64 support.'
+#endif
   else if ServiceInUse() then
-    Result := 'Turn off Login & UAC in TwinDesk Rust before upgrading.';
+    Result := 'Turn off Login & UAC in TwinDesk before upgrading.';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
   Result := not ServiceInUse();
   if not Result then
-    MsgBox('Turn off Login & UAC in TwinDesk Rust before uninstalling.', mbError, MB_OK);
+    MsgBox('Turn off Login & UAC in TwinDesk before uninstalling.', mbError, MB_OK);
 end;

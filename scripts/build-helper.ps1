@@ -4,7 +4,8 @@
 [CmdletBinding()]
 param(
     [ValidateNotNullOrEmpty()][string]$SourceRoot,
-    [ValidatePattern('^10\.\d+\.\d+\.\d+$')][string]$SdkVersion
+    [ValidatePattern('^10\.\d+\.\d+\.\d+$')][string]$SdkVersion,
+    [ValidateSet('x64', 'arm64')][string]$Arch
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,21 +19,12 @@ if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
     throw "Missing .NET Framework C# compiler: $csc"
 }
 
-# WinRT requires the unified Windows.winmd, not the split System32 metadata.
-$metadata = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\UnionMetadata'
-if (-not $SdkVersion -and (Test-Path -LiteralPath $metadata)) {
-    $SdkVersion = Get-ChildItem -LiteralPath $metadata -Directory |
-        Where-Object {
-            $_.Name -match '^10\.\d+\.\d+\.\d+$' -and
-            (Test-Path -LiteralPath (Join-Path $_.FullName 'Windows.winmd') -PathType Leaf)
-        } |
-        Sort-Object { [version]$_.Name } -Descending |
-        Select-Object -First 1 -ExpandProperty Name
-}
-$winmd = Join-Path $metadata "$SdkVersion\Windows.winmd"
-if (-not $SdkVersion -or -not (Test-Path -LiteralPath $winmd -PathType Leaf)) {
-    throw "Install the Windows 10/11 SDK with Windows.winmd under $metadata or check -SdkVersion."
-}
+. "$PSScriptRoot\windows-tools.ps1"
+$toolOptions = @{}
+if ($Arch) { $toolOptions.Arch = $Arch }
+if ($SdkVersion) { $toolOptions.SdkVersion = $SdkVersion }
+$tools = Get-WindowsTools @toolOptions
+$winmd = $tools.Winmd
 
 function Invoke-SourceGit {
     & git -C $SourceRoot @args
@@ -118,18 +110,18 @@ try {
         '/r:System.ServiceProcess.dll', '/r:System.Web.Extensions.dll', '/r:System.Core.dll', '/r:System.Security.dll'
     )
     $provider = 'windows\fullkvm\bin\TwinDeskUnlock.dll'
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    if (-not $vs) { throw 'Install Visual Studio with x64 C++ tools.' }
-    $env:TD_VCVARS = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+    $env:TD_VCVARS = $tools.VcVars
+    $env:TD_PLATFORM = $tools.Platform
+    $env:TD_SDK = $tools.SdkVersion
     Push-Location (Join-Path $SourceRoot 'windows\fullkvm\unlock')
     try {
-        & cmd.exe /d /c 'call "%TD_VCVARS%" && cl /nologo /LD /O2 /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE TwinDeskUnlock.cpp /Fe:TwinDeskUnlock.dll /link /DEF:TwinDeskUnlock.def'
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot build the x64 credential provider.' }
+        & cmd.exe /d /c 'call "%TD_VCVARS%" %TD_PLATFORM% %TD_SDK% && cl /nologo /LD /MT /O2 /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE TwinDeskUnlock.cpp /Fe:TwinDeskUnlock.dll /link /DEF:TwinDeskUnlock.def'
+        if ($LASTEXITCODE -ne 0) { throw "Cannot build the $($tools.Arch) credential provider." }
+        Assert-NativeMachine (Resolve-Path 'TwinDeskUnlock.dll').ProviderPath $tools.Arch
         Move-Item -LiteralPath 'TwinDeskUnlock.dll' -Destination (Join-Path $work $provider)
     } finally {
         Pop-Location
-        Remove-Item Env:TD_VCVARS
+        Remove-Item Env:TD_VCVARS, Env:TD_PLATFORM, Env:TD_SDK
     }
     $icon = 'helpers\TwinDesk.ico'
     Copy-Item -LiteralPath "$SourceRoot\windows\installer\icon.ico" -Destination (Join-Path $work $icon)
@@ -140,7 +132,7 @@ try {
         $destination = Join-Path $target $artifact
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
         Move-Item -LiteralPath (Join-Path $work $artifact) -Destination $destination -Force
-        Write-Host "Built $destination (SDK $SdkVersion)"
+        Write-Host "Built $destination ($($tools.Arch), SDK $($tools.SdkVersion))"
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force
