@@ -1,0 +1,32 @@
+name: Desktop compile
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/check-docs.mjs
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace -- -D warnings
+      - run: cargo build --locked --workspace
+      - if: runner.os == 'macOS'
+        run: ./scripts/build-helper.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\scripts\build-helper.ps1
