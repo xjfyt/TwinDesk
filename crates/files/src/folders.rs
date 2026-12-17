@@ -1,0 +1,815 @@
+//! A pull-only application protocol inside an authenticated desktop session.
+//! The two roots are separate grants. Neither a wire path nor a peer name
+//! can create a grant, choose a destination, or request an unlisted source.
+mod disk;
+#[cfg(test)]
+mod tests;
+mod transfer;
+
+use crate::paths;
+use anyhow::{Result, anyhow, ensure};
+use disk::{Catalog, Index, Scan};
+use flume::{Receiver, Sender, TrySendError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use transfer::{Download, Upload};
+use uuid::Uuid;
+
+const MAX_ENTRIES: usize = 2048;
+const MAX_FILE: u64 = 1024 * 1024 * 1024;
+const MAX_TREE: u64 = 4 * MAX_FILE;
+const PAGE: usize = 96;
+const INTERVAL: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(90);
+
+fn token() -> String {
+    Uuid::new_v4().to_string()
+}
+
+fn valid_id(s: &str) -> bool {
+    s.len() == 36 && Uuid::try_parse(s).is_ok()
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    peer: String,
+    share: Option<PathBuf>,
+    sync: Option<PathBuf>,
+    sync_id: String,
+    #[serde(skip)]
+    receive: bool,
+}
+
+impl Settings {
+    /// Apply the file switches to a disposable copy, never to Preferences.
+    pub fn effective(&self, send: bool, receive: bool) -> Self {
+        let mut s = self.clone();
+        s.receive = receive;
+        if !send {
+            s.share = None;
+        }
+        if !send || !receive {
+            s.sync = None;
+        }
+        s
+    }
+
+    pub fn peer(&self) -> &str {
+        &self.peer
+    }
+
+    pub fn directory(&self, sync: bool) -> Option<&Path> {
+        if sync { &self.sync } else { &self.share }.as_deref()
+    }
+
+    /// Called only from the local directory picker. Replacing the pairing
+    /// must never silently transfer an existing grant to the new peer.
+    pub fn select(&mut self, peer: &str, sync: bool, dir: PathBuf) -> Result<()> {
+        ensure!(!peer.is_empty(), "请先连接配对设备");
+        let root = paths::paste_root(&dir)?;
+        ensure!(root.parent().is_some(), "请选择子目录，不能共享整个磁盘");
+        if self.peer != peer {
+            *self = Self {
+                peer: peer.to_owned(),
+                ..Self::default()
+            };
+        }
+        if let Some(other) = self.directory(!sync) {
+            ensure!(
+                !root.starts_with(other) && !other.starts_with(&root),
+                "共享目录与同步目录不能重叠"
+            );
+        }
+        if sync {
+            self.sync = Some(root);
+            self.sync_id = token();
+        } else {
+            self.share = Some(root);
+        }
+        Ok(())
+    }
+
+    pub fn revoke(&mut self, sync: bool) {
+        if sync {
+            self.sync = None;
+            self.sync_id.clear();
+        } else {
+            self.share = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub path: String,
+    pub dir: bool,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    hash: String,
+    #[serde(default)]
+    changed: bool,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct View {
+    pub peer_id: String,
+    pub supported: bool,
+    pub share: Option<String>,
+    pub entries: Arc<Vec<Entry>>,
+    pub busy: bool,
+    pub paused: bool,
+    pub notice: String,
+    pub sync_status: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Refresh,
+    Download { path: String, directory: PathBuf },
+    Pause(bool),
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Settings(Settings),
+    Act(Action),
+    Wire(Value),
+    Cancel,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t")]
+enum Message {
+    #[serde(rename = "folder.hello")]
+    Hello {
+        v: u8,
+        epoch: String,
+        share: Option<String>,
+        sync: Option<String>,
+    },
+    #[serde(rename = "folder.list")]
+    List { epoch: String },
+    #[serde(rename = "folder.page")]
+    Page {
+        epoch: String,
+        sync: bool,
+        offset: usize,
+        last: bool,
+        entries: Vec<Entry>,
+    },
+    #[serde(rename = "folder.next")]
+    Next {
+        epoch: String,
+        sync: bool,
+        offset: usize,
+    },
+    #[serde(rename = "folder.get")]
+    Get {
+        epoch: String,
+        sync: bool,
+        path: String,
+        id: String,
+    },
+    #[serde(rename = "folder.chunk")]
+    Chunk { id: String, seq: u64, data: String },
+    #[serde(rename = "folder.credit")]
+    Credit { id: String, received: u64 },
+    #[serde(rename = "folder.end")]
+    End { id: String, sha256: String },
+    #[serde(rename = "folder.stop")]
+    Stop { id: String },
+    #[serde(rename = "folder.done")]
+    Done { id: String },
+    #[serde(rename = "folder.unavailable")]
+    Unavailable { epoch: String, sync: bool },
+}
+
+#[derive(Default)]
+struct Listing {
+    scan: Option<Scan>,
+    published: Arc<Catalog>,
+    next_page: Option<usize>,
+    partial: BTreeMap<String, Entry>,
+    requested: bool,
+}
+
+#[derive(Default)]
+struct Session {
+    settings: Settings,
+    view: View,
+    dirty: bool,
+    epoch: String,
+    remote: String,
+    remote_sync: Option<String>,
+    share: Listing,
+    sync: Listing,
+    index: Option<Index>,
+    next_scan: Option<Instant>,
+    last_full: Option<Instant>,
+    snapshot: Option<BTreeMap<String, Entry>>,
+    queue: VecDeque<Entry>,
+    up: Option<Upload>,
+    down: Option<Download>,
+    wire: VecDeque<Message>,
+    skipped: usize,
+}
+
+impl Session {
+    fn root(&self, sync: bool) -> Option<&Path> {
+        (self.settings.peer == self.view.peer_id && !self.view.paused)
+            .then(|| self.settings.directory(sync))
+            .flatten()
+    }
+
+    fn notify(&mut self, text: impl Into<String>) {
+        self.view.notice = text.into();
+        self.dirty = true;
+    }
+
+    fn status(&mut self, text: impl Into<String>) {
+        self.view.sync_status = text.into();
+        self.dirty = true;
+    }
+
+    fn reset(&mut self) {
+        self.share = Listing::default();
+        self.sync = Listing::default();
+        self.index = None;
+        self.last_full = None;
+        self.snapshot = None;
+        self.next_scan = None;
+        self.queue.clear();
+        self.up = None;
+        self.down = None;
+        self.view.entries = Arc::default();
+        self.view.notice.clear();
+        self.view.busy = false;
+        self.skipped = 0;
+        self.dirty = true;
+    }
+
+    fn advertise(&mut self) {
+        self.wire.clear();
+        self.epoch = token();
+        let share = self.root(false).map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| disk::valid(s))
+                .unwrap_or("共享目录")
+                .to_owned()
+        });
+        let sync = self.root(true).map(|_| self.settings.sync_id.clone());
+        self.wire.push_back(Message::Hello {
+            v: 1,
+            epoch: self.epoch.clone(),
+            share,
+            sync,
+        });
+    }
+
+    fn start(&mut self) {
+        self.reset();
+        self.status("");
+        if self.view.paused {
+            self.notify("本次连接已暂停共享、下载和同步");
+            return;
+        }
+        if self.settings.receive && self.view.share.is_some() {
+            self.request_list();
+        }
+        if self.root(true).is_some() {
+            if self.remote_sync.is_some() {
+                self.next_scan = Some(Instant::now());
+                self.status("正在比对两端文件…");
+            } else {
+                self.status("等待对方选择同步目录");
+            }
+        }
+    }
+
+    fn request_list(&mut self) {
+        self.share.requested = true;
+        self.wire.push_back(Message::List {
+            epoch: self.remote.clone(),
+        });
+        self.notify("正在读取对方的共享目录…");
+    }
+
+    fn action(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::Pause(paused) => {
+                self.view.paused = paused;
+                self.advertise();
+                self.start();
+            }
+            Action::Refresh if !self.view.paused => {
+                if self.settings.receive && self.view.share.is_some() {
+                    self.request_list();
+                }
+                if self.root(true).is_some() && self.remote_sync.is_some() {
+                    self.last_full = None;
+                    self.next_scan = Some(Instant::now());
+                }
+            }
+            Action::Download { path, directory } => {
+                ensure!(self.settings.receive && !self.view.paused, "文件接收已关闭");
+                ensure!(self.down.is_none(), "请等待当前文件接收完成");
+                let entry = self
+                    .view
+                    .entries
+                    .iter()
+                    .find(|e| !e.dir && e.path == path)
+                    .ok_or_else(|| anyhow!("共享列表已改变，请刷新"))?
+                    .clone();
+                let dir = paths::paste_root(&directory)?;
+                self.pull(entry, dir, false)?;
+                self.notify("正在下载到所选目录…");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn pull(&mut self, entry: Entry, root: PathBuf, sync: bool) -> Result<()> {
+        let local = sync.then(|| self.sync.published.get(&entry.path)).flatten();
+        let down = Download::new(root, entry, local, sync)?;
+        self.wire.push_back(Message::Get {
+            epoch: self.remote.clone(),
+            sync,
+            id: down.id.clone(),
+            path: down.entry.path.clone(),
+        });
+        self.down = Some(down);
+        self.view.busy = true;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn receive(&mut self, msg: Message) -> Result<()> {
+        match msg {
+            Message::Hello {
+                v: 1,
+                epoch,
+                share,
+                sync,
+            } if valid_id(&epoch)
+                && epoch != self.remote
+                && sync.as_deref().is_none_or(valid_id)
+                && share
+                    .as_deref()
+                    .is_none_or(|s| !s.contains('/') && disk::valid(s)) =>
+            {
+                self.wire.retain(|m| matches!(m, Message::Hello { .. }));
+                self.remote = epoch;
+                self.remote_sync = sync;
+                self.view.supported = true;
+                self.view.share = share;
+                self.start();
+            }
+            _ if self.remote.is_empty() || self.view.paused => {}
+            Message::List { epoch } if epoch == self.epoch && self.share.scan.is_none() => {
+                if let Some(root) = self.root(false) {
+                    self.share.scan = Some(Scan::start(root.to_owned(), false, None)?);
+                }
+            }
+            Message::Next {
+                epoch,
+                sync,
+                offset,
+            } if epoch == self.epoch => {
+                let listing = if sync { &self.sync } else { &self.share };
+                if listing.next_page == Some(offset) {
+                    self.send_page(sync, offset);
+                }
+            }
+            Message::Page {
+                epoch,
+                sync,
+                offset,
+                last,
+                entries,
+            } if epoch == self.remote && self.settings.receive => {
+                if sync && (self.root(true).is_none() || self.remote_sync.is_none())
+                    || !sync && !self.share.requested
+                {
+                    return Ok(());
+                }
+                let listing = if sync {
+                    &mut self.sync
+                } else {
+                    &mut self.share
+                };
+                if offset == 0 {
+                    listing.partial.clear();
+                }
+                ensure!(
+                    offset == listing.partial.len()
+                        && entries.len() <= PAGE
+                        && offset + entries.len() <= MAX_ENTRIES,
+                    "目录清单过大或顺序有误"
+                );
+                for entry in entries {
+                    ensure!(
+                        disk::valid_entry(&entry, sync)
+                            && listing.partial.insert(entry.path.clone(), entry).is_none(),
+                        "目录清单无效"
+                    );
+                }
+                if !last {
+                    ensure!(listing.partial.len() == offset + PAGE, "目录清单不完整");
+                    self.wire.push_back(Message::Next {
+                        epoch: self.remote.clone(),
+                        sync,
+                        offset: listing.partial.len(),
+                    });
+                } else {
+                    let items = std::mem::take(&mut listing.partial);
+                    if sync {
+                        ensure!(
+                            items.values().map(|e| e.size).sum::<u64>() <= MAX_TREE,
+                            "对方同步目录过大"
+                        );
+                        self.snapshot = Some(items);
+                    } else {
+                        self.share.requested = false;
+                        self.view.entries = Arc::new(items.into_values().collect());
+                        self.notify("");
+                    }
+                }
+            }
+            Message::Get {
+                epoch,
+                sync,
+                path,
+                id,
+            } if epoch == self.epoch && valid_id(&id) => {
+                let listing = if sync { &self.sync } else { &self.share };
+                let source = self.root(sync).zip(listing.published.get(&path));
+                if self.up.is_none()
+                    && let Some((root, item)) = source
+                    && let Ok(up) = Upload::new(id.clone(), root, item, sync)
+                {
+                    self.up = Some(up);
+                } else {
+                    self.wire.push_back(Message::Stop { id });
+                }
+            }
+            Message::Chunk { id, seq, data } if self.down.as_ref().is_some_and(|d| d.id == id) => {
+                if self.down.as_mut().unwrap().write(seq, data).is_err() {
+                    self.failed();
+                } else if (seq + 1).is_multiple_of(4) {
+                    self.wire.push_back(Message::Credit {
+                        id,
+                        received: seq + 1,
+                    });
+                }
+            }
+            Message::Credit { id, received } => {
+                if let Some(up) = self.up.as_mut().filter(|u| u.id == id) {
+                    up.credit(received);
+                }
+            }
+            Message::End { id, sha256 } if self.down.as_ref().is_some_and(|d| d.id == id) => {
+                if self.down.as_mut().unwrap().finish(sha256).is_err() {
+                    self.failed();
+                }
+            }
+            Message::Stop { id } => {
+                if self.up.as_ref().is_some_and(|u| u.id == id) {
+                    self.up = None;
+                }
+                if self.down.as_ref().is_some_and(|d| d.id == id) {
+                    self.failed();
+                }
+            }
+            Message::Done { id } if self.up.as_ref().is_some_and(|u| u.id == id && u.sent) => {
+                let up = self.up.take().unwrap();
+                if up.sync
+                    && let Some(index) = &mut self.index
+                {
+                    index.record(&up.entry);
+                }
+            }
+            Message::Unavailable { epoch, sync } if epoch == self.remote => {
+                if sync {
+                    self.status("对方暂时无法读取同步目录");
+                } else {
+                    self.share.requested = false;
+                    self.view.entries = Arc::default();
+                    self.notify("对方暂时无法读取共享目录，或目录超过限制");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // Only one outstanding page per root, so two simultaneous inventories
+    // cannot fill the router while it is handling file data and revocations.
+    fn send_page(&mut self, sync: bool, offset: usize) {
+        let listing = if sync {
+            &mut self.sync
+        } else {
+            &mut self.share
+        };
+        let entries: Vec<_> = listing
+            .published
+            .values()
+            .skip(offset)
+            .take(PAGE)
+            .map(|f| f.entry.clone())
+            .collect();
+        let end = offset + entries.len();
+        let last = end == listing.published.len();
+        listing.next_page = (!last).then_some(end);
+        self.wire.push_back(Message::Page {
+            epoch: self.epoch.clone(),
+            sync,
+            offset,
+            last,
+            entries,
+        });
+    }
+
+    fn poll_scan(&mut self, sync: bool) -> Result<()> {
+        let listing = if sync {
+            &mut self.sync
+        } else {
+            &mut self.share
+        };
+        let Some(done) = listing.scan.as_ref().and_then(Scan::poll) else {
+            return Ok(());
+        };
+        listing.scan = None;
+        if sync {
+            self.next_scan = Some(Instant::now() + INTERVAL);
+        }
+        let mut items = match done {
+            Ok(items) => items,
+            Err(error) => {
+                listing.published = Arc::default();
+                listing.next_page = None;
+                listing.requested = false;
+                self.wire.push_back(Message::Unavailable {
+                    epoch: self.epoch.clone(),
+                    sync,
+                });
+                return Err(error);
+            }
+        };
+        if let Some(index) = self.index.as_ref().filter(|_| sync) {
+            for file in items.values_mut() {
+                file.entry.changed = !index.matches(&file.entry);
+            }
+        }
+        listing.published = Arc::new(items);
+        if sync {
+            listing.requested = true;
+        }
+        self.send_page(sync, 0);
+        Ok(())
+    }
+
+    fn compare(&mut self, remote: BTreeMap<String, Entry>) {
+        let index = self.index.as_mut().unwrap();
+        let mut bytes = self
+            .sync
+            .published
+            .values()
+            .map(|f| f.entry.size)
+            .sum::<u64>();
+        let mut count = self.sync.published.len();
+        self.skipped = 0;
+        for e in remote.into_values() {
+            if let Some(item) = self.sync.published.get(&e.path) {
+                let local = &item.entry;
+                if local.hash == e.hash {
+                    index.record(local);
+                    continue;
+                }
+                // Prefer a changed version over the common ancestor. For a
+                // tie both sides pick the same winner, without comparing clocks.
+                if (local.changed, &local.hash) > (e.changed, &e.hash) {
+                    continue;
+                }
+                if !local.changed && e.changed {
+                    bytes -= local.size;
+                } else {
+                    count += 1; // retained conflict copy
+                }
+            } else {
+                count += 1;
+            }
+            bytes += e.size;
+            if bytes > MAX_TREE || count > MAX_ENTRIES {
+                self.skipped += 1;
+            } else {
+                self.queue.push_back(e);
+            }
+        }
+        self.report();
+    }
+
+    fn report(&mut self) {
+        self.status(if !self.queue.is_empty() {
+            format!("正在同步 · 待接收 {} 个文件", self.queue.len())
+        } else if self.skipped > 0 {
+            format!(
+                "{} 个文件未同步，请检查名称、容量或权限，稍后自动重试",
+                self.skipped
+            )
+        } else {
+            "本轮比对完成 · 将自动检查更改".into()
+        });
+    }
+
+    fn failed(&mut self) {
+        let down = self.down.take().unwrap();
+        self.wire.push_back(Message::Stop { id: down.id });
+        self.view.busy = false;
+        if down.sync {
+            self.skipped += 1;
+            self.report();
+        } else {
+            self.notify("下载中止：文件已变化、连接超时或目录不可写");
+        }
+    }
+
+    fn step(&mut self) -> Result<()> {
+        if let Some(up) = &self.up
+            && up.at.elapsed() > TIMEOUT
+        {
+            self.up = None;
+        }
+        if let Some(down) = &mut self.down {
+            if down.at.elapsed() > TIMEOUT {
+                self.failed();
+            } else if down.ready() {
+                let down = self.down.take().unwrap();
+                self.view.busy = false;
+                self.dirty = true;
+                let id = down.id.clone();
+                let entry = down.entry.clone();
+                let sync = down.sync;
+                match down.publish() {
+                    Ok((target, conflict)) => {
+                        self.wire.push_back(Message::Done { id });
+                        if sync {
+                            let index = self.index.as_mut().unwrap();
+                            index.record(&entry);
+                            index.flush()?;
+                            if conflict {
+                                self.notify(format!("已为 {} 保留冲突副本", entry.path));
+                            }
+                            self.report();
+                        } else {
+                            self.notify(format!("已保存到 {}", target.display()));
+                        }
+                    }
+                    Err(e) => {
+                        self.wire.push_back(Message::Stop { id });
+                        if sync {
+                            self.skipped += 1;
+                            self.report();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if !self.wire.is_empty() {
+            return Ok(());
+        }
+        self.poll_scan(false)?;
+        self.poll_scan(true)?;
+        if self.down.is_none() {
+            if let Some(entry) = self.queue.pop_front() {
+                if let Err(e) = self.pull(entry, self.root(true).unwrap().to_owned(), true) {
+                    self.skipped += 1;
+                    self.report();
+                    return Err(e);
+                }
+            } else if self.sync.requested
+                && let Some(remote) = self.snapshot.take()
+            {
+                self.sync.requested = false;
+                self.compare(remote);
+            } else if self.next_scan.is_some_and(|t| t <= Instant::now())
+                && self.sync.scan.is_none()
+            {
+                self.next_scan = Some(Instant::now() + INTERVAL);
+                let root = self.root(true).unwrap().to_owned();
+                if self.index.is_none() {
+                    self.index = Some(Index::open(
+                        &root,
+                        &self.settings.sync_id,
+                        self.remote_sync.as_ref().unwrap(),
+                    )?);
+                }
+                let cache = if self
+                    .last_full
+                    .is_some_and(|time| time.elapsed() < Duration::from_secs(300))
+                {
+                    Some(self.sync.published.clone())
+                } else {
+                    self.last_full = Some(Instant::now());
+                    None
+                };
+                self.sync.scan = Some(Scan::start(root, true, cache)?);
+            }
+        }
+        if let Some(index) = &mut self.index {
+            index.flush()?;
+        }
+        if let Some(up) = &mut self.up
+            && up.writable()
+        {
+            match up.next() {
+                Ok(msg) => self.wire.push_back(msg),
+                Err(_) => {
+                    self.wire.push_back(Message::Stop { id: up.id.clone() });
+                    self.up = None;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One worker per authenticated desktop connection. The command sender is
+/// the lifetime token; a disconnected router invalidates even queued work.
+pub fn run(
+    settings: Settings,
+    peer_id: String,
+    commands: Receiver<Command>,
+    events: Sender<View>,
+    outgoing: Sender<Value>,
+) -> Result<()> {
+    ensure!(!peer_id.is_empty(), "缺少配对身份");
+    let mut s = Session {
+        settings,
+        view: View {
+            peer_id,
+            ..View::default()
+        },
+        ..Session::default()
+    };
+    s.advertise();
+    s.start();
+    while !commands.is_disconnected() && !outgoing.is_disconnected() {
+        if s.dirty && events.try_send(s.view.clone()).is_ok() {
+            s.dirty = false;
+        }
+        if s.wire.len() > 64 {
+            s.action(Action::Pause(true))?;
+        }
+        let mut wait = if s.down.as_ref().is_some_and(Download::checking) {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(40)
+        };
+        if let Some(msg) = s.wire.front() {
+            wait = Duration::from_millis(2);
+            if outgoing.len() < 4 {
+                match outgoing.try_send(serde_json::to_value(msg)?) {
+                    Ok(()) => {
+                        s.wire.pop_front();
+                        wait = Duration::ZERO;
+                    }
+                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => break,
+                }
+            }
+        }
+        let command = commands.recv_timeout(wait);
+        if commands.is_disconnected() || outgoing.is_disconnected() {
+            break;
+        }
+        let result = match command {
+            Ok(Command::Settings(next)) if next != s.settings => {
+                s.settings = next;
+                s.advertise();
+                s.start();
+                Ok(())
+            }
+            Ok(Command::Act(a)) => s.action(a),
+            Ok(Command::Cancel) => s.action(Action::Pause(true)),
+            Ok(Command::Wire(v)) => match serde_json::from_value(v) {
+                Ok(msg) => s.receive(msg),
+                Err(_) => continue,
+            },
+            _ => Ok(()),
+        };
+        if let Err(error) = result.and_then(|_| s.step()) {
+            s.notify(error.to_string());
+        }
+    }
+    Ok(())
+}

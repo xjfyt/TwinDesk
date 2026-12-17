@@ -1,0 +1,295 @@
+use super::*;
+use std::{fs, thread};
+use tempfile::tempdir;
+
+struct Pair {
+    a: Sender<Command>,
+    b: Sender<Command>,
+    ax: Receiver<Value>,
+    bx: Receiver<Value>,
+    av: Receiver<View>,
+    bv: Receiver<View>,
+    jobs: Vec<thread::JoinHandle<Result<()>>>,
+    gets: usize,
+}
+
+impl Pair {
+    fn start(left: &Settings, right: &Settings) -> Self {
+        let (a, ac) = flume::bounded(8);
+        let (b, bc) = flume::bounded(8);
+        let (at, ax) = flume::bounded(4);
+        let (bt, bx) = flume::bounded(4);
+        let (ae, av) = flume::bounded(8);
+        let (be, bv) = flume::bounded(8);
+        let (l, r) = (left.effective(true, true), right.effective(true, true));
+        let jobs = vec![
+            thread::spawn(move || run(l, "right".into(), ac, ae, at)),
+            thread::spawn(move || run(r, "left".into(), bc, be, bt)),
+        ];
+        Self {
+            a,
+            b,
+            ax,
+            bx,
+            av,
+            bv,
+            jobs,
+            gets: 0,
+        }
+    }
+
+    fn until(&mut self, done: impl Fn(&View, &View) -> bool) {
+        let start = Instant::now();
+        let (mut left, mut right) = (View::default(), View::default());
+        loop {
+            for (rx, tx) in [(&self.ax, &self.b), (&self.bx, &self.a)] {
+                for frame in rx.drain() {
+                    assert!(serde_json::to_vec(&frame).unwrap().len() <= 128 * 1024);
+                    self.gets += usize::from(frame["t"] == "folder.get");
+                    tx.send_timeout(Command::Wire(frame), Duration::from_secs(1))
+                        .unwrap();
+                }
+            }
+            for v in self.av.drain() {
+                left = v;
+            }
+            for v in self.bv.drain() {
+                right = v;
+            }
+            if done(&left, &right) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "timeout: {left:?} / {right:?}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn stop(self) {
+        drop((self.a, self.b));
+        for job in self.jobs {
+            job.join().unwrap().unwrap();
+        }
+    }
+}
+
+fn grant(peer: &str, dir: &Path, sync: bool) -> Settings {
+    let mut s = Settings::default();
+    s.select(peer, sync, dir.to_owned()).unwrap();
+    serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap()
+}
+
+#[test]
+fn browse_download_and_revoke() {
+    let left = tempdir().unwrap();
+    let right = tempdir().unwrap();
+    let sub = left.path().join("资料");
+    fs::create_dir(&sub).unwrap();
+    for i in 0..PAGE {
+        fs::write(sub.join(format!("{i}.txt")), []).unwrap();
+    }
+    fs::write(sub.join("test.txt"), vec![b'a'; 1_050_000]).unwrap();
+    fs::write(sub.join(".secret"), b"hidden").unwrap();
+    fs::write(right.path().join("test.txt"), b"mine").unwrap();
+    let s = grant("right", left.path(), false);
+    let mut pair = Pair::start(&s, &Settings::default());
+    pair.until(|_, r| r.entries.len() == PAGE + 2 && r.entries[PAGE + 1].path == "资料/test.txt");
+    pair.b
+        .send(Command::Act(Action::Download {
+            path: "资料/test.txt".into(),
+            directory: right.path().to_owned(),
+        }))
+        .unwrap();
+    pair.until(|_, r| r.notice.contains("已保存"));
+    assert_eq!(fs::read(right.path().join("test.txt")).unwrap(), b"mine");
+    assert_eq!(
+        fs::read(right.path().join("test 2.txt")).unwrap(),
+        vec![b'a'; 1_050_000]
+    );
+    pair.a
+        .send(Command::Settings(s.effective(false, true)))
+        .unwrap();
+    pair.until(|_, r| r.supported && r.share.is_none() && r.entries.is_empty());
+    pair.stop();
+}
+
+fn contents(dir: &Path) -> Vec<String> {
+    let mut values: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|f| !f.file_name().to_string_lossy().starts_with('.'))
+        .map(|f| fs::read_to_string(f.path()).unwrap())
+        .collect();
+    values.sort();
+    values
+}
+
+#[test]
+fn offline_edits_conflict_and_delete_recovery() {
+    let (l, r) = (tempdir().unwrap(), tempdir().unwrap());
+    let (left, right) = (l.path(), r.path());
+    let (a, b) = (grant("right", left, true), grant("left", right, true));
+    fs::write(left.join("one"), "from-left").unwrap();
+    fs::write(right.join("two"), "from-right").unwrap();
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|_, _| contents(left).len() == 2 && contents(right).len() == 2);
+    assert_eq!(pair.gets, 2);
+    pair.stop();
+
+    // A subsequent equal inventory must establish a persistent common base
+    // even when there was no opportunity to deliver the previous ACKs.
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|l, r| l.sync_status.contains("完成") && r.sync_status.contains("完成"));
+    assert_eq!(pair.gets, 0);
+    pair.stop();
+
+    fs::write(left.join("one"), "edited").unwrap();
+    fs::remove_file(left.join("two")).unwrap();
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|_, _| {
+        contents(left) == ["edited", "from-right"] && contents(right) == contents(left)
+    });
+    assert_eq!(pair.gets, 2);
+    pair.stop();
+
+    fs::write(left.join("two"), "version-A").unwrap();
+    fs::write(right.join("two"), "version-B").unwrap();
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|_, _| contents(left).len() == 3 || contents(right).len() == 3);
+    pair.a.send(Command::Act(Action::Refresh)).unwrap();
+    pair.b.send(Command::Act(Action::Refresh)).unwrap();
+    pair.until(|_, _| {
+        contents(left) == ["edited", "version-A", "version-B"] && contents(right) == contents(left)
+    });
+    pair.stop();
+}
+
+#[test]
+fn peer_gate_limits_and_no_unsolicited_writes() {
+    let dir = tempdir().unwrap();
+    let mut session = Session {
+        settings: grant("someone-else", dir.path(), true).effective(true, true),
+        view: View {
+            peer_id: "right".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    session.advertise();
+    assert!(matches!(
+        session.wire.pop_front(),
+        Some(Message::Hello {
+            share: None,
+            sync: None,
+            ..
+        })
+    ));
+    session.remote = token();
+    session
+        .receive(Message::Chunk {
+            id: token(),
+            seq: 0,
+            data: "eA==".into(),
+        })
+        .unwrap();
+    session
+        .receive(Message::Get {
+            epoch: session.epoch.clone(),
+            sync: true,
+            path: "../x".into(),
+            id: token(),
+        })
+        .unwrap();
+    assert!(session.up.is_none() && session.down.is_none() && contents(dir.path()).is_empty());
+    for bad in [
+        "..",
+        "C:/a",
+        "/tmp/x",
+        "a/../../b",
+        "a\\b",
+        "file:stream",
+        "con.txt",
+        ".git/config",
+        "x/.twindesk-state",
+    ] {
+        assert!(!disk::valid(bad), "{bad}");
+    }
+    let mut settings = grant("right", dir.path(), false);
+    assert!(
+        settings
+            .select("right", true, dir.path().to_owned())
+            .is_err()
+    );
+    assert!(settings.effective(false, true).directory(false).is_none());
+}
+
+#[test]
+fn invalid_digest_cancel_and_late_destination_never_clobber() {
+    let d = tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let entry = Entry {
+        path: "sub/file".into(),
+        size: 1,
+        dir: false,
+        hash: String::new(),
+        changed: false,
+    };
+    let mut down = Download::new(root.clone(), entry.clone(), None, false).unwrap();
+    down.write(0, "eA==".into()).unwrap();
+    assert!(down.finish("bad".into()).is_err());
+    drop(down);
+    let mut s = Session {
+        down: Some(Download::new(root.clone(), entry, None, false).unwrap()),
+        ..Default::default()
+    };
+    s.action(Action::Pause(true)).unwrap();
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    let hash = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881".to_string();
+    let entry = Entry {
+        path: "late".into(),
+        size: 1,
+        dir: false,
+        hash: hash.clone(),
+        changed: true,
+    };
+    let mut down = Download::new(root.clone(), entry, None, true).unwrap();
+    down.write(0, "eA==".into()).unwrap();
+    down.finish(hash).unwrap();
+    fs::write(root.join("late"), "mine").unwrap();
+    assert!(down.publish().is_err());
+    assert_eq!(contents(&root), ["mine"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_neither_advertised_nor_followed_at_publication() {
+    use std::os::unix::fs::symlink;
+    let d = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    fs::write(outside.path().join("secret"), "secret").unwrap();
+    fs::hard_link(outside.path().join("secret"), root.join("hard")).unwrap();
+    symlink(outside.path(), root.join("escape")).unwrap();
+    let scan = Scan::start(root.clone(), false, None).unwrap();
+    loop {
+        if let Some(items) = scan.poll() {
+            assert!(items.unwrap().is_empty());
+            break;
+        }
+        thread::yield_now();
+    }
+    let hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned();
+    let entry = Entry {
+        path: "escape/new".into(),
+        size: 0,
+        dir: false,
+        hash: hash.clone(),
+        changed: true,
+    };
+    let mut down = Download::new(root, entry, None, true).unwrap();
+    down.finish(hash).unwrap();
+    assert!(down.publish().is_err());
+    assert!(!outside.path().join("new").exists());
+}
