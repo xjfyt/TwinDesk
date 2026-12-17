@@ -60,8 +60,10 @@ pub fn read(pictures: bool, _explicit: bool) -> ClipResult<Option<Item>> {
     if has(CF_UNICODETEXT) {
         let data = bytes(CF_UNICODETEXT, MAX_TEXT * 2 + 16)?;
         let units: Vec<_> = data
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&p| u16::from_le_bytes(p))
             .take_while(|&u| u != 0)
             .collect();
         if !units.is_empty() {
@@ -94,7 +96,7 @@ fn dib(mut image: RgbaImage) -> Vec<u8> {
     let (w, h) = image.dimensions();
     image::imageops::flip_vertical_in_place(&mut image);
     let mut data = image.into_raw();
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let mut header = [0u32; 31];
