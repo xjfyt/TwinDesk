@@ -5,7 +5,7 @@
 > - `scripts/build-helper.ps1`、`scripts/Enrollment.cs` — Windows 单设备助手、登录服务、Agent 和凭据提供程序
 >
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径或标准流协议变化时更新本文档
-> **最后验证** — 2026-12-17（[首轮 Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50022379682) 已构建两端助手，未做真机操作验收）
+> **最后验证** — 2026-12-17（[Beta 构建](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50038042037)已构建两端助手、Windows 服务、Agent 和凭据提供程序，未做真机操作验收）
 
 在目标平台上运行对应脚本，生成供 Rust 宿主通过标准输入、标准输出调用的 JSONL 子进程。以下命令均从本仓库根目录执行。
 
