@@ -3,7 +3,13 @@
 > **维护提示** — 新增用户可见行为、变更兼容范围或正式发布时更新
 > **最后验证** — 2026-12-17（源码、构建和预发布记录）
 
-## 一、TD-007 桌面迭代
+## 一、TD-008 Linux 双架构构建
+
+新增 x64、ARM64 两个 Linux 实验包，内含对应架构的桌面和键鼠助手。Windows、macOS、Linux 共六个目标使用同一 Beta 版本号和校验清单。更新检查按当前系统和架构选择包。详见[解压和运行](../06-build/01-local-build.md)。
+
+三端可识别 Linux 的发现广播。Linux 使用「文件共享」和「共享文件夹」收发文件，未接入的剪贴板和设备消息不会中断文件会话。键鼠共享建议使用 X11，关窗即退出。[验证记录](04-iteration-ledger.md)
+
+## 二、TD-007 桌面迭代
 
 应用和新包统一使用 TwinDesk。构建新增 Windows ARM64、Intel Mac，四个架构共用一个 Beta 版本号和校验清单。[验证记录](04-iteration-ledger.md) · [后续计划](../09-archive/plans/2026-12-17-desktop-next.md)
 
@@ -12,7 +18,7 @@
 - 设备：概览、电源与音量、分项授权的快捷操作和网络唤醒。通知仅同步双方允许的应用标识和序号。
 - 操作与外观：调整侧栏、设备图示及分组导航。支持简体中文/英语、玻璃/简约风格、主题与强调色；补充触边策略、应用排除、修饰键映射和自定义快捷键。
 
-## 二、v0.1.0-beta.1
+## 三、v0.1.0-beta.1
 
 2026-12-17，[首个预发布](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.1)来自提交 `a6d5498e`。[自动测试](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50038042037)在 Windows x64 通过 34 项，在 macOS ARM64 通过 35 项。两端下载包均已回读并核对 SHA-256。
 

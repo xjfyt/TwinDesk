@@ -19,9 +19,9 @@
 
 ## 二、持久化
 
-默认目录为 macOS `~/Library/Application Support/TwinDesk-Rust`、Windows `%LOCALAPPDATA%\TwinDesk-Rust`。`desktop.lock` 防止重复打开同一配置。`settings.json` 通过同目录临时文件落盘后替换。配置损坏会提示错误，不自动打开权限。
+默认目录为 macOS `~/Library/Application Support/TwinDesk-Rust`、Windows `%LOCALAPPDATA%\TwinDesk-Rust`、Linux `$XDG_DATA_HOME/TwinDesk-Rust`（通常是 `~/.local/share/TwinDesk-Rust`）。`desktop.lock` 防止重复打开同一配置。`settings.json` 通过同目录临时文件落盘后替换。配置损坏会提示错误，不自动打开权限。
 
-新配置默认开启双向鼠标控制、键盘跟随、文件发送、接收与跨屏拖放，仅在认证后启动共享。文件接收位置默认在「下载」目录下的 `TwinDesk`，找不到下载目录时回退到用户主目录的 `TwinDesk`。两者都不可用时，先关闭文件接收，待用户选择绝对路径。剪贴板默认关闭。
+新配置默认开启双向鼠标控制、键盘跟随、文件收发与跨屏拖放，仅在认证后启动共享。Linux 暂不提供跨屏拖放、系统剪贴板和文件快捷键，即使从其他系统带入开启的配置也不启用。文件接收位置默认在「下载」目录下的 `TwinDesk`，找不到下载目录时回退到用户主目录的 `TwinDesk`。两者都不可用时，先关闭文件接收，待用户选择绝对路径。剪贴板默认关闭。
 
 已保存的开关优先。「连接 → 一键开启」只启用上述共享方向，不重置目录、屏幕位置、速度、键位或剪贴板策略。删除配对与清空用户收到的文件是独立操作。
 

@@ -1,11 +1,11 @@
 # 原生助手构建
 
 > **对应代码**
-> - `scripts/build-helper.sh` — 编译 macOS 单设备 Swift 助手
+> - `scripts/build-helper.sh` — 编译 macOS 单设备 Swift 助手或 Linux 单设备 C 助手
 > - `scripts/build-helper.ps1`、`scripts/windows-tools.ps1`、`scripts/Enrollment.cs` — Windows 工具链、单设备助手、登录服务、Agent 和凭据提供程序
 >
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径或标准流协议变化时更新本文档
-> **最后验证** — 2026-12-17（TD-007：macOS ARM64 与 x86_64 助手本机编译；Windows 新构建脚本与 SDK 要求静态核对，待 CI 和实机验收）
+> **最后验证** — 2026-12-17（TD-008：Linux ARM64 容器编译与 Xvfb 助手应答；各平台进展见台账）
 
 在目标平台上运行对应脚本，生成供 Rust 宿主通过标准输入、标准输出调用的 JSONL 子进程。以下命令均从本仓库根目录执行。
 
@@ -14,7 +14,7 @@
 默认使用 [TwinDesk 3.3.5](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，固定提交为 `3f1671592f6dd94fff7ad9b9904aca481a447766`。两种取源方式任选其一：
 
 1. **在线构建**：安装 Git 2.37 或更新版本并确保可访问 GitHub。脚本每次在 `target/helper.*` 临时目录内浅拉取固定提交，稀疏检出本平台源码、所需头文件及 `LICENSE`，直接调用本机编译器。脚本退出时清理临时目录。
-2. **本地构建**：Mac 直接读取含 `mac-helper/` 的工作目录，不校验提交，复现时请使用上述提交的干净副本。Windows 仍需 Git 2.37 或更新版本，`-SourceRoot` 必须指向含上述提交的本地 Git 仓库。脚本从该仓库提取固定提交到临时目录，不使用工作区改动。
+2. **本地构建**：Mac 和 Linux 直接读取含 `mac-helper/` 或 `linux-helper/` 的工作目录，不校验提交，复现时请使用上述提交的干净副本。Windows 仍需 Git 2.37 或更新版本，`-SourceRoot` 必须指向含上述提交的本地 Git 仓库。脚本从该仓库提取固定提交到临时目录，不使用工作区改动。
 
 两种方式都不执行上游构建脚本。Mac 读取 `shared/icon/teindesk.icns`，Windows 读取 `windows/installer/icon.ico`，分别复制到 `target/helpers/TwinDesk.icns` 或 `target/helpers/TwinDesk.ico` 供打包使用。运行助手无需保留源码目录，也无需安装 Node.js 或 Electron。源码与编译参数固定后，编译器和 SDK 版本仍会影响二进制结果。
 
@@ -69,6 +69,12 @@
 脚本只生成文件，不运行产物、不请求提权、不安装或启停服务，也不修改系统配置。登录屏幕节点运行同一 Rust 桌面可执行文件的无窗口入口。临时检出中的 `Unlock.cs` 和 `Service.cs` 适配登记读取和设备 ID 绑定。登记变更使用独立的内部刷新命令，作废未完成的挑战和批准，保留已连接的键鼠通道。匹配不到固定版本的代码则停止。凭据提供程序只在[本机登记](../04-modules/05-professional.md)时注册。
 
 **与原版共用服务的风险**：两版使用同一服务名 `TwinDeskFullKvm`、命名管道 `TwinDesk.kvm` 和 `%ProgramData%\TwinDesk` 配置目录。服务绑定获授权的客户端路径；重新配置或移除服务可能使原版失效，甚至影响原版的 `TwinDeskFullKvmNode` 和机器配置。发现原版服务时不得自动接管、覆盖或卸载。启用须经用户明确同意和 Windows 管理员授权，保留官方客户端路径、管道权限和身份验证检查。
+
+### 3、Linux
+
+安装[构建依赖](01-local-build.md)，在本机架构运行 `sh scripts/build-helper.sh`，或指定 `--source-root ../TwinDesk`。用 `cc` 编译 `linux-helper/src/*.c`，链接 X11、Xi、Xtst、Xext、Xrandr 和 Xfixes。输出 `target/helpers/macshare-linuxhelper`；压缩包中为 `TwinDesk/helpers/macshare-linuxhelper`。不启用蓝牙、原生快速通道或多设备模式，不安装系统服务。
+
+助手按桌面会话选择后端。建议先在 X11 上验证。Wayland 后端依赖输入设备访问权限，打包脚本不修改用户组或设备权限。CI 在虚拟 X11 显示中发送 `ping` 并检查桌面窗口。Linux 的 `keyLayout` 回复只回显数字 ID，宿主按本机序号匹配当前路由的布局请求；不向该助手请求 `displays` 或 `caps`。
 
 ## 三、接入与限制
 

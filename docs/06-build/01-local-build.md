@@ -1,9 +1,9 @@
 # 本地构建
 
-> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`
+> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录或助手查找规则变化时更新
-> **最后验证** — 2026-12-17（TD-007：actionlint 1.7.12、离线模拟发布、macOS 两架构本机构建、解压及签名结构检查；四目标 CI 与安装升级待验收）
+> **最后验证** — 2026-12-17（TD-008：actionlint 1.7.12、六包离线校验、Linux ARM64 助手 Xvfb 探测；实际发布见台账）
 
 ## 一、环境
 
@@ -55,7 +55,23 @@ sh scripts/package-macos.sh --arch x64
 
 桌面与助手的部署目标均为 macOS 13.0。脚本用 `lipo` 核对两者的架构，装入 `TwinDesk.app`，临时签名并验证后用 `ditto` 打包。保留 `org.twindesk.rust` 和原有独立配置。升级时先退出旧应用，移走旧的 `TwinDesk Rust.app`；若另有原版 `TwinDesk.app`，请将新版放入「应用程序」下单独的子目录。开发包未使用 Developer ID 签名和公证。
 
-## 五、GitHub Actions 与 Beta 发布
+## 五、Linux 压缩包
+
+在对应架构的 Ubuntu 24.04 主机上运行，需 Rust、Git、Python 3.11+ 及以下系统依赖。两个目标均使用 GNU libc，不交叉编译。
+
+```sh
+sudo apt-get update
+sudo apt-get install build-essential cmake pkg-config git python3 \
+  libx11-dev libxi-dev libxtst-dev libxext-dev libxrandr-dev libxfixes-dev libxcb1-dev \
+  libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype-dev
+sh scripts/package-linux.sh
+```
+
+可用 `--arch x64` 或 `--arch arm64` 约束本机架构，`--source-root ../TwinDesk` 使用本机上游源码。脚本检查桌面与单设备助手的 ELF 类型、架构和执行权限，再输出 `target/installer/TwinDesk-<version>-Linux-<arch>.tar.gz`。解压到空目录，以普通用户运行 `./TwinDesk/TwinDesk`。`helpers/` 必须保留在主程序旁。
+
+运行需要图形桌面、支持 Vulkan 的图形驱动、字体和上述库的运行时版本。精简系统请检查 `ldd TwinDesk/TwinDesk` 和 `ldd TwinDesk/helpers/macshare-linuxhelper`；中文界面可安装 `fonts-noto-cjk`。系统文件选择器需可用的桌面门户。键鼠共享优先使用 X11，Wayland 和不同发行版的兼容性待实测。
+
+## 六、GitHub Actions 与 Beta 发布
 
 [Desktop build](../../.github/workflows/desktop.yml) 支持手动触发。向 `rust` 推送工作区代码、根 Cargo 文件、工具链、脚本或工作流变更也会触发，纯文档改动不触发。下表对应 [GitHub 托管镜像](https://github.com/actions/runner-images#available-images) 与本地 `target/installer/` 产物。
 
@@ -65,14 +81,16 @@ sh scripts/package-macos.sh --arch x64
 | `windows-11-arm` | `aarch64-pc-windows-msvc` | `TwinDesk-<version>-arm64.exe` |
 | `macos-15` | `aarch64-apple-darwin` | `TwinDesk-<version>-macOS-arm64.zip` |
 | `macos-15-intel` | `x86_64-apple-darwin` | `TwinDesk-<version>-macOS-x64.zip` |
+| `ubuntu-24.04` | `x86_64-unknown-linux-gnu` | `TwinDesk-<version>-Linux-x64.tar.gz` |
+| `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | `TwinDesk-<version>-Linux-arm64.tar.gz` |
 
-同分支工作流串行，不取消正在运行的构建；连续推送时 GitHub 可用最新等待任务替换先前等待任务。每轮四个目标并行，按运行器、目标、工具链、构建配置与依赖隔离缓存。各自执行文档、格式、Clippy 检查和整个工作区的测试（包括桌面集成、更新和快捷键），再用 release 配置关闭 LTO 打包。成功任务的 [Actions 产物](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)保留 14 天。
+同分支工作流串行，不取消正在运行的构建；连续推送时 GitHub 可用最新等待任务替换先前等待任务。每轮六个目标并行，按运行器、目标、工具链、构建配置与依赖隔离缓存。各自执行文档、格式、Clippy 检查和整个工作区的测试，再用 release 配置关闭 LTO 打包。Linux 还会解压，在 Xvfb 和独立 D-Bus 会话中运行 [check-linux.py](../../scripts/check-linux.py)，要求助手应答、GPUI 窗口可见。成功任务的 [Actions 产物](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)保留 14 天。
 
 仅 `xjfyt/TwinDesk-Rust` 的 `rust` 分支自动发布。`desktop-beta.py` 用 Python 3.11+ 和 GitHub CLI 分页读取标签和发布记录。工作区版本指定系列和起始序号，CI 取该系列下一个 Beta 号，用 `TWINDESK_BUILD_VERSION` 统一各端窗口、包名和标签。本地默认使用 Cargo 版本。macOS 的短版本与构建号分别使用数字主版本和 Beta 序号，Windows 安装包数字版本使用四段。
 
-四个任务全部成功后，发布任务检查 EXE 文件头、ZIP 完整性和包内两个 Mach-O 的架构，生成 `SHA256SUMS.txt`。四个包和校验清单全部上传草稿后，才公开一条 [TwinDesk Beta 预发布](https://github.com/xjfyt/TwinDesk-Rust/releases)，标签指向构建提交。根据发布说明中的完整构建链接识别 `github.run_id`：已发布则跳过，同一轮同一提交的草稿可重新上传。若只重跑失败任务而旧版本已被其他轮次使用，请检查草稿并重跑全部任务以重新分配版本。安装、启动和双机交互仍需单独验收。
+六个任务全部成功后，发布任务检查 EXE 文件头、ZIP 完整性、包内 Mach-O 和 ELF 架构及 Linux 可执行权限，生成 `SHA256SUMS.txt`。六个包和校验清单全部上传草稿后，才公开一条 [TwinDesk Beta 预发布](https://github.com/xjfyt/TwinDesk-Rust/releases)，标签指向构建提交。根据发布说明中的完整构建链接识别 `github.run_id`：已发布则跳过，同一轮同一提交的草稿可重新上传。若只重跑失败任务而旧版本已被其他轮次使用，请检查草稿并重跑全部任务以重新分配版本。安装、启动和双机交互仍需单独验收。
 
-## 六、维护命令
+## 七、维护命令
 
 文档核对、格式化、静态检查和测试分开记录。以下为命令参考，不代表已执行。
 

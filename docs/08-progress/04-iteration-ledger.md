@@ -16,6 +16,7 @@
 | TD-005 | 六项桌面增强与 Windows 统一安装包 | 双端打包通过，待真机验收 | [常驻与界面](../11-hosts/01-desktop/01-overview.md) · [快速通道](../04-modules/02-link.md) · [文件协作](../04-modules/04-sharing.md) · [登录与 UAC](../04-modules/05-professional.md) |
 | TD-006 | 断点撤销复查与双平台 Beta 自动发布 | 已发布并核验下载包 | [构建说明](../06-build/01-local-build.md) · [v0.1.0-beta.1](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.1) |
 | TD-007 | 桌面协作、设置还原与四架构 Beta | 已接入桌面，待四目标构建与双机验收 | [优先级与范围](../09-archive/plans/2026-12-17-desktop-next.md) · [研发摘要](01-changelog.md) · [验收矩阵](../05-maintenance/01-coding-standards.md) |
+| TD-008 | Linux 双架构构建 | 已接入 x64 与 ARM64 构建，待六目标 CI 和实机验收 | [本地打包](../06-build/01-local-build.md) · [原生助手](../06-build/02-native-helper.md) · [平台范围](../11-hosts/01-desktop/01-overview.md) |
 
 ## 二、当前证据与差距
 
@@ -41,6 +42,10 @@ TD-007 在 macOS ARM64 通过 `cargo check --locked --workspace`、格式、全�
 
 本机以 `0.1.0-beta.2` 作为打包验证版本，分别构建并解压 Intel 和 Apple Silicon 两个 Mac ZIP。核对 `TwinDesk.app` 的名称、可执行文件和版本，`lipo` 确认桌面与助手的架构一致，临时签名通过 `codesign --verify --deep --strict`。此版本号不代表远端已经发布。
 
+TD-008：工作流通过 actionlint 1.7.12。以模拟包验证六份 SHA-256、缺包和错误 ELF 架构拒绝。macOS ARM64 通过全目标 Clippy 和 85 项测试。对两个 Linux 目标做 Rust 交叉静态检查，跳过 AWS-LC 原生编译，不代表链接、运行通过。
+
+Linux ARM64（Debian 12 容器）原生编译桌面及固定版本的单设备助手，全目标 Clippy 和工作区 77 项测试通过，含 Linux 广播、键盘布局数字回执和未接入的消息不影响文件会话。调试版和解压后的 release 版均以普通用户在 Xvfb 中打开 1060 × 720 的 GPUI 窗口。另核实独立配置加锁，助手返回 `ready`、`ping`、禁用捕获的 `kvmConfig`、`info` 和 `keyLayout` 成功响应。已用 `0.1.0-beta.3` 作为本地验证版本打包 tar.gz，非可执行和带 setuid 权限的测试助手均被包校验拒绝。正式版本号以 GitHub 发布记录为准。
+
 ## 三、待验证
 
 两端助手权限、互连、系统文件落点、输入恢复、Windows 安全桌面、性能和窗口逐页对照均待记录。后续验收按具体提交附证据。
@@ -53,4 +58,5 @@ TD-007 在 macOS ARM64 通过 `cargo check --locked --workspace`、格式、全�
 | 日常常驻 | 菜单栏、托盘、登录启动和关窗后台 | 实机权限、签名、升级回退与原版视觉对照 |
 | 输入与大文件性能 | tdv2、fx/fx2、移动合并、输入法与手势 | 原版互通、双机性能与长稳测量 |
 | Windows 登录 | 统一包、已登录服务、仅键鼠的登录节点、Mac Touch ID 锁屏解锁 | 实机验证注销与交接、取消登记及恢复；手机和多设备另列 |
-| 扩展共享 | Windows 与 Mac 一对一 | 多设备、屏幕和音频、摄像头、应用窗口与移动端 |
+| Linux 桌面 | X11 优先，键鼠助手、文件与目录共享 | Wayland、剪贴板、拖放、系统分享、设备与通知、常驻和启动项 |
+| 扩展共享 | Windows、Mac 和 Linux 一对一 | 多设备、屏幕和音频、摄像头、应用窗口与移动端 |

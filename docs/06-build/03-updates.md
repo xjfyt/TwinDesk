@@ -19,8 +19,9 @@
 
 - **Windows**：若启用了[登录与 UAC](../04-modules/05-professional.md)，先在本机关闭并移除服务。从通知区域退出 TwinDesk，手动运行选定版本的 EXE。启动后按需重新启用服务。
 - **macOS**：从菜单栏退出 TwinDesk，解压所选 ZIP，仅替换同一项目的旧应用。若「应用程序」内已有原版 `TwinDesk.app`，请将本项目放入单独子目录。旧版名为 `TwinDesk Rust.app`，升级或回退时请移走被替换的版本。重新启动，核对版本和系统授权。
+- **Linux**：退出程序，把对应架构的 tar.gz 解压到新目录。保留 `helpers/`，运行 `./TwinDesk/TwinDesk`。回退时切换整个程序目录。
 
-从浏览器自行下载时，可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 "文件路径"` 或 macOS 的 `shasum -a 256 "文件路径"` 核对清单中同名文件的摘要。
+从浏览器自行下载时，可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 "文件路径"`、macOS 的 `shasum -a 256 "文件路径"` 或 Linux 的 `sha256sum "文件路径"` 核对清单中同名文件的摘要。
 
 ## 三、发布匹配与下载边界
 
@@ -32,6 +33,8 @@
 | Windows ARM64 | `TwinDesk-<version>-arm64.exe` |
 | macOS Apple Silicon | `TwinDesk-<version>-macOS-arm64.zip` |
 | macOS Intel | `TwinDesk-<version>-macOS-x64.zip` |
+| Linux x64 | `TwinDesk-<version>-Linux-x64.tar.gz` |
+| Linux ARM64 | `TwinDesk-<version>-Linux-arm64.tar.gz` |
 
 仅 `0.1.0-beta.1` 兼容 `TwinDesk-Rust-` 旧前缀。缺少匹配包或清单时不提供该版本下载。下载地址由固定仓库 `https://github.com/xjfyt/TwinDesk-Rust/releases/download/`、规范标签及本机生成的文件名组成，不采用发布内容中的链接或路径。仅安装包和清单允许一次 HTTPS 跳转，目标限于 `release-assets.githubusercontent.com` 或 `objects.githubusercontent.com`。
 
@@ -41,7 +44,7 @@
 
 网络超时或连接中断时检查网络后重试；GitHub 限流时稍后重试。若同名文件已存在，先移走该文件。出现大小、摘要不符或资源失效时，重新检查更新以刷新发布信息；仍有异常时停止安装。取消、下载失败或核验失败会清理本次临时文件，重试从头下载。
 
-在仓库根目录执行以下离线语义测试，覆盖版本与架构选择、旧包回退、清单匹配、跳转限制、取消和临时文件处理。在线核对时，首次读取清单超时，重试后成功匹配 `TwinDesk-Rust-0.1.0-beta.1-macOS-arm64.zip` 的清单记录。四种安装包的实际下载、升级与回退需分别在目标系统验收。
+在仓库根目录执行以下离线语义测试，覆盖版本与架构选择、旧包回退、清单匹配、跳转限制、取消和临时文件处理。在线核对时，首次读取清单超时，重试后成功匹配 `TwinDesk-Rust-0.1.0-beta.1-macOS-arm64.zip` 的清单记录。六种包的实际下载、升级与回退需分别在目标系统验收。
 
 ```sh
 cargo test --locked --offline -p twindesk-desktop updates::
