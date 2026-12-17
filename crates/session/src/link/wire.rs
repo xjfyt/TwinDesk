@@ -10,8 +10,10 @@ use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     server::ParsedCertificate,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     net::{Ipv4Addr, SocketAddrV4},
     sync::Arc,
     time::Duration,
@@ -26,8 +28,9 @@ use tokio_tungstenite::{
     WebSocketStream, accept_hdr_async_with_config, client_async_with_config,
     tungstenite::{
         Error as WsError, Message,
+        error::ProtocolError,
         handshake::server::{ErrorResponse, Request, Response},
-        protocol::WebSocketConfig,
+        protocol::{WebSocketConfig, frame::coding::CloseCode},
     },
 };
 
@@ -35,6 +38,9 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING: usize = 8;
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_AUTH: usize = 16 * 1024;
+const MAX_FILE_MESSAGE: usize = 128 * 1024;
+const MAX_PNG_BASE64: usize = (10_usize * 1024 * 1024).div_ceil(3) * 4;
+
 #[derive(Debug)]
 pub(super) struct Interrupted;
 impl std::fmt::Display for Interrupted {
@@ -44,6 +50,19 @@ impl std::fmt::Display for Interrupted {
 }
 impl std::error::Error for Interrupted {}
 pub(super) const SILENCE: Duration = Duration::from_secs(8);
+
+// Only transport failures are eligible for redial. A filesystem error or a
+// blocked local consumer can also surface as io::Error or Elapsed.
+fn socket_error(err: WsError) -> anyhow::Error {
+    match err {
+        WsError::Io(_)
+        | WsError::Protocol(
+            ProtocolError::ResetWithoutClosingHandshake | ProtocolError::HandshakeIncomplete,
+        ) => Interrupted.into(),
+        WsError::Capacity(_) => anyhow!("对方发送的消息过大"),
+        _ => anyhow!("连接协议错误"),
+    }
+}
 
 pub(super) type Socket = WebSocketStream<TlsStream<TcpStream>>;
 
@@ -120,6 +139,7 @@ pub(super) async fn dial(addr: SocketAddrV4, pin: Option<[u8; 32]>) -> Result<(S
     timeout(OPEN_TIMEOUT, async {
         let tcp = TcpStream::connect(addr)
             .await
+            .map_err(|_| Interrupted)
             .context("无法连接到对方设备")?;
         tcp.set_nodelay(true).context("无法设置连接")?;
         let name = ServerName::IpAddress((*addr.ip()).into());
@@ -131,6 +151,15 @@ pub(super) async fn dial(addr: SocketAddrV4, pin: Option<[u8; 32]>) -> Result<(S
                 ))
             ) {
                 anyhow!("对方证书与配对记录不符，请核实设备后忘记配对并重新连接")
+            } else if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+            ) {
+                Interrupted.into()
             } else {
                 anyhow!("无法建立安全连接，请检查对方证书和协议版本")
             }
@@ -148,10 +177,12 @@ pub(super) async fn dial(addr: SocketAddrV4, pin: Option<[u8; 32]>) -> Result<(S
             Some(options()),
         )
         .await
-        .map_err(|_| anyhow!("对方未接受 WebSocket 连接"))?;
+        .map_err(socket_error)
+        .context("对方未接受 WebSocket 连接")?;
         Ok((socket, fp))
     })
     .await
+    .map_err(|_| Interrupted)
     .context("连接超时")?
 }
 
@@ -262,6 +293,60 @@ pub(super) fn error(code: &str, message: &str) -> Value {
     json!({ "t": "error", "code": code, "message": message })
 }
 
+// Wire sizes include JSON syntax, escaping (up to 6x for clipboard text)
+// and base64 (64 KiB file chunks, 256 KiB image parts in shared/protocol.js).
+fn message_limit(t: &str) -> Option<usize> {
+    Some(match t {
+        "clip.image" => MAX_PNG_BASE64 + MAX_AUTH,
+        "clip.image.part" => 512 * 1024,
+        "clip" | "clip.text" | "drag.start" | "fclip.offer" => 2 * 1024 * 1024,
+        "clip.queue" => return None, // not negotiated by our clip.policy
+        t if t.starts_with("file.") || t.starts_with("files.") => MAX_FILE_MESSAGE,
+        t if t.starts_with("k.")
+            || t.starts_with("kvm.")
+            || t.starts_with("clip.")
+            || t.starts_with("drag.")
+            || t.starts_with("fclip.")
+            || !super::business(t) =>
+        {
+            MAX_AUTH
+        }
+        _ => return None,
+    })
+}
+
+// Skip fields without building a Value tree until we know which queue would
+// receive a large message. Ordinary file chunks are parsed only once.
+fn route_large(text: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        #[serde(borrow)]
+        t: Cow<'a, str>,
+    }
+    let header: Header = serde_json::from_str(text).context("对方消息不是有效的 JSON")?;
+    let Some(limit) = message_limit(&header.t) else {
+        // A newer desktop can send e.g. a large app list that we don't use.
+        // Don't flood the business queue or disconnect a working session.
+        return Ok(false);
+    };
+    ensure!(text.len() <= limit, "消息超过该类型的大小限制");
+    if header.t == "clip.image" {
+        // Only a legacy, inline PNG can need this much space. Multipart
+        // headers never contain pixel data.
+        #[derive(Deserialize)]
+        struct Image<'a> {
+            #[serde(borrow)]
+            png: Cow<'a, str>,
+        }
+        let image: Image = serde_json::from_str(text).context("剪贴板图片消息无效")?;
+        ensure!(
+            image.png.len() <= MAX_PNG_BASE64 && text.len() - image.png.len() <= MAX_AUTH,
+            "剪贴板图片消息过大"
+        );
+    }
+    Ok(true)
+}
+
 pub(super) async fn recv(
     socket: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
     online: bool,
@@ -271,26 +356,27 @@ pub(super) async fn recv(
             Some(Ok(Message::Text(text))) => text,
             // Tungstenite queues and flushes control-frame pongs on the next read.
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            Some(Ok(Message::Close(Some(frame))))
+                if matches!(frame.code, CloseCode::Restart | CloseCode::Again) =>
+            {
+                return Err(Interrupted.into());
+            }
             Some(Ok(Message::Close(_))) | None => bail!("对方已断开连接"),
-            Some(Err(WsError::Capacity(_))) => bail!("对方发送的消息过大"),
-            Some(Err(WsError::Io(_))) => return Err(Interrupted.into()),
-            Some(Err(_)) => bail!("连接协议错误"),
+            Some(Err(err)) => return Err(socket_error(err)),
             _ => bail!("对方发送了非文本消息"),
         };
         ensure!(online || text.len() <= MAX_AUTH, "认证消息过大");
+        if text.len() > MAX_FILE_MESSAGE && !route_large(&text)? {
+            continue;
+        }
         let value: Value = serde_json::from_slice(text.as_bytes())
             .map_err(|_| anyhow!("对方消息不是有效的 JSON"))?;
-        // Limit the total retained bytes, not only the number of frames.
-        // A large legacy PNG may fit the WebSocket but never the input queue.
-        let limit = match kind(&value) {
-            "clip.image" => MAX_PAYLOAD,
-            "drag.start" | "fclip.offer" => 2 * 1024 * 1024,
-            "clip" | "clip.text" | "clip.image.part" => 2 * 1024 * 1024,
-            "file.chunk" | "file.offer" => 128 * 1024,
-            t if t.starts_with("k.") || t.starts_with("kvm.") => 16 * 1024,
-            _ => MAX_PAYLOAD,
-        };
-        ensure!(text.len() <= limit, "消息超过该类型的大小限制");
+        if text.len() > MAX_AUTH && text.len() <= MAX_FILE_MESSAGE {
+            ensure!(
+                message_limit(kind(&value)).is_none_or(|limit| text.len() <= limit),
+                "消息超过该类型的大小限制"
+            );
+        }
         match kind(&value) {
             "" => bail!("消息缺少类型"),
             "bye" => bail!("对方已断开连接"),
@@ -321,11 +407,15 @@ pub(super) async fn send(
 ) -> Result<()> {
     ensure!(!kind(value).is_empty(), "消息缺少类型");
     let text = serde_json::to_string(value).map_err(|_| anyhow!("无法编码消息"))?;
-    ensure!(text.len() <= MAX_PAYLOAD, "消息超过 16 MiB");
+    ensure!(
+        text.len() <= message_limit(kind(value)).unwrap_or(MAX_PAYLOAD),
+        "消息超过该类型的大小限制"
+    );
     timeout(SILENCE, socket.send(Message::Text(text.into())))
         .await
+        .map_err(|_| Interrupted)
         .context("发送消息超时")?
-        .map_err(|_| Interrupted.into())
+        .map_err(socket_error)
 }
 
 pub(super) async fn finish(socket: &mut Socket, last: Option<Value>) {

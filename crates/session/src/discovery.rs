@@ -2,7 +2,7 @@
 use if_addrs::IfAddr;
 use serde::Deserialize;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
     time::{Duration, Instant},
@@ -12,6 +12,9 @@ const DISCOVERY_PORT: u16 = 47801;
 const SESSION_PORT: u16 = 47800;
 const INTERVAL: Duration = Duration::from_secs(2);
 const STALE: Duration = Duration::from_secs(10);
+const MAX_DEVICES: usize = 128;
+const MAX_ROUTES: usize = 256;
+const MAX_PER_DEVICE: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub enum Platform {
@@ -42,47 +45,56 @@ struct Beacon {
 }
 
 struct Sighting {
-    last: Instant,
+    name: String,
+    platform: Platform,
     invited: Option<Instant>,
-    beacon: Beacon,
+    routes: BTreeMap<Ipv4Addr, (u16, Instant)>,
 }
 
-fn record(devices: &mut HashMap<String, Nearby>, source: Ipv4Addr, seen: &Sighting) {
-    let b = &seen.beacon;
-    let platform = b.os.clone().unwrap_or(Platform::Mac);
-    let port = b.port.filter(|p| *p != 0).unwrap_or(SESSION_PORT);
-    if devices.len() >= 128 && !devices.contains_key(&b.id) {
-        return;
+fn record(
+    seen: &mut HashMap<String, Sighting>,
+    source: Ipv4Addr,
+    msg: Beacon,
+    now: Instant,
+) -> bool {
+    let old = seen.get(&msg.id);
+    if old.is_none() && seen.len() >= MAX_DEVICES {
+        return false;
     }
-    let device = devices.entry(b.id.clone()).or_insert_with(|| {
-        let fallback = match platform {
-            Platform::Mac => "Mac",
-            Platform::Windows => "PC",
-        };
-        let name = b
-            .name
-            .as_deref()
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(100)
-            .collect::<String>();
-        Nearby {
-            id: b.id.clone(),
-            name: if name.trim().is_empty() {
-                fallback.into()
-            } else {
-                name
-            },
-            platform,
-            invited: false,
-            addresses: BTreeSet::new(),
-        }
+    let route = old.and_then(|d| d.routes.get(&source));
+    if route.is_none()
+        && (old.is_some_and(|d| d.routes.len() >= MAX_PER_DEVICE)
+            || seen.values().map(|d| d.routes.len()).sum::<usize>() >= MAX_ROUTES)
+    {
+        return false;
+    }
+    let platform = msg.os.unwrap_or(Platform::Mac);
+    let fallback = match platform {
+        Platform::Mac => "Mac",
+        Platform::Windows => "PC",
+    };
+    let name = crate::display_name(msg.name.as_deref().unwrap_or_default(), fallback);
+    let port = msg.port.filter(|p| *p != 0).unwrap_or(SESSION_PORT);
+    // Name, platform and invitation belong to the device, not whichever
+    // interface happened to be visited first in a hash table.
+    let invite = msg.t == "invite";
+    let changed = route.is_none_or(|(p, _)| *p != port)
+        || old.is_none_or(|d| {
+            d.name != name || d.platform != platform || (invite && d.invited.is_none())
+        });
+    let device = seen.entry(msg.id).or_insert_with(|| Sighting {
+        name: String::new(),
+        platform: Platform::Mac,
+        invited: None,
+        routes: BTreeMap::new(),
     });
-    device.invited |= seen.invited.is_some();
-    if device.addresses.len() < 16 {
-        device.addresses.insert(SocketAddrV4::new(source, port));
+    device.name = name;
+    device.platform = platform;
+    if invite {
+        device.invited = Some(now);
     }
+    device.routes.insert(source, (port, now));
+    changed
 }
 
 fn interfaces() -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>) {
@@ -123,13 +135,14 @@ pub fn watch(
     socket.set_read_timeout(Some(Duration::from_millis(300)))?;
     let probe = serde_json::to_vec(&serde_json::json!({"t":"probe","v":1,"id":id}))?;
     let beacon = serde_json::to_vec(&serde_json::json!({
-        "t":"beacon","role":"host","v":1,"id":id,"name":name,"fp":fp,
-        "port":session_port,"os":if cfg!(windows) { "win" } else { "mac" }
+        "t":"beacon","role":"host","v":1,"id":id,"name":crate::display_name(&name, "TwinDesk"),"fp":fp,
+        "port":session_port,"os":crate::OS
     }))?;
-    let mut seen = HashMap::<_, Sighting>::new();
+    let mut seen = HashMap::<String, Sighting>::new();
     let mut previous = Vec::new();
     let mut addresses = BTreeSet::new();
     let mut next = Instant::now();
+    let mut repeat_probe = None;
     let mut announcement = 0u32;
     let mut buf = [0; 65536];
     let mut replies = 0;
@@ -139,7 +152,8 @@ pub fn watch(
         let now = Instant::now();
         if requested || now >= next {
             if requested {
-                seen.clear();
+                seen.retain(|_, d| d.invited.is_some());
+                repeat_probe = Some(now + Duration::from_millis(500));
             }
             let (targets, local) = interfaces();
             if addresses != local {
@@ -156,9 +170,16 @@ pub fn watch(
             announcement = announcement.wrapping_add(1);
             replies = 0;
             next = now + INTERVAL;
+        } else if repeat_probe.is_some_and(|at| now >= at) {
+            repeat_probe = None;
+            for ip in interfaces().0 {
+                let _ = socket.send_to(&probe, (ip, port));
+            }
         }
         let mut dirty = requested || network_changed;
-        match socket.recv_from(&mut buf) {
+        let packet = socket.recv_from(&mut buf);
+        let now = Instant::now();
+        match packet {
             Ok((n, source)) => {
                 let std::net::IpAddr::V4(ip) = source.ip() else {
                     continue;
@@ -166,31 +187,14 @@ pub fn watch(
                 if n <= 4096
                     && let Ok(msg) = serde_json::from_slice::<Beacon>(&buf[..n])
                     && msg.v == 1
-                    && (1..=256).contains(&msg.id.len())
+                    && crate::valid_id(&msg.id)
                     && msg.id != id
                 {
                     if msg.t == "probe" && replies < 64 {
                         let _ = socket.send_to(&beacon, source);
                         replies += 1;
-                    } else if matches!(msg.t.as_str(), "beacon" | "invite") && source.port() == port
-                    {
-                        let key = (msg.id.clone(), ip);
-                        if seen.len() < 256 || seen.contains_key(&key) {
-                            let invited = if msg.t == "invite" {
-                                Some(now)
-                            } else {
-                                seen.get(&key).and_then(|s| s.invited)
-                            };
-                            seen.insert(
-                                key,
-                                Sighting {
-                                    last: now,
-                                    invited,
-                                    beacon: msg,
-                                },
-                            );
-                            dirty = true;
-                        }
+                    } else if matches!(msg.t.as_str(), "beacon" | "invite") {
+                        dirty |= record(&mut seen, ip, msg, now);
                     }
                 }
             }
@@ -200,29 +204,49 @@ pub fn watch(
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
+                        // Windows can report a failed unicast UDP reply here.
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
                 ) =>
             {
                 // Expire silently departed computers even if the network is quiet.
             }
             Err(e) => return Err(e),
         }
-        let before = seen.len();
         seen.retain(|_, s| {
             if s.invited.is_some_and(|t| now.duration_since(t) > STALE) {
                 s.invited = None;
                 dirty = true;
             }
-            now.duration_since(s.last) <= STALE
+            let before = s.routes.len();
+            s.routes
+                .retain(|_, (_, last)| now.duration_since(*last) <= STALE);
+            dirty |= before != s.routes.len();
+            !s.routes.is_empty()
         });
-        if !dirty && before == seen.len() {
+        if !dirty {
             continue;
         }
-        let mut devices = HashMap::new();
-        for ((_, ip), sighting) in &seen {
-            record(&mut devices, *ip, sighting);
-        }
-        let mut result: Vec<_> = devices.into_values().collect();
-        result.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        let mut result: Vec<_> = seen
+            .iter()
+            .map(|(id, d)| Nearby {
+                id: id.clone(),
+                name: d.name.clone(),
+                platform: d.platform.clone(),
+                invited: d.invited.is_some(),
+                addresses: d
+                    .routes
+                    .iter()
+                    .map(|(&ip, &(port, _))| SocketAddrV4::new(ip, port))
+                    .collect(),
+            })
+            .collect();
+        result.sort_by(|a, b| {
+            b.invited
+                .cmp(&a.invited)
+                .then(a.name.cmp(&b.name))
+                .then(a.id.cmp(&b.id))
+        });
         if previous != result || network_changed {
             previous = result.clone();
             changed(result, addresses.iter().copied().collect());

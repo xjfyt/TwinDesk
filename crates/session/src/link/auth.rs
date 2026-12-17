@@ -2,51 +2,29 @@
 use super::{
     Control, Event, Phase,
     store::{Pin, Store, sha256},
-    wire::{Socket, error, kind, recv, send},
+    wire::{Interrupted, Socket, error, kind, recv, send},
 };
+use crate::{OS, display_name, valid_id};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use aws_lc_rs::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
 use serde_json::{Value, json};
-use std::{collections::VecDeque, net::Ipv4Addr, time::Duration};
+use std::{
+    collections::VecDeque,
+    net::{Ipv4Addr, SocketAddrV4},
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
 use tokio::time::{Instant, timeout};
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(4);
-const OS: &str = if cfg!(target_os = "macos") {
-    "mac"
-} else if cfg!(windows) {
-    "win"
-} else {
-    "linux"
-};
 
 pub(super) struct Remote {
     pub name: String,
     pub id: String,
-}
-
-pub(super) fn display_name(raw: &str, fallback: &str) -> String {
-    let name: String = raw
-        .trim()
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .take(64)
-        .collect();
-    if name.trim().is_empty() {
-        fallback.to_owned()
-    } else {
-        name
-    }
-}
-
-fn valid_id(id: &str) -> bool {
-    !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
 }
 
 fn field<'a>(msg: &'a Value, key: &str) -> &'a str {
@@ -146,15 +124,10 @@ pub(super) async fn host(
     check_version(socket, &hello).await?;
     let id = field(&hello, "id");
     let token = field(&hello, "token");
-    let authenticated = store
-        .peer()
-        .filter(|peer| peer.id == id)
-        .and_then(|peer| peer.token_hash)
-        .is_some_and(|hash| {
-            token.len() == 64
-                && lower_hex(token)
-                && bool::from(hash.ct_eq(&sha256(token.as_bytes())))
-        });
+    let peer = store.peer().filter(|peer| peer.id == id);
+    let authenticated = peer.and_then(|peer| peer.token_hash).is_some_and(|hash| {
+        token.len() == 64 && lower_hex(token) && bool::from(hash.ct_eq(&sha256(token.as_bytes())))
+    });
     if !authenticated {
         return Err(refuse(socket, "bad_token", "配对凭据无效").await);
     }
@@ -166,7 +139,7 @@ pub(super) async fn host(
     )
     .await?;
     Ok(Remote {
-        name: display_name(field(&hello, "name"), "对方设备"),
+        name: display_name(field(&hello, "name"), peer.map_or("对方设备", |p| &p.name)),
         id: id.to_owned(),
     })
 }
@@ -193,7 +166,12 @@ async fn pair_host(
         }),
     )
     .await?;
-    let reveal = recv(socket, false).await?;
+    // No human interaction precedes the reveal. Don't reserve the one
+    // available connection for the full comparison period on a stalled start.
+    let reveal = match timeout(HELLO_TIMEOUT, recv(socket, false)).await {
+        Ok(result) => result?,
+        Err(_) => return Err(refuse(socket, "pair_timeout", "等待配对随机数超时").await),
+    };
     let nonce = field(&reveal, "nonce");
     if kind(&reveal) != "pair.reveal" || nonce.len() != 32 || !lower_hex(nonce) {
         return Err(refuse(socket, "bad_message", "对方未正确提供配对随机数").await);
@@ -203,9 +181,10 @@ async fn pair_host(
         return Err(refuse(socket, "pair_refused", "配对承诺校验失败").await);
     }
 
+    let name = display_name(field(start, "name"), "对方设备");
     let mut confirmation = control
         .show(Event::Code {
-            name: display_name(field(start, "name"), "对方设备"),
+            name: name.clone(),
             code: sas(&store.fp, &nw, &nm),
         })
         .await?;
@@ -232,7 +211,10 @@ async fn pair_host(
     }
 
     let token = hex::encode(random::<32>()?);
-    store.remember(id, |p| p.token_hash = Some(sha256(token.as_bytes())))?;
+    store.remember(id, |p| {
+        p.name = name;
+        p.token_hash = Some(sha256(token.as_bytes()));
+    })?;
     send(
         socket,
         &json!({
@@ -247,7 +229,7 @@ pub(super) async fn guest(
     control: &Control<'_>,
     store: &mut Store,
     fp: [u8; 32],
-    address: &str,
+    address: SocketAddrV4,
 ) -> Result<Remote> {
     ensure!(fp != store.fp, "不能连接到本机");
     if store.peer().and_then(|p| p.pin.as_ref()).is_none() {
@@ -279,6 +261,7 @@ pub(super) async fn guest(
     .await?;
     let welcome = timeout(HELLO_TIMEOUT, recv(socket, false))
         .await
+        .map_err(|_| Interrupted)
         .context("等待对方登录响应超时")??;
     ensure!(
         kind(&welcome) == "welcome" && welcome["v"] == 1,
@@ -290,7 +273,7 @@ pub(super) async fn guest(
     );
     Ok(Remote {
         id: peer.id.clone(),
-        name: display_name(field(&welcome, "macName"), address),
+        name: display_name(field(&welcome, "macName"), &peer.name),
     })
 }
 
@@ -299,7 +282,7 @@ async fn pair_guest(
     control: &Control<'_>,
     store: &mut Store,
     fp: [u8; 32],
-    address: &str,
+    address: SocketAddrV4,
 ) -> Result<()> {
     let nw = random::<16>()?;
     send(
@@ -310,7 +293,9 @@ async fn pair_guest(
         }),
     )
     .await?;
-    let reply = recv(socket, false).await?;
+    let reply = timeout(HELLO_TIMEOUT, recv(socket, false))
+        .await
+        .context("等待配对随机数超时")??;
     let nonce = field(&reply, "nonce");
     ensure!(
         kind(&reply) == "pair.nonce"
@@ -325,9 +310,10 @@ async fn pair_guest(
         &json!({"t": "pair.reveal", "nonce": hex::encode(nw)}),
     )
     .await?;
+    let name = display_name(field(&reply, "macName"), &address.to_string());
     let confirmation = control
         .show(Event::Code {
-            name: display_name(field(&reply, "macName"), address),
+            name: name.clone(),
             code: sas(&fp, &nw, &nm),
         })
         .await?;
@@ -349,10 +335,11 @@ async fn pair_guest(
         "对方返回的配对信息无效"
     );
     store.remember(id, |p| {
+        p.name = display_name(field(&ok, "macName"), &name);
         p.pin = Some(Pin {
             fp,
             token: token.to_owned(),
-            address: address.parse().ok(),
+            address: Some(address),
         })
     })
 }

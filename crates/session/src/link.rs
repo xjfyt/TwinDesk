@@ -18,7 +18,7 @@ use std::{
 use tokio::{
     runtime::Builder,
     sync::oneshot,
-    time::{MissedTickBehavior, interval, timeout},
+    time::{Instant, MissedTickBehavior, interval, timeout},
 };
 
 use auth::{Attempts, Remote};
@@ -71,7 +71,7 @@ pub enum Event {
 pub fn run(config: Config, commands: Receiver<Command>, events: Sender<Event>) -> Result<()> {
     let store = Store::open(&config.dir)?;
     let mut worker = Worker {
-        name: auth::display_name(&config.name, "TwinDesk"),
+        name: crate::display_name(&config.name, "TwinDesk"),
         store,
         attempts: Attempts::default(),
         commands,
@@ -92,7 +92,7 @@ struct Worker {
     attempts: Attempts,
     commands: Receiver<Command>,
     events: Sender<Event>,
-    retry: Option<(SocketAddrV4, tokio::time::Instant)>,
+    retry: Option<(SocketAddrV4, Instant)>,
     retries: usize,
 }
 
@@ -105,6 +105,7 @@ enum End {
     Stop,
     Cancel,
     Forget,
+    Redial(SocketAddrV4),
     Lost(anyhow::Error),
 }
 
@@ -153,7 +154,7 @@ async fn emit(events: &Sender<Event>, event: Event) -> Result<()> {
 impl Worker {
     async fn report_pair(&self) -> Result<()> {
         let saved = self.store.peer().map(|peer| Paired {
-            name: auth::display_name(&peer.name, "已配对设备"),
+            name: crate::display_name(&peer.name, "已配对设备"),
             address: peer.pin.as_ref().and_then(|pin| pin.address),
         });
         emit(&self.events, Event::Paired(saved)).await
@@ -177,7 +178,7 @@ impl Worker {
             && (peer.token_hash.is_none() || self.store.id() < peer.id.as_str())
             && let Some(addr) = peer.pin.as_ref().and_then(|p| p.address)
         {
-            self.retry = Some((addr, tokio::time::Instant::now() + Duration::from_secs(1)));
+            self.retry = Some((addr, Instant::now() + Duration::from_secs(1)));
         }
         loop {
             let pending = self.retry;
@@ -242,6 +243,7 @@ impl Worker {
             prompted: Cell::new(false),
         };
         let mut socket = None;
+        let mut online_since = None;
         let end = {
             // Keep the socket outside the cancellable future so an explicit
             // disconnect can send the appropriate last v1 message.
@@ -251,14 +253,7 @@ impl Worker {
                         control.status("正在连接对方设备");
                         let pin = self.store.peer().and_then(|p| p.pin.as_ref()).map(|p| p.fp);
                         let (ws, fp) = wire::dial(addr, pin).await?;
-                        auth::guest(
-                            socket.insert(ws),
-                            &control,
-                            &mut self.store,
-                            fp,
-                            &addr.to_string(),
-                        )
-                        .await?
+                        auth::guest(socket.insert(ws), &control, &mut self.store, fp, addr).await?
                     }
                     Start::Host(incoming) => {
                         let Incoming {
@@ -278,7 +273,6 @@ impl Worker {
                     }
                 };
                 self.retry = None;
-                self.retries = 0;
                 if self.store.peer().is_some_and(|p| {
                     p.name != remote.name
                         || (address.is_some() && p.pin.as_ref().and_then(|p| p.address) != address)
@@ -299,6 +293,7 @@ impl Worker {
                 )
                 .await?;
                 control.phase.set(Phase::Online);
+                online_since = Some(Instant::now());
                 relay(socket.as_mut().context("连接已关闭")?, &control, remote).await
             };
             tokio::pin!(session);
@@ -315,6 +310,12 @@ impl Worker {
                         }
                         Ok(Command::Cancel | Command::Disconnect) => break End::Cancel,
                         Ok(Command::Forget) => break End::Forget,
+                        // The saved address may be stale after a network change.
+                        // A manual choice can supersede an in-flight dial before
+                        // any code or session has been shown.
+                        Ok(Command::Connect(addr)) if guest && address != Some(addr)
+                            && !control.prompted.get() && control.phase.get() == Phase::Login =>
+                            break End::Redial(addr),
                         Ok(Command::Connect(_)) => control.status("已有连接或配对正在进行"),
                     },
                     result = &mut session => {
@@ -339,6 +340,11 @@ impl Worker {
         }
         let message = match end {
             End::Stop => return Ok(true),
+            End::Redial(addr) => {
+                self.retries = 0;
+                self.retry = Some((addr, Instant::now()));
+                return Ok(false);
+            }
             End::Forget => {
                 self.retry = None;
                 self.forget()
@@ -355,18 +361,19 @@ impl Worker {
             // Ignore unauthenticated probes which never reached the user.
             End::Lost(_) if !visible => return Ok(false),
             End::Lost(err) => {
-                // Never retry rejections, invalid credentials or pin mismatches.
-                let transient = err.is::<std::io::Error>()
-                    || err.is::<tokio::time::error::Elapsed>()
-                    || err.is::<wire::Interrupted>();
+                // A welcome followed by an immediate reset or the first
+                // unanswered heartbeat window isn't a recovery.
+                if online_since.is_some_and(|at| at.elapsed() >= SILENCE * 2) {
+                    self.retries = 0;
+                }
                 if let Some(addr) = address
-                    && transient
+                    && err.is::<wire::Interrupted>()
                     && self.retries < 5
                     && self.store.peer().and_then(|p| p.pin.as_ref()?.address) == Some(addr)
                 {
                     self.retries += 1;
                     let delay = Duration::from_secs(self.retries.min(3) as u64);
-                    self.retry = Some((addr, tokio::time::Instant::now() + delay));
+                    self.retry = Some((addr, Instant::now() + delay));
                     format!("{err}，准备重连（{}/5）", self.retries)
                 } else {
                     err.to_string()
@@ -420,6 +427,7 @@ async fn relay(socket: &mut Socket, control: &Control<'_>, remote: Remote) -> Re
         loop {
             let msg = timeout(SILENCE, recv(&mut read, true))
                 .await
+                .map_err(|_| wire::Interrupted)
                 .context("对方响应超时")??;
             let kind = kind(&msg);
             match kind {
@@ -429,7 +437,11 @@ async fn relay(socket: &mut Socket, control: &Control<'_>, remote: Remote) -> Re
                         pong.try_send(ts).map_err(|_| anyhow!("对方心跳过于频繁"))?;
                     }
                     // Legacy KVM routes use these beats instead of kvm.keepalive.
-                    let _ = inbox.try_send(json!({"t":kind}));
+                    if let Err(flume::TrySendError::Disconnected(_)) =
+                        inbox.try_send(json!({"t":kind}))
+                    {
+                        bail!("接收消息通道已关闭");
+                    }
                 }
                 "idle" => continue,
                 t if business(t) => timeout(SILENCE, inbox.send_async(msg))
