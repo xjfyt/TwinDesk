@@ -3,10 +3,14 @@
 mod paste;
 mod paths;
 mod receive;
+mod resume;
 mod send;
+#[cfg(test)]
+mod tests;
 
 use anyhow::{Result, bail};
 use flume::{Receiver, Sender, TrySendError};
+pub use resume::ResumeStore;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -26,7 +30,7 @@ pub struct Settings {
 impl Settings {
     fn effective(mut self) -> Self {
         self.copy &= self.send;
-        self.paste &= self.receive && self.directory.is_absolute();
+        self.paste &= self.receive;
         self
     }
 }
@@ -38,6 +42,8 @@ pub enum Command {
     Send(Vec<PathBuf>),
     Copy(Vec<PathBuf>),
     Paste(String),
+    /// One local, existing folder scoped to this exact clipboard grant.
+    PasteTo(String, PathBuf),
     /// Pause/resume ordinary sends on this connection, including queued sends.
     Pause(bool),
     Cancel,
@@ -51,11 +57,22 @@ pub enum Event {
         active: bool,
         paused: bool,
     },
+    /// Includes paste transfers, which cannot be paused with the send queue.
+    TransferState {
+        sending: bool,
+        receiving: bool,
+    },
     Progress {
         name: String,
         received: bool,
         bytes: u64,
         total: u64,
+    },
+    /// Confirmed by the receiver. The name is for display only.
+    Completed {
+        name: String,
+        received: bool,
+        bytes: u64,
     },
     /// A verified local receive path, never a path supplied by the peer.
     Done(PathBuf),
@@ -82,8 +99,9 @@ fn identifier(v: &Value) -> Option<&str> {
 struct Output {
     events: Sender<Event>,
     sent_state: (bool, bool),
+    transferring: (bool, bool),
     paste: Option<Event>,
-    completed: VecDeque<PathBuf>,
+    completed: VecDeque<Event>,
     wire: VecDeque<Value>,
     stalled: Option<Instant>,
 }
@@ -93,6 +111,7 @@ impl Output {
         Self {
             events,
             sent_state: (false, false),
+            transferring: (false, false),
             paste: None,
             completed: VecDeque::new(),
             wire: VecDeque::new(),
@@ -113,13 +132,34 @@ impl Output {
         });
     }
 
+    fn complete(&mut self, name: String, received: bool, bytes: u64) {
+        self.completed.push_back(Event::Completed {
+            name,
+            received,
+            bytes,
+        });
+    }
+
     fn push(&mut self, message: Value) {
         self.wire.push_back(message);
     }
 
+    // A paused retry may not have a live wire ID yet. Revoke just its
+    // checkpoint; legacy peers ignore cancellation of an unknown ID.
+    fn cancel_prefix(&mut self, first: &str, token: uuid::Uuid) {
+        self.push(serde_json::json!({
+            "t":"file.cancel", "id":token.to_string(), "cont":first, "checkpoint":true
+        }));
+    }
+
     // At most one unsent data frame here. Keep servicing peer traffic and
     // cancellations even if the session writer or UI has stopped draining.
-    fn flush(&mut self, outgoing: &Sender<Value>, state: (bool, bool)) -> Result<()> {
+    fn flush(
+        &mut self,
+        outgoing: &Sender<Value>,
+        state: (bool, bool),
+        transfers: (bool, bool),
+    ) -> Result<()> {
         // Buttons need the latest state even if the bounded event queue was
         // full at the transition. Coalesce changes instead of blocking here.
         let (active, paused) = state;
@@ -131,6 +171,15 @@ impl Output {
         {
             self.sent_state = state;
         }
+        let (sending, receiving) = transfers;
+        if self.transferring != transfers
+            && self
+                .events
+                .try_send(Event::TransferState { sending, receiving })
+                .is_ok()
+        {
+            self.transferring = transfers;
+        }
         if let Some(event) = self.paste.take()
             && let Err(TrySendError::Full(event)) = self.events.try_send(event)
         {
@@ -138,11 +187,9 @@ impl Output {
         }
         // A busy UI may miss intermediate progress. Preserve the actual
         // saved paths without ever blocking the session router on itself.
-        while let Some(path) = self.completed.pop_front() {
-            if let Err(TrySendError::Full(Event::Done(path))) =
-                self.events.try_send(Event::Done(path))
-            {
-                self.completed.push_front(path);
+        while let Some(event) = self.completed.pop_front() {
+            if let Err(TrySendError::Full(event)) = self.events.try_send(event) {
+                self.completed.push_front(event);
                 break;
             }
         }
@@ -171,8 +218,20 @@ impl Output {
 
 enum Input {
     Prepared(Result<paste::Prepared, flume::RecvError>),
+    Restored(Result<receive::Restored, flume::RecvError>),
     Command(Result<Command, flume::RecvError>),
     Source(Result<send::Update, flume::RecvError>),
+}
+
+fn revokes_retry(command: &Command) -> bool {
+    match command {
+        Command::Cancel | Command::Settings(_) => true,
+        Command::Wire(m) => {
+            matches!(m["t"].as_str(), Some("file.cancel" | "file.refuse"))
+                || matches!(m["t"].as_str(), Some("file.done" | "files.done")) && m["ok"] == false
+        }
+        _ => false,
+    }
 }
 
 /// Blocking session worker. Dropping the last command sender invalidates
@@ -184,12 +243,43 @@ pub fn run(
     events: Sender<Event>,
     outgoing: Sender<Value>,
 ) -> Result<()> {
+    run_with_resume(
+        settings,
+        commands,
+        events,
+        outgoing,
+        ResumeStore::default(),
+        String::new(),
+    )
+}
+
+/// `peer_id` must come from the authenticated session identity, never from
+/// the peer's display name or a file message. An empty ID disables retries.
+pub fn run_with_resume(
+    settings: Settings,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    outgoing: Sender<Value>,
+    resume: ResumeStore,
+    peer_id: String,
+) -> Result<()> {
     let mut settings = settings.effective();
     let mut output = Output::new(events);
     let mut sending = send::Queue::default();
     let mut receiving = receive::Queue::default();
+    let (generation, retry, partial) = resume.take(&peer_id);
+    if settings.send
+        && let Some(retry) = retry
+    {
+        sending.retry(retry, &output);
+    }
+    if settings.receive {
+        receiving.parked = partial;
+    }
     let mut clipboard = paste::Clipboard::default();
     let mut tick = Instant::now();
+    let mut result = Ok(());
+    let mut revoked = false;
     while !commands.is_disconnected() && !outgoing.is_disconnected() {
         if tick.elapsed() >= Duration::from_secs(1) {
             sending.expire(&mut output);
@@ -198,16 +288,29 @@ pub fn run(
             tick = Instant::now();
         }
         let state = sending.state();
-        output.flush(&outgoing, state)?;
+        let transfers = (sending.active(), receiving.active());
+        if let Err(error) = output.flush(&outgoing, state, transfers) {
+            result = Err(error);
+            break;
+        }
         let mut select = flume::Selector::new().recv(&commands, Input::Command);
+        if let Some(restoring) = receiving.restoring() {
+            select = select.recv(restoring, Input::Restored);
+        }
         if let Some(preparing) = &clipboard.preparing {
             select = select.recv(preparing, Input::Prepared);
         }
         let wait = if output.wire.is_empty() {
-            if let Some(source) = sending.source(&mut output) {
+            if output.completed.len() < MAX_FILES
+                && let Some(source) = sending.source(&mut output)
+            {
                 select = select.recv(source, Input::Source);
             }
-            if output.completed.is_empty() && output.paste.is_none() && output.sent_state == state {
+            if output.completed.is_empty()
+                && output.paste.is_none()
+                && output.sent_state == state
+                && output.transferring == transfers
+            {
                 Duration::from_secs(1)
             } else {
                 Duration::from_millis(20)
@@ -218,10 +321,15 @@ pub fn run(
         let Ok(input) = select.wait_timeout(wait) else {
             continue;
         };
-        if commands.is_disconnected() {
+        if commands.is_disconnected() || outgoing.is_disconnected() {
+            revoked = matches!(input, Input::Command(Ok(ref cmd)) if revokes_retry(cmd));
             break;
         }
         let command = match input {
+            Input::Restored(result) => {
+                receiving.restored(result, &mut output);
+                continue;
+            }
             Input::Prepared(result) => {
                 clipboard.prepared(result, &mut output);
                 continue;
@@ -260,8 +368,15 @@ pub fn run(
             Command::Send(paths) if settings.send => sending.enqueue(paths, &output),
             Command::Send(_) => output.status("文件发送已关闭"),
             Command::Copy(paths) if settings.copy => clipboard.copy(paths, &mut output),
-            Command::Paste(token) if settings.paste => clipboard.paste(token, &mut output),
-            Command::Copy(_) | Command::Paste(_) => output.status("请先开启对应的文件与剪贴板权限"),
+            Command::Paste(token) if settings.paste && settings.directory.is_absolute() => {
+                clipboard.paste(token, None, &mut output)
+            }
+            Command::PasteTo(token, dir) if settings.paste => {
+                clipboard.paste(token, Some(dir), &mut output)
+            }
+            Command::Copy(_) | Command::Paste(_) | Command::PasteTo(..) => {
+                output.status("请先开启对应的文件与剪贴板权限并选择接收目录")
+            }
             Command::Wire(m) => match m["t"].as_str() {
                 Some("fclip.offer" | "fclip.paste" | "fclip.gone") => {
                     if m["t"] == "fclip.gone"
@@ -278,6 +393,10 @@ pub fn run(
                 }
                 Some("file.hold") => receiving.hold(&m, &output),
                 Some("file.chunk" | "file.end") => receiving.data(m, &mut output),
+                Some("file.cancel") if m["checkpoint"] == true => {
+                    sending.cancel_prefix(&m, &mut output);
+                    receiving.cancel_prefix(&m);
+                }
                 Some("file.cancel") if !sending.owns(&m) => receiving.abort(&m, &mut output),
                 Some(
                     "file.accept" | "file.refuse" | "file.cancel" | "file.done" | "files.done",
@@ -288,5 +407,15 @@ pub fn run(
             },
         }
     }
-    Ok(())
+    // A queued cancellation or permission change wins a race with teardown.
+    // Never start queued work (or publish a queued file.end) after disconnect.
+    if !revoked && !peer_id.is_empty() && !commands.drain().any(|cmd| revokes_retry(&cmd)) {
+        resume.save(
+            generation,
+            peer_id,
+            sending.checkpoint(),
+            receiving.checkpoint(),
+        );
+    }
+    result
 }

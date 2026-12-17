@@ -126,6 +126,28 @@ pub fn root(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
 }
 
+// A frontmost folder must still exist. Do not manufacture it after a stale
+// selection, or accept a link/reparse point in place of that folder.
+pub fn paste_root(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|p| p == std::path::Component::ParentDir)
+    {
+        return Err(io::Error::other("无效的粘贴目录"));
+    }
+    directory(path)?;
+    path.canonicalize()
+}
+
+pub fn check_root(path: &Path) -> io::Result<()> {
+    directory(path)?;
+    if path.canonicalize()? != path {
+        return Err(io::Error::other("接收目录已更改"));
+    }
+    Ok(())
+}
+
 /// Recheck the entire chain immediately before publishing or removing an
 /// empty directory. Never follow a peer-named link, including dangling links.
 pub fn check_parent(root: &Path, target: &Path) -> io::Result<()> {
@@ -134,7 +156,7 @@ pub fn check_parent(root: &Path, target: &Path) -> io::Result<()> {
         .and_then(|p| p.strip_prefix(root).ok())
         .ok_or_else(|| io::Error::other("无效的接收路径"))?;
     let mut path = root.to_owned();
-    directory(&path)?;
+    check_root(&path)?;
     for part in parent {
         path.push(part);
         directory(&path)?;
@@ -159,7 +181,7 @@ impl Tree {
     ) -> io::Result<PathBuf> {
         let mut parent = root.to_owned();
         let mut prefix = PathBuf::new();
-        directory(root)?;
+        check_root(root)?;
         for part in rel.parent().unwrap() {
             prefix.push(part);
             if let Some(existing) = self.dirs.get(&prefix) {

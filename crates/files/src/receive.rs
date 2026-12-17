@@ -1,11 +1,18 @@
-use crate::{IDLE, MAX_FILES, MAX_SIZE, Output, Settings, identifier, paste, paths};
+use crate::{
+    Event, IDLE, MAX_FILES, MAX_SIZE, Output, Settings, identifier, paste, paths,
+    resume::{MAX_PREFIX, TTL},
+};
+use flume::Receiver;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
-use twindesk_core::transfer::{Frame, Incoming};
+use twindesk_core::transfer::{Frame, Incoming, Prefix};
+use uuid::Uuid;
 
 // mac/filesend offers the entire list before pumping accepted files. Keep
 // these offers cheap: create a temporary file only on first chunk (or end
@@ -21,6 +28,8 @@ struct Writing {
 
 struct File {
     batch: Option<String>,
+    root: Arc<PathBuf>,
+    resume_id: Option<Uuid>,
     can_hold: bool,
     held: bool,
     rel: PathBuf,
@@ -32,6 +41,8 @@ struct File {
 
 struct Batch {
     grant: Option<paste::Manifest>,
+    root: Arc<PathBuf>,
+    resumable: bool,
     cont: Option<String>,
     count: usize,
     indices: HashSet<usize>,
@@ -40,6 +51,39 @@ struct Batch {
     last_step: Instant,
     last_id: Option<String>,
     tree: paths::Tree,
+}
+
+struct Partial {
+    token: Uuid,
+    rel: PathBuf,
+    size: u64,
+    prefix: Prefix,
+}
+
+pub(super) struct Parked {
+    first: String,
+    root: Arc<PathBuf>,
+    tree: paths::Tree,
+    partial: Option<Partial>,
+    pub at: Instant,
+}
+
+pub(super) type Restored = std::io::Result<(Incoming, String)>;
+
+struct Restoring {
+    id: String,
+    target: PathBuf,
+    result: Receiver<Restored>,
+    worker: thread::JoinHandle<()>,
+}
+
+impl Restoring {
+    // Stop at the next block boundary and release the staging file before
+    // attempting to remove any now-empty directories of the batch.
+    fn cancel(self) {
+        drop(self.result);
+        let _ = self.worker.join();
+    }
 }
 
 enum Stop {
@@ -61,7 +105,9 @@ impl Batch {
 
 #[derive(Default)]
 pub(super) struct Queue {
-    root: Option<PathBuf>,
+    root: Option<Arc<PathBuf>>,
+    pub parked: Option<Parked>,
+    restoring: Option<Restoring>,
     files: HashMap<String, File>,
     batches: HashMap<String, Batch>,
     // JS pauses end the old batch. Keep only directory mappings, never
@@ -76,15 +122,151 @@ impl Drop for Queue {
     fn drop(&mut self) {
         // Temp files must go before attempting to remove empty directories.
         self.files.clear();
-        if let Some(root) = &self.root {
-            for b in self.batches.values() {
-                b.tree.cleanup(root);
-            }
+        if let Some(r) = self.restoring.take() {
+            r.cancel();
+        }
+        for b in self.batches.values() {
+            b.tree.cleanup(&b.root);
         }
     }
 }
 
 impl Queue {
+    pub fn active(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    // Our ordinary sender has one unacknowledged file at a time. Keep at
+    // most one anonymous prefix plus the nonempty folders of that batch.
+    pub fn checkpoint(&mut self) -> Option<Parked> {
+        if let Some(r) = self.restoring.take() {
+            r.cancel();
+        }
+        let active = self
+            .files
+            .values_mut()
+            .find(|f| f.resume_id.is_some() && f.writing.is_some());
+        let (key, partial) = if let Some(f) = active {
+            let partial = if (1..=MAX_PREFIX).contains(&f.bytes) {
+                let writing = f.writing.take()?;
+                writing
+                    .sink
+                    .checkpoint()
+                    .ok()
+                    .filter(|p| p.bytes() == f.bytes)
+                    .map(|prefix| Partial {
+                        token: f.resume_id.unwrap(),
+                        rel: f.rel.clone(),
+                        size: f.size,
+                        prefix,
+                    })
+            } else {
+                None
+            };
+            (f.batch.clone()?, partial)
+        } else if let Some((key, _)) = self
+            .batches
+            .iter()
+            .filter(|(_, b)| b.resumable && b.tree.dir_count() > 0)
+            .max_by_key(|(_, b)| b.last_step)
+        {
+            (key.clone(), None)
+        } else {
+            return self.parked.take().filter(|p| p.at.elapsed() < TTL);
+        };
+        self.files.clear();
+        let mut b = self.batches.remove(&key)?;
+        b.tree.suspend(&b.root);
+        if partial.is_none() && b.tree.dir_count() == 0 {
+            return None;
+        }
+        Some(Parked {
+            first: b.cont.unwrap_or(key),
+            root: b.root,
+            tree: b.tree,
+            partial,
+            at: Instant::now(),
+        })
+    }
+
+    fn resume_prefix(&mut self, m: &Value, file: &File) -> Option<Prefix> {
+        let token = file.resume_id?;
+        let batch = self.batches.get_mut(file.batch.as_ref()?)?;
+        let first = identifier(&m["cont"])?;
+        if batch.indices.len() != 1 {
+            return None;
+        }
+        let parked = self.parked.take_if(|p| p.first == first)?;
+        if parked.root != file.root || parked.at.elapsed() >= TTL {
+            return None;
+        }
+        if let Some(p) = &parked.partial
+            && (p.token != token || p.rel != file.rel || p.size != file.size)
+        {
+            return None;
+        }
+        batch.tree = parked.tree;
+        parked.partial.map(|p| p.prefix)
+    }
+
+    pub fn restoring(&self) -> Option<&Receiver<Restored>> {
+        self.restoring.as_ref().map(|r| &r.result)
+    }
+
+    // Reconstructing and hashing a prefix can take time. Keep handling
+    // cancellation and the opposite direction while waiting to accept.
+    fn restore(&mut self, id: &str, file: &mut File, prefix: Prefix) -> anyhow::Result<()> {
+        let Writing { target, sink, .. } = self.begin(id, file)?;
+        let (tx, result) = flume::bounded(1);
+        file.bytes = prefix.bytes();
+        let worker = thread::Builder::new()
+            .name("file-restore".into())
+            .spawn(move || {
+                let r = sink.restore(prefix, || !tx.is_disconnected());
+                let _ = tx.send(r);
+            })
+            .inspect_err(|_| {
+                self.reserved.remove(&target);
+            })?;
+        self.restoring = Some(Restoring {
+            id: id.to_owned(),
+            target,
+            result,
+            worker,
+        });
+        Ok(())
+    }
+
+    pub fn restored(&mut self, result: Result<Restored, flume::RecvError>, output: &mut Output) {
+        let Some(Restoring { id, target, .. }) = self.restoring.take() else {
+            return;
+        };
+        let file = self.files.get_mut(&id).unwrap();
+        let Ok(Ok((sink, digest))) = result else {
+            self.reserved.remove(&target);
+            let batch = self.remove(&id);
+            output.push(json!({"t":"file.refuse", "id":id, "why":"bad_checkpoint"}));
+            self.step(&id, batch.as_deref(), false, output);
+            return output.status("断点校验失败，已清除临时文件");
+        };
+        let now = Instant::now();
+        file.writing = Some(Writing {
+            target,
+            sink,
+            touched: now,
+        });
+        self.activity = Some(now);
+        let mut accept = json!({
+            "t":"file.accept", "id":id, "resumeId":file.resume_id.unwrap().to_string(),
+            "offset":file.bytes, "prefixSha256":digest
+        });
+        if file.can_hold {
+            accept["hold"] = json!(1);
+        }
+        output.progress(&file.rel.to_string_lossy(), true, file.bytes, file.size);
+        output.push(accept);
+    }
+
     pub fn offer(
         &mut self,
         m: &Value,
@@ -113,7 +295,17 @@ impl Queue {
             self.prepare(m, settings, is_batch, batch, grant)
         };
         match result {
-            Ok(file) => {
+            Ok(mut file) => {
+                if let Some(prefix) = self.resume_prefix(m, &file) {
+                    if self.restore(id, &mut file, prefix).is_err() {
+                        output.push(json!({"t":"file.refuse","id":id,"why":"busy"}));
+                        self.step(id, batch, false, output);
+                        return output.status("无法准备续传文件");
+                    }
+                    self.files.insert(id.to_owned(), file);
+                    self.activity = Some(Instant::now());
+                    return;
+                }
                 let mut accept = json!({"t":"file.accept", "id":id});
                 if file.can_hold {
                     accept["hold"] = json!(1);
@@ -174,6 +366,25 @@ impl Queue {
         if rel.file_name() != Some(name.as_ref()) {
             return Err("bad_message");
         }
+        let resume_id = if m["drop"] == "send" {
+            identifier(&m["resumeId"]).and_then(|s| Uuid::parse_str(s).ok())
+        } else {
+            None
+        };
+        let root = if let Some(root) = batch.and_then(|key| self.batches.get(key)).map(|b| &b.root)
+        {
+            root.clone()
+        } else if let Some(root) = grant.as_ref().and_then(|g| g.directory.as_ref()) {
+            paths::check_root(root).map_err(|_| "not_allowed")?;
+            Arc::new(root.clone())
+        } else {
+            if self.root.is_none() {
+                self.root = Some(Arc::new(
+                    paths::root(&settings.directory).map_err(|_| "not_allowed")?,
+                ));
+            }
+            self.root.clone().unwrap()
+        };
         if is_batch {
             let key = batch.ok_or("bad_message")?;
             let pasting = m["drop"] == "paste";
@@ -207,7 +418,11 @@ impl Queue {
                 let (cont, tree) = kept.map(|(id, tree)| (Some(id), tree)).unwrap_or_default();
                 Batch {
                     grant,
-                    cont,
+                    root: root.clone(),
+                    resumable: resume_id.is_some(),
+                    cont: cont.or_else(|| {
+                        resume_id.and_then(|_| identifier(&m["cont"]).map(str::to_owned))
+                    }),
                     count,
                     indices: HashSet::new(),
                     finished: 0,
@@ -228,11 +443,10 @@ impl Queue {
                 return Err("bad_message");
             }
         }
-        if self.root.is_none() {
-            self.root = Some(paths::root(&settings.directory).map_err(|_| "not_allowed")?);
-        }
         Ok(File {
             batch: batch.map(str::to_owned),
+            root,
+            resume_id,
             can_hold: m["drop"] == "send" && m["hold"] == 1,
             held: false,
             rel,
@@ -275,7 +489,7 @@ impl Queue {
             Some(key) => &mut self.batches.get_mut(key).unwrap().tree,
             None => &mut single,
         };
-        let target = tree.target(self.root.as_ref().unwrap(), &file.rel, &self.reserved)?;
+        let target = tree.target(&file.root, &file.rel, &self.reserved)?;
         let sink = Incoming::start(id.to_owned(), file.size, target.clone())?;
         self.reserved.insert(target.clone());
         Ok(Writing {
@@ -289,6 +503,11 @@ impl Queue {
         let Some(id) = identifier(&message["id"]) else {
             return;
         };
+        if self.restoring.as_ref().is_some_and(|r| r.id == id) {
+            let batch = self.remove(id);
+            self.step(id, batch.as_deref(), false, output);
+            return output.push(json!({"t":"file.cancel","id":id}));
+        }
         let Some((id, mut file)) = self.files.remove_entry(id) else {
             return;
         };
@@ -320,7 +539,7 @@ impl Queue {
             .and_then(|frame| {
                 match &frame {
                     Frame::Chunk { data, .. } => bytes = crate::decoded_len(data),
-                    Frame::End { .. } => paths::check_parent(self.root.as_ref()?, &target).ok()?,
+                    Frame::End { .. } => paths::check_parent(&file.root, &target).ok()?,
                 }
                 sink.receive(frame).ok()
             });
@@ -344,7 +563,8 @@ impl Queue {
             Some(None) => {
                 self.reserved.remove(&target);
                 output.push(json!({"t":"file.done","id":id,"ok":true}));
-                output.completed.push_back(target);
+                output.complete(file.rel.to_string_lossy().into_owned(), true, file.size);
+                output.completed.push_back(Event::Done(target));
                 self.step(&id, file.batch.as_deref(), true, output);
             }
             None => {
@@ -375,13 +595,17 @@ impl Queue {
             let b = self.batches.remove(key).unwrap();
             b.report(key, output);
             if b.saved < b.count {
-                b.tree.cleanup(self.root.as_ref().unwrap());
+                b.tree.cleanup(&b.root);
             }
         }
     }
 
     fn remove(&mut self, id: &str) -> Option<String> {
         let file = self.files.remove(id)?;
+        if let Some(r) = self.restoring.take_if(|r| r.id == id) {
+            self.reserved.remove(&r.target);
+            r.cancel();
+        }
         if let Some(w) = file.writing {
             self.reserved.remove(&w.target);
         }
@@ -419,26 +643,24 @@ impl Queue {
         if report {
             b.report(key, output);
         }
-        if let Some(root) = &self.root {
-            if matches!(stop, Stop::Pause) && b.grant.is_none() {
-                b.tree.suspend(root);
-                if b.tree.dir_count() > 0 {
-                    let first = b.cont.unwrap_or_else(|| key.to_owned());
-                    self.kept.push_back((first, b.tree));
-                    while self.kept.len() > MAX_BATCHES
-                        || self
-                            .kept
-                            .iter()
-                            .map(|(_, tree)| tree.dir_count())
-                            .sum::<usize>()
-                            > MAX_FILES
-                    {
-                        self.kept.pop_front();
-                    }
+        if matches!(stop, Stop::Pause) && b.grant.is_none() {
+            b.tree.suspend(&b.root);
+            if b.tree.dir_count() > 0 {
+                let first = b.cont.unwrap_or_else(|| key.to_owned());
+                self.kept.push_back((first, b.tree));
+                while self.kept.len() > MAX_BATCHES
+                    || self
+                        .kept
+                        .iter()
+                        .map(|(_, tree)| tree.dir_count())
+                        .sum::<usize>()
+                        > MAX_FILES
+                {
+                    self.kept.pop_front();
                 }
-            } else {
-                b.tree.cleanup(root);
             }
+        } else {
+            b.tree.cleanup(&b.root);
         }
     }
 
@@ -486,7 +708,21 @@ impl Queue {
         }
     }
 
+    pub fn cancel_prefix(&mut self, m: &Value) {
+        self.parked.take_if(|p| {
+            m["cont"] == p.first
+                && p.partial
+                    .as_ref()
+                    .is_some_and(|f| m["id"] == f.token.to_string())
+        });
+    }
+
     pub fn cancel(&mut self, output: &mut Output) {
+        if let Some(p) = &self.parked
+            && let Some(f) = &p.partial
+        {
+            output.cancel_prefix(&p.first, f.token);
+        }
         output.wire.retain(|m| m["t"] != "file.accept");
         for id in self.files.keys() {
             output.push(json!({"t":"file.cancel", "id":id}));
@@ -503,6 +739,7 @@ impl Queue {
     }
 
     pub fn expire(&mut self, output: &mut Output) {
+        self.parked.take_if(|p| p.at.elapsed() >= TTL);
         // Pending Mac offers can wait behind a large file for hours. Apply
         // individual deadlines only once the first chunk has arrived.
         if self.files.is_empty() && self.batches.is_empty() {

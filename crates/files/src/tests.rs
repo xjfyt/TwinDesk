@@ -1,0 +1,375 @@
+use super::*;
+use serde_json::json;
+use std::{fs, path::Path, thread};
+use tempfile::tempdir;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+struct Worker {
+    commands: Sender<Command>,
+    events: Receiver<Event>,
+    wire: Receiver<Value>,
+    thread: thread::JoinHandle<Result<()>>,
+}
+
+impl Worker {
+    fn start(directory: &Path, store: &ResumeStore, peer: &str) -> Self {
+        let settings = Settings {
+            directory: directory.to_owned(),
+            receive: true,
+            send: true,
+            copy: true,
+            paste: true,
+        };
+        let (commands, cmd) = flume::bounded(16);
+        let (tx, events) = flume::bounded(64);
+        let (outgoing, wire) = flume::bounded(16);
+        let store = store.clone();
+        let peer = peer.to_owned();
+        let thread =
+            thread::spawn(move || run_with_resume(settings, cmd, tx, outgoing, store, peer));
+        Self {
+            commands,
+            events,
+            wire,
+            thread,
+        }
+    }
+
+    fn command(&self, cmd: Command) {
+        self.commands.send_timeout(cmd, WAIT).unwrap();
+    }
+
+    fn deliver(&self, msg: Value) {
+        self.command(Command::Wire(msg));
+    }
+
+    fn next(&self, kind: &str) -> Value {
+        let msg = self.wire.recv_timeout(WAIT).unwrap();
+        assert_eq!(msg["t"], kind);
+        msg
+    }
+
+    fn wait_for(&self, test: impl Fn(&Event) -> bool) -> Event {
+        loop {
+            let event = self.events.recv_timeout(WAIT).unwrap();
+            if test(&event) {
+                return event;
+            }
+        }
+    }
+
+    fn stop(self) {
+        drop(self.commands);
+        self.thread.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn interrupted_batch_resumes_only_missing_bytes_with_fresh_ids_and_confirmed_history() {
+    let root = tempdir().unwrap();
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a"), b"already sent").unwrap();
+    let data: Vec<u8> = (0..1_300_005).map(|n| (n % 251) as u8).collect();
+    fs::write(src.join("b"), &data).unwrap();
+    let (outbox, inbox) = (ResumeStore::default(), ResumeStore::default());
+    let a = Worker::start(&src, &outbox, "B");
+    let b = Worker::start(&dst, &inbox, "A");
+    a.command(Command::Send(vec![src.clone()]));
+    b.deliver(a.next("file.offer"));
+    a.deliver(b.next("file.accept"));
+    b.deliver(a.next("file.chunk"));
+    b.deliver(a.next("file.end"));
+    a.deliver(b.next("file.done"));
+    let offer = a.next("file.offer");
+    b.deliver(offer.clone());
+    a.deliver(b.next("file.accept"));
+    b.deliver(a.next("file.chunk"));
+    // In-order barrier: the receiver has processed the first chunk.
+    b.deliver(json!({"t":"file.offer","id":"probe","name":"probe","size":0}));
+    assert_eq!(b.next("file.accept")["id"], "probe");
+    a.stop();
+    b.stop();
+    assert_eq!(fs::read_dir(dst.join("src")).unwrap().count(), 1);
+    assert!(outbox.take("C").1.is_none());
+    assert!(inbox.take("C").2.is_none());
+
+    let a = Worker::start(&src, &outbox, "B");
+    let b = Worker::start(&dst, &inbox, "A");
+    let retry = a.next("file.offer");
+    assert_eq!(retry["count"], 1);
+    assert_eq!(retry["cont"], offer["batch"]);
+    assert_eq!(retry["resumeId"], offer["resumeId"]);
+    assert_ne!(retry["id"], offer["id"]);
+    b.deliver(retry);
+    let accept = b.next("file.accept");
+    assert_eq!(accept["offset"], 65536);
+    a.deliver(accept);
+    for side in [&a, &b] {
+        side.wait_for(|e| matches!(e, Event::Progress { bytes: 65536, .. }));
+    }
+    let mut bytes = 0;
+    let mut seq = 0;
+    while bytes < data.len() as u64 - 65536 {
+        let frame = a.next("file.chunk");
+        assert_eq!(frame["seq"], seq);
+        seq += 1;
+        bytes += decoded_len(frame["data"].as_str().unwrap());
+        b.deliver(frame);
+    }
+    assert_eq!(bytes + 65536, data.len() as u64);
+    b.deliver(a.next("file.end"));
+    let done = b.next("file.done");
+    assert_eq!(done["ok"], true);
+    assert!(
+        !a.events
+            .drain()
+            .any(|e| matches!(e, Event::Completed { .. }))
+    );
+    a.deliver(done);
+    for (side, direction) in [(&a, false), (&b, true)] {
+        side.wait_for(|e| {
+            matches!(e, Event::Completed {received, bytes, name}
+            if *received == direction && *bytes == data.len() as u64 && name.ends_with('b'))
+        });
+    }
+    b.wait_for(|e| matches!(e, Event::Done(path) if path.ends_with("src/b")));
+    assert_eq!(fs::read(dst.join("src/b")).unwrap(), data);
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn reconnect_rejects_changed_source_and_false_prefix_before_emitting_bytes() {
+    for edit in [false, true] {
+        let root = tempdir().unwrap();
+        let path = root.path().join("item");
+        fs::write(&path, b"original").unwrap();
+        let store = ResumeStore::default();
+        let a = Worker::start(root.path(), &store, "B");
+        a.command(Command::Send(vec![path.clone()]));
+        a.next("file.offer");
+        a.stop();
+        if edit {
+            fs::rename(&path, root.path().join("old")).unwrap();
+            fs::write(&path, b"replaced").unwrap();
+        }
+        let a = Worker::start(root.path(), &store, "B");
+        let m = a.next("file.offer");
+        let mut accept = json!({"t":"file.accept","id":m["id"]});
+        if !edit {
+            accept["resumeId"] = m["resumeId"].clone();
+            accept["offset"] = json!(3);
+            accept["prefixSha256"] = json!("0".repeat(64));
+        }
+        a.deliver(accept);
+        assert_eq!(a.next("file.cancel")["id"], m["id"]);
+        a.stop();
+        assert!(store.take("B").1.is_none());
+    }
+}
+
+#[test]
+fn cancellation_and_forget_revoke_anonymous_receives_and_stale_writers() {
+    for cancel in [true, false] {
+        let dst = tempdir().unwrap();
+        let store = ResumeStore::default();
+        let b = Worker::start(dst.path(), &store, "A");
+        b.deliver(
+            json!({"t":"file.offer","id":"f","name":"item","size":3,"drop":"send",
+            "batch":"b","count":1,"resumeId":uuid::Uuid::new_v4().to_string()}),
+        );
+        b.next("file.accept");
+        b.deliver(json!({"t":"file.chunk","id":"f","seq":0,"data":"YWJj"}));
+        b.wait_for(|e| matches!(e, Event::Progress { bytes: 3, .. }));
+        if cancel {
+            b.command(Command::Cancel);
+        } else {
+            store.clear();
+        }
+        b.stop();
+        assert!(store.take("A").2.is_none());
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn paused_retry_waits_for_user_and_legacy_accept_cannot_duplicate_a_lost_ack() {
+    let root = tempdir().unwrap();
+    let src = root.path().join("item");
+    fs::write(&src, b"abc").unwrap();
+    let store = ResumeStore::default();
+    let a = Worker::start(root.path(), &store, "B");
+    a.command(Command::Send(vec![src]));
+    let m = a.next("file.offer");
+    a.command(Command::Pause(true));
+    a.deliver(json!({"t":"file.accept","id":m["id"],"hold":1}));
+    assert_eq!(a.next("file.hold")["on"], true);
+    a.stop();
+
+    let a = Worker::start(root.path(), &store, "B");
+    a.wait_for(|e| {
+        matches!(
+            e,
+            Event::SendState {
+                active: true,
+                paused: true
+            }
+        )
+    });
+    assert!(a.wire.is_empty());
+    a.command(Command::Pause(false));
+    let retry = a.next("file.offer");
+    assert_eq!(retry["cont"], m["batch"]);
+    a.deliver(json!({"t":"file.accept","id":retry["id"]}));
+    assert_eq!(a.next("file.chunk")["data"], "YWJj");
+    a.next("file.end");
+    a.stop();
+
+    let a = Worker::start(root.path(), &store, "B");
+    let probe = a.next("file.offer");
+    a.deliver(json!({"t":"file.accept","id":probe["id"]}));
+    assert_eq!(a.next("file.cancel")["id"], probe["id"]);
+    a.stop();
+}
+
+#[test]
+fn cancelling_paused_retry_also_releases_peers_parked_file() {
+    let root = tempdir().unwrap();
+    let src = root.path().join("item");
+    fs::write(&src, b"abc").unwrap();
+    let dst = root.path().join("dst");
+    let (outbox, inbox) = (ResumeStore::default(), ResumeStore::default());
+    let a = Worker::start(root.path(), &outbox, "B");
+    let b = Worker::start(&dst, &inbox, "A");
+    a.command(Command::Send(vec![src]));
+    let offer = a.next("file.offer");
+    b.deliver(offer.clone());
+    a.command(Command::Pause(true));
+    a.deliver(b.next("file.accept"));
+    a.next("file.hold");
+    // Model data already in transit when the sender paused.
+    b.deliver(json!({"t":"file.chunk","id":offer["id"],"seq":0,"data":"YWJj"}));
+    b.wait_for(|e| matches!(e, Event::Progress { bytes: 3, .. }));
+    a.stop();
+    b.stop();
+    let a = Worker::start(root.path(), &outbox, "B");
+    let b = Worker::start(&dst, &inbox, "A");
+    a.command(Command::Cancel);
+    b.deliver(a.next("file.cancel"));
+    b.deliver(json!({"t":"file.offer","id":"probe","name":"probe","size":0}));
+    b.next("file.accept");
+    a.stop();
+    b.stop();
+    assert!(inbox.take("A").2.is_none());
+    assert!(outbox.take("B").1.is_none());
+}
+
+fn grant(b: &Worker, id: &str, folder: &Path) {
+    b.deliver(
+        json!({"t":"fclip.offer","id":id,"list":[{"rel":"item","size":3}],"files":1,"bytes":3}),
+    );
+    let Event::Paste(Some((token, _))) = b.wait_for(|e| matches!(e, Event::Paste(Some(_)))) else {
+        unreachable!()
+    };
+    b.command(Command::PasteTo(token, folder.to_owned()));
+    assert_eq!(b.next("fclip.paste")["id"], id);
+}
+
+#[test]
+fn out_of_order_grants_cancel_independently() {
+    let root = tempdir().unwrap();
+    let dst = root.path().join("default");
+    let b = Worker::start(&dst, &ResumeStore::default(), "A");
+    for id in ["first", "second"] {
+        let folder = root.path().join(id);
+        fs::create_dir(&folder).unwrap();
+        grant(&b, id, &folder);
+    }
+    for id in ["second", "first"] {
+        b.deliver(
+            json!({"t":"file.offer","id":id,"name":"item","rel":"item","size":3,
+            "drop":"paste","batch":id,"count":1,"index":0}),
+        );
+        assert_eq!(b.next("file.accept")["id"], id);
+        b.deliver(json!({"t":"file.chunk","id":id,"seq":0,"data":"YWJj"}));
+    }
+    b.deliver(json!({"t":"fclip.gone","id":"first"}));
+    assert_eq!(b.next("file.cancel")["id"], "first");
+    assert_eq!(b.next("files.done")["ok"], false);
+    for id in ["first", "second"] {
+        b.deliver(json!({"t":"file.end","id":id,
+            "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}));
+    }
+    assert_eq!(b.next("file.done")["id"], "second");
+    b.stop();
+    assert_eq!(fs::read_dir(root.path().join("first")).unwrap().count(), 0);
+    assert_eq!(fs::read(root.path().join("second/item")).unwrap(), b"abc");
+    assert!(!dst.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_the_selected_folder_with_a_link_cannot_redirect_the_write() {
+    let root = tempdir().unwrap();
+    let folder = root.path().join("selected");
+    fs::create_dir(&folder).unwrap();
+    let b = Worker::start(root.path(), &ResumeStore::default(), "A");
+    grant(&b, "clip", &folder);
+    b.deliver(
+        json!({"t":"file.offer","id":"p","name":"item","rel":"item","size":3,
+        "drop":"paste","batch":"clip","count":1,"index":0}),
+    );
+    b.next("file.accept");
+    fs::remove_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(root.path(), &folder).unwrap();
+    b.deliver(json!({"t":"file.chunk","id":"p","seq":0,"data":"YWJj"}));
+    assert_eq!(b.next("file.done")["ok"], false);
+    b.stop();
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn paste_to_is_fenced_to_one_manifest_and_never_redirects_concurrent_sends() {
+    let root = tempdir().unwrap();
+    let dst = root.path().join("default");
+    let folder = root.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let b = Worker::start(&dst, &ResumeStore::default(), "A");
+    b.deliver(
+        json!({"t":"fclip.offer","id":"clip","list":[{"rel":"item","size":3}],"files":1,"bytes":3}),
+    );
+    let Event::Paste(Some((token, _))) = b.wait_for(|e| matches!(e, Event::Paste(Some(_)))) else {
+        unreachable!()
+    };
+    b.command(Command::PasteTo("wrong".into(), dst.clone()));
+    b.command(Command::PasteTo(token.clone(), PathBuf::from("relative")));
+    b.command(Command::PasteTo(token, folder.clone()));
+    assert_eq!(b.next("fclip.paste")["id"], "clip");
+    let offer = json!({"t":"file.offer","id":"p","name":"item","rel":"item","size":3,
+        "drop":"paste","batch":"clip","count":1,"index":0});
+    b.deliver(offer.clone());
+    assert_eq!(b.next("file.accept")["id"], "p");
+    assert!(!dst.exists());
+    b.deliver(json!({"t":"file.offer","id":"s","name":"item","size":3}));
+    assert_eq!(b.next("file.accept")["id"], "s");
+    for id in ["s", "p"] {
+        b.deliver(json!({"t":"file.chunk","id":id,"seq":0,"data":"YWJj"}));
+    }
+    for id in ["s", "p"] {
+        b.deliver(json!({"t":"file.end","id":id,
+            "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}));
+        assert_eq!(b.next("file.done")["ok"], true);
+    }
+    b.next("files.done");
+    b.deliver(offer);
+    b.next("file.refuse");
+    b.stop();
+    for dir in [dst, folder] {
+        assert_eq!(fs::read(dir.join("item")).unwrap(), b"abc");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+}

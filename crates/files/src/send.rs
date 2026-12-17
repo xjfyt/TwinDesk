@@ -1,4 +1,4 @@
-use crate::{IDLE, MAX_FILES, MAX_SIZE, Output, paths};
+use crate::{IDLE, MAX_FILES, MAX_SIZE, Output, paths, resume::MAX_PREFIX};
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 use std::{
@@ -16,17 +16,33 @@ const ANSWER: Duration = Duration::from_secs(15);
 const MAX_BATCHES: usize = 64;
 
 struct Source {
+    resume_id: Uuid,
     path: PathBuf,
     rel: String,
     size: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: u64,
 }
 
 impl Source {
+    #[cfg(unix)]
+    fn identity(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    }
+
     fn check_version(&self, file: &fs::File) -> io::Result<()> {
-        if let Some(expected) = self.modified
-            && file.metadata()?.modified()? != expected
-        {
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        let changed = Self::identity(&meta) != self.identity;
+        #[cfg(windows)]
+        let changed = std::os::windows::fs::MetadataExt::creation_time(&meta) != self.created;
+        #[cfg(not(any(unix, windows)))]
+        let changed = false;
+        if changed || meta.len() != self.size || meta.modified().ok() != self.modified {
             return Err(io::Error::other("源文件已更改"));
         }
         Ok(())
@@ -101,10 +117,15 @@ impl Plan {
                 }
                 self.bytes += size;
                 self.files.push(Source {
+                    resume_id: Uuid::new_v4(),
                     path,
                     rel,
                     size,
                     modified: meta.modified().ok(),
+                    #[cfg(unix)]
+                    identity: Source::identity(&meta),
+                    #[cfg(windows)]
+                    created: std::os::windows::fs::MetadataExt::creation_time(&meta),
                 });
             }
         }
@@ -179,15 +200,27 @@ pub(super) enum Update {
 // opens a source before accept and never writes directly to the session.
 enum Work {
     Paths(Vec<PathBuf>),
-    Resume {
-        plan: Arc<Plan>,
-        start: usize,
-        cont: String,
-    },
+    Resume(Retry),
     Paste(String, Plan),
 }
 
-fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<bool>) {
+#[derive(Clone)]
+pub(super) struct Retry {
+    plan: Arc<Plan>,
+    start: usize,
+    cont: String,
+    paused: bool,
+    // A lost acknowledgement is not permission to create a second copy.
+    prefix_required: bool,
+}
+
+enum Answer {
+    Skip,
+    Send(Option<(u64, String)>),
+}
+
+fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<Answer>) {
+    let retrying = matches!(work, Work::Resume(_));
     let (plan, start) = match work {
         Work::Paths(paths) => match Plan::build(paths, &updates) {
             Ok(plan) => (Arc::new(plan), 0),
@@ -196,7 +229,7 @@ fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<bool>) {
                 return;
             }
         },
-        Work::Resume { plan, start, .. } => (plan, start),
+        Work::Resume(retry) => (retry.plan, retry.start),
         Work::Paste(_, plan) => (Arc::new(plan), 0),
     };
     let files = &plan.files[start..];
@@ -214,23 +247,35 @@ fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<bool>) {
         if updates.send(Update::Offer(offer)).is_err() {
             return;
         }
-        match accepted.recv() {
-            Ok(true) if !updates.is_disconnected() => {}
-            Ok(false) => continue,
+        let prefix = match accepted.recv() {
+            Ok(Answer::Send(prefix)) if !updates.is_disconnected() => prefix,
+            Ok(Answer::Skip) => continue,
             _ => return,
-        }
+        };
         let result = paths::open_source(&source.path, source.size).and_then(|file| {
+            if retrying && source.modified.is_none() {
+                return Err(io::Error::other("无法验证源文件版本"));
+            }
             source.check_version(&file)?;
-            transfer::stream(&file, &id, source.size, |frame| {
-                // A same-size edit during a long hold could otherwise yield
-                // a valid hash of a mixture of two versions.
-                if matches!(frame, Frame::End { .. }) {
-                    source.check_version(&file)?;
-                }
-                updates
-                    .send(Update::Data(frame))
-                    .map_err(|_| io::ErrorKind::Interrupted.into())
-            })
+            transfer::stream_from(
+                &file,
+                &id,
+                source.size,
+                prefix
+                    .as_ref()
+                    .map(|(bytes, digest)| (*bytes, digest.as_str())),
+                || !updates.is_disconnected(),
+                |frame| {
+                    // A same-size edit during a long hold could otherwise yield
+                    // a valid hash of a mixture of two versions.
+                    if matches!(frame, Frame::End { .. }) {
+                        source.check_version(&file)?;
+                    }
+                    updates
+                        .send(Update::Data(frame))
+                        .map_err(|_| io::ErrorKind::Interrupted.into())
+                },
+            )
         });
         if result.is_err()
             && updates
@@ -256,7 +301,8 @@ struct Batch {
     cont: Option<String>,
     kind: &'static str,
     updates: Receiver<Update>,
-    accepted: Sender<bool>,
+    accepted: Sender<Answer>,
+    retry: Option<Retry>,
     phase: Phase,
     file: Option<Offer>,
     last_id: Option<String>,
@@ -269,9 +315,13 @@ struct Batch {
 
 impl Batch {
     fn start(work: Work) -> io::Result<Self> {
+        let retry = match &work {
+            Work::Resume(retry) => Some(retry.clone()),
+            _ => None,
+        };
         let (kind, id, cont) = match &work {
             Work::Paths(_) => ("send", Uuid::new_v4().to_string(), None),
-            Work::Resume { cont, .. } => ("send", Uuid::new_v4().to_string(), Some(cont.clone())),
+            Work::Resume(retry) => ("send", Uuid::new_v4().to_string(), Some(retry.cont.clone())),
             Work::Paste(id, _) => ("paste", id.clone(), None),
         };
         let (tx, updates) = flume::bounded(2);
@@ -285,6 +335,7 @@ impl Batch {
             kind,
             updates,
             accepted,
+            retry,
             phase: Phase::Next,
             file: None,
             last_id: None,
@@ -338,6 +389,39 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub fn active(&self) -> bool {
+        self.current.is_some()
+    }
+
+    pub fn checkpoint(&mut self) -> Option<Retry> {
+        let mut retry = if let Some(b) = self.current.take() {
+            let mut retry = b.retry?;
+            retry.prefix_required |= b.phase == Phase::Confirming;
+            retry
+        } else if let Some(Work::Resume(retry)) = self.pending.pop_front() {
+            retry
+        } else {
+            return None;
+        };
+        retry.paused = self.paused;
+        Some(retry)
+    }
+
+    pub fn retry(&mut self, retry: Retry, output: &Output) {
+        let current = &retry.plan.files[retry.start];
+        output.status(format!(
+            "{}：{}",
+            if retry.paused {
+                "上次发送已暂停，等待继续"
+            } else {
+                "已重新连接，尝试续传"
+            },
+            current.rel
+        ));
+        self.paused = retry.paused;
+        self.pending.push_front(Work::Resume(retry));
+    }
+
     pub fn state(&mut self) -> (bool, bool) {
         let active = self.current.as_ref().is_some_and(|b| b.kind == "send")
             || self.pending.iter().any(|w| !matches!(w, Work::Paste(..)));
@@ -380,11 +464,8 @@ impl Queue {
         } else if self.paused {
             b.discard(output, false);
             output.push(json!({"t":"file.cancel","id":f.id,"pause":true}));
-            self.pending.push_front(Work::Resume {
-                plan: f.plan.clone(),
-                start: f.position(),
-                cont: b.cont.clone().unwrap_or_else(|| b.id.clone()),
-            });
+            self.pending
+                .push_front(Work::Resume(b.retry.take().unwrap()));
             self.current = None;
             output.status("已暂停，对方使用旧版协议，继续时将重发当前文件");
         }
@@ -482,6 +563,14 @@ impl Queue {
                 });
                 if b.kind == "send" {
                     offer["hold"] = json!(1);
+                    offer["resumeId"] = json!(source.resume_id.to_string());
+                    b.retry.get_or_insert_with(|| Retry {
+                        plan: f.plan.clone(),
+                        start: f.position(),
+                        cont: b.id.clone(),
+                        paused: false,
+                        prefix_required: false,
+                    });
                 }
                 if let Some(cont) = &b.cont {
                     offer["cont"] = json!(cont);
@@ -557,13 +646,40 @@ impl Queue {
         let Some(f) = b.file.as_ref() else { return };
         match message["t"].as_str() {
             Some("file.accept") if b.phase == Phase::Offered => {
+                let prefix = message["offset"]
+                    .as_u64()
+                    .filter(|&n| {
+                        n > 0
+                            && n <= f.source().size.min(MAX_PREFIX)
+                            && b.cont.is_some()
+                            && message["resumeId"] == f.source().resume_id.to_string()
+                    })
+                    .zip(
+                        message["prefixSha256"]
+                            .as_str()
+                            .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                            .map(str::to_owned),
+                    );
+                if prefix.is_none()
+                    && (message["offset"].as_u64().unwrap_or(0) != 0
+                        || b.retry.as_ref().is_some_and(|r| r.prefix_required))
+                {
+                    output.push(json!({"t":"file.cancel","id":f.id}));
+                    let _ = b.accepted.try_send(Answer::Skip);
+                    self.advance(false, "无法确认断点，已避免重复发送", output);
+                    return;
+                }
                 b.can_hold = b.kind == "send" && message["hold"] == 1;
                 b.phase = Phase::Streaming;
                 if self.paused && b.kind == "send" && !b.can_hold {
                     self.sync_pause(output);
                     return;
                 }
-                if b.accepted.try_send(true).is_err() {
+                b.sent = prefix.as_ref().map_or(0, |(bytes, _)| *bytes);
+                if b.sent > 0 {
+                    output.status(format!("从 {} 字节处续传：{}", b.sent, f.source().rel));
+                }
+                if b.accepted.try_send(Answer::Send(prefix)).is_err() {
                     b.discard(output, true);
                     output.status("文件读取任务已中断");
                     self.current = None;
@@ -574,7 +690,7 @@ impl Queue {
                 if self.paused && b.kind == "send" {
                     self.sync_pause(output);
                 } else {
-                    output.progress(&f.source().rel, false, 0, f.source().size);
+                    output.progress(&f.source().rel, false, b.sent, f.source().size);
                 }
             }
             Some("file.refuse") if b.phase == Phase::Offered => {
@@ -588,7 +704,7 @@ impl Queue {
                     Some("busy") => "对方正在接收其他文件",
                     _ => "对方拒绝接收",
                 };
-                let _ = b.accepted.try_send(false);
+                let _ = b.accepted.try_send(Answer::Skip);
                 self.advance(false, reason, output);
             }
             Some("file.done") if b.phase == Phase::Confirming => {
@@ -616,10 +732,12 @@ impl Queue {
         }
     }
 
-    fn advance(&mut self, ok: bool, reason: &str, output: &Output) {
+    fn advance(&mut self, ok: bool, reason: &str, output: &mut Output) {
         let b = self.current.as_mut().unwrap();
         let f = b.file.take().unwrap();
-        if !ok {
+        if ok {
+            output.complete(f.source().rel.clone(), false, f.source().size);
+        } else {
             b.failed += 1;
             output.status(format!("{reason}：{}", f.source().rel));
         }
@@ -631,14 +749,38 @@ impl Queue {
             }
             self.current = None;
         } else {
+            if let Some(r) = &mut b.retry {
+                r.start = f.position() + 1;
+                r.prefix_required = false;
+            }
             b.last_id = Some(f.id);
             b.phase = Phase::Next;
             b.touched = Instant::now();
         }
     }
 
+    pub fn cancel_prefix(&mut self, m: &Value, output: &mut Output) {
+        let matches = |r: &Retry| {
+            m["cont"] == r.cont && m["id"] == r.plan.files[r.start].resume_id.to_string()
+        };
+        if matches!(self.pending.front(), Some(Work::Resume(r)) if matches(r)) {
+            self.pending.pop_front();
+        } else if let Some(b) = self
+            .current
+            .take_if(|b| b.retry.as_ref().is_some_and(matches))
+        {
+            b.discard(output, true);
+        } else {
+            return;
+        }
+        output.status("对方已取消续传");
+    }
+
     pub fn cancel(&mut self, output: &mut Output) {
         self.revoke_paste(output);
+        if let Some(Work::Resume(r)) = self.pending.front() {
+            output.cancel_prefix(&r.cont, r.plan.files[r.start].resume_id);
+        }
         self.pending.clear();
         self.paused = false;
         if let Some(b) = self.current.take() {
@@ -652,7 +794,9 @@ impl Queue {
             if b.suspended(self.paused) {
                 return;
             }
-            let limit = if b.phase == Phase::Offered {
+            // A continuing batch may have to verify a cached prefix before
+            // accepting its first file.
+            let limit = if b.phase == Phase::Offered && b.cont.is_none() {
                 ANSWER
             } else {
                 IDLE

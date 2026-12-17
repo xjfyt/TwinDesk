@@ -12,10 +12,12 @@ use uuid::Uuid;
 
 pub type Prepared = Result<send::Plan, &'static str>;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
+const MAX_GRANTS: usize = 8;
 
 pub(super) struct Manifest {
     id: String,
     token: String,
+    pub directory: Option<PathBuf>,
     entries: Vec<(String, u64)>,
     touched: Instant,
 }
@@ -43,6 +45,7 @@ impl Manifest {
         Some(Self {
             id: id.into(),
             token: Uuid::new_v4().to_string(),
+            directory: None,
             entries,
             touched: Instant::now(),
         })
@@ -66,7 +69,7 @@ pub struct Clipboard {
     pub preparing: Option<Receiver<Prepared>>,
     local: Option<(String, send::Plan, Instant)>,
     remote: Option<Manifest>,
-    grant: Option<Manifest>,
+    grants: Vec<Manifest>,
 }
 
 impl Clipboard {
@@ -86,8 +89,11 @@ impl Clipboard {
         }
     }
 
-    fn revoke(&mut self, output: &mut Output) {
-        if let Some(m) = self.grant.take() {
+    fn revoke(&mut self, expired_only: bool, output: &mut Output) {
+        self.grants.retain(|m| {
+            if expired_only && m.touched.elapsed() < IDLE {
+                return true;
+            }
             let before = output.wire.len();
             output
                 .wire
@@ -95,7 +101,11 @@ impl Clipboard {
             if before == output.wire.len() {
                 output.push(json!({"t":"files.done","batch":m.id,"ok":false,"files":0}));
             }
-        }
+            if expired_only {
+                output.status("等待剪贴板文件超时");
+            }
+            false
+        });
     }
 
     pub fn restrict(&mut self, settings: &Settings, changed: bool, output: &mut Output) {
@@ -104,7 +114,7 @@ impl Clipboard {
         }
         if !settings.paste || changed {
             self.clear_remote(output);
-            self.revoke(output);
+            self.revoke(false, output);
         }
     }
 
@@ -123,14 +133,7 @@ impl Clipboard {
         {
             self.clear_remote(output);
         }
-        if self
-            .grant
-            .as_ref()
-            .is_some_and(|m| m.touched.elapsed() >= IDLE)
-        {
-            self.revoke(output);
-            output.status("等待剪贴板文件超时");
-        }
+        self.revoke(true, output);
     }
 
     pub fn copy(&mut self, paths: Vec<PathBuf>, output: &mut Output) {
@@ -191,8 +194,8 @@ impl Clipboard {
                 if self.remote.as_ref().is_some_and(|m| m.id == id) {
                     self.clear_remote(output);
                 }
-                if self.grant.as_ref().is_some_and(|m| m.id == id) {
-                    self.grant = None;
+                if let Some(index) = self.grants.iter().position(|m| m.id == id) {
+                    self.grants.swap_remove(index);
                     output
                         .wire
                         .retain(|v| v["t"] != "fclip.paste" || v["id"] != id);
@@ -219,35 +222,39 @@ impl Clipboard {
         }
     }
 
-    pub fn paste(&mut self, token: String, output: &mut Output) {
-        if self.grant.is_some() {
-            return output.status("正在等待上一批剪贴板文件");
-        }
-        if self
+    pub fn paste(&mut self, token: String, directory: Option<PathBuf>, output: &mut Output) {
+        let Some(m) = self
             .remote
-            .as_ref()
-            .is_some_and(|m| m.token == token && m.touched.elapsed() < LIFETIME)
-            && let Some(mut m) = self.remote.take()
-        {
-            m.touched = Instant::now();
-            output.push(json!({"t":"fclip.paste","id":m.id}));
-            self.grant = Some(m);
-            output.paste = Some(Event::Paste(None));
-            output.status("等待对方发送剪贴板文件");
-        } else {
-            output.status("对方的文件清单已更换，请重新粘贴");
+            .as_mut()
+            .filter(|m| m.token == token && m.touched.elapsed() < LIFETIME)
+        else {
+            return output.status("对方的文件清单已更换，请重新粘贴");
+        };
+        if self.grants.len() >= MAX_GRANTS || self.grants.iter().any(|g| g.id == m.id) {
+            return output.status("正在等待前面的剪贴板文件");
         }
+        if let Some(directory) = directory {
+            let Ok(root) = paths::paste_root(&directory) else {
+                return output.status("粘贴目录不可用，请重新选择");
+            };
+            m.directory = Some(root);
+        }
+        m.touched = Instant::now();
+        output.push(json!({"t":"fclip.paste","id":m.id}));
+        self.grants.push(self.remote.take().unwrap());
+        output.paste = Some(Event::Paste(None));
+        output.status("等待对方发送剪贴板文件");
     }
 
     pub fn take_grant(&mut self, key: &str) -> Option<Manifest> {
-        self.grant
-            .take_if(|m| m.id == key)
-            .filter(|m| m.touched.elapsed() < IDLE)
+        let index = self.grants.iter().position(|m| m.id == key)?;
+        let grant = self.grants.swap_remove(index);
+        (grant.touched.elapsed() < IDLE).then_some(grant)
     }
 
     pub fn cancel(&mut self, output: &mut Output) {
         self.clear_local(output);
         self.clear_remote(output);
-        self.revoke(output);
+        self.revoke(false, output);
     }
 }

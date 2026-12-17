@@ -4,7 +4,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, Read, Write},
+    fs::File,
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -27,9 +28,22 @@ fn invalid(reason: &'static str) -> io::Error {
 
 /// The writer provides backpressure and may cancel by returning an error.
 pub fn stream(
+    source: impl Read,
+    id: &str,
+    size: u64,
+    emit: impl FnMut(Frame) -> io::Result<()>,
+) -> io::Result<()> {
+    stream_from(source, id, size, None, || true, emit)
+}
+
+/// Re-read the skipped prefix locally. Never emit a suffix for a mismatching
+/// checkpoint. Sequence numbers are scoped to this offer, the SHA to the file.
+pub fn stream_from(
     mut source: impl Read,
     id: &str,
     size: u64,
+    prefix: Option<(u64, &str)>,
+    active: impl Fn() -> bool,
     mut emit: impl FnMut(Frame) -> io::Result<()>,
 ) -> io::Result<()> {
     if size > MAX_SIZE {
@@ -38,6 +52,16 @@ pub fn stream(
     let mut buf = vec![0; CHUNK];
     let mut hash = Sha256::new();
     let mut remaining = size;
+    if let Some((offset, digest)) = prefix {
+        if offset == 0 || offset > size {
+            return Err(invalid("invalid offset"));
+        }
+        read_prefix(&mut source, &mut io::sink(), offset, &mut hash, active)?;
+        if digest != format!("{:x}", hash.clone().finalize()) {
+            return Err(invalid("prefix mismatch"));
+        }
+        remaining -= offset;
+    }
     let mut seq = 0;
     while remaining > 0 {
         let n = remaining.min(CHUNK as u64) as usize;
@@ -58,6 +82,41 @@ pub fn stream(
         id: id.to_owned(),
         sha256: format!("{:x}", hash.finalize()),
     })
+}
+
+fn read_prefix(
+    source: &mut impl Read,
+    target: &mut impl Write,
+    mut bytes: u64,
+    hash: &mut Sha256,
+    active: impl Fn() -> bool,
+) -> io::Result<()> {
+    let mut buf = vec![0; CHUNK];
+    while bytes > 0 {
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let n = bytes.min(CHUNK as u64) as usize;
+        source.read_exact(&mut buf[..n])?;
+        target.write_all(&buf[..n])?;
+        hash.update(&buf[..n]);
+        bytes -= n as u64;
+    }
+    Ok(())
+}
+
+/// Only an open handle survives a disconnect. No reusable staging pathname
+/// or final name is retained. The last handle closes on eviction or cancel.
+pub struct Prefix {
+    file: File,
+    bytes: u64,
+    digest: String,
+}
+
+impl Prefix {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 /// Temporary file in the target directory. On cancellation or any error the
@@ -86,6 +145,42 @@ impl Incoming {
             file,
             target,
         })
+    }
+
+    pub fn checkpoint(self) -> io::Result<Prefix> {
+        let (mut file, path) = self.file.into_parts();
+        path.close()?;
+        let bytes = file.stream_position()?;
+        file.rewind()?;
+        Ok(Prefix {
+            file,
+            bytes,
+            digest: format!("{:x}", self.hash.finalize()),
+        })
+    }
+
+    /// Rebuild in a fresh destination-local temp file. Check the actual
+    /// cached bytes against the hash computed as they arrived on the wire.
+    pub fn restore(
+        mut self,
+        mut prefix: Prefix,
+        active: impl Fn() -> bool,
+    ) -> io::Result<(Self, String)> {
+        if self.seq != 0 || prefix.bytes == 0 || prefix.bytes > self.remaining {
+            return Err(invalid("invalid checkpoint"));
+        }
+        read_prefix(
+            &mut prefix.file,
+            &mut self.file,
+            prefix.bytes,
+            &mut self.hash,
+            active,
+        )?;
+        if prefix.digest != format!("{:x}", self.hash.clone().finalize()) {
+            return Err(invalid("cache mismatch"));
+        }
+        self.remaining -= prefix.bytes;
+        Ok((self, prefix.digest))
     }
 
     /// Some = awaiting another frame; None = verified and published.
