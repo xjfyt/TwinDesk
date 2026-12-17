@@ -1,0 +1,77 @@
+#!/bin/sh
+# TwinDesk — Copyright (C) 2026 inukaasith. GPL-3.0, see LICENSE.
+# Adapted from TwinDesk 3.3.5 mac-helper/build.sh for the single-device JSONL helper.
+set -eu
+
+usage() {
+    echo "Usage: $0 [--source-root PATH] [--arch arm64|x64]"
+}
+
+source_root=
+arch=$(uname -m)
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --source-root|--arch)
+            if [ -z "${2:-}" ]; then usage >&2; exit 2; fi
+            case "$1" in
+                --source-root) source_root=$2 ;;
+                --arch) arch=$2 ;;
+            esac
+            shift 2 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+case "$arch" in
+    x64|x86_64) arch=x86_64 ;;
+    arm64|aarch64) arch=arm64 ;;
+    *) usage >&2; exit 2 ;;
+esac
+if [ "$(uname -s)" != Darwin ]; then
+    echo "Run this script on macOS with Xcode or Command Line Tools." >&2
+    exit 1
+fi
+xcrun --sdk macosx --find swiftc >/dev/null
+
+root=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)
+out="$root/target/helpers"
+mkdir -p "$out"
+work=$(mktemp -d "$root/target/helper.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ -z "$source_root" ]; then
+    revision=3f1671592f6dd94fff7ad9b9904aca481a447766
+    source_root="$work/src"
+    git init -q "$source_root"
+    git -C "$source_root" remote add origin https://github.com/InukaAsith/TwinDesk.git
+    git -C "$source_root" fetch --depth=1 --no-tags --filter=blob:none origin "$revision"
+    git -C "$source_root" sparse-checkout set --no-cone \
+        /LICENSE /mac-helper/Sources/macshare-helper/ /mac-helper/Sources/VirtualDisplayBridge/include/
+    git -C "$source_root" checkout -q --detach "$revision"
+fi
+
+sources="$source_root/mac-helper/Sources"
+helper="$sources/macshare-helper"
+bridge="$sources/VirtualDisplayBridge/include"
+for file in "$helper/main.swift" "$helper/Info.plist" "$bridge/module.modulemap" "$bridge/CGVirtualDisplayPrivate.h"; do
+    if [ ! -f "$file" ]; then
+        echo "Missing $file. Pass the TwinDesk 3.3.5 repository root to --source-root." >&2
+        exit 1
+    fi
+done
+
+cp "$helper/Info.plist" "$work/Info.plist"
+plutil -replace CFBundleIdentifier -string org.twindesk.rust.helper "$work/Info.plist"
+plutil -replace CFBundleName -string "TwinDesk Rust Helper" "$work/Info.plist"
+xcrun --sdk macosx swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
+    -I "$bridge" \
+    -framework CoreGraphics -framework AppKit -framework ApplicationServices \
+    -framework IOKit -framework ScreenCaptureKit -framework CoreMedia -framework NetFS \
+    -framework CoreBluetooth -framework CoreWLAN -framework CoreLocation \
+    -framework LocalAuthentication -framework CryptoKit -lsqlite3 \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" \
+    "$helper"/*.swift -o "$work/macshare-helper"
+mv -f "$work/macshare-helper" "$out/macshare-helper"
+echo "Built $out/macshare-helper ($arch)"
