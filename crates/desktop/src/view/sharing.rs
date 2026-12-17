@@ -1,59 +1,109 @@
 use super::*;
-use gpui_kit::component::input::Textarea;
+use twindesk_runtime::{Progress, transfer_size as size};
+
+fn progress_text(p: &Progress, received: bool) -> String {
+    let direction = tr(if received {
+        "正在接收"
+    } else {
+        "正在发送"
+    });
+    let percent = p
+        .bytes
+        .saturating_mul(100)
+        .checked_div(p.total)
+        .unwrap_or(100);
+    let mut label = format!(
+        "{direction} {} · {percent}% · {} / {}",
+        p.title,
+        size(p.bytes),
+        size(p.total)
+    );
+    if p.bytes == p.total {
+        label.push_str(tr(" · 等待确认"));
+    } else if p.speed > 0 {
+        let secs = p.total.saturating_sub(p.bytes).div_ceil(p.speed);
+        let eta = match secs {
+            0..60 => format!("{secs}{}", tr(" 秒")),
+            60..3600 => format!("{}{} {}{}", secs / 60, tr(" 分"), secs % 60, tr(" 秒")),
+            _ => format!(
+                "{}{} {}{}",
+                secs / 3600,
+                tr(" 小时"),
+                secs % 3600 / 60,
+                tr(" 分")
+            ),
+        };
+        label.push_str(&format!(" · {}/s · {} {eta}", size(p.speed), tr("剩余约")));
+    }
+    label
+}
 
 impl Desktop {
-    pub(super) fn clipboard(&self, dark: bool, cx: &mut Context<Self>) -> Div {
-        let p = &self.state.settings;
-        let directions = rows(
-            dark,
-            [
-                self.toggle("共享本机剪贴板", |p| &mut p.send_clip, cx),
-                self.toggle("接收对方的剪贴板", |p| &mut p.receive_clip, cx),
-            ],
-        );
-        let options = rows(
-            dark,
-            [
-                self.choices(
-                    dark,
-                    "同步时机",
-                    p.instant,
-                    [("切换电脑时", false), ("立即同步", true)],
-                    |p, value| p.instant = value,
-                    cx,
-                ),
-                self.toggle("同步图片", |p| &mut p.pictures, cx),
-            ],
-        );
-        let status = if !p.clipboard {
-            "请先开启右上角的共享剪贴板。"
-        } else if self.state.peer.is_none() {
-            "连接后即可共享剪贴板。"
-        } else {
-            &self.state.clipboard
-        };
-        let copy = primary("copy", "写入本机剪贴板")
-            .disabled(self.state.peer.is_none() || !p.clipboard)
-            .on_click(cx.listener(|app, _, _, cx| {
-                let text = app.draft.read(cx).value().to_string();
-                app.action(Action::Copy(text), cx);
-            }));
-        let editor = card(dark)
-            .pt(px(12.))
-            .child(
-                Textarea::new(&self.draft)
-                    .aria_label("要复制的文本")
-                    .h(px(80.)),
+    // The local device always uses the accent, including in the reverse direction.
+    pub(super) fn sharing_direction(&self, dark: bool, send: bool, controls: Div) -> Div {
+        let state = &self.state;
+        let endpoint = |local: bool| {
+            let name = if local {
+                state.name.as_str()
+            } else {
+                state
+                    .peer
+                    .as_deref()
+                    .or_else(|| state.paired.as_ref().map(|p| p.name.as_str()))
+                    .unwrap_or(tr("对方"))
+            };
+            let color = if local { rgb(ACCENT) } else { muted(dark) };
+            let icon = div()
+                .v_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .w(px(20.))
+                        .h(px(13.))
+                        .border(px(1.6))
+                        .border_color(color)
+                        .rounded(px(2.)),
+                )
+                .child(
+                    div()
+                        .w(px(if local == cfg!(target_os = "macos") {
+                            24.
+                        } else {
+                            7.
+                        }))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(color),
+                );
+            div().h_flex().min_w_0().gap(px(6.)).child(icon).child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(name.to_owned()),
             )
+        };
+        let arrow = div()
+            .h_flex()
+            .flex_1()
+            .min_w(px(22.))
+            .text_color(muted(dark))
+            .child(div().flex_1().h(px(1.)).bg(muted(dark).alpha(0.6)))
+            .child(div().ml(px(-3.)).text_size(px(20.)).child("›"));
+        card(dark)
+            .min_w_0()
+            .flex_1()
             .child(
                 line()
-                    .child(hint(dark, status.to_owned()).flex_1().min_w_0())
-                    .child(copy),
-            );
-        stack()
-            .child(directions)
-            .child(titled("选项", options))
-            .child(titled("复制文本", editor))
+                    .gap(px(8.))
+                    .child(endpoint(send))
+                    .child(arrow)
+                    .child(endpoint(!send)),
+            )
+            .child(divider(dark))
+            .child(controls)
     }
 
     pub(super) fn file_tabs(&self, dark: bool, tab: Entity<bool>, cx: &mut Context<Self>) -> Div {
@@ -117,9 +167,18 @@ impl Desktop {
                 .on_drop(cx.listener(|app, paths: &ExternalPaths, _, cx| {
                     app.send(paths.paths().to_vec(), cx)
                 }))
-                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().font_weight(FontWeight::MEDIUM).child(tr(title)))
                 .when(!disabled, |el| el.child(hint(dark, "可一次发送多个项目")));
-        let mut send = row("发送文件").gap(px(8.));
+        let mut send = line().gap(px(8.)).child(
+            div()
+                .v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(tr("发送文件"))
+                .when_some(state.peer.clone(), |el, name| {
+                    el.child(literal_hint(dark, name).truncate())
+                }),
+        );
         for (label, kind) in [
             ("选择文件…", Choose::Files),
             ("选择文件夹…", Choose::Folders),
@@ -130,10 +189,7 @@ impl Desktop {
                     .on_click(cx.listener(move |app, _, _, cx| app.choose(kind, cx))),
             );
         }
-        card(dark)
-            .pb(px(12.))
-            .child(send.child(self.switch("发送文件", |p| &mut p.send_files, cx)))
-            .child(zone)
+        card(dark).pb(px(12.)).child(send).child(zone)
     }
 
     fn file_clipboard(&self, dark: bool, cx: &mut Context<Self>) -> Div {
@@ -148,11 +204,18 @@ impl Desktop {
         if let Some((token, count)) = &state.paste {
             let token = token.clone();
             paste = paste.child(
-                primary("paste-files", format!("粘贴 {count} 个文件"))
-                    .disabled(disabled || !p.receive_clip || !p.receive_files)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.action(Action::PasteFiles(token.clone()), cx)
-                    })),
+                primary(
+                    "paste-files",
+                    if p.language == 1 {
+                        format!("Paste ({count})")
+                    } else {
+                        format!("粘贴 {count} 个文件")
+                    },
+                )
+                .disabled(disabled || !p.receive_clip || !p.receive_files)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.action(Action::PasteFiles(token.clone()), cx)
+                })),
             );
         }
         let instructions = if !p.clipboard {
@@ -209,7 +272,7 @@ impl Desktop {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, progress)| {
-                        let (label, fraction) = progress.as_ref()?;
+                        let (item, fraction) = progress.as_ref()?;
                         let color = if i == 1 {
                             good(dark)
                         } else if state.paused {
@@ -222,7 +285,7 @@ impl Desktop {
                                 .v_flex()
                                 .gap(px(5.))
                                 .pb(px(12.))
-                                .child(hint(dark, label.clone()))
+                                .child(literal_hint(dark, progress_text(item, i == 1)))
                                 .child(
                                     div()
                                         .w_full()
@@ -241,12 +304,12 @@ impl Desktop {
                     }),
             )
             .when(!state.files.is_empty(), |card| {
-                card.child(hint(dark, state.files.clone()).pb(px(10.)))
+                card.child(hint(dark, i18n::status(&state.files)).pb(px(10.)))
             })
             .when_some(state.last_received.clone(), |card, path| {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 card.child(divider(dark)).child(
-                    row(format!("最近接收：{name}")).child(
+                    literal_row(format!("{}{name}", tr("最近接收："))).child(
                         button("reveal-received", "在文件夹中显示")
                             .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path))),
                     ),
@@ -257,11 +320,7 @@ impl Desktop {
     fn file_settings(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let p = &state.settings;
-        let instructions = if cfg!(windows) {
-            "在文件资源管理器中，按 Ctrl+Alt+C 直接共享选中的文件，按 Ctrl+Alt+V 将对方的文件粘贴到当前文件夹。"
-        } else {
-            "在 Finder 中，按 Control+Option+C 直接共享选中的文件，按 Control+Option+V 将对方的文件粘贴到当前文件夹。"
-        };
+        let instructions = crate::shortcuts::file_hint(p);
         let shortcuts = card(dark)
             .child(self.toggle("使用系统文件快捷键", |p| &mut p.file_shortcuts, cx))
             .child(hint(dark, instructions))
@@ -316,19 +375,49 @@ impl Desktop {
         } else {
             "尚未选择".to_owned()
         };
-        let folder = line().child(details(dark, "保存到", path)).child(
-            button("directory", "更改…")
-                .disabled(self.saving || state.port == 0)
-                .on_click(cx.listener(|app, _, _, cx| app.choose(Choose::Destination, cx))),
-        );
+        let folder = line()
+            .child(
+                div()
+                    .v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .child(tr("保存到"))
+                    .child(literal_hint(dark, path).truncate()),
+            )
+            .child(
+                button("directory", "更改…")
+                    .disabled(self.saving || state.port == 0)
+                    .on_click(cx.listener(|app, _, _, cx| app.choose(Choose::Destination, cx))),
+            );
+        let outgoing = div()
+            .v_flex()
+            .child(self.toggle("发送文件", |p| &mut p.send_files, cx))
+            .child(divider(dark))
+            .child(
+                row("共享文件夹").child(
+                    button("open-folders", "设置")
+                        .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Folders, cx))),
+                ),
+            );
+        let incoming = div()
+            .v_flex()
+            .child(receive)
+            .child(divider(dark))
+            .child(folder);
+        let directions = div()
+            .h_flex()
+            .w_full()
+            .gap(px(14.))
+            .child(self.sharing_direction(dark, true, outgoing))
+            .child(self.sharing_direction(dark, false, incoming));
         stack()
             .child(self.send_zone(dark, cx))
-            .child(titled("传输", self.transfers(dark, cx)))
+            .child(self.file_clipboard(dark, cx))
+            .child(directions)
             .when(!state.drag.is_empty(), |el| {
                 el.child(note(state.drag.clone(), false))
             })
-            .child(titled("接收", rows(dark, [receive, folder])))
-            .child(self.file_clipboard(dark, cx))
+            .child(titled("传输", self.transfers(dark, cx)))
             .child(self.history(dark, cx))
     }
 }
