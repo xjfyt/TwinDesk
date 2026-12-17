@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>TwinDeskRustService</key><integer>1</integer>
+    <key>NSServices</key>
+    <array><dict>
+        <key>NSMenuItem</key><dict><key>default</key><string>使用 TwinDesk 发送</string></dict>
+        <key>NSMessage</key><string>runWorkflowAsService</string>
+        <key>NSIconName</key><string>NSActionTemplate</string>
+        <key>NSSendFileTypes</key><array><string>public.item</string><string>public.folder</string></array>
+    </dict></array>
+</dict>
+</plist>
