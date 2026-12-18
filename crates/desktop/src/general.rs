@@ -42,7 +42,7 @@ impl Desktop {
             startup = startup.child(resident.startup_row(cx));
         }
         if ready {
-            startup = startup.child(self.toggle("关闭窗口后继续运行", |p| &mut p.keep_running, cx));
+            startup = startup.child(self.toggle("关闭窗口后继续运行", flag!(keep_running), cx));
         } else {
             startup = startup.child(row("后台菜单不可用，关闭窗口将退出应用"));
         }
@@ -81,15 +81,15 @@ impl Desktop {
             .child(self.appearance(dark, cx))
             .child(card(dark).child(self.language_picker(dark, cx)))),
             ("启动与窗口", group()
-            .child(startup.child(self.toggle("自动重新连接", |p| &mut p.auto_reconnect, cx)))
+            .child(startup.child(self.toggle("自动重新连接", flag!(auto_reconnect), cx)))
             .when(self.resident.is_some(), |el| el.child(note(dark, placement)))),
             ("跨屏输入",
                 card(dark)
-                    .child(self.toggle("共享触控板手势", |p| &mut p.gestures, cx))
-                    .child(self.toggle("切换对方的输入法", |p| &mut p.input_source, cx)),
+                    .child(self.toggle("共享触控板手势", flag!(gestures), cx))
+                    .child(self.toggle("切换对方的输入法", flag!(input_source), cx)),
             ),
             ("文件共享", group()
-            .child(card(dark).child(self.toggle("保留最近的传输记录", |p| &mut p.save_history, cx)))
+            .child(card(dark).child(self.toggle("保留最近的传输记录", flag!(save_history), cx)))
             .child(note(
                 dark,
                 "本机最多保留 50 条已完成的收发记录。关闭后清空记录，已接收的文件会保留。",
@@ -98,11 +98,8 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         {
             let unlock = &self.state.unlock;
-            let mut group = card(dark).child(self.toggle(
-                "用 Touch ID 解锁已配对的电脑",
-                |p| &mut p.touch_id,
-                cx,
-            ));
+            let mut group =
+                card(dark).child(self.toggle("用 Touch ID 解锁已配对的电脑", flag!(touch_id), cx));
             if self.state.settings.touch_id {
                 let id = unlock.request.clone();
                 let label = if id.is_some() {
@@ -149,9 +146,7 @@ impl Desktop {
             }
             sections.push(("生物识别", group));
         }
-        if !cfg!(target_os = "linux") {
-            sections.push(("系统集成", self.integration(dark, window, cx)));
-        }
+        sections.push(("系统集成", self.integration(dark, window, cx)));
         sections.extend([
             ("软件更新", self.updates(dark, window, cx)),
             ("关于", about),

@@ -7,7 +7,10 @@ mod diagnostics;
 mod folders;
 mod media;
 mod notifications;
+mod outbox;
+pub(super) use outbox::OutboxSelection;
 mod overview;
+mod phone;
 mod sharing;
 
 use super::{Choose, Desktop, Page};
@@ -142,11 +145,7 @@ fn input_path(state: &twindesk_runtime::View) -> &'static str {
 }
 
 fn visible_page(page: Page) -> bool {
-    match page {
-        Page::Professional => cfg!(windows),
-        Page::Overview | Page::Notifications => twindesk_runtime::device::SUPPORTED,
-        _ => true,
-    }
+    page != Page::Professional || cfg!(windows)
 }
 
 fn gradient(a: u32, b: u32, angle: f32) -> Background {
@@ -207,7 +206,11 @@ static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
-type Flag = fn(&mut Preferences) -> &mut bool;
+#[derive(Clone, Copy)]
+pub(super) struct Flag {
+    pub(super) get: fn(&Preferences) -> bool,
+    pub(super) set: fn(&mut Preferences, bool),
+}
 pub(super) type Sections = Vec<(&'static str, Div)>;
 
 #[derive(Clone, Copy)]
@@ -457,9 +460,11 @@ impl Desktop {
         Switch::new(label)
             .accessibility_label(tr(label))
             .color(rgb(ACCENT))
-            .checked(*field(&mut self.state.settings.clone()))
+            .checked((field.get)(&self.state.settings))
             .disabled(self.saving || self.state.port == 0)
-            .on_click(cx.listener(move |app, on: &bool, _, cx| app.save(|p| *field(p) = *on, cx)))
+            .on_click(
+                cx.listener(move |app, on: &bool, _, cx| app.save(|p| (field.set)(p, *on), cx)),
+            )
     }
 
     pub(super) fn toggle(&self, label: &'static str, field: Flag, cx: &mut Context<Self>) -> Div {
@@ -471,6 +476,10 @@ impl Desktop {
             self.quick_history = false;
             self.page = page;
             self.forget = false;
+            self.forget_phone = false;
+            self.discard_outbox = None;
+            self.outbox_selection = Default::default();
+            self.delivery_selection.clear();
             self.message.clear();
             cx.notify();
         }
@@ -487,6 +496,10 @@ impl Desktop {
         let has_focus = focus.is_focused(window) && window.last_input_was_keyboard();
         let status = if state.code.is_some() {
             "请核对配对码"
+        } else if state.presentation_until.is_some() {
+            "演示勿扰"
+        } else if state.peer.is_some() && state.stats.pressure >= 2 {
+            "已连接 · 网络拥塞"
         } else if state.peer.is_some() {
             "已连接"
         } else if !state.connection.is_empty() && state.connection != "等待连接" {
@@ -494,7 +507,7 @@ impl Desktop {
         } else {
             "未连接"
         };
-        let color = if state.code.is_some() || state.port == 0 {
+        let color = if state.code.is_some() || state.port == 0 || state.stats.pressure >= 2 {
             rgb(0xffb340)
         } else if state.peer.is_some() {
             good(dark)
@@ -566,13 +579,15 @@ impl Desktop {
                 nav = nav.child(divider(dark).m(px(8.)));
             }
             let enabled = match page {
-                Page::Overview => state.device.link.is_some(),
+                Page::Overview => !state.device.links.is_empty(),
                 Page::Media => state.media.active || !state.media.streams.is_empty(),
                 Page::Mouse => p.mouse,
                 Page::Keyboard => p.keyboard,
                 Page::Clipboard => p.clipboard,
                 Page::Notifications => {
-                    p.device.send_notifications || p.device.receive_notifications
+                    p.device.send_notifications
+                        || p.device.receive_notifications
+                        || p.device.receive_original_notifications
                 }
                 Page::Files => p.send_files || p.receive_files,
                 Page::Folders => {
@@ -582,6 +597,12 @@ impl Desktop {
                 }
                 Page::Professional => state.professional.active,
                 _ => false,
+            };
+            let pending = match page {
+                Page::Files => state.outbox.items.paths.len(),
+                Page::Clipboard => state.outbox.items.texts.len(),
+                Page::Overview => state.device.links.len(),
+                _ => 0,
             };
             let active = self.page == page;
             let handle = focus.clone();
@@ -610,7 +631,17 @@ impl Desktop {
                     }))
                     .child(nav_icon(index, dark))
                     .child(div().flex_1().min_w_0().truncate().child(tr(label)))
-                    .when(enabled, |el| {
+                    .when(pending > 0, |el| {
+                        el.child(
+                            div()
+                                .rounded_full()
+                                .px(px(6.))
+                                .bg(rgba(0x0a84ff26))
+                                .text_size(px(12.))
+                                .child(pending.to_string()),
+                        )
+                    })
+                    .when(enabled && pending == 0, |el| {
                         el.child(dot(
                             if page == Page::Media && state.media.active {
                                 rgb(0xff453a)
@@ -684,7 +715,7 @@ impl Desktop {
             Page::Mouse => "将指针移出屏幕边缘，切换到另一台电脑。",
             Page::Keyboard => "在指针所在的电脑上输入。",
             Page::Clipboard => "在一台电脑上复制，在另一台电脑上粘贴。",
-            Page::Notifications => "在这里查看来自另一台电脑的通知。",
+            Page::Notifications => "在这里查看来自主连接设备的通知。",
             Page::Files if cfg!(target_os = "linux") => {
                 "选择文件和文件夹发送，或拖到下方的发送区域。"
             }
@@ -693,9 +724,9 @@ impl Desktop {
             _ => "",
         };
         let master: Option<(&str, Flag)> = match self.page {
-            Page::Mouse => Some(("共享鼠标", |p| &mut p.mouse)),
-            Page::Keyboard => Some(("共享键盘", |p| &mut p.keyboard)),
-            Page::Clipboard => Some(("共享剪贴板", |p| &mut p.clipboard)),
+            Page::Mouse => Some(("共享鼠标", flag!(mouse))),
+            Page::Keyboard => Some(("共享键盘", flag!(keyboard))),
+            Page::Clipboard => Some(("共享剪贴板", flag!(clipboard))),
             _ => None,
         };
         div()
@@ -841,7 +872,7 @@ impl Desktop {
         {
             let mut group = card(dark).child(self.toggle(
                 "允许配对的 Mac 用 Touch ID 解锁",
-                |p| &mut p.touch_id,
+                flag!(touch_id),
                 cx,
             ));
             if state.settings.touch_id {
@@ -947,6 +978,13 @@ impl Desktop {
                     ),
             );
         }
+        if let Some((name, code)) = &self.state.phone.code {
+            content = content.child(
+                self.phone_pairing(dark, name, code, cx)
+                    .mx(px(inset))
+                    .mb(px(8.)),
+            );
+        }
         content = content.child(self.header(dark, cx).mx(px(inset)).with_animation(
             ("page-heading", self.page as usize),
             Animation::new(Duration::from_millis(320)),
@@ -969,7 +1007,7 @@ impl Desktop {
                 ),
             );
         }
-        let mut settings = false;
+        let mut file_tab = sharing::Tab::Transfer;
         let sections = match self.page {
             Page::Overview => vec![("", self.overview(dark, window, cx))],
             Page::Connection => self.connection(dark, window, cx),
@@ -982,16 +1020,17 @@ impl Desktop {
             Page::Folders => vec![("", self.folders(dark, window, cx))],
             Page::Diagnostics => vec![("", self.diagnostics(dark, window, cx))],
             Page::Files => {
-                let tab = window.use_keyed_state("file-settings", cx, |_, _| false);
-                settings = *tab.read(cx);
+                let tab =
+                    window.use_keyed_state("file-settings", cx, |_, _| sharing::Tab::Transfer);
+                file_tab = *tab.read(cx);
                 content = content.child(self.file_tabs(dark, tab, cx).mx(px(inset)).mb(px(10.)));
-                vec![("", self.files(dark, settings, cx))]
+                vec![("", self.files(dark, file_tab, cx))]
             }
             Page::General => self.general(dark, window, cx),
         };
         // Only the groups are scroll children. This keeps the title, switches and
         // pending confirmation in reach, including when a new code arrives.
-        let id = self.page as usize * 2 + usize::from(settings);
+        let id = self.page as usize * 3 + file_tab as usize;
         let scroll = window
             .use_keyed_state(("page-scroll", id), cx, |_, _| ScrollHandle::new())
             .read(cx)

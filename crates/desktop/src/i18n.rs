@@ -59,6 +59,25 @@ pub fn status(text: &str) -> String {
     if !ENGLISH.get() {
         return text.to_owned();
     }
+    if let Some(n) = text
+        .strip_prefix("已发送 ")
+        .and_then(|s| s.strip_suffix(" 个文件"))
+    {
+        return format!("Files sent: {n}");
+    }
+    if let Some((index, name)) = text
+        .strip_prefix("等待对方接收（")
+        .and_then(|s| s.split_once("）："))
+    {
+        return format!("Waiting for the peer ({index}): {name}");
+    }
+    if let Some((total, failed)) = text
+        .strip_prefix("本批 ")
+        .and_then(|s| s.strip_suffix(" 个发送失败"))
+        .and_then(|s| s.split_once(" 个文件，"))
+    {
+        return format!("Files: {total} · Failed: {failed}");
+    }
     if let Some(path) = text.strip_prefix("已接收：") {
         return format!("Received: {path}");
     }
@@ -121,6 +140,66 @@ fn english(text: &str) -> Option<&'static str> {
         "请使用有效的 HTTP 或 HTTPS 链接" => "Enter a valid HTTP or HTTPS link",
         "在浏览器打开" => "Open in browser",
         "忽略" => "Dismiss",
+        "手机文件" => "Phone files",
+        "已邀请" => "Invited",
+        "用作主连接" => "Use as main device",
+        "已用作主连接" => "Main device",
+        "仅传文件可用下方「手机文件」" => "For files only, use Phone files below",
+        "请在「手机文件」中连接，保留主配对。" => {
+            "Use Phone files to keep your main pairing."
+        }
+        "请先处理主连接的配对请求。" => "Respond to the main pairing request first.",
+        "请与手机核对六位数字。此配对仅用于文件收发。" => {
+            "Check all six digits on the phone. This pairing is for files only."
+        }
+        "手机单独配对，不影响主连接。沿用「文件共享」的收发开关和接收目录。" => {
+            "Pair a phone separately and keep your main connection. File sharing settings and the receive folder apply."
+        }
+        "请在手机上打开 TwinDesk，选择名称以「· Mobile」结尾的电脑。" => {
+            "In TwinDesk on the phone, select the computer whose name ends in “· Mobile”."
+        }
+        "请先在「文件共享」开启发送或接收文件。" => {
+            "Enable sending or receiving in File sharing first."
+        }
+        "请在同一局域网的手机上打开 TwinDesk。" => {
+            "Open TwinDesk on a phone on this network."
+        }
+        "仅移除手机文件配对" => "Forget the file pairing only",
+        "请先移除原手机" => "Forget the other phone first",
+        "邀请手机" => "Invite phone",
+        "发送暂存架给手机" => "Send shelf to phone",
+        "取消手机传输" => "Cancel phone transfers",
+        "将发送暂存架中的全部项目，请先核对文件和接收设备。" => {
+            "Check the files and recipient first. All items on the shelf will be sent."
+        }
+        "发送给主设备" => "Send to main device",
+        "无法读取手机配对" => "Cannot read the phone pairing.",
+        "无法移除手机配对" => "Cannot remove the phone pairing.",
+        "未能发出邀请，请刷新后重试" => {
+            "Could not send the invitation. Refresh and try again."
+        }
+        "等待手机连接" => "Waiting for the phone",
+        "手机文件连接已中断" => "Phone file connection interrupted",
+        "手机邀请已超时" => "Phone invitation timed out",
+        "手机文件服务不可用" => "Phone file sharing unavailable",
+        "等待对方确认…" | "已确认，等待对方确认" => {
+            "Waiting for the other device to confirm…"
+        }
+        "会话繁忙或已结束" => "Session busy or closed",
+        "文件已加入发送队列" => "Files queued",
+        "已取消文件传输" => "File transfer cancelled",
+        "已暂停文件发送" => "Sending paused",
+        "继续发送文件" => "Sending resumed",
+        "对方已暂停发送" => "The sender paused the transfer.",
+        "对方已继续发送" => "The sender resumed the transfer.",
+        "对方已取消发送" => "The sender cancelled the transfer.",
+        "对方已取消接收" => "The recipient cancelled the transfer.",
+        "对方不允许接收文件" => "Receiving files is disabled on the other device.",
+        "文件发送已关闭" => "Sending files is disabled.",
+        "发送队列已满或选择的文件过多" => {
+            "The send queue is full or too many files were selected."
+        }
+        "文件发送超时，已取消此批文件" => "Transfer timed out. Batch cancelled.",
         "文件暂存架" => "File shelf",
         "拖到这里暂存，发送时读取原文件。退出后清空列表。" => {
             "Drop files here to stage them. Files are read when sent. The list clears on quit."
@@ -144,16 +223,8 @@ fn english(text: &str) -> Option<&'static str> {
         "接收需允许对方控制、开启接收文件并设置目录。对方拖入后松开鼠标，文件保存在接收目录的新子目录中。暂不支持从远端拖回本机。" => {
             "Allow peer control, enable file receiving and choose a folder. Files dropped here by the peer are saved in a new subfolder. Dragging files back while controlling the peer is unavailable."
         }
-        "Ctrl+Shift+F12 互切两台远端" => "Ctrl+Shift+F12 to switch between peers",
         "关闭互切" => "Disable shortcut",
         "启用互切" => "Enable shortcut",
-        "启用触边和互切" => "Enable edge and shortcut",
-        "三台电脑都要开启键盘共享。控制任一远端时，按下并松开组合键即可切到另一台。拖放期间不可用。" => {
-            "Enable keyboard sharing on all three computers. While controlling a peer, press and release the shortcut to switch to the other peer. Unavailable during drag and drop."
-        }
-        "按下并松开 Ctrl+Shift+F12 可直接控制主设备。" => {
-            "Press and release Ctrl+Shift+F12 to control the primary peer directly."
-        }
         "从指定方向的最外侧屏幕边缘进入额外电脑，屏幕接缝不会触发。回到本机后可从原方向进入主设备。" => {
             "Cross the outermost edge on the selected side to reach the additional computer. Seams between displays do not trigger a switch. Return here to cross to the primary peer."
         }
@@ -243,8 +314,8 @@ fn english(text: &str) -> Option<&'static str> {
         "在安装向导中确认后，向导会暂时停止本机正在运行的登录服务，更新后自动恢复。" => {
             "With your confirmation, setup will temporarily stop the running sign-in service on this PC and restart it after the update."
         }
-        "请先结束活动任务、取回键鼠并关闭额外连接，旧版安装包还需断开主连接" => {
-            "Finish active tasks, return input here and close extra connections. Older installers require disconnecting first."
+        "请先结束活动任务、取回键鼠并关闭手机文件和额外连接，旧版安装包还需断开主连接" => {
+            "Finish active tasks, return input here and close Phone files and any extra connection. Older installers also require disconnecting the main device."
         }
         "安装时会暂时断开主连接，两端重新启动后按原设置自动重连。" => {
             "Setup interrupts the main connection. Reconnection follows your settings once both apps are running."
@@ -797,9 +868,6 @@ fn english(text: &str) -> Option<&'static str> {
             "Select a computer above or connect by address."
         }
         "在「附近」选择一台电脑进行配对。" => "Choose a nearby computer to pair.",
-        "在这里查看来自另一台电脑的通知。" => {
-            "See notifications from your other computer."
-        }
         "选择要与已配对电脑共享的文件夹。" => {
             "Choose folders to share with the paired computer."
         }
@@ -1181,6 +1249,697 @@ fn english(text: &str) -> Option<&'static str> {
         "移除登记…" => "Remove enrollment…",
         "添加 Mac…" => "Add Mac…",
         "锁屏解锁" => "Unlock",
+        "主设备" => "Primary",
+        "第三台" => "Extra",
+        "请先返回本机再调整布局。" => "Return control here before editing the layout.",
+        "拖动任一设备调整方位，拖到另一台上可交换位置。点按空位移动主设备。偏移只影响主设备。" => {
+            "Drag either peer to move it or drop it on the other to swap. Click an empty spot to move the primary peer. Offset applies only to the primary peer."
+        }
+        "电脑布局" => "Computer layout",
+        "请先连接主设备。" => "Connect the primary peer first.",
+        "请先返回本机再切换目标。" => "Return here to switch targets.",
+        "请等待服务操作完成。" => "Wait for the service operation to finish.",
+        "在「鼠标」中开启共享鼠标和使用本机控制对方。" => {
+            "In Mouse, enable mouse sharing and control of the other computer."
+        }
+        "请先在「鼠标」中解除锁定。" => "Unlock input in Mouse first.",
+        "请先停止手柄直通。" => "Stop gamepad forwarding first.",
+        "两台电脑方位相同，分开后可设置触边。" => {
+            "Place peers on different sides to use a second edge."
+        }
+        "额外触边需要普通桌面助手。" => {
+            "A second edge requires the standard desktop helper."
+        }
+        "请先关闭蓝牙键鼠。" => "Turn off Bluetooth input first.",
+        "请先清除逐屏映射。" => "Clear individual display mappings first.",
+        "请确认主设备已允许控制，且双方的键鼠助手已就绪。" => {
+            "Check that the primary peer allows control and both input helpers are ready."
+        }
+        "请检查屏幕连接和助手状态，并停止手柄控制。" => {
+            "Check the display connection and helper status, and stop gamepad control."
+        }
+        "交换方位" => "Swap sides",
+        "移到对面" => "Move extra opposite",
+        "两台电脑的相对位置" => "Peer positions",
+        "两台电脑方位相同" => "Peers share a side",
+        "调整布局或手动切换目标会关闭本次触边和互切。" => {
+            "Changing the layout or selecting a target manually disables the second edge and shortcut."
+        }
+        "切换目标后，再点按「立即接管」或从对应边缘进入。" => {
+            "Select this target, then click Take control or cross its edge."
+        }
+        "正在控制第三台电脑" => "Controlling the extra computer",
+        "第三台电脑已选中，键鼠在本机" => "Extra computer selected · Input is local",
+        "正在交接键鼠…" => "Switching input…",
+        "互切两台远端" => "Switch between peers",
+        "三台电脑均需开启键盘共享。控制任一远端时，按 Ctrl+Shift+F12 或 Ctrl+Shift+鼠标中键，全部松开后切换。拖放或按住其他键时不可用。" => {
+            "Enable keyboard sharing on all three computers. While controlling either peer, press Ctrl+Shift+F12 or Ctrl+Shift+middle click. Release all keys and buttons to switch. Unavailable while dragging or holding other keys."
+        }
+        "按下并松开 Ctrl+Shift+F12 或 Ctrl+Shift+鼠标中键可直接控制主设备。" => {
+            "Press and release Ctrl+Shift+F12 or Ctrl+Shift+middle click to control the primary peer."
+        }
+        "搜索文件名或相对路径" => "Search name or relative path",
+        "最近归档" => "Newest",
+        "大文件优先" => "Largest",
+        "另存到…" => "Save to…",
+        "保存归档副本" => "Save archived copy",
+        "恢复副本会参与同步。另存到其他位置可单独保留副本。同名时自动编号。" => {
+            "Restored copies sync. Save elsewhere to keep a separate copy. Name conflicts are numbered."
+        }
+        "请选择同步目录和共享目录以外的位置" => {
+            "Choose a location outside the synced and shared folders."
+        }
+        "恢复位置已改变" => "The restore destination has changed.",
+        "归档选择已过期" => "This version is no longer available. Refresh the list.",
+        "归档文件已改变" => "The archived file has changed.",
+        "归档记录过多，请在恢复目录中整理" => {
+            "Too many versions. Organize the recovery folder to continue."
+        }
+        "手机相册" => "Phone gallery",
+        "仅本次连接浏览照片和视频，手机可能从云端下载。" => {
+            "Browse for this session only. The phone may download items from the cloud."
+        }
+        "浏览相册" => "Browse photos",
+        "关闭相册" => "Close gallery",
+        "正在读取手机相册…" => "Loading phone gallery…",
+        "请在手机上确认照片权限。" => "Allow photo access on your phone.",
+        "请在手机系统设置中允许 TwinDesk 访问照片后刷新。" => {
+            "Allow TwinDesk to access photos in your phone settings, then refresh."
+        }
+        "仅显示手机已授权的照片和视频。" => {
+            "Only permitted photos and videos are shown."
+        }
+        "请求照片权限" => "Request photo access",
+        "视频" => "Video",
+        "照片" => "Photo",
+        "导入原件" => "Import original",
+        "手机相册响应超时，请刷新。" => {
+            "Phone gallery timed out. Refresh to try again."
+        }
+        "手机连接繁忙，请重试。" => "The phone connection is busy. Try again.",
+        "已请求原件，请在手机文件传输中查看接收结果。" => {
+            "Original requested. Check the phone transfer status for the result."
+        }
+        "手机已关闭相册共享。" => "Gallery sharing was turned off on the phone.",
+        "手机相册列表无效，请刷新。" => {
+            "Invalid phone gallery list. Refresh to try again."
+        }
+        "手机没有可显示的照片或视频。" => "No photos or videos are available.",
+        "已连接 · ReZume 网页接续" => "Connected · ReZume web links",
+        "已连接 · 等待对方声明可用功能" => {
+            "Connected · Waiting for available features"
+        }
+        "连接主设备后，可发送网页、在线文档和带进度的视频链接。" => {
+            "Connect your main device to share pages, online documents or video links with timestamps."
+        }
+        "对方尚未声明链接接续能力。原版客户端请开启 ReZume。" => {
+            "Link sharing is not available yet. On the original client, turn on ReZume."
+        }
+        "从剪贴板填入" => "Paste link",
+        "剪贴板中需要一条完整的 HTTP 或 HTTPS 链接" => {
+            "Copy a single HTTP or HTTPS link first."
+        }
+        "请让对方在 ReZume 中开启接收网页。" => {
+            "Ask the other device to allow incoming web links in ReZume."
+        }
+        "待打开 · 保留 10 分钟，断开即清空" => {
+            "Pending · Expires in 10 minutes or on disconnect"
+        }
+        "全部忽略" => "Dismiss all",
+        "全部" => "All",
+        "文本" => "Text",
+        "图片" => "Images",
+        "双向" => "Both",
+        "已选" => "Selected",
+        "多选文本" => "Select texts",
+        "合并复制" => "Copy together",
+        "合并复制按点选顺序换行，仅复制到本机。" => {
+            "Copy locally in selection order, separated by line breaks."
+        }
+        "所选记录已变化，请取消后重新选择" => {
+            "Selection changed. Cancel and select again."
+        }
+        "合并后超过 256 KiB，请减少所选文本" => {
+            "Combined text exceeds 256 KiB. Select fewer entries."
+        }
+        "请选择 2 至 20 条文本" => "Choose 2 to 20 text entries.",
+        "清空输入" => "Clear input",
+        "写入后将按剪贴板设置同步。" => {
+            "Your clipboard sync settings apply to this copy."
+        }
+        "主连接快照" => "Primary connection snapshot",
+        "摘要仅含版本、系统、状态和指标，复制后可能随剪贴板同步。" => {
+            "Only version, system, status and metrics are copied. Clipboard sync may share this report."
+        }
+        "近 60 秒往返延迟 P50 / P95" => "RTT P50 / P95 · 60 s",
+        "键鼠队列峰值 · 当前 / 近 60 秒" => "Input queue peak · latest / 60 s",
+        "本机监听尚未就绪" => "Local listener not ready",
+        "若持续未就绪，请检查是否已有 TwinDesk 正在运行。" => {
+            "If this continues, check whether another copy of TwinDesk is running."
+        }
+        "附近设备发现失败" => "Nearby discovery failed",
+        "可在「连接」中手动输入对方地址。检查两台设备是否在同一局域网。" => {
+            "Enter the peer address under Connect. Check that both devices are on the same network."
+        }
+        "等待配对确认" => "Pairing pending",
+        "请在「连接」中核对两端的六位数字。" => {
+            "Open Connect and compare the six digits on both screens."
+        }
+        "主设备未连接" => "Primary peer offline",
+        "连接后会自动采集延迟、键鼠队列和传输速率。" => {
+            "Connect to measure latency, input queue depth and transfer rates."
+        }
+        "键鼠队列曾接近满载" => "Recent input backlog",
+        "近一分钟内本机队列曾达到 75%。可暂停大文件发送，观察一分钟后峰值是否下降。" => {
+            "The local queue reached at least 75% in the last minute. Try pausing large uploads and compare the peak after a minute."
+        }
+        "心跳延迟偏高" => "High heartbeat latency",
+        "往返延迟中位数达到 80 毫秒。试用有线网络，或暂停大流量任务后对比。" => {
+            "Median round-trip time reached at least 80 ms. Try a wired connection or compare with large transfers paused."
+        }
+        "心跳延迟波动较大" => "Variable heartbeat latency",
+        "P95 比中位数高至少 50 毫秒。请对比空闲和传输期间的延迟。" => {
+            "P95 is at least 50 ms above the median. Compare idle latency with latency during transfers."
+        }
+        "键鼠已回退到 WSS" => "Input using WSS fallback",
+        "键鼠仍可通过加密连接发送。如有卡顿，请检查局域网是否允许 UDP 通信。" => {
+            "Input can still use the encrypted connection. If it lags, check whether the network allows UDP."
+        }
+        "最近一次文件传输使用了备用通道" => "Last transfer used a fallback path",
+        "传输仍可继续。若速度较慢，请确认两端版本及本地网络访问权限。" => {
+            "Transfers can continue. If they are slow, check both app versions and local network permissions."
+        }
+        "等待有效的心跳样本" => "Waiting for heartbeat samples",
+        "收集到至少 5 次近期心跳回复后评估延迟。" => {
+            "Latency is assessed after at least five recent samples."
+        }
+        "暂未检测到明显拥堵" => "No clear sign of congestion",
+        "心跳延迟反映连接的往返时间。键鼠响应还受系统负载和显示延迟影响。" => {
+            "Heartbeat latency measures round-trip time. System load and display latency also affect input response."
+        }
+        "待发箱最多 64 项，请检查路径或分批添加" => {
+            "Outbox holds 64 items. Check the paths or add fewer items."
+        }
+        "最多保存 8 条非空草稿，每条不超过 16 KiB" => {
+            "Keep up to 8 non-empty drafts of up to 16 KiB each."
+        }
+        "待发内容已改变，请重新操作" => "The outbox changed. Try again.",
+        "请先恢复或清除无法读取的待发箱" => {
+            "Recover or clear the unreadable outbox first."
+        }
+        "无法读取加密待发箱，请检查系统密钥或重试" => {
+            "Cannot read the encrypted outbox. Check your system key or retry."
+        }
+        "无法保存待发箱，原清单未改变" => {
+            "Could not save the outbox. The original list is unchanged."
+        }
+        "请先将键鼠切回本机并完成配对" => {
+            "Return control here and finish pairing first."
+        }
+        "正在处理…" => "Working…",
+        "本机加密保存" => "Encrypted locally",
+        "仅本次运行" => "In memory only",
+        "重试" => "Retry",
+        "清除待发箱…" => "Clear outbox…",
+        "确认清除文件清单与草稿" => "Delete list and drafts",
+        "保存上方文字" => "Save draft",
+        "请输入非空文字，最多 16 KiB" => "Enter text up to 16 KiB.",
+        "添加暂存架内容" => "Add from shelf",
+        "最多 8 条。载入后可编辑，重连时不会自动写入剪贴板。" => {
+            "Keep up to 8 editable drafts. Reconnecting never writes to your clipboard."
+        }
+        "载入" => "Load",
+        "请先清空上方输入框，以免覆盖正在编辑的文字" => {
+            "Clear the editor first to avoid overwriting your text."
+        }
+        "离线草稿" => "Offline drafts",
+        "仅保存路径。重连后请核对原件再发送，确认收到后可移除。" => {
+            "Only paths are saved. Check originals before sending. Remove entries after delivery."
+        }
+        "前往连接" => "Connect",
+        "全部发给主设备" => "Send all to primary",
+        "离线待发箱" => "Offline outbox",
+        "手机照片权限已变更，请刷新。" => {
+            "Photo access changed. Refresh the gallery."
+        }
+        "请先配对主设备，再使用离线待发箱。" => {
+            "Pair a primary device to use the offline outbox."
+        }
+        "拖到这里加入待发箱，或从暂存架添加" => {
+            "Drop items here or add them from the shelf"
+        }
+        "拖到这里暂存，连接后手动发送" => {
+            "Drop here to stage. Send manually after connecting."
+        }
+        "离线暂存" => "Stage offline",
+        "仅本机可用。要在退出后保留路径，请在离线待发箱中添加。" => {
+            "Staged locally. Add to the offline outbox to keep paths after quitting."
+        }
+        "连接已改变，请核对接收设备后再发送" => {
+            "Connection changed. Check the recipient before sending."
+        }
+        "移除配对也会清除离线待发箱和文字草稿，原文件不受影响。" => {
+            "Forgetting this device clears its outbox and text drafts. Original files are kept."
+        }
+        "松开按键，朝本机快速推过远端屏幕边缘的中间三分之一，直达另一台电脑。慢推或从边缘其他位置返回本机。" => {
+            "Release all buttons and keys. Push quickly toward this computer across the middle third of the peer’s edge to reach the other peer. Move slowly or cross elsewhere on that edge to return here."
+        }
+        "请将两台远端分别放在本机的左右或上下两侧。" => {
+            "Place the two peers on opposite sides, left and right or above and below."
+        }
+        "请在「触边切换」中将「按住键跨屏」设为「无」。" => {
+            "In Edge switching, set Hold to cross to None."
+        }
+        "请先启用互切，再按需开启快速穿屏。" => {
+            "Enable the shortcut first, then turn on fast crossing if desired."
+        }
+        "布局或连接已改变，请重新操作。" => {
+            "Layout or connection changed. Try again."
+        }
+        "第三台方位" => "Extra position",
+        "撤销触边和互切" => "Disable peer switching",
+        "要使用互切和快速穿屏，请在三台电脑上开启键盘共享。" => {
+            "Enable keyboard sharing on all three computers for shortcuts and fast crossing."
+        }
+        "请先启用触边，再按需开启互切和快速穿屏。" => {
+            "Enable the second edge before enabling shortcuts or fast crossing."
+        }
+        "关闭快速穿屏" => "Disable fast crossing",
+        "开启快速穿屏" => "Enable fast crossing",
+        "鼠标快速穿屏" => "Fast mouse crossing",
+        "关闭快速穿屏会保留快捷键互切。关闭互切也会关闭快速穿屏。" => {
+            "Disabling fast crossing keeps the shortcut. Disabling the shortcut also turns off fast crossing."
+        }
+        "黄色短线标出快速穿屏区域。" => "Yellow bars mark the fast crossing zones.",
+        "请先返回本机并启用互切" => "Return here and enable the shortcut first.",
+        "清除选择" => "Clear selection",
+        "全选本页" => "Select page",
+        "导入所选" => "Import selected",
+        "下载" => "Download",
+        "下载所选" => "Download selected",
+        "浏览手机文件" => "Phone storage",
+        "浏览文件" => "Browse files",
+        "关闭浏览" => "Close browser",
+        "请求文件权限" => "Request file access",
+        "正在读取手机目录…" => "Loading phone folder…",
+        "只读浏览。Android 11 及以上需所有文件访问权限，iOS 仅限 TwinDesk 文件夹。" => {
+            "Read-only browsing. Android 11 or later requires All files access. iOS shares only the TwinDesk folder."
+        }
+        "Android 需要所有文件访问权限。也可以直接在手机上发送文件。" => {
+            "Android requires All files access. You can also send files from your phone."
+        }
+        "此手机或应用版本不支持文件浏览，请在手机上发送文件。" => {
+            "This phone or app version does not support browsing. Send files from your phone."
+        }
+        "部分项目可能未显示。手机最多返回 5000 项，隐藏文件和不安全的路径会被跳过。" => {
+            "Some items may be missing. The phone returns up to 5,000 items. Hidden files and unsafe paths are skipped."
+        }
+        "已请求所选文件，请在手机文件传输中查看接收结果。" => {
+            "Files requested. Check the phone transfer status for the result."
+        }
+        "手机已关闭文件浏览。" => "File browsing was turned off on the phone.",
+        "手机文件权限已变更，请刷新。" => {
+            "File access changed. Refresh to check again."
+        }
+        "手机未响应或目录过大，请刷新或在手机上发送文件。" => {
+            "The phone did not respond or the folder is too large. Refresh or send files from your phone."
+        }
+        "手机目录列表无效，请刷新。" => {
+            "Invalid phone folder listing. Refresh to try again."
+        }
+        "无法打开手机目录，请返回上一级或刷新。" => {
+            "Unable to open this phone folder. Go up one level or refresh."
+        }
+        "没有可显示的文件。" => "No files to display.",
+        "请在手机上确认权限，返回 TwinDesk 后刷新。" => {
+            "Allow access on your phone, return to TwinDesk and refresh."
+        }
+        "已连接 · 通知同步" => "Connected · Notifications",
+        "接收原版客户端的通知" => "Receive from the original client",
+        "显示原版通知预览" => "Show previews from the original client",
+        "原版客户端可能发送所有通知正文。请先在对方设备排除敏感应用。这里只显示已选应用的新通知，不发送本机通知。" => {
+            "The original client may send full notification text from all apps. Exclude sensitive apps there first. Only new alerts from selected apps appear here. This device sends nothing back."
+        }
+        "连接要授权的设备后即可开启同步。" => {
+            "Connect to the device you want to authorize to enable sync."
+        }
+        "等待对方声明通知同步能力。" => {
+            "Waiting for notification support on the other device."
+        }
+        "初次收到时只列出应用标识。选中后，后续通知才会出现在这里，不显示系统横幅。" => {
+            "The first alert only adds the app to this list. Select it to see future alerts here, without system banners."
+        }
+        "请在对方设备选择发送应用。Linux 仅在此窗口显示通知。" => {
+            "Choose apps to share on the other device. Linux shows notifications only in this window."
+        }
+        "临时接收" => "Temporary",
+        "临时接收的文字不能收藏" => "Temporary text cannot be pinned.",
+        "离线文字仅在本次连接的最近记录中可用" => {
+            "Offline text is available in Recent for this connection only."
+        }
+        "最近记录容量不足，未接收离线文字" => {
+            "No space left in Recent for offline text."
+        }
+        "对方未允许仅接收至最近记录" => "The peer does not accept history-only text.",
+        "离线文字无效或超出容量" => "Invalid or oversized offline text.",
+        "剪贴板内容过大，已跳过" => "Clipboard item is too large. Skipped.",
+        "无效的剪贴板文本" => "Invalid clipboard text.",
+        "发送队列繁忙，请稍后重试" => "Send queue busy. Try again later.",
+        "文字已加入发送队列，对方可在最近记录中查看" => {
+            "Text queued for the other device’s Recent list."
+        }
+        "接收离线文字" => "Receive offline text",
+        "需开启剪贴板接收和最近记录，并取消暂停。" => {
+            "Enable clipboard receiving and Recent, then resume recording."
+        }
+        "仅加到本次连接的最近记录，不写入剪贴板。关闭后清除临时记录。" => {
+            "Keep text in Recent for this session only. Leaves the clipboard unchanged. Turn off to clear temporary items."
+        }
+        "请输入有效文字，最多 256 KiB" => "Enter valid text up to 256 KiB.",
+        "发送至对方最近记录" => "Send to peer’s Recent",
+        "发送上方文字" => "Send text above",
+        "请先开启共享本机剪贴板。" => "Turn on clipboard sharing first.",
+        "仅供本次连接查看，不写入双方剪贴板。" => {
+            "Available for this session only. Neither clipboard changes."
+        }
+        "需对方使用支持临时记录的版本并开启「接收离线文字」。" => {
+            "The peer needs a compatible version with Receive offline text enabled."
+        }
+        "正在扫描本机同步目录…" => "Scanning the local sync folder…",
+        "监听文件变化 · 每 90 秒复查" => {
+            "Watching for changes · Recheck every 90 seconds"
+        }
+        "定时检查 · 每 20 秒一次" => "Checking every 20 seconds",
+        "立即比对" => "Check now",
+        "无法确定当前用户的分享目录或程序路径" => {
+            "Could not locate your user data directory or the app."
+        }
+        "已有同名分享入口或目录不安全，请检查 Nautilus 和 Thunar 配置" => {
+            "A sharing action already exists or a folder is unsafe. Check your Nautilus and Thunar settings."
+        }
+        "分享入口不完整或指向旧位置，请重新开启" => {
+            "The sharing action is missing or outdated. Turn it on again."
+        }
+        "无法读写分享入口，请检查用户目录权限" => {
+            "Cannot access sharing actions. Check your user directory permissions."
+        }
+        "文件管理器发送菜单" => "File manager actions",
+        "在 Nautilus 的「脚本」中选 Send with TwinDesk，或在 Thunar 中使用「发送到」。只处理本机路径，发送前需确认。" => {
+            "Choose Scripts → Send with TwinDesk in Nautilus or Send To in Thunar. Review and confirm local files before sending."
+        }
+        "加入文件暂存架" => "Add to shelf",
+        "当前无法直接发送。仅在本机暂存路径，连接后请在「文件共享」选择设备并手动发送。" => {
+            "Sending is unavailable. Keep these paths on this computer, then select a device in File sharing and send them manually."
+        }
+        "已放入本机暂存架，尚未发送" => "Added to the local shelf. Nothing was sent.",
+        "在这里查看来自主连接设备的通知。" => {
+            "See notifications from your primary device."
+        }
+        "请先返回本机并完成连接操作" => {
+            "Return control here and finish connecting first."
+        }
+        "手机正在发送或已暂停，请稍后再试" => {
+            "A phone transfer is active or paused. Try again later."
+        }
+        "一次最多向手机发送 64 项" => "Send up to 64 items at a time to your phone.",
+        "请选择本机文件或文件夹" => "Select local files or folders.",
+        "暂时无法发送，请检查输入归属与传输状态" => {
+            "Check local control and transfer status before sending."
+        }
+        "拖到这里发送给手机，最多 64 项" => {
+            "Drop here to send up to 64 items to your phone"
+        }
+        "拖到这里发送给这台电脑" => "Drop here to send to this computer",
+        "全选" => "Select all",
+        "取消全选" => "Deselect all",
+        "移除所选" => "Remove selected",
+        "发送所选" => "Send selected",
+        "请先开启发送文件" => "Enable file sending first.",
+        "一次最多选择 10000 项，请分批发送" => "Send up to 10,000 items per batch.",
+        "请输入有效的 IPv4 地址，例如 192.168.1.8" => {
+            "Enter a valid IPv4 address such as 192.168.1.8."
+        }
+        "请先在 Finder 或文件资源管理器里复制文件（最多 10000 个）" => {
+            "Copy up to 10,000 files in your file manager first."
+        }
+        "配对已结束" => "Pairing ended",
+        "文件队列不可用" => "File queue unavailable",
+        "增量导入" => "Import new photos",
+        "选择相簿" => "Choose album",
+        "已导入" => "Imported",
+        "已跳过" => "Skipped",
+        "未导入" => "Not imported",
+        "取消导入" => "Cancel import",
+        "返回相册" => "Back to gallery",
+        "按相簿导入照片，已导入且仍保存在接收目录的照片会跳过。" => {
+            "Import photos by album. Skip previously imported photos still in the receive folder."
+        }
+        "每次最多请求 32 张，检查最新 1024 张。原件可能需要从云端下载。" => {
+            "Each run checks the newest 1,024 photos and requests up to 32. Originals may download from the cloud."
+        }
+        "增量导入已超时，请重新选择相簿。" => {
+            "Import timed out. Choose the album again."
+        }
+        "导入记录已满，已停止。" => "Import history is full. Import stopped.",
+        "已检查所选相簿。" => "Finished checking the selected album.",
+        "手机未能发送照片，请稍后重试。" => {
+            "The phone could not send the photo. Try again later."
+        }
+        "手机相簿列表无效，请重试。" => "Invalid album list. Try again.",
+        "无法读取导入记录或接收目录，请检查后重试。" => {
+            "Check the import history and receive folder, then try again."
+        }
+        "暂无可导入的相簿。" => "No albums are available to import.",
+        "本次只检查了相簿最新的 1024 项。" => {
+            "Only the newest 1,024 items in this album were checked."
+        }
+        "本次已达 32 张，可再次点击继续导入。" => {
+            "Reached the 32-photo limit. Click again to continue."
+        }
+        "正在导入新增照片…" => "Importing new photos…",
+        "正在检查已导入的照片…" => "Checking previously imported photos…",
+        "正在读取相簿…" => "Loading albums…",
+        "照片已接收，但导入记录未保存。请检查接收目录。" => {
+            "Photo received, but the import history could not be saved. Check the receive folder."
+        }
+        "请选择相簿，仅导入照片，不含视频。" => {
+            "Choose an album. Only photos will be imported."
+        }
+        "本机会记录照片标识、文件名、大小、时间和接收目录以避免重复导入。忘记手机时会清除记录，保留照片。" => {
+            "To avoid duplicates, this computer stores photo IDs, file names, sizes, timestamps and the receive folder. Forgetting the phone clears these records and keeps the photos."
+        }
+        "收起工具" => "Hide tools",
+        "读取标签页与设置视频进度" => "Browser tabs and playback time",
+        "请先清空链接，再读取标签页。" => "Clear the link before reading a tab.",
+        "正在读取标签页…" => "Reading tab…",
+        "页面或链接已变化，未填入。" => {
+            "The page or link changed. Nothing was inserted."
+        }
+        "已填入，请核对地址后发送。" => "Check the link before sending.",
+        "读取失败，请检查浏览器和权限，或粘贴链接。" => {
+            "Check the browser and permissions, or paste the link."
+        }
+        "点击浏览器名称，仅读取一次当前标签的地址。请核对窗口和隐私标签。" => {
+            "Choose a browser to read the current tab address once. Check open windows and private tabs first."
+        }
+        "视频进度" => "Playback time",
+        "写入链接" => "Apply to link",
+        "请检查视频地址和播放时间。" => "Check the video link and playback time.",
+        "输入秒数、分:秒或时:分:秒，支持哔哩哔哩、YouTube、Vimeo 等。" => {
+            "Enter seconds, mm:ss or hh:mm:ss. Supports Bilibili, YouTube, Vimeo and more."
+        }
+        "清理预览" => "Cleanup preview",
+        "预览清理" => "Preview cleanup",
+        "确认永久删除" => "Permanently delete",
+        "仅永久删除预览中所有页的旧版本，每个路径保留最新归档。无法撤销。" => {
+            "Permanently delete older versions on all preview pages. The latest archive for each path is kept. This cannot be undone."
+        }
+        "每次最多清理 128 个版本。归档有变化或无法确认时会跳过。" => {
+            "Up to 128 versions per batch. Changed or unverifiable archives are skipped."
+        }
+        "正在搜索最近记录…" => "Searching Recent…",
+        "等待对方确认剪贴板接收设置。" => {
+            "Waiting for the peer’s clipboard preferences."
+        }
+        "对方未开启剪贴板接收。请在对方设备开启接收。" => {
+            "Turn on clipboard receiving on the other device to send copies."
+        }
+        "对方暂不接收图片，仍可发送文字。" => {
+            "The other device accepts text but isn't receiving images."
+        }
+        "允许收发" => "Send and receive",
+        "仅发送" => "Send only",
+        "仅接收" => "Receive only",
+        "共享范围" => "Sharing permissions",
+        "查看本机收发设置和其他已连接设备的权限。" => {
+            "Review sending, receiving and access for connected devices."
+        }
+        "查看" => "View",
+        "管理" => "Manage",
+        "允许双向控制" => "Control in both directions",
+        "仅控制对方" => "Control the other device only",
+        "仅允许对方控制" => "Allow incoming control only",
+        "只读共享和双向同步" => "Read-only sharing and two-way sync",
+        "正在共享本机影音" => "Streaming from this computer",
+        "正在接收影音" => "Receiving media",
+        "等待确认或启动" => "Waiting for approval or startup",
+        "未共享" => "Not sharing",
+        "主设备 · 以下为本机设置，实际收发还需对方支持并允许。" => {
+            "Main device · These are local settings. Your peer must also support and allow sharing."
+        }
+        "关闭剪贴板和通知发送" => "Turn off clipboard and notification sending",
+        "单向发送文件 · 已授权键鼠切换" => {
+            "Send files only · Input switching allowed"
+        }
+        "仅发送文件" => "Send files only",
+        "相册增量导入" => "Import new photos",
+        "相册浏览" => "Photo browsing",
+        "只读目录浏览" => "Read-only file browsing",
+        "仅文件传输" => "File transfers only",
+        "无法载入上次文件传输，请检查配置目录和系统钥匙串" => {
+            "Could not restore the previous transfer. Check the profile folder and Keychain."
+        }
+        "无法保存文件传输断点，请检查配置目录空间和系统钥匙串" => {
+            "Could not save transfer progress. Check available space and Keychain."
+        }
+        "已授权键鼠切换" => "Input switching allowed",
+        "正在收发影音" => "Sending and receiving media",
+        "正在发送图片" => "Sending image",
+        "正在接收图片" => "Receiving image",
+        "已发送剪贴板图片" => "Clipboard image sent",
+        "已接收剪贴板图片" => "Clipboard image received",
+        "已发送剪贴板文本" => "Clipboard text sent",
+        "已接收剪贴板文本" => "Clipboard text received",
+        "对方已停止接收这张图片" => "The peer stopped receiving this image.",
+        "图片接收中断，请重新复制" => "Image transfer stalled. Copy it again.",
+        "剪贴板发送超时" => "Clipboard transfer timed out.",
+        "剪贴板图片分片无效或已过期" => "Invalid or expired clipboard image chunk.",
+        "本机剪贴板已更新，已跳过旧内容" => "A newer local copy replaced this one.",
+        "网络波动 · 优先保障键鼠" => "Unstable network · Input prioritized",
+        "网络拥塞 · 优先保障键鼠" => "Congestion · Input prioritized",
+        "文件和文件夹传输会适当降速，连接稳定后自动逐步提速。" => {
+            "File and folder transfers slow down and gradually speed up again when the connection stabilizes."
+        }
+        "文件和文件夹传输会进一步降速，网络恢复后自动提速。若拥塞持续，可暂停大文件发送。" => {
+            "File and folder transfers slow down further and speed up automatically as the network recovers. If congestion persists, try pausing large uploads."
+        }
+        "当前未限速" => "No active speed limit",
+        "心跳抖动" => "RTT jitter",
+        "未回心跳等待" => "Oldest pending",
+        "累计受限时间" => "Time limited",
+        "演示勿扰" => "Presentation mode",
+        "15 分钟" => "15 min",
+        "30 分钟" => "30 min",
+        "60 分钟" => "60 min",
+        "结束勿扰" => "End now",
+        "暂停主连接的剪贴板自动发送和通知转发，静音通知横幅并拒绝新影音邀请。" => {
+            "Pause automatic clipboard sharing and notification forwarding on the main connection. Mute notification banners and decline new media invitations."
+        }
+        "接收、手动发送、文件传输和现有影音继续。到时或断开即结束，按最新设置运行。" => {
+            "Receiving, manual sending, file transfers and active streams continue. Your latest settings apply when time runs out or you reconnect."
+        }
+        "演示勿扰期间暂停通知发送。" => {
+            "Notification forwarding is paused in presentation mode."
+        }
+        "演示勿扰期间仅在此窗口显示对方通知。" => {
+            "In presentation mode, incoming notifications appear only in this window."
+        }
+        "已连接 · 网络拥塞" => "Connected · Congested",
+        " · 等待传输进度" => " · Waiting for progress",
+        " · 正在校验和保存" => " · Verifying and saving",
+        "网络不稳定，已优先保障键鼠。连接稳定后自动提速。" => {
+            "Input has priority while the network is unstable. Transfers will speed up automatically."
+        }
+        "文件接收停滞，已保留断点，等待对方继续发送" => {
+            "Receive stalled. Progress was saved. Waiting for the sender to resume."
+        }
+        "文件接收停滞，等待对方重新发起" => {
+            "Receive stalled. Waiting for the sender to restart."
+        }
+        "正在核验文件断点，请稍候" => "Verifying the partial file…",
+        "文件接收暂无新数据，正在等待对方" => {
+            "No new data yet. Waiting for the sender."
+        }
+        "文件传输停滞，已暂停发送。检查连接后点「继续发送」" => {
+            "Transfer stalled and paused. Check your connection, then click Resume."
+        }
+        "文件发送通道繁忙，正在等待队列恢复" => {
+            "Waiting for the send queue to clear."
+        }
+        "正在等待对方核验续传断点" => {
+            "Waiting for the recipient to verify the partial file."
+        }
+        "正在等待对方接收文件" => "Waiting for the recipient to accept the file.",
+        "正在核验本机文件断点" => "Verifying the local partial file.",
+        "文件已发出，正在等待对方确认保存" => {
+            "File sent. Waiting for the recipient to confirm the save."
+        }
+        "正在等待本机读取文件" => "Waiting for a local file read.",
+        "等待保存确认超时，未重发，请检查接收端" => {
+            "Save confirmation timed out. Check the receiving device before resending."
+        }
+        "文件发送超时，已停止此批文件" => {
+            "Sending timed out. This batch was stopped."
+        }
+        "发送所选文字" => "Send selected text",
+        "临时接收的文字不能转发" => "Temporary received text cannot be forwarded.",
+        "所选文字超过发送上限，请减少选择" => {
+            "The selection exceeds your sending limit. Select fewer items."
+        }
+        "按点选顺序发至对方最近记录，不改写双方剪贴板。" => {
+            "Send in selection order to their Recent list. Neither clipboard will change."
+        }
+        "所选文字已加入发送队列，双方剪贴板保持不变" => {
+            "Selected text queued. Neither clipboard was changed."
+        }
+        "选择 1 至 20 条发送，或 2 至 20 条合并复制" => {
+            "Select 1–20 items to send or 2–20 to copy together."
+        }
+        "无法识别本机版本，请查看发布记录" => {
+            "Unknown local version. Check the releases page."
+        }
+        "近期没有找到适用的桌面版本" => "No matching recent desktop release found.",
+        "启动时和每 12 小时检查更新" => {
+            "Check for updates at startup and every 12 hours"
+        }
+        "仅接收正式版更新" => "Stable updates only",
+        "接收 Beta 和正式版更新" => "Beta and stable updates",
+        "手机正在传输或当前无法访问相簿，已停止自动导入。" => {
+            "Automatic import stopped because the phone is busy or the album is unavailable."
+        }
+        "已检查 128 页，更早的照片请手动选择。" => {
+            "Checked 128 pages. Select older photos manually."
+        }
+        "本轮结束，可从当前位置继续补导。" => {
+            "This pass is complete. Continue from here to import older photos."
+        }
+        "已请求 32 张，自动导入已停止。" => {
+            "Automatic import stopped after requesting 32 photos."
+        }
+        "自动导入中，5 分钟后检查新照片。" => {
+            "Automatic import is on. Checking again in 5 minutes."
+        }
+        "继续补导" => "Continue import",
+        "仅本次连接，每 5 分钟检查最新 64 张，最多 12 轮、32 张。关闭相册即停止。" => {
+            "This session only. Checks the latest 64 photos every 5 minutes for up to 12 checks and 32 requests. Close the gallery to stop."
+        }
+        "增量导入每轮最多请求 32 张，可继续补导更早的照片。原件可能需要从云端下载。" => {
+            "Import up to 32 photos per pass. Continue to import older photos. Originals may need to download from the cloud."
+        }
+        "自动收新图从开启时算起，仅本次连接，每 5 分钟检查一次，最多 12 轮、32 张。" => {
+            "Auto-import checks for new photos every 5 minutes during this session, up to 12 checks and 32 requests."
+        }
+        "自动收新图" => "Auto-import new",
+        "多设备发送" => "Send to multiple devices",
+        "已提交" => "Queued",
+        "设备重复，已跳过" => "Skipped duplicate device",
+        "选中至少两个设备后，可一次选择文件或文件夹。下方各行仍单独发送。" => {
+            "Select two or more devices to choose files or folders once. Each row below still sends to one device."
+        }
+        "发给所选设备，含手机时最多 64 项" => {
+            "Send to selection (phone limit: 64 items)"
+        }
+        "发给所选设备" => "Send to selected devices",
         _ => return None,
     })
 }

@@ -1,5 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+// Project one boolean for rendering. A switch must not clone every list of
+// app permissions, shortcuts and paths just to read a checkbox.
+macro_rules! flag {
+    ($($field:ident).+) => {
+        $crate::view::Flag {
+            get: |p| p.$($field).+,
+            set: |p, value| p.$($field).+ = value,
+        }
+    };
+}
+
+mod delivery;
 mod display_setup;
 mod foreground;
 mod general;
@@ -39,10 +51,10 @@ enum Page {
     Files,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Choose {
-    Files,
-    Folders,
+    Files(delivery::Recipient),
+    Folders(delivery::Recipient),
     ShelfFiles,
     ShelfFolders,
     Destination,
@@ -65,6 +77,10 @@ struct Desktop {
     message: String,
     saving: bool,
     forget: bool,
+    forget_phone: bool,
+    discard_outbox: Option<u64>,
+    outbox_selection: view::OutboxSelection,
+    delivery_selection: Vec<delivery::Recipient>,
     history_expanded: bool,
     shelf: Vec<PathBuf>,
     quick_history: bool,
@@ -183,7 +199,10 @@ impl Desktop {
                             cx.quit();
                             return;
                         }
-                        if app.state.code != view.code && view.code.is_some() {
+                        if (app.state.code != view.code && view.code.is_some())
+                            || (app.state.phone.code != view.phone.code
+                                && view.phone.code.is_some())
+                        {
                             app.page = Page::Connection;
                             app.forget = false;
                         }
@@ -194,10 +213,24 @@ impl Desktop {
                         {
                             app.page = Page::General;
                         }
+                        if view.outbox.revision != app.state.outbox.revision
+                            || view.session != app.state.session
+                            || view.peer != app.state.peer
+                        {
+                            app.outbox_selection = Default::default();
+                        }
                         if view.session != app.state.session || view.peer != app.state.peer {
+                            app.discard_outbox = None;
                             app.quick_history = false;
                             app.message.clear();
                             app.forget = false;
+                        }
+                        if view.phone.session != app.state.phone.session
+                            || view.phone.active
+                            || view.phone.paired.as_ref().map(|p| &p.id)
+                                != app.state.phone.paired.as_ref().map(|p| &p.id)
+                        {
+                            app.forget_phone = false;
                         }
                         if view.save_revision != app.state.save_revision || view.port == 0 {
                             app.saving = false;
@@ -226,7 +259,7 @@ impl Desktop {
                 InputState::new(window, cx).placeholder(i18n::tr("输入 IP 地址或 IP:端口"))
             }),
             updates: updates::Updates::new(cx),
-            integration: integration::Integration::new(cx),
+            integration: integration::Integration::new(window, cx),
             access: permissions::Access::start(cx),
             system_accent: view::system_accent(),
             resident: resident::Resident::new(window, cx),
@@ -245,6 +278,10 @@ impl Desktop {
             message: String::new(),
             saving: false,
             forget: false,
+            forget_phone: false,
+            discard_outbox: None,
+            outbox_selection: Default::default(),
+            delivery_selection: Vec::new(),
             history_expanded: false,
             shelf: vec![],
             quick_history: false,
@@ -264,9 +301,9 @@ impl Desktop {
         if self.saving || self.state.port == 0 {
             return;
         }
-        let mut settings = self.state.settings.clone();
+        let mut settings = (*self.state.settings).clone();
         change(&mut settings);
-        if settings != self.state.settings {
+        if settings != *self.state.settings {
             self.submit(Command::Save(self.state.session, Box::new(settings)), cx);
         }
     }
@@ -303,17 +340,6 @@ impl Desktop {
             self.message = "请先连接另一台电脑".into();
             cx.notify();
         }
-    }
-    fn send(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if !self.state.settings.send_files {
-            self.message = "请先开启发送文件".into();
-        } else if paths.len() > 10_000 {
-            self.message = "一次最多选择 10000 项，请分批发送".into();
-        } else if !paths.is_empty() {
-            self.action(Action::Send(paths), cx);
-            return;
-        }
-        cx.notify();
     }
     fn copy_files(&mut self, cx: &mut Context<Self>) {
         let paths = cx.read_from_clipboard().and_then(|item| {
@@ -352,12 +378,11 @@ impl Desktop {
         cx.notify();
     }
     fn choose(&self, kind: Choose, cx: &mut Context<Self>) {
-        let epoch = self.state.session;
         let destination = matches!(kind, Choose::Destination);
         let shelf = matches!(kind, Choose::ShelfFiles | Choose::ShelfFolders);
         let picker = cx.prompt_for_paths(PathPromptOptions {
-            directories: !matches!(kind, Choose::Files | Choose::ShelfFiles),
-            files: matches!(kind, Choose::Files | Choose::ShelfFiles),
+            directories: !matches!(kind, Choose::Files(_) | Choose::ShelfFiles),
+            files: matches!(kind, Choose::Files(_) | Choose::ShelfFiles),
             multiple: !destination,
             prompt: Some(
                 i18n::tr(if destination || shelf {
@@ -373,14 +398,17 @@ impl Desktop {
             let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(Ok(None)) => return,
-                    Ok(Ok(Some(paths))) if shelf => app.add_shelf(paths, cx),
-                    Ok(Ok(Some(paths))) if destination => {
-                        if let Some(dir) = paths.into_iter().next() {
-                            app.save(|p| p.directory = dir, cx);
+                    Ok(Ok(Some(paths))) => match kind {
+                        Choose::ShelfFiles | Choose::ShelfFolders => app.add_shelf(paths, cx),
+                        Choose::Destination => {
+                            if let Some(dir) = paths.into_iter().next() {
+                                app.save(|p| p.directory = dir, cx);
+                            }
                         }
-                    }
-                    Ok(Ok(Some(paths))) if epoch == app.state.session => app.send(paths, cx),
-                    Ok(Ok(Some(_))) => app.message = "连接已改变，请重新选择文件".into(),
+                        Choose::Files(target) | Choose::Folders(target) => {
+                            app.send_to(&target, paths, cx)
+                        }
+                    },
                     _ => app.message = "无法打开系统选择器".into(),
                 }
                 cx.notify();
