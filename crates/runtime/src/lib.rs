@@ -6,6 +6,8 @@ mod history;
 #[cfg(windows)]
 mod machine;
 pub mod media;
+pub mod outbox;
+pub mod phone;
 mod settings;
 #[cfg(target_os = "macos")]
 mod unlock;
@@ -45,14 +47,19 @@ pub fn helper_installed() -> bool {
 
 #[derive(Clone, Default)]
 pub struct View {
+    pub presentation_until: Option<std::time::Instant>,
     pub pairing_loaded: bool,
     pub stats: link::Stats,
     pub device: device::View,
     pub media: media::View,
+    pub phone: phone::View,
+    pub outbox: outbox::View,
     pub folders: folders::View,
     pub recent: recent::View,
     pub already_running: bool,
-    pub settings: Preferences,
+    /// Shared across progress and frame snapshots. Only a settings change
+    /// publishes a new immutable copy.
+    pub settings: Arc<Preferences>,
     pub save_revision: u64,
     pub name: String,
     pub port: u16,
@@ -71,6 +78,7 @@ pub struct View {
     pub alternate_input: bool,
     pub edge_enabled: bool,
     pub peer_shortcut: bool,
+    pub peer_through: bool,
     pub controls: Controls,
     pub input: String,
     pub clipboard: String,
@@ -94,6 +102,7 @@ pub struct View {
 
 impl View {
     fn reset_session(&mut self) {
+        self.presentation_until = None;
         self.stats = Default::default();
         self.media = Default::default();
         self.device = Default::default();
@@ -105,6 +114,7 @@ impl View {
         self.alternate_input = false;
         self.edge_enabled = false;
         self.peer_shortcut = false;
+        self.peer_through = false;
         self.controls = Controls::default();
         self.via_service = false;
         self.can_drag_to_peer = false;
@@ -147,12 +157,13 @@ pub struct InputGrant {
 }
 
 pub enum Action {
+    Presentation(u16),
     SelectTarget(Option<InputTarget>),
-    ArmTarget(Option<InputTarget>, bool),
+    ArmTarget(Option<InputTarget>, bool, bool),
     WatchTarget(Sender<()>),
     AcquireTarget(InputGrant),
     Input(InputAction),
-    Handoff(Option<String>),
+    Handoff(device::Handoff),
     Device(device::Action),
     Media(media::Action),
     Folders(folders::Action),
@@ -180,6 +191,8 @@ pub enum Command {
     Professional(ProOperation),
     Refresh,
     InviteMobile(String, SocketAddrV4),
+    Phone(u64, phone::Action),
+    Outbox(u64, outbox::Edit),
     ClearHistory,
     Connect(SocketAddrV4),
     Confirm(String),
@@ -446,7 +459,9 @@ impl Runtime {
         session: u64,
         target: Option<(&Runtime, u64, twindesk_core::crossing::Side)>,
     ) -> Result<()> {
-        self.target(session, target, |target| Action::ArmTarget(target, false))
+        self.target(session, target, |target| {
+            Action::ArmTarget(target, false, false)
+        })
     }
 
     pub fn arm_peer_shortcut(
@@ -455,7 +470,28 @@ impl Runtime {
         target: (&Runtime, u64, twindesk_core::crossing::Side),
     ) -> Result<()> {
         self.target(session, Some(target), |target| {
-            Action::ArmTarget(target, true)
+            Action::ArmTarget(target, true, false)
+        })
+    }
+
+    /// Enable pointer-only switching for an already armed shortcut pair.
+    pub fn arm_peer_through(
+        &self,
+        session: u64,
+        target: (&Runtime, u64, twindesk_core::crossing::Side),
+    ) -> Result<()> {
+        {
+            let view = self.state.lock().unwrap();
+            anyhow::ensure!(
+                view.peer_shortcut
+                    && view.session == session
+                    && view.mode == Mode::Home
+                    && !view.alternate_input,
+                "请先返回本机并启用互切"
+            );
+        }
+        self.target(session, Some(target), |target| {
+            Action::ArmTarget(target, true, true)
         })
     }
 
@@ -531,7 +567,7 @@ fn clear_grants(dir: &std::path::Path, prefs: &mut Preferences, state: &State) -
             return false;
         }
         *prefs = revoked;
-        state.edit(|v| v.settings = prefs.clone());
+        state.edit(|v| v.settings = Arc::new(prefs.clone()));
     }
     true
 }
@@ -596,7 +632,7 @@ fn supervise(
     };
     let helper_installed = settings::helper().is_file();
     state.edit(|v| {
-        v.settings = prefs.clone();
+        v.settings = Arc::new(prefs.clone());
         v.history = history;
         v.name = name.clone();
         v.helper_installed = helper_installed;
@@ -612,6 +648,8 @@ fn supervise(
     let network = thread::spawn(move || link::run(config, ctrl_rx, events));
     let (refresh, watch) = flume::bounded(1);
     let mut listener = None;
+    let outbox = (!companion).then(|| outbox::Worker::start(dir.clone(), state.clone()));
+    let mut phone = (!companion).then(|| phone::Manager::new(dir.join("phone-peer"), state));
     let mut active: Option<Active> = None;
     let mut own_id = String::new();
     let mut current_peer: Option<String> = None;
@@ -630,7 +668,11 @@ fn supervise(
     };
     let mut code = None;
     let resume = twindesk_files::ResumeStore::load(&dir).unwrap_or_else(|_| {
-        state.warn("无法载入上次文件传输，请检查配置目录");
+        state.warn(if cfg!(target_os = "macos") {
+            "无法载入上次文件传输，请检查配置目录和系统钥匙串"
+        } else {
+            "无法载入上次文件传输，请检查配置目录"
+        });
         // A damaged record was consumed. Keep journaling future transfers.
         twindesk_files::ResumeStore::load(&dir).unwrap_or_default()
     });
@@ -742,11 +784,25 @@ fn supervise(
                 Command::Refresh => {
                     let _ = refresh.try_send(discovery::Request::Refresh);
                 }
+                Command::Outbox(revision, edit) => {
+                    if let Some(outbox) = &outbox {
+                        state.edit(|v| outbox.edit(v, revision, edit));
+                    }
+                }
+                Command::Phone(epoch, action) => {
+                    if let Some(phone) = &mut phone {
+                        phone.handle(epoch, action, state, &refresh);
+                    }
+                }
                 Command::InviteMobile(id, address) => {
                     let idle = {
                         let v = state.view.lock().unwrap();
                         !companion
                             && !v.professional.busy
+                            && !v.phone.active
+                            && v.phone.paired.as_ref().is_none_or(|p| p.id != id)
+                            && v.mode == Mode::Home
+                            && !v.alternate_input
                             && v.peer.is_none()
                             && v.code.is_none()
                             && v.paired.as_ref().is_none_or(|p| p.id == id)
@@ -876,6 +932,13 @@ fn supervise(
                         });
                         continue;
                     }
+                    if (next.send_files != prefs.send_files
+                        || next.receive_files != prefs.receive_files
+                        || next.directory != prefs.directory)
+                        && let Some(phone) = &mut phone
+                    {
+                        phone.close();
+                    }
                     if next.save(&dir).is_err() {
                         if active.is_some() {
                             send(link::Command::Disconnect);
@@ -904,7 +967,7 @@ fn supervise(
                         if v.settings.directory != prefs.directory {
                             v.last_received = None;
                         }
-                        v.settings = prefs.clone();
+                        v.settings = Arc::new(prefs.clone());
                         if clear {
                             v.history = History::default();
                         }
@@ -960,10 +1023,30 @@ fn supervise(
                         }));
                     }
                 }
-                link::Event::Paired(peer) => state.edit(|v| {
-                    v.paired = peer;
-                    v.pairing_loaded = true;
-                }),
+                link::Event::Paired(peer) => {
+                    // A re-pair can keep the same device ID. Invalidate old
+                    // resume entries even if the caller did not issue Forget.
+                    // The first pairing report follows cold-start journal load.
+                    let changed = {
+                        let old = state.view.lock().unwrap();
+                        old.pairing_loaded
+                            && old.paired.as_ref().map(|p| p.binding)
+                                != peer.as_ref().map(|p| p.binding)
+                    };
+                    if changed || peer.is_none() {
+                        resume.clear();
+                    }
+                    if let (Some(phone), Some(p)) = (&mut phone, &peer) {
+                        phone.primary_paired(&p.id);
+                    }
+                    state.edit(|v| {
+                        v.paired = peer;
+                        if let Some(outbox) = &outbox {
+                            outbox.bind(v);
+                        }
+                        v.pairing_loaded = true;
+                    });
+                }
                 link::Event::Code { name, code: digits } => {
                     if state.pairing_locked() {
                         send(link::Command::Cancel);
@@ -1003,7 +1086,7 @@ fn supervise(
                     }
                     state.edit(|v| {
                         v.reset_session();
-                        v.settings = prefs.clone();
+                        v.settings = Arc::new(prefs.clone());
                         v.peer = Some(name);
                         v.connection = "已连接".into();
                         let path = if lan { "局域网" } else { "直连" };
@@ -1075,13 +1158,21 @@ fn supervise(
         std::time::Duration::from_millis(100),
     );
     drop(control);
+    drop(phone);
     drop(refresh);
     drop(active);
+    if let Some(outbox) = outbox {
+        outbox.finish();
+    }
     if !prefs.recent.save {
         clear_recent();
     }
     if resume.shutdown(&dir).is_err() {
-        state.warn("无法保存文件传输断点，请检查配置目录空间");
+        state.warn(if cfg!(target_os = "macos") {
+            "无法保存文件传输断点，请检查配置目录空间和系统钥匙串"
+        } else {
+            "无法保存文件传输断点，请检查配置目录空间"
+        });
     }
     if flush.is_some() || !dirty.is_empty() {
         save_history();
@@ -1097,6 +1188,24 @@ fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_snapshots_share_settings_until_the_next_edit() {
+        let mut current = View::default();
+        Arc::make_mut(&mut current.settings)
+            .device
+            .send_apps
+            .insert("Example".into());
+        let previous = current.clone();
+        current.sending = true;
+        assert!(Arc::ptr_eq(&previous.settings, &current.settings));
+        Arc::make_mut(&mut current.settings)
+            .device
+            .send_apps
+            .clear();
+        assert!(previous.settings.device.send_apps.contains("Example"));
+        assert!(current.settings.device.send_apps.is_empty());
+    }
 
     #[test]
     fn companion_ignores_desktop_messages_and_refuses_incoming_files() {
@@ -1308,7 +1417,7 @@ mod tests {
         prefs.save(profile.path()).unwrap();
         let state = State {
             view: Arc::new(Mutex::new(View {
-                settings: prefs.clone(),
+                settings: Arc::new(prefs.clone()),
                 ..View::default()
             })),
             changed: flume::bounded(1).0,
@@ -1322,7 +1431,7 @@ mod tests {
         assert_eq!(prefs, Preferences::load(profile.path()).unwrap());
         assert!(clear_grants(profile.path(), &mut prefs, &state));
         let restored = Preferences::load(profile.path()).unwrap();
-        assert_eq!(state.view.lock().unwrap().settings, restored);
+        assert_eq!(*state.view.lock().unwrap().settings, restored);
         assert_eq!(restored.device, device::Settings::default());
         assert_eq!(restored.folders, folders::Settings::default());
         assert!(restored.sharing_peer.is_none());

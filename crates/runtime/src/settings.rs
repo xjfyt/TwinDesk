@@ -387,6 +387,10 @@ pub(crate) fn profile(companion: bool) -> Result<(PathBuf, File)> {
     if companion {
         dir.push("file-peer");
     }
+    lock_profile(dir)
+}
+
+pub(super) fn lock_profile(dir: PathBuf) -> Result<(PathBuf, File)> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

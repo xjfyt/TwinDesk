@@ -1,6 +1,9 @@
 //! One router, bounded business workers and an optional LAN biometric worker. Only
 //! local workers construct helper commands. Never pass a wire object to a
 //! helper as a local command, even if the object contains a `cmd` field.
+mod ahead;
+mod presentation;
+
 #[cfg(target_os = "macos")]
 use super::unlock;
 #[cfg(windows)]
@@ -84,6 +87,8 @@ impl Drop for Active {
     }
 }
 
+const QUEUE_TIMEOUT: Duration = Duration::from_millis(350);
+
 struct Port<C, E> {
     cmd: Sender<C>,
     events: Receiver<E>,
@@ -106,7 +111,7 @@ impl<C, E> Port<C, E> {
     fn push(&self, cmd: C) -> Result<()> {
         // A missing consumer cannot silently drop key-up, cancel or data frames.
         self.cmd
-            .send_timeout(cmd, Duration::from_millis(350))
+            .send_timeout(cmd, QUEUE_TIMEOUT)
             .map_err(|_| anyhow::anyhow!("共享队列已不可用"))
     }
 }
@@ -123,6 +128,7 @@ struct Router {
     drag: Port<drag::Command, drag::Event>,
     drag_ids: HashMap<String, HashSet<String>>,
     settings: Preferences,
+    presentation: Option<presentation::Pause>,
     mode: Mode,
 }
 
@@ -139,7 +145,7 @@ fn service_allowed(state: &State) -> bool {
 }
 
 impl Router {
-    fn wire(&mut self, m: Value) -> Result<()> {
+    fn wire(&mut self, m: Value, ahead: &mut ahead::Ahead<'_>) -> Result<()> {
         let Some(t) = m["t"].as_str() else {
             return Ok(());
         };
@@ -152,7 +158,14 @@ impl Router {
             }
             return Ok(());
         }
-        if t.starts_with("folder.") {
+        if t == "folder.chunk" {
+            ahead.chunk(
+                &self.folders.cmd,
+                folders::Command::Wire(m),
+                &self.input.cmd,
+                &self.drag_ids,
+            )
+        } else if t.starts_with("folder.") {
             self.folders.push(folders::Command::Wire(m))
         } else if matches!(t, "media.frame" | "media.audio") {
             // Late samples are expendable. Never make key release wait for a
@@ -163,7 +176,11 @@ impl Router {
             }
         } else if t.starts_with("media.") {
             self.media.push(media::Command::Wire(m))
-        } else if t.starts_with("device.") || t.starts_with("notify.") {
+        } else if t.starts_with("device.")
+            || t.starts_with("notify.")
+            || matches!(t, "rz.policy" | "rz.offer" | "rz.clear")
+            || matches!(t, "notif" | "notif.policy" | "notif.gone")
+        {
             self.device.push(device::Command::Wire(m))
         } else if t.starts_with("k.") || t.starts_with("kvm.") || matches!(t, "ping" | "pong") {
             self.input.push(input::Command::Wire(m))
@@ -219,6 +236,13 @@ impl Router {
             }
             if is_drag {
                 self.drag.push(drag::Command::Wire(m))
+            } else if t == "file.chunk" {
+                ahead.chunk(
+                    &self.files.cmd,
+                    files::Command::Wire(m),
+                    &self.input.cmd,
+                    &self.drag_ids,
+                )
             } else {
                 self.files.push(files::Command::Wire(m))
             }
@@ -229,10 +253,7 @@ impl Router {
 
     fn update(&mut self, next: Preferences) -> Result<()> {
         let old = &self.settings;
-        if old.device != next.device {
-            self.device
-                .push(device::Command::Settings(next.device.clone()))?;
-        }
+        self.update_sharing(&next, self.presentation.is_some())?;
         if old.folder_settings() != next.folder_settings() {
             self.folders
                 .push(folders::Command::Settings(next.folder_settings()))?;
@@ -252,9 +273,6 @@ impl Router {
         }
         if old.clipboard() != next.clipboard() {
             self.clip.push(clip::Command::Settings(next.clipboard()))?;
-        }
-        if old.files() != next.files() {
-            self.files.push(files::Command::Settings(next.files()))?;
         }
         if old.drag() != next.drag() {
             self.drag.push(drag::Command::Settings(next.drag()))?;
@@ -322,8 +340,32 @@ impl Router {
 struct Armed {
     target: super::InputTarget,
     token: u64,
+    shortcut: bool,
     // Sender is owned by the exact companion session, never the supervisor.
     ended: Receiver<()>,
+}
+
+impl Armed {
+    // The second opt-in must refer to the same live companion, not merely
+    // another runtime whose local session counter happens to match.
+    fn may_enable_through(&self, target: &super::InputTarget, prefs: &Preferences) -> bool {
+        use twindesk_core::crossing::Side::*;
+        self.shortcut
+            && !self.ended.is_disconnected()
+            && self.target.session == target.session
+            && self.target.side == target.side
+            && prefs.crossing_modifier == 0
+            && matches!(
+                (prefs.side, target.side),
+                (Left, Right) | (Right, Left) | (Top, Bottom) | (Bottom, Top)
+            )
+            && self
+                .target
+                .commands
+                .upgrade()
+                .zip(target.commands.upgrade())
+                .is_some_and(|(a, b)| a.same_channel(&b))
+    }
 }
 
 fn arm(
@@ -332,6 +374,7 @@ fn arm(
     target: Option<super::InputTarget>,
     token: u64,
     shortcut: bool,
+    through: bool,
 ) -> Result<Option<Armed>> {
     let mut armed = None;
     if let Some(target) = target {
@@ -354,6 +397,7 @@ fn arm(
             armed = Some(Armed {
                 target,
                 token,
+                shortcut,
                 ended,
             });
         } else {
@@ -363,10 +407,12 @@ fn arm(
     router.input.push(input::Command::ArmTarget(
         armed.as_ref().map(|a| (a.token, a.target.side)),
         shortcut && armed.is_some(),
+        through && shortcut && armed.is_some(),
     ))?;
     state.edit(|v| {
         v.edge_enabled = armed.is_some();
         v.peer_shortcut = shortcut && armed.is_some();
+        v.peer_through = through && v.peer_shortcut;
     });
     Ok(armed)
 }
@@ -586,14 +632,22 @@ fn serve(
                 drag::run(prefs.drag(), cmd, e, outgoing.clone())
             }),
             settings: prefs.clone(),
+            presentation: None,
             mode: Mode::Home,
             drag_ids: HashMap::new(),
         };
+        let mut media_pressure = 0;
         let mut meters = [Meter::default(), Meter::default()];
         let mut lending: Option<Lending> = None;
         let mut armed: Option<Armed> = None;
         let mut token = 0u64;
+        let mut ahead = ahead::Ahead::new(&incoming, &requests);
         while !requests.is_disconnected() && !incoming.is_disconnected() {
+            let wake = if router.presentation.is_some() {
+                router.presentation_tick(std::time::Instant::now(), state)?
+            } else {
+                None
+            };
             let mut selector = flume::Selector::new();
             if let Some(bound) = &armed {
                 selector = selector.recv(&bound.ended, |_| Next::Disarm);
@@ -601,12 +655,12 @@ fn serve(
             if let Some(loan) = &lending {
                 selector = selector.recv(&loan.released, |_| Next::Restore);
             }
-            let next = selector
+            let selector = selector
                 .recv(&requests, |v| v.map(Next::Request).unwrap_or(Next::Stop))
                 .recv(&router.input.events, |v| {
                     v.map(Next::Input).unwrap_or(Next::Failed)
                 })
-                .recv(&incoming, |v| v.map(Next::Wire).unwrap_or(Next::Stop))
+                .recv(ahead.next(), |v| v.map(Next::Wire).unwrap_or(Next::Stop))
                 .recv(&router.drag.events, |v| {
                     v.map(Next::Drag).unwrap_or(Next::Failed)
                 })
@@ -624,15 +678,22 @@ fn serve(
                 })
                 .recv(&router.device.events, |v| {
                     v.map(Next::Device).unwrap_or(Next::Failed)
-                })
-                .wait();
+                });
+            let next = if let Some(wake) = wake {
+                let Ok(event) = selector.wait_deadline(wake) else {
+                    continue;
+                };
+                event
+            } else {
+                selector.wait()
+            };
             match next {
                 Next::Stop => break,
                 Next::Disarm => {
                     if let Some(loan) = &mut lending {
                         loan.revoke();
                     }
-                    armed = arm(&router, state, None, token, false)?;
+                    armed = arm(&router, state, None, token, false, false)?;
                 }
                 Next::Restore => {
                     let mut loan = lending.take().unwrap();
@@ -654,7 +715,23 @@ fn serve(
                     state.edit(|v| v.alternate_input = false);
                 }
                 Next::Failed => anyhow::bail!("共享服务退出"),
-                Next::Wire(m) => router.wire(m)?,
+                Next::Wire(m) => {
+                    // Existing heartbeats carry no client data. Use them as a
+                    // cheap local retry tick without delaying control traffic.
+                    if matches!(m["t"].as_str(), Some("ping" | "pong")) {
+                        let level = state.view.lock().unwrap().stats.pressure;
+                        if level != media_pressure
+                            && router
+                                .media
+                                .cmd
+                                .try_send(media::Command::Pressure(level))
+                                .is_ok()
+                        {
+                            media_pressure = level;
+                        }
+                    }
+                    router.wire(m, &mut ahead)?;
+                }
                 #[cfg(windows)]
                 Next::Request(Request::RefreshInput) => {
                     if service_allowed(state)
@@ -671,7 +748,7 @@ fn serve(
                     let changed = p.input() != router.settings.input()
                         || p.companion_side != router.settings.companion_side;
                     if changed && armed.is_some() {
-                        armed = arm(&router, state, None, token, false)?;
+                        armed = arm(&router, state, None, token, false, false)?;
                     }
                     if let Some(loan) = &mut lending
                         && changed
@@ -684,9 +761,16 @@ fn serve(
                     }
                 }
                 Next::Request(Request::Act(action, reset)) => match action {
+                    Action::Presentation(minutes) => {
+                        if router.mode == Mode::Home && lending.is_none() {
+                            router.presentation(minutes, std::time::Instant::now(), state)?;
+                        } else {
+                            state.warn("请先将键鼠切回本机。");
+                        }
+                    }
                     Action::SelectTarget(Some(target)) if lending.is_none() => {
                         if armed.is_some() {
-                            armed = arm(&router, state, None, token, false)?;
+                            armed = arm(&router, state, None, token, false, false)?;
                         }
                         lending = lend(&router, state, &target, None)?;
                     }
@@ -695,9 +779,29 @@ fn serve(
                             loan.revoke();
                         }
                     }
-                    Action::ArmTarget(target, shortcut) if lending.is_none() => {
+                    Action::ArmTarget(None, ..) if armed.is_some() => {
+                        // Invalidate both directions before a concurrent
+                        // return can request another takeover.
+                        if let Some(loan) = &mut lending {
+                            loan.revoke();
+                        }
+                        armed = arm(&router, state, None, token, false, false)?;
+                        if lending.is_none() {
+                            router.input.push(input::Command::Home)?;
+                        }
+                    }
+                    Action::ArmTarget(Some(target), shortcut, through) if lending.is_none() => {
+                        if through
+                            && (!shortcut
+                                || !armed.as_ref().is_some_and(|a| {
+                                    a.may_enable_through(&target, &router.settings)
+                                }))
+                        {
+                            state.warn("额外设备触边不可用，请检查屏幕位置和连接");
+                            continue;
+                        }
                         token = token.wrapping_add(1);
-                        armed = arm(&router, state, target, token, shortcut)?;
+                        armed = arm(&router, state, Some(target), token, shortcut, through)?;
                     }
                     Action::SelectTarget(_)
                     | Action::AcquireTarget(_)
@@ -722,6 +826,9 @@ fn serve(
                         }
                     }
                     Action::Device(action) => router.device.push(device::Command::Act(action))?,
+                    Action::Recent(
+                        clip::recent::Action::SendText(_) | clip::recent::Action::SendSelection(_),
+                    ) if router.mode != Mode::Home || lending.is_some() => {}
                     Action::Recent(action) => router.clip.push(clip::Command::Recent(action))?,
                     #[cfg(windows)]
                     Action::Recall(id, sequence, reply) => {
@@ -809,7 +916,9 @@ fn serve(
                 Next::Media(view) => state.edit(|v| v.media = view),
                 Next::Device(view) => state.edit(|v| v.device = view),
                 Next::Clipboard(clip::Event::Files(paths)) => {
-                    router.files.push(files::Command::AutoCopy(paths))?;
+                    if router.presentation.is_none() {
+                        router.files.push(files::Command::AutoCopy(paths))?;
+                    }
                 }
                 Next::Clipboard(clip::Event::Local(sequence)) => {
                     router
@@ -904,7 +1013,7 @@ fn file_event(state: &State, meters: &mut [Meter; 2], e: files::Event) {
                 }
                 return;
             }
-            files::Event::Done(path) => {
+            files::Event::Done(path, _) => {
                 let message = format!("已接收：{}", path.display());
                 v.last_received = Some(path);
                 message
@@ -1096,4 +1205,41 @@ fn serve_companion(
         }
         Ok(())
     })
+}
+
+#[test]
+fn fast_crossing_requires_the_same_live_shortcut_grant() {
+    use twindesk_core::crossing::Side;
+    let (a, _first) = flume::bounded(1);
+    let (b, _second) = flume::bounded(1);
+    let (watch, ended) = flume::bounded(0);
+    let target = |commands: &Sender<_>, session| super::InputTarget {
+        commands: commands.downgrade(),
+        session,
+        side: Side::Right,
+    };
+    let mut prefs = Preferences {
+        side: Side::Left,
+        crossing_modifier: 0,
+        ..Preferences::default()
+    };
+    let mut bound = Armed {
+        target: target(&a, 1),
+        token: 7,
+        shortcut: false,
+        ended,
+    };
+    assert!(!bound.may_enable_through(&target(&a, 1), &prefs));
+    bound.shortcut = true;
+    assert!(bound.may_enable_through(&target(&a, 1), &prefs));
+    assert!(!bound.may_enable_through(&target(&b, 1), &prefs));
+    assert!(!bound.may_enable_through(&target(&a, 2), &prefs));
+    prefs.side = Side::Top;
+    assert!(!bound.may_enable_through(&target(&a, 1), &prefs));
+    prefs.side = Side::Left;
+    prefs.crossing_modifier = 1;
+    assert!(!bound.may_enable_through(&target(&a, 1), &prefs));
+    prefs.crossing_modifier = 0;
+    drop(watch);
+    assert!(!bound.may_enable_through(&target(&a, 1), &prefs));
 }

@@ -338,7 +338,7 @@ mod tests {
             changed: flume::bounded(1).0,
             history_dirty: flume::bounded(1).0,
         };
-        bus.edit(|v| v.settings.touch_id = true);
+        bus.edit(|v| std::sync::Arc::make_mut(&mut v.settings).touch_id = true);
         let (tx, commands) = flume::bounded(8);
         let (wire, rx) = flume::bounded(8);
         let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();

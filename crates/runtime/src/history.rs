@@ -8,7 +8,7 @@ use std::{
     io::{self, Read},
     path::Path,
     sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const LIMIT: usize = 50;
@@ -17,6 +17,28 @@ const FILE: &str = "transfers.json";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_restarts_after_a_gap_without_reusing_the_old_eta() {
+        let mut meter = Meter::default();
+        let start = Instant::now() - Duration::from_secs(10);
+        let mut point = |seconds, bytes| {
+            meter.at(
+                "one".into(),
+                bytes,
+                10_000,
+                start + Duration::from_secs(seconds),
+            )
+        };
+        assert_eq!(point(0, 0).speed, 0);
+        assert_eq!(point(1, 1000).speed, 1000);
+        let stalled = point(6, 1000);
+        assert!(stalled.waiting());
+        assert_eq!(stalled.speed, 0);
+        assert_eq!(point(8, 1100).speed, 0);
+        assert_eq!(point(9, 1200).speed, 100);
+        assert_eq!(point(10, 50).speed, 0);
+    }
 
     #[test]
     fn history_drops_paths_and_old_entries_and_can_be_erased() {
@@ -32,7 +54,7 @@ mod tests {
         assert_eq!(saved.len(), 50);
         assert_eq!(saved[0].name, "51.txt");
         assert_eq!(saved[49].bytes, 2);
-        view.settings.save_history = false;
+        std::sync::Arc::make_mut(&mut view.settings).save_history = false;
         view.history = History::default();
         view.completed("skip.txt", false, 9);
         save(dir.path(), &view.history).unwrap();
@@ -103,6 +125,7 @@ pub(super) fn save(dir: &Path, entries: &History) -> io::Result<()> {
 
 #[derive(Default)]
 pub(super) struct Meter {
+    advanced: Option<(u64, Instant)>,
     sample: Option<(String, u64, u64, Instant)>,
     speed: f64,
 }
@@ -128,18 +151,48 @@ pub struct Progress {
     pub bytes: u64,
     pub total: u64,
     pub speed: u64,
+    advanced: Instant,
+}
+
+const STALE: Duration = Duration::from_secs(3);
+
+impl Progress {
+    /// The worker reports byte progress, not a timer. Hide stale estimates
+    /// during a network gap without spawning another task per transfer.
+    pub fn waiting(&self) -> bool {
+        self.advanced.elapsed() >= STALE
+    }
 }
 
 impl Meter {
     pub fn progress(&mut self, name: String, bytes: u64, total: u64) -> Progress {
-        let now = Instant::now();
+        self.at(name, bytes, total, Instant::now())
+    }
+
+    fn at(&mut self, name: String, bytes: u64, total: u64, now: Instant) -> Progress {
         let title = filename(&name);
+        let mut advanced = now;
         match &mut self.sample {
             Some((key, length, previous, time))
-                if key == &name && total == *length && bytes > 0 && *previous <= bytes =>
+                if key == &name
+                    && total == *length
+                    && bytes > 0
+                    && self.advanced.is_some_and(|(last, _)| last <= bytes) =>
             {
+                if let Some((last, at)) = self.advanced
+                    && last == bytes
+                {
+                    advanced = at;
+                }
                 let elapsed = now.duration_since(*time).as_secs_f64();
-                if elapsed >= 0.35 {
+                if self
+                    .advanced
+                    .is_some_and(|(_, at)| now.duration_since(at) >= STALE)
+                {
+                    self.speed = 0.;
+                    *previous = bytes;
+                    *time = now;
+                } else if elapsed >= 0.35 && bytes > *previous {
                     let rate = (bytes - *previous) as f64 / elapsed;
                     self.speed = if self.speed == 0. {
                         rate
@@ -155,7 +208,9 @@ impl Meter {
                 self.sample = Some((name, total, bytes, now));
             }
         }
+        self.advanced = Some((bytes, advanced));
         Progress {
+            advanced,
             title,
             bytes,
             total,
