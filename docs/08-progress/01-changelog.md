@@ -5,7 +5,7 @@
 
 ## 一、TD-011 至 TD-111 桌面协作与移动端
 
-以下变更纳入桌面 0.1.0，实际发布状态见[版本列表](https://github.com/xjfyt/TwinDesk/releases)。测试范围见[迭代台账](04-iteration-ledger.md)。
+2026-12-18 已发布[桌面正式版 0.1.0](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.0) 和[移动测试版 3.3.5 Build 4](https://github.com/xjfyt/TwinDesk/releases/tag/mobile-v3.3.5-build.4)。测试范围见[迭代台账](04-iteration-ledger.md)。
 
 **TD-106 至 TD-111 正式版与多端协作**。仓库更名为 xjfyt/TwinDesk，Beta.7 及以前的用户请手动下载新包升级一次。正式版仅检查稳定更新。文件可选一次、分别发送给多个已核对的目标。手机相簿新增继续补导和限时自动收新图。影音持续拥塞时可降至 240p，每秒两帧，macOS 新增 Metal 图像处理。两端程序和各自的助手应配套更新。
 

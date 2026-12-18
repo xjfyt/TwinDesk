@@ -3,7 +3,7 @@
 > **对应代码** — `crates/desktop/`、`crates/runtime/`、`scripts/build-helper.*`、`scripts/package-windows.ps1`、`scripts/package-linux.sh`、`.github/workflows/mobile.yml`
 >
 > **维护提示** — 派生来源、默认共享行为、平台范围、构建入口或交付状态变化时更新本文
-> **最后验证** — 2026-12-18（源码与文档核对；默认行为变更待双机验收）
+> **最后验证** — 2026-12-18（桌面 0.1.0 和移动端 3.3.5 Build 4 发布包与清单核对，跨机实测待完成）
 
 本项目是开源项目 [TwinDesk](https://github.com/InukaAsith/TwinDesk.git) 的 Rust 重写与衍生版本：上游版本 3.3.5，固定提交 `3f1671592f6dd94fff7ad9b9904aca481a447766`，本项目与其派生的上游部分均按 GNU GPL v3 授权，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
@@ -97,6 +97,8 @@ Windows x64 与 ARM64 安装包均内置 Full KVM 组件：
 
 ## 四、下载与安装
 
+[桌面正式版 0.1.0](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.0) · [Android 和 iOS 测试包 3.3.5 Build 4](https://github.com/xjfyt/TwinDesk/releases/tag/mobile-v3.3.5-build.4) · [首次连接](docs/02-getting-started/01-first-connection.md)
+
 [![桌面构建](https://github.com/xjfyt/TwinDesk/actions/workflows/desktop.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk/actions/workflows/desktop.yml)
 
 ### 1、桌面版
@@ -128,7 +130,7 @@ Windows 新安装默认使用 `%ProgramFiles%\TwinDesk`。程序名、开始菜�
 
 [![移动端构建](https://github.com/xjfyt/TwinDesk/actions/workflows/mobile.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk/actions/workflows/mobile.yml)
 
-在 [Releases](https://github.com/xjfyt/TwinDesk/releases) 选择 **TwinDesk Mobile**。移动端单独编译上游 3.3.5 原生客户端，版本号与桌面版独立。
+在 [TwinDesk Mobile 发布页](https://github.com/xjfyt/TwinDesk/releases?q=mobile-v) 选择对应的测试包。移动端单独编译上游 3.3.5 原生客户端，版本号与桌面版独立。
 
 | 系统 | 选择与安装 |
 | --- | --- |

@@ -1,7 +1,7 @@
 # 迭代条目台账
 
 > **维护提示** — 立项、交付范围、验证证据和发布状态变化时同步
-> **最后验证** — 2026-12-18（TD-055 至 TD-111 本机验证与 Beta.7 构建记录，待多机实测）
+> **最后验证** — 2026-12-18（TD-055 至 TD-111 本机验证、桌面 0.1.0 和移动端 Build 4 发布记录，待多机实测）
 
 ## 一、事项
 
@@ -119,9 +119,15 @@
 | TD-108 | 相簿补导与自动收新图 | 当前授权下继续翻页或限时检查最新一页，断开即停 | [手机文件](../04-modules/02-link.md) |
 | TD-109 | 影音应急档 | 持续拥塞可降至 240p 每秒两帧，macOS 优先使用 Metal 处理画面并提供软件回退 | [影音](../04-modules/08-media.md) |
 | TD-110 | 多设备发送 | 勾选多个目标后只选一次文件，逐台检查连接与权限并报告结果 | [文件](../04-modules/04-sharing.md) |
-| TD-111 | 仓库更名与全端发布 | 迁移至 xjfyt/TwinDesk，现有配置及应用标识沿用，移动端独立构建 | [下载](../../README.md) |
+| TD-111 | 仓库更名与全端发布 | 已迁移至 xjfyt/TwinDesk 并发布桌面 0.1.0 和移动端 3.3.5 Build 4 | [下载](../../README.md) |
 
 ## 二、当前证据与差距
+
+TD-111 在 `b436478c` 完成两条独立发布。
+
+- [桌面 0.1.0](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.0) 已公开并标记为最新正式版。[Desktop build](https://github.com/xjfyt/TwinDesk/actions/runs/50300837730) 的 Windows、macOS、Linux 各 x64 和 ARM64 六个目标及草稿任务均通过。Linux 在隔离 Xvfb 环境检查剪贴板和桌面启动。发布前后核对了提交、标签、六个包与 SHA-256 清单。同一提交的[自动 Beta 构建](https://github.com/xjfyt/TwinDesk/actions/runs/50300837705)另发布 Beta.8，仍为预发布。
+- [移动端 3.3.5 Build 4](https://github.com/xjfyt/TwinDesk/releases/tag/mobile-v3.3.5-build.4) 由 [Mobile build](https://github.com/xjfyt/TwinDesk/actions/runs/50301038912) 使用上游固定提交 `3f167159` 构建，Android 两个测试 APK、iOS 未签名 IPA 及源码的摘要均与清单一致。Build 3 的发布步骤返回 403，未发布。
+- 上述记录不包含真实设备间的键鼠切换、剪贴板时序、弱网续传、手机授权、Windows 服务升级与异常回退。桌面端未做发行签名与公证。
 
 TD-106 至 TD-111 在 macOS ARM64 上通过工作区格式、全目标严格 Clippy、桌面 Release 编译检查和工作区测试（335 项通过，跳过手动计时 1 项）。Python 3.12 通过 4 项离线发布脚本测试。macOS 影音助手已编译并检查合成 JPEG 输出。没有使用真实手机或跨机安装验证。构建和发布进度见 [Actions](https://github.com/xjfyt/TwinDesk/actions) 及[版本列表](https://github.com/xjfyt/TwinDesk/releases)。
 
