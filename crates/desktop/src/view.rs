@@ -779,7 +779,7 @@ impl Desktop {
                 dark,
                 [
                     row(i18n::status(&pro.message)).child(refresh),
-                    row("当前键鼠通道").child(tr(route)),
+                    row("本机键鼠通道").child(tr(route)),
                 ],
             ))
             .when(!pro.enabled && pro.available && !pro.busy, |el| {

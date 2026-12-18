@@ -1015,7 +1015,11 @@ fn admin_window_and_secure_desktop_release_only_driven_routes() {
         .unwrap();
     assert!(peer.worker.route.is_none());
     assert_eq!(peer.wire.try_recv().unwrap()["t"], "kvm.home");
-    assert!(statuses(&peer).iter().any(|s| s.contains("管理员")));
+    assert!(
+        statuses(&peer)
+            .iter()
+            .any(|s| s.contains("上次远程操作") && s.contains("管理员"))
+    );
 
     // Secure desktop on the driven side homes and disables policy until it ends.
     let (mut driver, mut peer) = driving_pair();
@@ -1360,7 +1364,13 @@ fn hotplug_during_transfer_cancels_capture_and_releases_active_visit() {
 fn service_path_needs_a_config_ack_and_disappears_on_stop() {
     let mut d = desktop(true);
     d.worker.path = Some("mock".into());
+    d.worker.defer_service(false);
+    assert_eq!(
+        d.worker.controls.service_failure,
+        Some("上次服务连接未完成初始化")
+    );
     d.worker.professional = true;
+    d.worker.retry_service = None;
     let helper = d.worker.helper.as_mut().unwrap();
     helper.ready = false;
     helper.via_service = true;
@@ -1381,6 +1391,7 @@ fn service_path_needs_a_config_ack_and_disappears_on_stop() {
     confirm_config(&mut d.worker, &d.native);
     let active = snapshot(&d);
     assert!(active.service_ready && active.helper_ready);
+    assert!(active.service_failure.is_none());
     d.worker.stop();
     let stopped = snapshot(&d);
     assert!(!stopped.service_ready && !stopped.helper_ready);
@@ -1392,7 +1403,11 @@ fn service_retry_is_bounded_and_cannot_interrupt_control_or_emergency() {
     let (mut d, _peer) = driving_pair();
     d.worker.path = Some("mock".into());
     for expected in [true, true, false] {
-        d.worker.defer_service();
+        d.worker.defer_service(true);
+        assert_eq!(
+            d.worker.controls.service_failure,
+            Some("上次服务通道在接通后中断")
+        );
         assert_eq!(d.worker.retry_service.is_some(), expected);
         assert!(!d.worker.professional);
     }

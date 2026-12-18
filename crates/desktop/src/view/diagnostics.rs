@@ -117,7 +117,7 @@ impl Desktop {
                 )
                 .child(divider(dark))
                 .child(
-                    row("登录与 UAC")
+                    row("登录与 UAC 服务")
                         .child(status(dark, v.professional.active, "已开启", "已关闭"))
                         .child(
                             button("sign-in", "设置").on_click(cx.listener(|app, _, _, cx| {
@@ -125,6 +125,11 @@ impl Desktop {
                             })),
                         ),
                 )
+                .child(divider(dark))
+                .child(row("本机键鼠通道").child(tr(input_path(v))))
+                .when_some(v.controls.service_failure, |el, reason| {
+                    el.child(hint(dark, reason).pb(px(10.)))
+                })
                 .child(divider(dark))
                 .child(
                     row(if english { "Firewall" } else { "防火墙" })
@@ -192,9 +197,9 @@ impl Desktop {
             for (key, value) in [
                 (
                     if english {
-                        "Input path"
+                        "Input transport"
                     } else {
-                        "实际键鼠通道"
+                        "键鼠网络传输"
                     },
                     format!("{input}{}", if s.input_fallback { fallback } else { "" }),
                 ),
@@ -243,7 +248,7 @@ impl Desktop {
             }
         }
         let summary = format!(
-            "TwinDesk {} · {} {}\nTCP ready: {} · discovery error: {} · local address count: {}\nHelper: {} · connected: {} · service: {}\nRTT (ms): {} · P95/60s: {} (n={}) · input queue peak: {}/64 · UDP: {} · file: {} · tx/rx (B/s): {}/{}",
+            "TwinDesk {} · {} {}\nTCP ready: {} · discovery error: {} · local address count: {}\nHelper installed: {} · helper ready: {} · connected: {} · service running: {} · service attached: {}\nRTT (ms): {} · P95/60s: {} (n={}) · input queue peak: {}/64 · UDP: {} · file: {} · tx/rx (B/s): {}/{}",
             option_env!("TWINDESK_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -251,7 +256,9 @@ impl Desktop {
             v.discovery_error.is_some(),
             v.addresses.len(),
             v.helper_installed,
+            v.controls.helper_ready,
             v.peer.is_some(),
+            v.professional.active,
             v.via_service,
             v.stats
                 .rtt_ms

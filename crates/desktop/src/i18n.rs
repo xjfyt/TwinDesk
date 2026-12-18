@@ -1115,7 +1115,13 @@ fn english(text: &str) -> Option<&'static str> {
         "普通模式" => "Standard mode",
         "撤销登录屏幕授权" => "Revoke sign-in access",
         "允许登录前控制…" => "Allow before sign-in…",
-        "当前键鼠通道" => "Input path",
+        "本机键鼠通道" => "Local input path",
+        "上次服务连接未完成初始化" => {
+            "The last service connection did not finish starting."
+        }
+        "上次服务通道在接通后中断" => {
+            "The last service connection was interrupted after setup."
+        }
         "登录与 UAC 服务" => "Sign-in & UAC service",
         "重启或注销后的登录屏幕" => "Sign-in screen after restart or sign-out",
         "本机配对设备" => "Paired device",
@@ -1128,8 +1134,8 @@ fn english(text: &str) -> Option<&'static str> {
         "断开连接失败，未更改服务，请重试" => {
             "Could not disconnect. Service unchanged. Try again."
         }
-        "当前窗口以管理员身份运行，不接受另一台电脑的键鼠；请使用本机键鼠，或开启登录与 UAC" => {
-            "Remote input was blocked. Use local input or enable Sign-in & UAC for elevated windows."
+        "上次远程操作遇到管理员窗口，键鼠已交还本机。请检查本机的登录与 UAC 通道。" => {
+            "An elevated window blocked the last remote action. Control returned to this PC. Check the local Sign-in & UAC connection."
         }
         "已回到本机，请在管理员提示或锁屏界面使用本机键鼠" => {
             "Control returned. Use local input for the administrator prompt or lock screen."

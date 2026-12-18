@@ -702,7 +702,7 @@ impl Worker {
             "adminWindow" if self.mode() == Mode::Driven => {
                 self.home(true, None)?;
                 self.status(
-                    "当前窗口以管理员身份运行，不接受另一台电脑的键鼠；请使用本机键鼠，或开启登录与 UAC",
+                    "上次远程操作遇到管理员窗口，键鼠已交还本机。请检查本机的登录与 UAC 通道。",
                 );
             }
             // The helper releases held buttons after the local app stalls. That

@@ -675,7 +675,7 @@ impl Worker {
             {
                 if let Err(error) = helper.attach_service() {
                     self.stop();
-                    self.defer_service();
+                    self.defer_service(false);
                     self.policy()?;
                     self.apply(self.settings.clone())?;
                     self.status(format!("登录与 UAC 服务不可用，已退回普通模式：{error}"));
@@ -905,6 +905,10 @@ impl Worker {
                 if !was_ready && self.helper.as_ref().is_some_and(|h| h.ready) {
                     self.restart_at = None;
                     self.restart_delay = RESTART_MIN;
+                    #[cfg(windows)]
+                    if self.helper.as_ref().is_some_and(|h| h.via_service) {
+                        self.controls.service_failure = None;
+                    }
                     self.policy()?;
                     #[cfg(windows)]
                     if self.helper.as_ref().is_some_and(|h| h.via_service) {
@@ -968,7 +972,12 @@ impl Worker {
     }
 
     #[cfg(windows)]
-    fn defer_service(&mut self) {
+    fn defer_service(&mut self, was_ready: bool) {
+        self.controls.service_failure = Some(if was_ready {
+            "上次服务通道在接通后中断"
+        } else {
+            "上次服务连接未完成初始化"
+        });
         self.professional = false;
         // A service or its console agent can still be starting after setup.
         // Limit retries per connection so a broken installation cannot keep
@@ -1014,7 +1023,11 @@ impl Worker {
 
     fn failed(&mut self, error: anyhow::Error) -> Result<()> {
         #[cfg(windows)]
-        let fallback = self.helper.as_ref().is_some_and(|h| h.via_service);
+        let fallback = self
+            .helper
+            .as_ref()
+            .filter(|h| h.via_service)
+            .map(|h| h.ready);
         self.stop();
         if self.emergency {
             self.status("已紧急收回键鼠，请关闭后重新开启共享");
@@ -1032,9 +1045,9 @@ impl Worker {
             return self.policy();
         }
         #[cfg(windows)]
-        if fallback {
+        if let Some(was_ready) = fallback {
             // Start a fresh ordinary helper, never carry pending input into it.
-            self.defer_service();
+            self.defer_service(was_ready);
             self.policy()?;
             self.apply(self.settings.clone())?;
             self.status("登录与 UAC 服务不可用，已退回普通模式");

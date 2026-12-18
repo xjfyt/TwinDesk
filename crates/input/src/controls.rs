@@ -11,6 +11,8 @@ pub struct Controls {
     /// independent of service installation and network connectivity.
     pub helper_ready: bool,
     pub service_ready: bool,
+    /// A fixed local diagnostic only. Never include service output or peer data.
+    pub service_failure: Option<&'static str>,
     pub emergency: bool,
     pub direct: super::DirectPad,
     pub pad_token: u128,
