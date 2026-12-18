@@ -4,6 +4,7 @@ use super::{Entry, Settings, View, remove_saved, store::Store};
 use crate::{ClipResult, Item, picture};
 use std::{
     path::PathBuf,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -19,7 +20,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Record {
     pub(super) entry: Entry,
-    pub(super) png: Option<Vec<u8>>,
+    pub(super) png: Option<Arc<Vec<u8>>>,
 }
 
 impl Record {
@@ -46,10 +47,11 @@ impl Record {
 
     pub(crate) fn image(
         pixels: &image::RgbaImage,
-        png: Vec<u8>,
+        png: impl Into<Arc<Vec<u8>>>,
         received: bool,
         at_ms: u64,
     ) -> ClipResult<Self> {
+        let png = png.into();
         let (w, h) = pixels.dimensions();
         let scale = w.max(h).div_ceil(96);
         let small = image::imageops::resize(

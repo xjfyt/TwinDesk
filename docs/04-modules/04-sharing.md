@@ -19,7 +19,7 @@ Windows 还支持「粘贴回原窗口」。先在目标应用定位光标，按
 
 文本按 UTF-8 限制为 256 KiB，本机发送上限可选 16、64 或 256 KiB。图片使用静态 PNG，编码上限 10 MiB，分片 256 KiB。超限图片尝试缩小。桌面各平台分别处理本地格式。文件路径不作为普通文本同步。
 
-文本和图片等待对端明确发送 `clip.policy.accept: true`。`clip.request` 仅能请求立即模式下的新复制。Windows 读取延迟渲染数据后复核隐私标记。遇到 `ExcludeClipboardContentFromMonitorProcessing`、`Clipboard Viewer Ignore`、密码管理器提示或禁止历史记录时跳过。图片可与虚拟文件格式共存，按 `PNG`、`image/png`、原始顺序的 `CF_DIBV5` 和 `CF_DIB`、`JFIF` / `JPEG` / `image/jpeg` / `image/jpg`、`CF_BITMAP` 尝试解码。对延迟渲染和占位格式短时重试，先在原缓冲区规范化位图头，再在剪贴板锁外解码。macOS 通用剪贴板仅在本机切屏时允许读文本。图片回声比对使用实际发送的缩放结果。
+文本和图片等待对端明确发送 `clip.policy.accept: true`。`clip.request` 仅能请求立即模式下的新复制。Windows 读取延迟渲染数据后复核隐私标记。遇到 `ExcludeClipboardContentFromMonitorProcessing`、`Clipboard Viewer Ignore`、密码管理器提示或禁止历史记录时跳过。图片可与虚拟文件格式共存，按 `PNG`、`image/png`、原始顺序的 `CF_DIBV5` 和 `CF_DIB`、`JFIF` / `JPEG` / `image/jpeg` / `image/jpg`、`CF_BITMAP` 尝试解码。对延迟渲染和占位格式短时重试，先在原缓冲区规范化位图头，再在剪贴板锁外解码。macOS 本地在没有普通文本和文件列表时依次尝试 PNG、TIFF、JPEG，空数据或损坏格式可回退。通用剪贴板仅在本机切屏时允许读文本。发送前先按本机照片方向调整像素，再编码为 PNG。图片发送和最近记录复用同一份编码结果。图片回声比对使用实际发送的缩放结果。
 
 **Linux 剪贴板（TD-028、TD-033）**。Wayland 优先使用合成器提供的 `ext-data-control-v1`，其次尝试 `zwlr_data_control_manager_v1`，使用第一个可用座席。初始化失败时尝试 X11 或 XWayland 的 `CLIPBOARD` 和 XFixes。两者都只跟踪复制操作，不读取选中即复制的 `PRIMARY`。未连上系统剪贴板或显示服务中断时，普通文件传输仍独立工作。恢复显示服务后请重新连接。
 

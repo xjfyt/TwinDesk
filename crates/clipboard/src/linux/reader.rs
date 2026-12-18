@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Cursor;
 
 fn skip(c: &RustConnection, owner: Window, settings: &recent::Settings) -> Result<bool> {
     if settings.skip_apps.is_empty() {
@@ -185,7 +184,7 @@ pub(super) fn decode(
                 },
                 picture::MAX_PNG * 4,
             )?;
-            picture::native(image::codecs::jpeg::JpegDecoder::new(Cursor::new(data))?)
+            picture::jpeg(&data)
         };
         Some(Item::Image(image.map_err(anyhow::Error::msg)?))
     } else if let Some(t) = [mime::UTF8_STRING, mime::UTF8, mime::UTF8_CAPS, mime::PLAIN]

@@ -127,19 +127,7 @@ pub fn read(
             }
             Item::Text(text.to_string())
         } else if pictures && allowed == Access::All {
-            let image = if let Some(data) = pb.dataForType(ns_string!("public.png")) {
-                if data.len() > picture::MAX_NATIVE {
-                    return Err(picture::INVALID);
-                }
-                picture::decode(&data.to_vec())?
-            } else if let Some(data) = pb.dataForType(ns_string!("public.tiff")) {
-                if data.len() > picture::MAX_NATIVE {
-                    return Err(picture::INVALID);
-                }
-                let decoder = image::codecs::tiff::TiffDecoder::new(Cursor::new(data.to_vec()))
-                    .map_err(|_| picture::INVALID)?;
-                picture::native(decoder)?
-            } else {
+            let Some(image) = read_picture(&pb, expected)? else {
                 return Ok(None);
             };
             Item::Image(image)
@@ -230,4 +218,47 @@ pub fn write(
         }
         Ok(pb.changeCount().try_into().ok())
     })
+}
+
+// IM clients can advertise an empty PNG next to a usable photo. Read one
+// representation at a time and never cross into a newer clipboard generation.
+fn read_picture(pb: &NSPasteboard, expected: u64) -> ClipResult<Option<image::RgbaImage>> {
+    let mut failed = false;
+    for ty in [
+        ns_string!("public.png"),
+        ns_string!("public.tiff"),
+        ns_string!("public.jpeg"),
+        ns_string!("image/jpeg"),
+    ] {
+        if u64::try_from(pb.changeCount()).ok() != Some(expected)
+            || access(pb, false)? != Access::All
+        {
+            return Ok(None);
+        }
+        let Some(data) = pb.dataForType(ty) else {
+            continue;
+        };
+        failed = true;
+        if data.is_empty() || data.len() > picture::MAX_NATIVE {
+            continue;
+        }
+        let bytes = data.to_vec();
+        let decoded = if ty == ns_string!("public.png") {
+            picture::decode(&bytes)
+        } else if ty == ns_string!("public.tiff") {
+            image::codecs::tiff::TiffDecoder::new(Cursor::new(bytes))
+                .map_err(|_| picture::INVALID)
+                .and_then(picture::native)
+        } else {
+            picture::jpeg(&bytes)
+        };
+        if let Ok(pixels) = decoded {
+            return Ok(Some(pixels));
+        }
+    }
+    if failed {
+        Err(picture::INVALID)
+    } else {
+        Ok(None)
+    }
 }

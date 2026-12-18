@@ -1,7 +1,10 @@
 use crate::{ClipResult, picture::MAX_PNG};
 use base64_simd::STANDARD;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use twindesk_core::clipboard::Stamp;
 
 const PART: usize = 256 * 1024;
@@ -124,7 +127,7 @@ impl Incoming {
 pub struct Outgoing {
     next: Option<Value>,
     id: String,
-    png: Vec<u8>,
+    png: Option<Arc<Vec<u8>>>,
     offset: usize,
     pub started: Instant,
 }
@@ -136,13 +139,13 @@ impl Outgoing {
         Self {
             next: Some(msg),
             id: String::new(),
-            png: Vec::new(),
+            png: None,
             offset: 0,
             started: Instant::now(),
         }
     }
 
-    pub fn image((png, w, h): (Vec<u8>, u32, u32), stamp: Stamp) -> Self {
+    pub fn image((png, w, h): (Arc<Vec<u8>>, u32, u32), stamp: Stamp) -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let header = json!({
             "t":"clip.image", "id":id, "w":w, "h":h, "bytes":png.len(),
@@ -151,14 +154,14 @@ impl Outgoing {
         Self {
             next: Some(header),
             id,
-            png,
+            png: Some(png),
             offset: 0,
             started: Instant::now(),
         }
     }
 
     pub fn is_image(&self) -> bool {
-        !self.png.is_empty()
+        self.png.is_some()
     }
 
     // At most one part per worker turn. Retain an unsent frame if the
@@ -168,18 +171,42 @@ impl Outgoing {
             return false;
         }
         let msg = self.next.take().unwrap_or_else(|| {
-            let end = (self.offset + PART).min(self.png.len());
+            let png = self.png.as_ref().expect("pending image part");
+            let end = (self.offset + PART).min(png.len());
             let mut part = json!({"t":"clip.image.part", "id":self.id, "i":self.offset / PART});
-            part["data"] = Value::String(STANDARD.encode_to_string(&self.png[self.offset..end]));
+            part["data"] = Value::String(STANDARD.encode_to_string(&png[self.offset..end]));
             self.offset = end;
             part
         });
         match tx.try_send(msg) {
-            Ok(()) => self.offset == self.png.len(),
+            Ok(()) => self.png.as_ref().is_none_or(|p| self.offset == p.len()),
             Err(e) => {
                 self.next = Some(e.into_inner());
                 false
             }
         }
     }
+}
+
+#[test]
+fn busy_link_reuses_png_and_retries_the_same_part() {
+    let bytes = Arc::new(vec![42; PART + 1]);
+    let mut outgoing = Outgoing::image(
+        (bytes.clone(), 1, 1),
+        Stamp {
+            ts: 1,
+            o: "local".into(),
+        },
+    );
+    assert!(Arc::ptr_eq(outgoing.png.as_ref().unwrap(), &bytes));
+    let (tx, rx) = flume::bounded(1);
+    assert!(!outgoing.pump(&tx));
+    assert!(!outgoing.pump(&tx));
+    assert_eq!(rx.recv().unwrap()["parts"], 2);
+    assert!(!outgoing.pump(&tx));
+    let part = rx.recv().unwrap();
+    assert_eq!(part["i"], 0);
+    assert_eq!(decode(&part["data"], PART).unwrap(), bytes[..PART]);
+    assert!(outgoing.pump(&tx));
+    assert_eq!(rx.recv().unwrap()["i"], 1);
 }

@@ -253,12 +253,6 @@ fn decode_dib(mut data: Vec<u8>) -> ClipResult<RgbaImage> {
     picture::native(decoder)
 }
 
-fn decode_jpeg(data: &[u8]) -> ClipResult<RgbaImage> {
-    let decoder =
-        image::codecs::jpeg::JpegDecoder::new(Cursor::new(data)).map_err(|_| READ_FAILED)?;
-    picture::native(decoder)
-}
-
 fn decode_bmp(data: &[u8]) -> ClipResult<RgbaImage> {
     let decoder =
         image::codecs::bmp::BmpDecoder::new(Cursor::new(data)).map_err(|_| picture::INVALID)?;
@@ -478,7 +472,7 @@ pub fn read(
         } else if id == png || id == mime_png {
             picture::decode(&data)
         } else if jpeg.contains(&id) {
-            decode_jpeg(&data)
+            picture::jpeg(&data)
         } else {
             decode_dib(data)
         };
@@ -610,8 +604,8 @@ mod tests {
         image::codecs::jpeg::JpegEncoder::new(&mut data)
             .encode(&[12, 60, 120], 1, 1, image::ExtendedColorType::Rgb8)
             .unwrap();
-        assert_eq!(decode_jpeg(&data).unwrap().dimensions(), (1, 1));
-        assert!(decode_jpeg(&data[..8]).is_err());
+        assert_eq!(picture::jpeg(&data).unwrap().dimensions(), (1, 1));
+        assert!(picture::jpeg(&data[..8]).is_err());
     }
 
     fn header(size: usize, width: i32, height: i32, bpp: u16, compression: u32) -> Vec<u8> {

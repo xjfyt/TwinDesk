@@ -310,14 +310,17 @@ impl Session {
             Item::Image(mut image) => {
                 // The peer may echo the *resized* image, not the original pixels.
                 let original = image.dimensions();
-                let png = picture::for_peer(&mut image)?;
+                let (bytes, w, h) = picture::for_peer(&mut image)?;
+                // History and the outgoing stream retain the same encoded
+                // buffer until the last part is queued or the job is cancelled.
+                let png = std::sync::Arc::new(bytes);
                 let record = record
-                    .then(|| Record::image(&image, png.0.clone(), false, now_ms()).ok())
+                    .then(|| Record::image(&image, png.clone(), false, now_ms()).ok())
                     .flatten();
                 if image.dimensions() != original {
                     signature = Item::Image(image).fingerprint(&self.key);
                 }
-                (Outgoing::image(png, stamp), record)
+                (Outgoing::image((png, w, h), stamp), record)
             }
             Item::Files(paths) => {
                 // File lists travel through the files worker, never the

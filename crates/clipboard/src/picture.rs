@@ -28,9 +28,22 @@ pub fn native(mut decoder: impl ImageDecoder) -> ClipResult<RgbaImage> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_NATIVE as u64);
     decoder.set_limits(limits).map_err(|_| INVALID)?;
-    DynamicImage::from_decoder(decoder)
-        .map(DynamicImage::into_rgba8)
-        .map_err(|_| INVALID)
+    // Normalize the pixel orientation before stripping metadata. Otherwise a
+    // portrait phone photo can turn sideways when forwarded as a plain PNG.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| INVALID)?;
+    image.apply_orientation(orientation);
+    Ok(image.into_rgba8())
+}
+
+pub fn jpeg(bytes: &[u8]) -> ClipResult<RgbaImage> {
+    if bytes.len() > MAX_NATIVE {
+        return Err(INVALID);
+    }
+    let decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(|_| INVALID)?;
+    native(decoder)
 }
 
 // Trust only the actual IHDR, not the dimensions advertised by the peer.
@@ -120,4 +133,23 @@ pub fn for_peer(image: &mut RgbaImage) -> ClipResult<(Vec<u8>, u32, u32)> {
         *image = imageops::thumbnail(image, (w * 2 / 3).max(1), (h * 2 / 3).max(1));
     }
     Err(INVALID)
+}
+
+#[test]
+fn normalize_portrait_jpeg_before_sending_png() {
+    let mut encoded = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut encoded)
+        .encode(
+            &[0, 0, 0, 255, 255, 255],
+            2,
+            1,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    // EXIF orientation 6 (90 degrees clockwise), with no thumbnail.
+    let exif=b"\xff\xe1\x00\x22Exif\0\0II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00";
+    encoded.splice(2..2, exif.iter().copied());
+    let pixels = jpeg(&encoded).unwrap();
+    assert_eq!(pixels.dimensions(), (1, 2));
+    assert_eq!(decode(&for_system(&pixels).unwrap()).unwrap(), pixels);
 }

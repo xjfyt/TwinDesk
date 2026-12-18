@@ -100,7 +100,7 @@ mod tests {
         assert!(restored[0].entry.pinned && restored[0].entry.received);
         assert_ne!(restored[0].entry.id, old_id);
         assert!(restored[0].entry.matches("payload"));
-        assert_eq!(restored[1].png.as_ref(), Some(&png));
+        assert_eq!(restored[1].png.as_deref(), Some(&png));
         assert!(decode(&data[..data.len() - 1]).is_err());
         store.save(&records).unwrap();
         assert_ne!(std::fs::read(&path).unwrap(), encrypted);
@@ -124,7 +124,7 @@ fn encode(records: &[Record]) -> Vec<u8> {
         bytes.extend(e.at_ms.to_le_bytes());
         bytes.extend((e.bytes as u32).to_le_bytes());
         if let Some(png) = &r.png {
-            bytes.extend(png);
+            bytes.extend_from_slice(png);
         } else if let Some(text) = &e.text {
             bytes.extend(text.as_bytes());
         }
