@@ -44,7 +44,11 @@ try {
     Assert-NativeMachine "$PWD\target\$target\release\twindesk-display.exe" $tools.Arch
     & "$PSScriptRoot\build-helper.ps1" @options
     $desktopHash = (Get-FileHash -LiteralPath "$PWD\target\$target\release\twindesk-desktop.exe" -Algorithm SHA256).Hash
-    & $compiler "/DDesktopHash=$desktopHash" "/DDesktopVersion=$version" "/DNumericVersion=$numeric" "/DDesktopArch=$($tools.Arch)" "/DRustTarget=$target" "$PSScriptRoot\windows.iss"
+    $upgradeTool = Join-Path $PWD 'target\UpgradeServices.exe'
+    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize+ /platform:anycpu /target:exe /codepage:65001 "/out:$upgradeTool" /r:System.ServiceProcess.dll "$PSScriptRoot\UpgradeServices.cs"
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot build the installer service controller.' }
+    $upgradeHash = (Get-FileHash -LiteralPath $upgradeTool -Algorithm SHA256).Hash
+    & $compiler "/DUpgradeToolHash=$upgradeHash" "/DDesktopHash=$desktopHash" "/DDesktopVersion=$version" "/DNumericVersion=$numeric" "/DDesktopArch=$($tools.Arch)" "/DRustTarget=$target" "$PSScriptRoot\windows.iss"
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }
 } finally {
     $env:GPUI_FXC_PATH = $previousFxc

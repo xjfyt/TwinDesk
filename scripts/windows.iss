@@ -30,8 +30,11 @@ OutputDir=..\target\installer
 OutputBaseFilename=TwinDesk-{#DesktopVersion}-{#DesktopArch}
 Compression=lzma2
 SolidCompression=yes
+CloseApplications=yes
+RestartApplications=no
 
 [Files]
+Source: "..\target\UpgradeServices.exe"; Flags: dontcopy
 Source: "..\target\{#RustTarget}\release\twindesk-display.exe"; DestDir: "{app}\helpers"; DestName: "TwinDesk-display.exe"; Flags: ignoreversion
 Source: "..\crates\display-setup\mttvdd\LICENSE"; DestDir: "{app}\helpers"; DestName: "MttVDD-LICENSE.txt"; Flags: ignoreversion
 Source: "..\crates\display-setup\LICENSE-VddSwitch"; DestDir: "{app}\helpers"; DestName: "VddSwitch-LICENSE.txt"; Flags: ignoreversion
@@ -76,6 +79,7 @@ var
   OldHash: array[0..14] of String;
   SnapshotDir: String;
   IsUpgrade, HaveSnapshot, Validated, ProbeFailed: Boolean;
+  RestoreRunning, ToolReady: Boolean;
 
 function BackupFileName(Index: Integer): String;
 begin
@@ -182,6 +186,44 @@ begin
   if ProbeFailed then Result := 11 else Result := 0;
 end;
 
+{ The helper is only in Setup's private temp directory, never in the installed app. }
+function ServiceAction(Action: String): Integer;
+var
+  Tool, Params: String;
+  Code: Integer;
+begin
+  Result := -1;
+  try
+    if not ToolReady then begin
+      ExtractTemporaryFile('UpgradeServices.exe');
+      ToolReady := True;
+    end;
+    Tool := ExpandConstant('{tmp}\UpgradeServices.exe');
+    if CompareText(GetSHA256OfFile(Tool), '{#UpgradeToolHash}') <> 0 then Exit;
+    Params := Action + ' "' + ExpandConstant('{app}') + '"';
+    if Exec(Tool, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+      Result := Code;
+  except
+    Log('Could not run the temporary service controller.');
+  end;
+  Log('Login service ' + Action + ' returned ' + IntToStr(Result));
+end;
+
+procedure ResumeLoginService();
+begin
+  if not RestoreRunning then Exit;
+  if ServiceAction('resume') = 0 then
+    RestoreRunning := False
+  else
+    SuppressibleMsgBox('TwinDesk could not restart its Login & UAC service. Restart Windows and check Login & UAC in TwinDesk.', mbError, MB_OK, IDOK);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  { Returning from the files-in-use page must not leave the old service down. }
+  if (CurPageID = wpReady) and not HaveSnapshot then ResumeLoginService();
+end;
+
 procedure DeinitializeSetup();
 begin
   if HaveSnapshot and not Validated then begin
@@ -193,6 +235,7 @@ begin
     if ProbeFailed then
       SuppressibleMsgBox('The new build did not pass startup checks. Previous program files restored. Reinstall the previous package to repair registration.', mbError, MB_OK, IDOK);
   end;
+  ResumeLoginService();
   DiscardSnapshot();
 end;
 
@@ -260,6 +303,7 @@ begin
     UpdateLogin(LegacyLogin, False);
     UpdateLogin(LegacyName, False);
     UpdateLogin(LoginName, False);
+    ResumeLoginService();
     RefreshApplicationIcons();
   end;
 end;
@@ -270,6 +314,31 @@ begin
     UpdateLogin(LegacyLogin, True);
     UpdateLogin(LegacyName, True);
     UpdateLogin(LoginName, True);
+  end;
+end;
+
+function PrepareLoginService(): String;
+var
+  State, Code: Integer;
+begin
+  Result := '';
+  if not IsUpgrade or WizardSilent or not FileExists(ExpandConstant('{app}\TwinDesk.exe')) then begin
+    Result := 'Use the interactive installer for the existing TwinDesk installation to keep Login & UAC enabled.';
+    Exit;
+  end;
+  State := ServiceAction('inspect');
+  if (State <> 0) and (State <> 10) then begin
+    Result := 'Cannot verify the existing TwinDesk service or it is busy. Wait for Login & UAC setup to finish and retry.';
+    Exit;
+  end;
+  if State = 10 then begin
+    RestoreRunning := True;
+    Code := ServiceAction('pause');
+  end else
+    Code := ServiceAction('idle');
+  if Code <> 0 then begin
+    ResumeLoginService();
+    Result := 'TwinDesk service files are still in use. Close TwinDesk and retry. If necessary, restart Windows.';
   end;
 end;
 
@@ -302,8 +371,9 @@ begin
                                  'Release', Framework) or (Framework < 533320) then
     Result := 'Install .NET Framework 4.8.1 or later for native Arm64 support.'
 #endif
-  else if ServiceInUse() then
-    Result := 'Turn off Login & UAC in TwinDesk before upgrading.';
+  else if RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\TwinDeskFullKvm') or
+          RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\TwinDeskFullKvmNode') then
+    Result := PrepareLoginService();
 end;
 
 function InitializeUninstall(): Boolean;
