@@ -335,7 +335,7 @@ pub fn run_with_resume(
         let state = sending.state();
         let transfers = (sending.active(), receiving.active());
         if journal
-            .update(&resume, &generation, &peer_id, &sending, &receiving)
+            .update(&generation, &peer_id, &sending, &receiving)
             .is_err()
             && !warned
         {

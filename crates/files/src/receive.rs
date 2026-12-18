@@ -440,10 +440,17 @@ impl Queue {
         let file = self.files.get_mut(&id).unwrap();
         let Ok(Ok((sink, digest))) = result else {
             self.reserved.remove(&target);
-            let batch = self.remove(&id);
-            output.push(json!({"t":"file.refuse", "id":id, "why":"bad_checkpoint"}));
-            self.step(&id, batch.as_deref(), false, output);
-            return output.status("断点校验失败，已清除临时文件");
+            // Drop the entire corrupt prefix. A fresh accept with no
+            // offset lets the sender revalidate and stream from byte zero.
+            // A sender with an ambiguous final ACK still refuses this.
+            file.bytes = 0;
+            self.activity = Some(Instant::now());
+            let mut accept = json!({"t":"file.accept","id":id});
+            if file.can_hold {
+                accept["hold"] = json!(1);
+            }
+            output.push(accept);
+            return output.status("断点校验失败，已请求从头传输");
         };
         let now = Instant::now();
         file.writing = Some(Writing {
