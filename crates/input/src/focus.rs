@@ -46,6 +46,7 @@ impl Worker {
                 || self.secure_desktop
                 || self.emergency
                 || self.controls.locked
+                || self.incoming_drag.is_some()
                 || self.controls.direct.exclusive())
         {
             return Ok(false);

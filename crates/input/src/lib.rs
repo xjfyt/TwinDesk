@@ -345,37 +345,15 @@ impl Worker {
         }
         self.notify(Event::Mode(Mode::Home));
         self.apply(self.settings.clone())?;
+        let mut prefer_native = false;
         while !self.disconnected(commands) {
             if let Err(error) = self.tick(commands) {
                 self.failed(error)?;
             }
-            let mut timeout = self
-                .route
-                .as_ref()
-                .map_or(Duration::from_millis(250), Route::wait);
-            if let Some(until) = self.incoming_drag.as_ref().and_then(|d| d.waiting) {
-                timeout = timeout.min(until.saturating_duration_since(Instant::now()));
-            }
-            if let Some(link) = &self.direct {
-                timeout = timeout.min(link.wait());
-            }
-            #[cfg(windows)]
-            if let Some(pad) = &self.gamepad {
-                timeout = timeout.min(pad.wait());
-            }
-            let wake = if let Some(helper) = &self.helper {
-                flume::Selector::new()
-                    .recv(commands, |c| c.map_or(Wake::Closed, Wake::Command))
-                    .recv(&helper.messages, |m| m.map_or(Wake::Exited, Wake::Native))
-                    .wait_timeout(timeout)
-                    .ok()
-            } else {
-                match commands.recv_timeout(timeout) {
-                    Ok(c) => Some(Wake::Command(c)),
-                    Err(flume::RecvTimeoutError::Disconnected) => Some(Wake::Closed),
-                    Err(flume::RecvTimeoutError::Timeout) => None,
-                }
-            };
+            let wake = self.next_wake(commands, prefer_native);
+            // When both queues stay full, alternate without constructing and
+            // parking a selector on every mouse sample. Preserve each FIFO.
+            prefer_native = matches!(wake, Some(Wake::Command(_)));
             if self.disconnected(commands) {
                 break;
             }
@@ -440,6 +418,63 @@ impl Worker {
         commands.is_disconnected() || self.outgoing.is_disconnected()
     }
 
+    fn next_wake(&self, commands: &Receiver<Command>, native_first: bool) -> Option<Wake> {
+        let Some(helper) = &self.helper else {
+            let wait = self.restart_at.map_or(Duration::from_secs(5), |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            return match commands.recv_timeout(wait) {
+                Ok(c) => Some(Wake::Command(c)),
+                Err(flume::RecvTimeoutError::Disconnected) => Some(Wake::Closed),
+                Err(flume::RecvTimeoutError::Timeout) => None,
+            };
+        };
+        let native = || helper.messages.try_recv().ok().map(Wake::Native);
+        let command = || commands.try_recv().ok().map(Wake::Command);
+        let next = if native_first {
+            native().or_else(command)
+        } else {
+            command().or_else(native)
+        };
+        if next.is_some() {
+            return next;
+        }
+        flume::Selector::new()
+            .recv(commands, |c| c.map_or(Wake::Closed, Wake::Command))
+            .recv(&helper.messages, |m| m.map_or(Wake::Exited, Wake::Native))
+            .wait_timeout(self.next_timeout(helper))
+            .ok()
+    }
+
+    fn watch_foreground(&self) -> bool {
+        self.route.is_none()
+            && self.settings.enabled
+            && self.settings.drive
+            && (!self.settings.stay_apps.is_empty() || self.app_excluded)
+    }
+
+    fn next_timeout(&self, helper: &Helper) -> Duration {
+        let now = Instant::now();
+        let mut timeout = self.route.as_ref().map_or(DISPLAY_INTERVAL, Route::wait);
+        if self.watch_foreground() {
+            timeout = timeout.min(self.next_app_check.saturating_duration_since(now));
+        }
+        if helper.awaiting_reply() || self.controls.bluetooth != Bluetooth::Off {
+            timeout = timeout.min(Duration::from_millis(250));
+        }
+        if let Some(until) = self.incoming_drag.as_ref().and_then(|d| d.waiting) {
+            timeout = timeout.min(until.saturating_duration_since(now));
+        }
+        if let Some(link) = &self.direct {
+            timeout = timeout.min(link.wait());
+        }
+        #[cfg(windows)]
+        if let Some(pad) = &self.gamepad {
+            timeout = timeout.min(pad.wait());
+        }
+        timeout.min(self.next_display_check.saturating_duration_since(now))
+    }
+
     fn notify(&self, event: Event) {
         let _ = self.events.send_timeout(event, QUEUE_WAIT);
     }
@@ -450,7 +485,9 @@ impl Worker {
 
     fn bring_home(&mut self) -> Result<()> {
         if self.route.is_some() {
-            return self.home(true, None);
+            self.home(true, None)?;
+            // As in the idle case, fence an edge queued just before Home.
+            return self.configure();
         }
         if self.helper.is_some() {
             // A native edge may have grabbed the pointer just before this
@@ -687,7 +724,7 @@ impl Worker {
             return Ok(());
         };
         helper.check()?;
-        if self.route.is_none() && Instant::now() >= self.next_app_check {
+        if self.watch_foreground() && Instant::now() >= self.next_app_check {
             self.next_app_check = Instant::now() + Duration::from_millis(250);
             let excluded = self.excluded();
             if excluded != self.app_excluded {

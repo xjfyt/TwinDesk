@@ -188,6 +188,10 @@ impl Helper {
         }
         Ok(())
     }
+
+    pub fn awaiting_reply(&self) -> bool {
+        self.configuring.is_some() || self.ping.is_some()
+    }
 }
 
 fn read(stdout: ChildStdout, output: Sender<Value>, ended: Sender<String>) {

@@ -80,6 +80,51 @@ fn statuses(desktop: &Desktop) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn idle_uses_the_display_deadline_and_ready_queues_alternate() {
+    use crate::{Command, Wake};
+    let mut d = desktop(true);
+    d.worker.next_display_check = Instant::now() + Duration::from_secs(3);
+    let helper = d.worker.helper.as_ref().unwrap();
+    assert!(d.worker.next_timeout(helper) > Duration::from_secs(2));
+    d.worker.settings.stay_apps.push("editor".into());
+    assert_eq!(d.worker.next_timeout(helper), Duration::ZERO);
+    let (tx, rx) = flume::bounded(2);
+    let (out, events) = flume::bounded(2);
+    d.worker.helper.as_mut().unwrap().messages = events;
+    for i in 0..2 {
+        tx.try_send(Command::Wire(json!({"n":i}))).unwrap();
+        out.try_send(json!({"n":i})).unwrap();
+    }
+    for i in 0..2 {
+        assert!(
+            matches!(d.worker.next_wake(&rx,false), Some(Wake::Command(Command::Wire(m))) if m["n"]==i)
+        );
+        assert!(matches!(d.worker.next_wake(&rx,true), Some(Wake::Native(m)) if m["n"]==i));
+    }
+}
+
+#[test]
+fn explicit_home_fences_stale_edges_and_timed_out_drag_releases_input() {
+    let (mut driver, mut peer) = driving_pair();
+    driver.worker.bring_home().unwrap();
+    driver
+        .worker
+        .native_message(json!({"event":"edge","offset":0.5}))
+        .unwrap();
+    assert!(driver.worker.route.is_none());
+    assert!(driver.native.drain().any(|m| m["cmd"] == "kvmConfig"));
+    assert!(driver.wire.drain().all(|m| m["t"] != "kvm.take"));
+    peer.worker
+        .expect_drag(&json!({"drag":{"count":1}}))
+        .unwrap();
+    peer.worker.incoming_drag.as_mut().unwrap().waiting = Some(Instant::now());
+    peer.worker.tick_drag().unwrap();
+    assert!(peer.worker.route.is_none());
+    assert!(peer.native.drain().any(|m| m["cmd"] == "releaseAll"));
+    assert_eq!(peer.wire.try_recv().unwrap()["t"], "kvm.home");
+}
+
 fn driving_pair() -> (Desktop, Desktop) {
     let mut driver = desktop(true);
     let mut peer = desktop(true);

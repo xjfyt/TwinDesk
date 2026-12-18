@@ -81,7 +81,13 @@ impl Worker {
             .and_then(|d| d.waiting)
             .is_some_and(|t| Instant::now() >= t)
         {
+            // While the panel is starting, button-up and modifier releases
+            // can be buffered behind it. Never discard them and keep driving.
+            let held = self.route.as_ref().is_some_and(|r| r.mode == Mode::Driven);
             self.cancel_drag()?;
+            if held {
+                self.home(true, None)?;
+            }
             self.status("等待跨屏拖放启动超时");
         }
         Ok(())
