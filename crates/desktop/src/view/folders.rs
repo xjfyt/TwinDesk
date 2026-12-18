@@ -327,6 +327,10 @@ impl Desktop {
             group = group.child(self.versions(dark, window, cx));
             if v.sync_limit > 0 {
                 let summary = match (p.language == 1, v.empty_dirs) {
+                    (true, true) if v.follow_dir_removals => {
+                        "Deletions apply only to confirmed leaf folders that are still empty"
+                    }
+                    (false, true) if v.follow_dir_removals => "仅确认过且仍为空的末级目录跟随删除",
                     (true, true) => {
                         "Files and empty folders · Empty folders are merged, never deleted"
                     }

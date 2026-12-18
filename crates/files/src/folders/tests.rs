@@ -14,6 +14,7 @@ struct Pair {
     chunks: usize,
     reused: usize,
     legacy: bool,
+    merge_only: bool,
     corrupt_ref: bool,
 }
 
@@ -42,6 +43,7 @@ impl Pair {
             chunks: 0,
             reused: 0,
             legacy: false,
+            merge_only: false,
             corrupt_ref: false,
         }
     }
@@ -57,9 +59,12 @@ impl Pair {
                     self.chunks += usize::from(frame["t"] == "folder.chunk");
                     self.reused += usize::from(frame["t"] == "folder.reuse");
                     if self.legacy && frame["t"] == "folder.hello" {
-                        for field in ["block_bytes", "max_sync", "empty_dirs"] {
+                        for field in ["block_bytes", "max_sync", "empty_dirs", "dir_removals"] {
                             frame.as_object_mut().unwrap().remove(field);
                         }
+                    }
+                    if self.merge_only && frame["t"] == "folder.hello" {
+                        frame.as_object_mut().unwrap().remove("dir_removals");
                     }
                     if self.corrupt_ref && frame["t"] == "folder.reuse" {
                         frame["seq"] = serde_json::json!(444);
@@ -133,6 +138,191 @@ fn empty_directories_are_negotiated_paged_and_never_replace_files() {
 }
 
 #[test]
+fn directory_rename_and_delete_require_matching_persisted_baselines() {
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (l, r) = (left.path(), right.path());
+    let (mut a, mut b) = (grant("right", l, true), grant("left", r, true));
+    a.follow_removals = true;
+    b.follow_removals = true;
+    for root in [l, r] {
+        for name in ["rename", "gone", "both"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+    }
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|x, y| {
+        [x, y]
+            .iter()
+            .all(|v| v.follow_dir_removals && v.sync_status.contains("完成"))
+    });
+    pair.stop();
+    fs::rename(l.join("rename"), l.join("new")).unwrap();
+    fs::remove_dir(r.join("gone")).unwrap();
+    for root in [l, r] {
+        fs::remove_dir(root.join("both")).unwrap();
+    }
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|x, y| [x, y].iter().all(|v| v.sync_status.contains("完成")));
+    assert_eq!(pair.gets, 0);
+    pair.stop();
+    for root in [l, r] {
+        assert!(root.join("new").is_dir());
+        for name in ["rename", "gone", "both"] {
+            assert!(!root.join(name).exists(), "{}", root.join(name).display());
+        }
+    }
+    // New directories copied in the last round have not yet appeared in
+    // both inventories. A one-sided deletion at this point is reversible.
+    fs::remove_dir(l.join("new")).unwrap();
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|x, y| [x, y].iter().all(|v| v.sync_status.contains("完成")));
+    pair.stop();
+    assert!(l.join("new").is_dir() && r.join("new").is_dir());
+}
+
+#[test]
+fn empty_directory_removal_does_not_cross_downgrades_or_one_sided_opt_out() {
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (l, r) = (left.path(), right.path());
+    let (mut a, mut b) = (grant("right", l, true), grant("left", r, true));
+    a.follow_removals = true;
+    for root in [l, r] {
+        fs::create_dir(root.join("keep")).unwrap();
+    }
+    for old in [true, false] {
+        b.follow_removals = true;
+        let mut pair = Pair::start(&a, &b);
+        pair.until(|x, y| {
+            [x, y]
+                .iter()
+                .all(|v| v.follow_dir_removals && v.sync_status.contains("完成"))
+        });
+        pair.stop();
+        fs::remove_dir(l.join("keep")).unwrap();
+        b.follow_removals = old;
+        let mut pair = Pair::start(&a, &b);
+        pair.merge_only = old;
+        pair.until(|x, y| {
+            [x, y]
+                .iter()
+                .all(|v| !v.follow_dir_removals && v.empty_dirs && v.sync_status.contains("完成"))
+        });
+        pair.stop();
+        assert!(l.join("keep").is_dir() && r.join("keep").is_dir());
+    }
+}
+
+#[test]
+fn directory_removal_preserves_changed_nonempty_and_conflicting_targets() {
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (l, r) = (left.path(), right.path());
+    let (mut a, mut b) = (grant("right", l, true), grant("left", r, true));
+    a.follow_removals = true;
+    b.follow_removals = true;
+    for root in [l, r] {
+        for name in ["hidden", "replaced", "old"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+    }
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|x, y| [x, y].iter().all(|v| v.sync_status.contains("完成")));
+    pair.stop();
+    fs::remove_dir(l.join("hidden")).unwrap();
+    fs::write(r.join("hidden/.private"), "keep").unwrap();
+    fs::remove_dir(l.join("replaced")).unwrap();
+    fs::rename(r.join("replaced"), r.join(".saved")).unwrap();
+    fs::create_dir(r.join("replaced")).unwrap();
+    fs::rename(l.join("old"), l.join("new")).unwrap();
+    fs::write(r.join("new"), "keep").unwrap();
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|x, y| [x, y].iter().all(|v| v.sync_status.contains("未同步")));
+    pair.stop();
+    assert!(l.join("replaced").is_dir() && r.join("replaced").is_dir());
+    assert_eq!(fs::read(r.join("hidden/.private")).unwrap(), b"keep");
+    assert!(r.join("old").is_dir());
+    assert_eq!(fs::read(r.join("new")).unwrap(), b"keep");
+}
+
+#[test]
+fn replacing_the_root_never_proposes_mass_deletion() {
+    let tmp = tempdir().unwrap();
+    let parent = tmp.path().canonicalize().unwrap();
+    let root = parent.join("sync");
+    fs::create_dir(&root).unwrap();
+    let mut index = Index::open(&root, &token(), &token()).unwrap();
+    index.record(&Entry {
+        path: "file".into(),
+        dir: false,
+        size: 1,
+        hash: "f".repeat(64),
+        changed: false,
+        removed: false,
+    });
+    assert_eq!(index.removals(&Catalog::new(), MAX_SYNC).len(), 1);
+    fs::rename(&root, parent.join("original")).unwrap();
+    assert!(index.removals(&Catalog::new(), MAX_SYNC).is_empty());
+    fs::create_dir(&root).unwrap();
+    assert!(index.removals(&Catalog::new(), MAX_SYNC).is_empty());
+    assert!(index.flush().is_err());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn directory_proposal_checks_both_tokens_and_revalidates_before_removal() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("leaf");
+    fs::create_dir(&target).unwrap();
+    let mut index = Index::open(&root, &token(), &token()).unwrap();
+    let caps = SyncCaps {
+        empty_dirs: true,
+        dir_removals: true,
+        large: false,
+    };
+    let scan = Scan::start(root.clone(), Some(caps), None).unwrap();
+    let mut items = loop {
+        if let Some(result) = scan.poll() {
+            break result.unwrap();
+        }
+        thread::yield_now();
+    };
+    index.prepare_dirs(&mut items, true);
+    let item = &items["leaf"];
+    let mut peer = item.entry.clone();
+    peer.hash = token();
+    index.record_dir(item, &peer);
+    let mut proposal = peer.clone();
+    proposal.removed = true;
+    assert!(!disk::valid_entry(&proposal, true));
+    proposal.hash = format!("{}:{}", token(), item.entry.hash);
+    assert!(!index.confirmed_dir(item, &proposal));
+    proposal.hash = format!("{}:{}", peer.hash, item.entry.hash);
+    assert!(index.confirmed_dir(item, &proposal));
+    assert!(!disk::valid_entry(&proposal, false));
+    let mut child = peer.clone();
+    child.path = "leaf/nested".into();
+    let conflicting = BTreeMap::from([
+        (child.path.clone(), child),
+        (proposal.path.clone(), proposal),
+    ]);
+    assert!(disk::validate_tree(&conflicting, MAX_SYNC).is_err());
+    fs::write(target.join(".private"), "keep").unwrap();
+    assert!(item.remove_empty(&root).is_err());
+    fs::rename(&target, root.join(".original")).unwrap();
+    fs::create_dir(&target).unwrap();
+    assert!(item.remove_empty(&root).is_err());
+    assert!(target.is_dir());
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        fs::remove_dir(&target).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        assert!(item.remove_empty(&root).is_err());
+        assert!(outside.path().is_dir() && target.is_symlink());
+    }
+}
+
+#[test]
 fn negotiated_inventory_accepts_8192_entries_and_rejects_overflow_and_legacy_dirs() {
     let root = tempdir().unwrap();
     let mut session = Session {
@@ -165,6 +355,7 @@ fn negotiated_inventory_accepts_8192_entries_and_rejects_overflow_and_legacy_dir
     assert!(session.receive(page(0, 1, true, &epoch)).is_err());
     session.caps = SyncCaps {
         empty_dirs: true,
+        dir_removals: false,
         large: true,
     };
     for offset in (0..MAX_SYNC).step_by(PAGE) {

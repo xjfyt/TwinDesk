@@ -29,6 +29,7 @@ const MAX_SYNC: usize = 8192;
 #[derive(Default, Clone, Copy)]
 struct SyncCaps {
     empty_dirs: bool,
+    dir_removals: bool,
     large: bool,
 }
 
@@ -156,6 +157,7 @@ pub struct View {
     pub sync_entries: usize,
     pub sync_limit: usize,
     pub empty_dirs: bool,
+    pub follow_dir_removals: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +191,8 @@ enum Message {
         block_bytes: usize,
         #[serde(default)]
         empty_dirs: bool,
+        #[serde(default)]
+        dir_removals: bool,
         #[serde(default)]
         max_sync: usize,
     },
@@ -264,6 +268,7 @@ struct Session {
     snapshot: Option<BTreeMap<String, Entry>>,
     queue: VecDeque<Entry>,
     directories: VecDeque<String>,
+    retire_dirs: VecDeque<disk::Item>,
     archive: VecDeque<disk::Item>,
     mount: Option<mount::Bridge>,
     read: Option<Sender<std::fs::File>>,
@@ -298,6 +303,7 @@ impl Session {
         self.view.sync_entries = 0;
         self.view.sync_limit = 0;
         self.view.empty_dirs = false;
+        self.view.follow_dir_removals = false;
         self.full_only = false;
         self.share = Listing::default();
         self.sync = Listing::default();
@@ -307,6 +313,7 @@ impl Session {
         self.next_scan = None;
         self.queue.clear();
         self.directories.clear();
+        self.retire_dirs.clear();
         self.archive.clear();
         self.up = None;
         self.down = None;
@@ -335,6 +342,7 @@ impl Session {
             removals: sync.is_some() && self.settings.follow_removals,
             block_bytes: if sync.is_some() { transfer::REGION } else { 0 },
             empty_dirs: sync.is_some(),
+            dir_removals: sync.is_some() && self.settings.follow_removals,
             max_sync: if sync.is_some() { MAX_SYNC } else { 0 },
             sync,
         });
@@ -358,6 +366,8 @@ impl Session {
             if self.remote_sync.is_some() {
                 self.view.sync_limit = self.caps.limit();
                 self.view.empty_dirs = self.caps.empty_dirs;
+                self.view.follow_dir_removals =
+                    self.view.follow_removals && self.caps.empty_dirs && self.caps.dir_removals;
                 self.next_scan = Some(Instant::now());
                 self.status("正在比对两端文件…");
             } else {
@@ -477,6 +487,7 @@ impl Session {
                 removals,
                 block_bytes,
                 empty_dirs,
+                dir_removals,
                 max_sync,
             } if valid_id(&epoch)
                 && epoch != self.remote
@@ -492,6 +503,7 @@ impl Session {
                 self.remote_delta = block_bytes == transfer::REGION;
                 self.caps = SyncCaps {
                     empty_dirs,
+                    dir_removals,
                     large: max_sync >= MAX_SYNC,
                 };
                 self.view.supported = true;
@@ -533,6 +545,12 @@ impl Session {
                 };
                 if offset == 0 {
                     listing.partial.clear();
+                    if sync && !self.retire_dirs.is_empty() {
+                        // A newer inventory may retract a pending removal.
+                        self.skipped += self.retire_dirs.len();
+                        self.retire_dirs.clear();
+                        self.next_scan = Some(Instant::now());
+                    }
                 }
                 ensure!(
                     offset == listing.partial.len()
@@ -545,6 +563,9 @@ impl Session {
                     ensure!(
                         disk::valid_entry(&entry, sync)
                             && (!sync || !entry.dir || self.caps.empty_dirs)
+                            && (!entry.dir
+                                || entry.hash.is_empty()
+                                || sync && self.view.follow_dir_removals)
                             && (!entry.removed
                                 || sync && self.view.follow_removals && entry.size == 0)
                             && listing.partial.insert(entry.path.clone(), entry).is_none(),
@@ -758,7 +779,8 @@ impl Session {
                 return Err(error);
             }
         };
-        if let Some(index) = self.index.as_ref().filter(|_| sync) {
+        if let Some(index) = self.index.as_mut().filter(|_| sync) {
+            index.prepare_dirs(&mut items, self.view.follow_dir_removals);
             for file in items.values_mut() {
                 file.entry.changed = !file.entry.dir && !index.matches(&file.entry);
             }
@@ -793,9 +815,33 @@ impl Session {
         }
         for e in remote.into_values() {
             if e.dir {
-                if let Some(local) = self.sync.published.get(&e.path) {
-                    self.skipped += usize::from(!local.entry.dir);
+                let local = self.sync.published.get(&e.path);
+                if e.removed {
+                    if let Some(item) = local {
+                        if self.view.follow_dir_removals && index.confirmed_dir(item, &e) {
+                            self.retire_dirs.push_back(item.clone());
+                        } else {
+                            index.forget_dir(&e.path);
+                            self.skipped += 1;
+                        }
+                    }
+                } else if let Some(item) = local {
+                    if !item.entry.dir {
+                        self.skipped += 1;
+                    } else if self.view.follow_dir_removals {
+                        index.record_dir(item, &e);
+                    }
+                } else if self.sync.removed.get(&e.path).is_some_and(|old| {
+                    old.dir
+                        && old
+                            .hash
+                            .split_once(':')
+                            .is_some_and(|(_, target)| target == e.hash)
+                }) {
+                    // Wait for the peer's comparison before resurrecting an old name.
+                    continue;
                 } else if count < self.caps.limit() {
+                    index.forget_dir(&e.path);
                     count += 1;
                     self.directories.push_back(e.path);
                 } else {
@@ -808,6 +854,7 @@ impl Session {
                 // local file whose content BOTH indexes had acknowledged.
                 if self.view.follow_removals
                     && let Some(item) = self.sync.published.get(&e.path)
+                    && !item.entry.dir
                     && !item.entry.changed
                     && item.entry.hash == e.hash
                     && index.matches(&item.entry)
@@ -821,7 +868,7 @@ impl Session {
                     .sync
                     .removed
                     .get(&e.path)
-                    .is_some_and(|old| old.hash == e.hash)
+                    .is_some_and(|old| !old.dir && old.hash == e.hash)
             {
                 continue;
             }
@@ -867,9 +914,11 @@ impl Session {
             format!("正在同步 · 待接收 {} 个文件", self.queue.len())
         } else if !self.archive.is_empty() {
             format!("正在同步 · 待移入恢复目录 {} 个文件", self.archive.len())
+        } else if !self.retire_dirs.is_empty() {
+            format!("正在同步 · 待复核 {} 个空目录", self.retire_dirs.len())
         } else if self.skipped > 0 {
             format!(
-                "{} 个文件未同步，请检查名称、容量或权限，稍后自动重试",
+                "{} 个项目未同步，请检查名称、容量或权限，稍后自动重试",
                 self.skipped
             )
         } else {
@@ -984,6 +1033,23 @@ impl Session {
                     self.notify(format!("已移入恢复目录：{}", old.entry.path));
                 }
                 self.report();
+            } else if !self.retire_dirs.is_empty() {
+                if self.skipped != 0 || !self.view.follow_dir_removals {
+                    self.retire_dirs.clear();
+                } else {
+                    for _ in 0..8 {
+                        let Some(old) = self.retire_dirs.pop_front() else {
+                            break;
+                        };
+                        let result = old.remove_empty(self.root(true).unwrap());
+                        self.index.as_mut().unwrap().forget_dir(&old.entry.path);
+                        if result.is_err() {
+                            self.skipped += 1;
+                            break;
+                        }
+                    }
+                }
+                self.report();
             } else if self.sync.requested
                 && let Some(remote) = self.snapshot.take()
             {
@@ -1010,10 +1076,18 @@ impl Session {
                     self.last_full = Some(Instant::now());
                     None
                 };
-                self.sync.scan = Some(Scan::start(root, Some(self.caps), cache)?);
+                let caps = SyncCaps {
+                    dir_removals: self.view.follow_dir_removals,
+                    ..self.caps
+                };
+                self.sync.scan = Some(Scan::start(root, Some(caps), cache)?);
             }
         }
-        if let Some(index) = &mut self.index {
+        // A large directory batch updates only this local baseline. Coalesce
+        // its writes instead of rewriting the full index every 32 removals.
+        if let Some(index) = &mut self.index
+            && self.retire_dirs.is_empty()
+        {
             index.flush_due()?;
         }
         if let Some(up) = &mut self.up
@@ -1060,7 +1134,10 @@ pub fn run(
         }
         let mut wait = if s.down.as_ref().is_some_and(Download::checking)
             || s.down.is_none()
-                && (!s.directories.is_empty() || !s.queue.is_empty() || !s.archive.is_empty())
+                && (!s.directories.is_empty()
+                    || !s.queue.is_empty()
+                    || !s.archive.is_empty()
+                    || !s.retire_dirs.is_empty())
         {
             Duration::ZERO
         } else {

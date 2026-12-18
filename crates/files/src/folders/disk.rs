@@ -28,7 +28,16 @@ pub(super) fn valid_entry(e: &Entry, sync: bool) -> bool {
     valid(&e.path)
         && e.size <= MAX_FILE
         && if e.dir {
-            e.size == 0 && e.hash.is_empty() && !e.changed && !e.removed
+            e.size == 0
+                && !e.changed
+                && if e.removed {
+                    sync && e
+                        .hash
+                        .split_once(':')
+                        .is_some_and(|(a, b)| valid_id(a) && valid_id(b))
+                } else {
+                    e.hash.is_empty() || sync && valid_id(&e.hash)
+                }
         } else if sync {
             e.hash.len() == 64 && e.hash.bytes().all(|b| b.is_ascii_hexdigit())
         } else {
@@ -47,7 +56,10 @@ pub(super) fn validate_tree(items: &BTreeMap<String, Entry>, limit: usize) -> Re
             let Some((parent, _)) = path.rsplit_once('/') else {
                 break;
             };
-            ensure!(items.get(parent).is_none_or(|e| e.removed), "同步路径冲突");
+            ensure!(
+                items.get(parent).is_none_or(|e| e.removed && !e.dir),
+                "同步路径冲突"
+            );
             path = parent;
         }
     }
@@ -90,12 +102,14 @@ fn single(file: &File) -> Result<bool> {
     Ok(info.nNumberOfLinks == 1)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Stamp {
     size: u64,
     modified: SystemTime,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: Option<(u32, u64, u64)>,
 }
 
 impl Stamp {
@@ -103,6 +117,8 @@ impl Stamp {
         Ok(Self {
             size: meta.len(),
             modified: meta.modified()?,
+            #[cfg(windows)]
+            identity: None,
             #[cfg(unix)]
             identity: {
                 use std::os::unix::fs::MetadataExt;
@@ -110,6 +126,110 @@ impl Stamp {
             },
         })
     }
+
+    fn identifiable(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.identity.is_some()
+        }
+        #[cfg(unix)]
+        {
+            self.identity.1 != 0
+        }
+    }
+}
+
+#[cfg(windows)]
+fn directory_handle(path: &Path, deleting: bool) -> Result<(File, Stamp)> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+    };
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | if deleting { DELETE } else { 0 })
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_dir() && !paths::linked(&meta), "目录已变更");
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open handle and output record are live throughout this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    ensure!(id != 0 && meta.creation_time() != 0, "无法确认目录身份");
+    let mut stamp = Stamp::of(&meta)?;
+    stamp.identity = Some((info.dwVolumeSerialNumber, id, meta.creation_time()));
+    Ok((file, stamp))
+}
+
+#[cfg(windows)]
+fn remove_confirmed(root: &Path, rel: &str, stamp: &Stamp) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let path = root.join(rel);
+    let (handle, actual) = directory_handle(&path, true)?;
+    ensure!(&actual == stamp, "目录已变更");
+    paths::check_parent(root, &path)?;
+    let action = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: valid handle and matching record for FileDispositionInfo.
+    // The kernel checks emptiness and removes the opened directory, not a
+    // replacement subsequently placed at the same path.
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&action).cast(),
+            size_of_val(&action) as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_confirmed(root: &Path, rel: &str, stamp: &Stamp) -> Result<()> {
+    use libc::{O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY};
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::fs::OpenOptionsExt,
+        },
+    };
+    let flags = O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW | O_RDONLY;
+    let mut parent = File::options().read(true).custom_flags(flags).open(root)?;
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let name = CString::new(part)?;
+        // SAFETY: a single live component relative to an owned directory fd.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: openat returned a fresh descriptor, owned solely by child.
+        let child = unsafe { File::from_raw_fd(fd) };
+        if parts.peek().is_none() {
+            ensure!(&Stamp::of(&child.metadata()?)? == stamp, "目录已变更");
+            // SAFETY: parent and name are valid and held until unlinkat returns.
+            // AT_REMOVEDIR rejects files, symlinks and nonempty directories.
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            return Ok(());
+        }
+        parent = child;
+    }
+    anyhow::bail!("无效目录")
 }
 
 #[derive(Clone)]
@@ -121,6 +241,19 @@ pub(super) struct Item {
 }
 
 impl Item {
+    pub fn remove_empty(&self, root: &Path) -> Result<()> {
+        let rel = &self.entry.path;
+        ensure!(
+            self.entry.dir && valid(rel) && self.stamp.identifiable(),
+            "无法确认目录身份"
+        );
+        let path = root.join(rel);
+        paths::check_parent(root, &path)?;
+        paths::check_root(&path)?;
+        ensure!(fs::read_dir(&path)?.next().is_none(), "目录不再为空");
+        remove_confirmed(root, rel, &self.stamp)
+    }
+
     /// Never unlink a peer-named file. Move a verified local entry under an
     /// exclusively created recovery directory on the same filesystem.
     pub fn archive(&self, root: &Path) -> Result<()> {
@@ -378,6 +511,13 @@ fn walk(
         let mut children = fs::read_dir(&dir).context("无法读取所选目录")?.peekable();
         if !prefix.is_empty() && caps.is_some_and(|c| c.empty_dirs) && children.peek().is_none() {
             ensure!(catalog.len() < limit, "目录超过 {limit} 项");
+            let stamp = Stamp::of(&dir.symlink_metadata()?)?;
+            #[cfg(windows)]
+            let stamp = if caps.is_some_and(|c| c.dir_removals) {
+                directory_handle(&dir, false).map_or(stamp, |(_, checked)| checked)
+            } else {
+                stamp
+            };
             catalog.insert(
                 prefix.clone(),
                 Item {
@@ -389,7 +529,7 @@ fn walk(
                         changed: false,
                         removed: false,
                     },
-                    stamp: Stamp::of(&dir.symlink_metadata()?)?,
+                    stamp,
                     blocks: Arc::default(),
                 },
             );
@@ -483,14 +623,62 @@ fn walk(
     Ok(catalog)
 }
 
+/// A token identifies one observed incarnation. Never send filesystem
+/// identifiers or timestamps to the peer, or compare clocks across devices.
+#[derive(Serialize, Deserialize)]
+struct DirBase {
+    stamp: Stamp,
+    local: String,
+    peer: String,
+}
+
+// The selected path can be reused by another mount or a newly created
+// folder. Root timestamps change on every index write, so compare only
+// the directory identity during the lifetime of this open index.
+fn root_id(root: &Path) -> Option<(u64, u64, u64)> {
+    paths::check_root(root).ok()?;
+    #[cfg(windows)]
+    {
+        let (_, stamp) = directory_handle(root, false).ok()?;
+        let (volume, index, created) = stamp.identity?;
+        Some((volume.into(), index, created))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = root.symlink_metadata().ok()?;
+        (meta.ino() != 0).then_some((meta.dev(), meta.ino(), 0))
+    }
+}
+
+fn definitely_missing(root: &Path, path: &str) -> bool {
+    if !valid(path) {
+        return false;
+    }
+    let mut current = root.to_owned();
+    for component in path.split('/') {
+        current.push(component);
+        match current.symlink_metadata() {
+            Ok(m) if !paths::linked(&m) && m.is_dir() => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Local history only. A new selection on either side invalidates the base.
 /// An absent or damaged index means "both changed", never "overwrite".
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Index {
     remote: String,
     hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dirs: BTreeMap<String, DirBase>,
     #[serde(skip)]
     path: PathBuf,
+    #[serde(skip)]
+    root_id: Option<(u64, u64, u64)>,
     #[serde(skip)]
     dirty: Option<Instant>,
     #[serde(skip)]
@@ -498,42 +686,122 @@ pub(super) struct Index {
 }
 
 impl Index {
+    pub fn prepare_dirs(&mut self, items: &mut Catalog, enabled: bool) {
+        let root = self.path.parent().unwrap();
+        let before = self.dirs.len();
+        self.dirs.retain(|path, base| {
+            enabled
+                && valid_id(&base.local)
+                && valid_id(&base.peer)
+                && match items.get(path) {
+                    Some(item) => {
+                        item.entry.dir && item.stamp.identifiable() && item.stamp == base.stamp
+                    }
+                    // An omitted path might now be a link, an inaccessible
+                    // directory, or contain only hidden children.
+                    None => definitely_missing(root, path),
+                }
+        });
+        if self.dirs.len() != before {
+            self.changed();
+        }
+        for item in items.values_mut().filter(|item| item.entry.dir) {
+            let entry = &mut item.entry;
+            if self.hashes.remove(&entry.path).is_some() {
+                self.changed();
+            }
+            if enabled && item.stamp.identifiable() {
+                entry.hash = self
+                    .dirs
+                    .get(&entry.path)
+                    .map_or_else(token, |base| base.local.clone());
+            }
+        }
+    }
+
+    pub fn record_dir(&mut self, item: &Item, peer: &Entry) {
+        let local = &item.entry;
+        if !valid_id(&local.hash) || !valid_id(&peer.hash) {
+            self.forget_dir(&local.path);
+            return;
+        }
+        if self
+            .dirs
+            .get(&local.path)
+            .is_some_and(|b| b.local == local.hash && b.peer == peer.hash)
+        {
+            return;
+        }
+        if self.dirs.len() >= MAX_SYNC && !self.dirs.contains_key(&local.path) {
+            // Never evict a live baseline to make room for a deletion.
+            return;
+        }
+        self.dirs.insert(
+            local.path.clone(),
+            DirBase {
+                stamp: item.stamp.clone(),
+                local: local.hash.clone(),
+                peer: peer.hash.clone(),
+            },
+        );
+        self.changed();
+    }
+
+    pub fn confirmed_dir(&self, item: &Item, proposal: &Entry) -> bool {
+        item.entry.dir
+            && self.dirs.get(&item.entry.path).is_some_and(|base| {
+                base.stamp == item.stamp
+                    && base.local == item.entry.hash
+                    && proposal.hash.split_once(':')
+                        == Some((base.peer.as_str(), base.local.as_str()))
+            })
+    }
+
+    pub fn forget_dir(&mut self, path: &str) {
+        if self.dirs.remove(path).is_some() {
+            self.changed();
+        }
+    }
+
     /// A skipped link, inaccessible path, or partially scanned directory
     /// must never be interpreted as a deletion.
     pub fn removals(&self, items: &Catalog, limit: usize) -> BTreeMap<String, Entry> {
         let root = self.path.parent().unwrap();
-        self.hashes
+        if self.root_id.is_none() || root_id(root) != self.root_id {
+            return BTreeMap::new();
+        }
+        let proposals: BTreeMap<_, _> = self
+            .hashes
             .iter()
-            .filter_map(|(path, hash)| {
-                if items.contains_key(path) || !valid(path) {
-                    return None;
-                }
-                let mut current = root.to_owned();
-                for component in &paths::relative(path)? {
-                    current.push(component);
-                    match current.symlink_metadata() {
-                        Ok(m) if !paths::linked(&m) && m.is_dir() => continue,
-                        Err(e) if e.kind() == ErrorKind::NotFound => {
-                            let entry = Entry {
-                                path: path.clone(),
-                                hash: hash.clone(),
-                                size: 0,
-                                dir: false,
-                                changed: false,
-                                removed: true,
-                            };
-                            return valid_entry(&entry, true).then(|| (path.clone(), entry));
-                        }
-                        _ => return None,
-                    }
-                }
-                None
+            .filter(|(path, _)| !items.contains_key(*path) && definitely_missing(root, path))
+            .map(|(path, hash)| (path, hash.clone(), false))
+            .chain(
+                self.dirs
+                    .iter()
+                    .filter(|(path, _)| !items.contains_key(*path))
+                    .map(|(path, b)| (path, format!("{}:{}", b.local, b.peer), true)),
+            )
+            .filter_map(|(path, hash, dir)| {
+                let entry = Entry {
+                    path: path.clone(),
+                    hash,
+                    size: 0,
+                    dir,
+                    changed: false,
+                    removed: true,
+                };
+                valid_entry(&entry, true).then(|| (path.clone(), entry))
             })
             .take(limit.saturating_sub(items.len()))
-            .collect()
+            .collect();
+        if !proposals.is_empty() && root_id(root) != self.root_id {
+            return BTreeMap::new();
+        }
+        proposals
     }
 
     pub fn forget(&mut self, path: &str) {
+        self.forget_dir(path);
         if self.hashes.remove(path).is_some() {
             self.changed();
         }
@@ -545,7 +813,7 @@ impl Index {
         let path = root.join(format!(".twindesk-{local}.json"));
         let old = match path.symlink_metadata() {
             Ok(meta) => {
-                ensure!(meta.len() <= 8 * 1024 * 1024, "同步索引过大");
+                ensure!(meta.len() <= 18 * 1024 * 1024, "同步索引过大");
                 let file = paths::open_source(&path, meta.len())?;
                 ensure!(single(&file)?, "同步索引不是独立文件");
                 let reader = BufReader::with_capacity(64 * 1024, file.take(meta.len()));
@@ -554,14 +822,18 @@ impl Index {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let hashes = old
-            .filter(|i| i.remote == remote && i.hashes.len() <= MAX_SYNC)
-            .map(|i| i.hashes)
+        let (hashes, dirs) = old
+            .filter(|i| {
+                i.remote == remote && i.hashes.len() <= MAX_SYNC && i.dirs.len() <= MAX_SYNC
+            })
+            .map(|i| (i.hashes, i.dirs))
             .unwrap_or_default();
         Ok(Self {
             remote: remote.to_owned(),
             hashes,
+            dirs,
             path,
+            root_id: root_id(root),
             dirty: None,
             changes: 0,
         })
@@ -572,6 +844,7 @@ impl Index {
     }
 
     pub fn record(&mut self, entry: &Entry) {
+        self.forget_dir(&entry.path);
         if !self.matches(entry) {
             if self.hashes.len() >= MAX_SYNC && !self.hashes.contains_key(&entry.path) {
                 self.hashes.pop_first();
@@ -601,6 +874,10 @@ impl Index {
         if self.dirty.is_some() {
             let root = self.path.parent().unwrap();
             paths::check_root(root)?;
+            ensure!(
+                self.root_id.is_none() || self.root_id == root_id(root),
+                "同步根目录已被替换"
+            );
             let tmp = NamedTempFile::new_in(root)?;
             {
                 let mut writer = BufWriter::with_capacity(64 * 1024, &tmp);
@@ -609,6 +886,10 @@ impl Index {
             }
             tmp.as_file().sync_all()?;
             paths::check_root(root)?;
+            ensure!(
+                self.root_id.is_none() || self.root_id == root_id(root),
+                "同步根目录已被替换"
+            );
             tmp.persist(&self.path).context("无法保存同步索引")?;
             self.dirty = None;
             self.changes = 0;
