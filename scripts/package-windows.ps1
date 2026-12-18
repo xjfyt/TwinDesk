@@ -48,6 +48,8 @@ try {
     & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize+ /platform:anycpu /target:exe /codepage:65001 "/out:$upgradeTool" /r:System.ServiceProcess.dll "$PSScriptRoot\UpgradeServices.cs"
     if ($LASTEXITCODE -ne 0) { throw 'Cannot build the installer service controller.' }
     $upgradeHash = (Get-FileHash -LiteralPath $upgradeTool -Algorithm SHA256).Hash
+    $defaults = Join-Path (Split-Path -Parent $compiler) 'Default.isl'
+    & "$PSScriptRoot\inno\prepare.ps1" -DefaultFile $defaults -Destination "$PWD\target\ChineseSimplified.isl"
     & $compiler "/DUpgradeToolHash=$upgradeHash" "/DDesktopHash=$desktopHash" "/DDesktopVersion=$version" "/DNumericVersion=$numeric" "/DDesktopArch=$($tools.Arch)" "/DRustTarget=$target" "$PSScriptRoot\windows.iss"
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }
 } finally {

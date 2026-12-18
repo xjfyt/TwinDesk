@@ -1,9 +1,9 @@
 # 本地构建
 
-> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`mobile/verify.py`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
+> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/inno/`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`mobile/verify.py`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-18（TD-052，核对 Windows 交互升级助手的构建与调用流程，未实测安装、服务恢复或任务栏）
+> **最后验证** — 2026-12-18（TD-054，核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
 
 ## 一、环境
 
@@ -33,6 +33,10 @@ rustup target add aarch64-pc-windows-msvc
 .\scripts\package-windows.ps1 -Arch arm64
 ```
 
+交互安装和升级的[默认语言](https://jrsoftware.org/inno-setup/documentation/topic_setup_languagedetectionmethod.htm)为简体中文，可在首个对话框选择 English。命令行可传 `/LANG=zhcn` 或 `/LANG=english`。安装器每次都默认选中简体中文，不继承旧版的英文记录。该选项只影响安装和卸载提示，应用界面语言另行设置，许可文件保留原文。
+
+[TD-054](../08-progress/04-iteration-ledger.md) 在 `scripts/inno/` 固定了 Inno Setup 的[简中翻译](https://github.com/jrsoftware/issrc/blob/dc47b555e51186bc4652ca88bbba6dfc04435b43/Files/Languages/ChineseSimplified.isl)及[许可](../../scripts/inno/LICENSE.txt)。打包时 `prepare.ps1` 读取 `ISCC.exe` 同目录的 `Default.isl`，仅保留编译器支持的系统提示，并为 6.3、6.4 补齐旧提示，生成带 UTF-8 BOM 的 `target/ChineseSimplified.isl`。无需另装或在线下载语言包。修改中英文提示时，请将 `windows.iss` 和 `prepare.ps1` 也保存为带 BOM 的 UTF-8，兼容 Windows PowerShell 5.1 与较早的 Inno Setup 6。
+
 Windows 包还包含 `helpers/TwinDesk-display.exe` 及 MttVDD 与 VddSwitch 的许可。安装助手在编译期嵌入 [VddSwitch 固定版本](https://github.com/xjfyt/VddSwitch/tree/cebc78793301a35586ca7cc3d44e200117eee493/packaging/mttvdd) 对应架构的 INF、DLL、签名目录与配置模板，来源及许可见 [NOTICE](../../NOTICE)。这些文件按原始字节保存在 `crates/display-setup/mttvdd`，无需相邻源码目录。构建要求 SDK 的 `signtool.exe`，检查 DLL 架构及 INF、DLL 与签名目录的一致性。安装 TwinDesk、静默更新、卸载均不修改显示设备。启用步骤和已有驱动的处理见[影音共享](../04-modules/08-media.md)。
 
 脚本按 MSVC 目标编译桌面、调用 `build-helper.ps1`，在 ISCC 打包前检查桌面、手柄助手和凭据 DLL 的 PE 机器类型。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向含上游固定提交的本地 Git 仓库。两个安装包都含桌面、助手、Agent、服务、凭据提供程序及许可。构建和首次安装不会启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。
@@ -49,7 +53,7 @@ Windows 包还包含 `helpers/TwinDesk-display.exe` 及 MttVDD 与 VddSwitch 的
 
 新装位置为 `%ProgramFiles%\TwinDesk\TwinDesk.exe`，程序名、发布者、开始菜单目录与快捷方式统一为 `TwinDesk`。升级保留 `TwinDesk-Rust-Professional` AppId 以沿用卸载记录，并接受该身份记录的旧目录。安装器拒绝已被其他安装占用或带 Electron 应用文件的目录。
 
-从 Beta.6 安装包起，可在已登记且含 `TwinDesk.exe` 的原目录[保留登录服务交互升级](03-updates.md)。仅有旧文件名 `twindesk-desktop.exe` 的安装仍需先移除本安装已注册的登录服务，升级会替换旧程序并清理旧快捷方式。通过安装自检后显示「Launch TwinDesk」选项，默认勾选，点击「完成」即启动应用。静默安装仅执行无界面的自检，不自动维护服务。
+从 Beta.6 安装包起，可在已登记且含 `TwinDesk.exe` 的原目录[保留登录服务交互升级](03-updates.md)。仅有旧文件名 `twindesk-desktop.exe` 的安装仍需先移除本安装已注册的登录服务，升级会替换旧程序并清理旧快捷方式。通过安装自检后显示「启动 TwinDesk」（英文为 Launch TwinDesk）选项，默认勾选，点击「完成」即启动应用。静默安装仅执行无界面的自检，不自动维护服务。
 
 新登录启动项使用 `TwinDesk`。已注册的 `xjfyt.TwinDesk` 与 `TwinDesk Rust` 旧值沿用原名，以保留任务管理器的禁用状态。升级只修正指向本目录旧程序的命令，卸载只删除命令精确匹配本目录的登录项。同名项指向其他程序时不会覆盖。
 
