@@ -1,6 +1,7 @@
 //! Bridge the original desktop HTTPS protocols to the ordered Value stream.
 //! No filesystem access. Only an explicit local file.accept authorizes a PUT
 //! or a pull; a resumed prefix always stays on WSS.
+mod flow;
 mod http;
 mod receive;
 mod send;
@@ -62,13 +63,17 @@ struct Range {
     v2: bool,
 }
 
+fn streaming(id: &str, size: u64) -> Range {
+    Range {
+        path: format!("/twindesk/fx/{id}"),
+        len: size,
+        v2: false,
+    }
+}
+
 fn plan(id: &str, size: u64, v2: bool) -> Vec<Range> {
     if !v2 {
-        return vec![Range {
-            path: format!("/twindesk/fx/{id}"),
-            len: size,
-            v2,
-        }];
+        return vec![streaming(id, size)];
     }
     let step = if size <= 8 * MIB {
         size
@@ -94,6 +99,27 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+// A WSS hold can overtake in-flight HTTPS bytes. Suspend the same I/O
+// future until the matching release. Only active time counts toward IDLE.
+async fn gated<F: Future>(mut hold: Option<watch::Receiver<bool>>, op: F) -> Result<F::Output> {
+    let mut op = std::pin::pin!(op);
+    while let Some(gate) = hold.as_mut() {
+        let paused = *gate.borrow_and_update();
+        let delay = if paused {
+            Duration::from_secs(24 * 3600)
+        } else {
+            IDLE
+        };
+        tokio::select! {
+            biased;
+            changed=gate.changed()=> if changed.is_err() { break; },
+            result=&mut op, if !paused =>return Ok(result),
+            _=tokio::time::sleep(delay)=>anyhow::bail!("文件传输超时"),
+        }
+    }
+    Ok(timeout(IDLE, op).await?)
 }
 
 async fn enqueue(q: &Sender<Value>, msg: Value) -> Result<()> {
@@ -204,9 +230,10 @@ impl Bridge {
             ("file.offer", false) => s.downloads.offer(id, msg),
             ("file.accept", true) => s.downloads.accept(id, msg),
             ("file.accept", false) => s.uploads.accept(id, msg),
-            ("file.hold", false) => {
+            ("file.hold", _) => {
+                let offers = if outgoing { &s.uploads } else { &s.downloads };
                 if let Some(on) = msg["on"].as_bool()
-                    && let Some(gate) = s.downloads.0.get(id).and_then(|f| f.hold.as_ref())
+                    && let Some(gate) = offers.0.get(id).and_then(|f| f.hold.as_ref())
                 {
                     gate.send_if_modified(|old| std::mem::replace(old, on) != on);
                 }
@@ -234,10 +261,20 @@ impl Bridge {
 
 /// Collect exactly the negotiated ranges. Reject duplicates and mismatched
 /// offsets/lengths, including mismatched size on a single PUT.
-async fn collect(rx: &flume::Receiver<Request>, ranges: &[Range]) -> Result<Vec<http::Stream>> {
+async fn collect(
+    rx: &flume::Receiver<Request>,
+    ranges: &[Range],
+    fallback: Option<&Range>,
+) -> Result<Vec<http::Stream>> {
     let mut ordered: Vec<_> = ranges.iter().map(|_| None).collect();
     for _ in ranges {
         let request = rx.recv_async().await?;
+        // A guest can lose one of its parallel connections and retry with
+        // a single PUT before our open timeout. No body has been consumed
+        // while collecting, so drop all partial streams on this exact retry.
+        if request.put && fallback.is_some_and(|single| request.matches(single)) {
+            return Ok(vec![request.stream]);
+        }
         let Some(i) = ranges.iter().position(|r| request.matches(r)) else {
             request.reject().await;
             anyhow::bail!("文件分段无效")
@@ -315,6 +352,66 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(rx.recv_async().await.unwrap()["t"], "files.done");
+        };
+        tokio::select! {
+            result=bridge.send(bulk)=>panic!("sender exited: {result:?}"),
+            result=timeout(Duration::from_secs(1),peer)=>result.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn congestion_selects_streaming_fx_and_local_cancel_interrupts_open() {
+        use crate::link::stats::{Heartbeat, Sampler};
+        let (wire, rx) = flume::bounded(4);
+        let (inbox, _inbox) = flume::bounded(4);
+        let peer = Endpoint::Host {
+            ip: Ipv4Addr::LOCALHOST,
+            token: "test".into(),
+            fx2: true,
+        };
+        let bridge = Bridge::new(Some(peer), wire, inbox);
+        let mut sampler = Sampler::new();
+        sampler.input_peak = 32;
+        let (events, _events) = flume::bounded(1);
+        sampler.publish(
+            &events,
+            &bridge.traffic,
+            &Heartbeat::default(),
+            None,
+            Some("fx2"),
+        );
+        assert_eq!(bridge.traffic.pressure(), 2);
+        let (out, bulk) = tokio::sync::mpsc::channel(4);
+        let peer = async {
+            out.send(json!({"t":"file.offer","id":"abc","size":12*MIB}))
+                .await
+                .unwrap();
+            assert_eq!(rx.recv_async().await.unwrap()["t"], "file.offer");
+            bridge.track(&json!({"t":"file.accept","id":"abc","hold":1}), false);
+            out.send(json!({"t":"file.chunk","id":"abc","seq":0,"data":"YWJj"}))
+                .await
+                .unwrap();
+            let pull = rx.recv_async().await.unwrap();
+            assert_eq!(pull["t"], "file.pull");
+            assert!(pull.get("fx2").is_none());
+            // A concurrent download should not time out waiting for this
+            // unrelated upload's HTTPS connection.
+            bridge.track(&json!({"t":"file.offer","id":"other","size":42}), false);
+            out.send(json!({"t":"file.accept","id":"other"}))
+                .await
+                .unwrap();
+            assert_eq!(rx.recv_async().await.unwrap()["t"], "file.accept");
+            assert_eq!(bridge.state.borrow().downloads.size("other"), Some(42));
+            // Never supply the requested GET. The normal open timeout is four seconds.
+            out.send(json!({"t":"files.done","batch":"unrelated"}))
+                .await
+                .unwrap();
+            out.send(json!({"t":"file.cancel","id":"abc"}))
+                .await
+                .unwrap();
+            assert_eq!(rx.recv_async().await.unwrap()["t"], "files.done");
+            assert_eq!(rx.recv_async().await.unwrap()["t"], "file.cancel");
+            assert!(bridge.state.borrow().pull.is_empty());
         };
         tokio::select! {
             result=bridge.send(bulk)=>panic!("sender exited: {result:?}"),
