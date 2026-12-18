@@ -8,8 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod browser;
+mod handoff;
 mod native;
+mod notifications;
 mod system;
+pub use browser::{BROWSERS, Browser, video_at};
+pub use handoff::{Handoff, Link, web_link};
+pub use notifications::Notice;
 pub use system::{probe, wake};
 
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
@@ -26,6 +32,9 @@ pub struct Settings {
     pub wake_addresses: Vec<[u8; 6]>,
     pub send_notifications: bool,
     pub receive_notifications: bool,
+    pub receive_original_notifications: bool,
+    pub receive_original_preview: bool,
+    pub original_apps: Apps,
     pub send_preview: bool,
     pub receive_preview: bool,
     pub quiet: bool,
@@ -46,6 +55,9 @@ impl Default for Settings {
             wake_addresses: Vec::new(),
             send_notifications: false,
             receive_notifications: false,
+            receive_original_notifications: false,
+            receive_original_preview: false,
+            original_apps: Apps::new(),
             send_preview: false,
             receive_preview: false,
             quiet: false,
@@ -106,11 +118,14 @@ pub struct View {
     pub offered: Apps,
     pub sent: u32,
     pub received: u32,
-    pub recent: Vec<(String, String)>,
+    pub recent: Vec<Notice>,
+    pub original_notifications: bool,
+    pub notification_only: bool,
     pub peer_preview: bool,
     pub peer_links: bool,
-    pub link: Option<String>,
-    pub link_status: &'static str,
+    pub rezume: bool,
+    pub links: Vec<Arc<Link>>,
+    pub link_sent_at: Option<Instant>,
     pub notice: &'static str,
 }
 
@@ -138,7 +153,7 @@ impl Action {
 pub enum Command {
     Settings(Settings),
     Act(Action),
-    Handoff(Option<String>),
+    Handoff(Handoff),
     Wire(Value),
 }
 
@@ -150,20 +165,6 @@ fn preview(text: &str) -> String {
         })
         .take(180)
         .collect()
-}
-
-pub fn web_link(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.len() > 2048 || raw.contains(['\\', '\r', '\n', '\t']) {
-        return None;
-    }
-    let url = url::Url::parse(raw).ok()?;
-    (matches!(url.scheme(), "https" | "http")
-        && url.has_host()
-        && url.password().is_none()
-        && url.username().is_empty()
-        && url.as_str().len() <= 2048)
-        .then(|| url.to_string())
 }
 
 // Only stable application identifiers. Exclude local popup providers.
@@ -194,13 +195,17 @@ fn apps(v: &Value) -> Option<Apps> {
 }
 
 fn filter(settings: &mut Settings) {
-    settings
-        .priority_apps
-        .retain(|id| settings.receive_apps.contains(id) && app_id(id));
+    settings.priority_apps.retain(|id| {
+        (settings.receive_apps.contains(id) || settings.original_apps.contains(id)) && app_id(id)
+    });
     if settings.priority_apps.len() > MAX_APPS {
         settings.priority_apps.clear();
     }
-    for list in [&mut settings.send_apps, &mut settings.receive_apps] {
+    for list in [
+        &mut settings.send_apps,
+        &mut settings.receive_apps,
+        &mut settings.original_apps,
+    ] {
         list.retain(|id| app_id(id));
         if list.len() > MAX_APPS {
             list.clear();
@@ -226,6 +231,7 @@ struct Session {
     last_request: u64,
     sequence: u64,
     last_sequence: u64,
+    link_sequence: u64,
 }
 
 impl Session {
@@ -249,6 +255,7 @@ impl Session {
             last_request: 0,
             sequence: 0,
             last_sequence: 0,
+            link_sequence: 0,
         }
     }
 
@@ -259,6 +266,9 @@ impl Session {
     }
 
     fn publish(&self) -> Result<()> {
+        if !self.view.ready {
+            return Ok(());
+        }
         let p = &self.settings;
         self.send(json!({
             "t":"device.state", "status":p.share_status.then_some(self.view.local),
@@ -271,7 +281,7 @@ impl Session {
     fn policy(&self) -> Result<()> {
         let p = &self.settings;
         let mut offer = Apps::new();
-        if self.view.peer_receives && p.send_notifications {
+        if self.view.can_send_notifications() && self.view.peer_receives && p.send_notifications {
             offer.clone_from(&p.send_apps);
         }
         // Do not tell a peer about previously allowed apps it didn't offer.
@@ -282,7 +292,8 @@ impl Session {
             .filter(|id| p.allows(id))
             .cloned()
             .collect();
-        self.send(json!({"t":"notify.policy","receive":p.receive_notifications,"preview":p.receive_notifications && p.receive_preview,"links":p.receive_links,"offer":offer,"accept":accept}))
+        let receive = self.view.can_receive_notifications() && p.receive_notifications;
+        self.send(json!({"t":"notify.policy","receive":receive,"preview":receive && p.receive_preview,"links":self.view.ready && p.receive_links,"offer":offer,"accept":accept}))
     }
 
     fn configure(&mut self, mut next: Settings) -> Result<()> {
@@ -294,24 +305,39 @@ impl Session {
             self.view.allowed.clear();
         }
         self.view.allowed.retain(|id| p.send_apps.contains(id));
-        if !p.receive_notifications {
+        let (receive, preview) = if self.view.original_notifications {
+            if old.receive_original_notifications != p.receive_original_notifications {
+                self.original_policy()?;
+            }
+            self.view.recent.retain(|n| {
+                p.original_apps.contains(&n.app)
+                    && (!p.priority_only || p.priority_apps.contains(&n.app))
+            });
+            (p.receive_original_notifications, p.receive_original_preview)
+        } else {
+            self.view.recent.retain(|n| p.allows(&n.app));
+            (p.receive_notifications, p.receive_preview)
+        };
+        if !receive {
             self.view.offered.clear();
             self.view.recent.clear();
             self.view.notice = "";
         }
-        self.view.recent.retain(|(id, _)| p.allows(id));
-        if !p.receive_preview {
-            for (_, body) in &mut self.view.recent {
-                body.clear();
+        if !preview {
+            for notice in &mut self.view.recent {
+                notice.body.clear();
             }
         }
         if !p.receive_links {
-            self.view.link = None;
+            self.view.links.clear();
         }
-        if !self.view.ready {
+        if self.view.rezume && old.receive_links != p.receive_links {
+            self.rezume_policy(p.receive_links)?;
+        }
+        if !self.view.ready && !self.view.notification_only {
             return Ok(());
         }
-        if old.share_wake != p.share_wake {
+        if self.view.ready && old.share_wake != p.share_wake {
             self.load_macs();
         }
         // Closing the helper ends the watcher and discards queued private events.
@@ -524,12 +550,38 @@ impl Session {
     fn wire(&mut self, m: Value) -> Result<()> {
         let kind = m["t"].as_str().unwrap_or_default();
         if !self.view.ready {
-            if kind == "device.hello" && m["desktop"] == 1 {
+            if kind.starts_with("rz.") {
+                return self.rezume(&m);
+            }
+            if self.view.original_notifications {
+                if matches!(kind, "notif" | "notif.gone") {
+                    self.original_notification(&m);
+                }
+                return Ok(());
+            }
+            if self.view.notification_only {
+                if !matches!(kind, "notify.policy" | "notify.item") {
+                    return Ok(());
+                }
+            } else if kind == "notif.policy" && m["accept"].is_boolean() {
+                self.view.original_notifications = true;
+                return self.original_policy();
+            } else if kind == "notify.hello" && m["version"] == 1 && m["sender"] == !SUPPORTED {
+                self.view.notification_only = true;
+                if SUPPORTED {
+                    self.send(json!({"t":"notify.hello","version":1,"sender":true}))?;
+                }
+                return self.policy();
+            } else if SUPPORTED && kind == "device.hello" && m["desktop"] == 1 {
+                self.view.rezume = false;
+                self.view.peer_links = false;
+                self.view.links.clear();
                 self.view.ready = true;
                 self.load_macs();
-                self.policy()?;
+                return self.policy();
+            } else {
+                return Ok(());
             }
-            return Ok(());
         }
         match kind {
             "device.state" => {
@@ -561,11 +613,7 @@ impl Session {
                     };
                 }
             }
-            "device.handoff" if self.settings.receive_links => {
-                if let Some(link) = m["url"].as_str().and_then(web_link) {
-                    self.view.link = Some(link);
-                }
-            }
+            "device.handoff" => self.receive_link(&m, None),
             "notify.policy" => {
                 let (Some(receive), Some(mut offer), Some(mut accept)) = (
                     m["receive"].as_bool(),
@@ -574,7 +622,8 @@ impl Session {
                 ) else {
                     return Ok(());
                 };
-                if !self.settings.receive_notifications {
+                let receive = receive && self.view.can_send_notifications();
+                if !self.view.can_receive_notifications() || !self.settings.receive_notifications {
                     offer.clear();
                 }
                 accept.retain(|id| {
@@ -584,14 +633,18 @@ impl Session {
                 });
                 self.view.allowed = accept;
                 self.view.peer_preview = receive && m["preview"] == true;
-                self.view.peer_links = m["links"] == true;
+                if self.view.ready {
+                    self.view.peer_links = m["links"] == true;
+                }
                 if receive != self.view.peer_receives || self.view.offered != offer {
                     self.view.peer_receives = receive;
                     self.view.offered = offer;
                     self.policy()?;
                 }
             }
-            "notify.item" if self.settings.receive_notifications => {
+            "notify.item"
+                if self.view.can_receive_notifications() && self.settings.receive_notifications =>
+            {
                 if let Some(id) = m["app"].as_str().filter(|s| app_id(s))
                     && let Some(seq) = m["seq"].as_u64()
                     && seq > self.last_sequence
@@ -599,26 +652,12 @@ impl Session {
                     && self.settings.allows(id)
                 {
                     self.last_sequence = seq;
-                    self.view.received = self.view.received.saturating_add(1);
                     let body = if self.settings.receive_preview {
                         m["preview"].as_str().map(preview).unwrap_or_default()
                     } else {
                         String::new()
                     };
-                    self.view.recent.insert(0, (id.to_owned(), body));
-                    self.view.recent.truncate(8);
-                    if !self.settings.quiet
-                        && self
-                            .popup_at
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
-                    {
-                        self.popup_at = Some(Instant::now());
-                        self.view.notice = if native::popup(self.helper.as_ref()) {
-                            ""
-                        } else {
-                            "无法请求系统横幅，可在下方查看新通知。"
-                        };
-                    }
+                    self.record_notice(id, body, None);
                 }
             }
             _ => {}
@@ -634,17 +673,33 @@ pub fn run(
     events: Sender<View>,
     outgoing: Sender<Value>,
 ) -> Result<()> {
-    if !SUPPORTED || peer_id.is_empty() || std::env::var_os("TWINDESK_MACHINE_DIR").is_some() {
+    if peer_id.is_empty() || std::env::var_os("TWINDESK_MACHINE_DIR").is_some() {
         while commands.recv().is_ok() {}
         return Ok(());
     }
     let mut s = Session::new(settings, outgoing);
     // A login node has the same paired identity but never sends this greeting.
-    s.send(json!({"t":"device.hello","desktop":1}))?;
+    if SUPPORTED {
+        s.send(json!({"t":"device.hello","desktop":1}))?;
+    } else {
+        // Linux probes the web and notification channels separately.
+        s.rezume_policy(false)?;
+        s.send(json!({"t":"notify.hello","version":1,"sender":false}))?;
+    }
     let mut previous = View::default();
     while !commands.is_disconnected() && !events.is_disconnected() && !s.wire.is_disconnected() {
         if s.view.ready {
             s.tick()?;
+        } else if s.view.can_send_notifications() {
+            s.tick_notifications()?;
+        }
+        s.view.links.retain(|link| link.current());
+        if !s.view.peer_links
+            || s.view
+                .link_sent_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+        {
+            s.view.link_sent_at = None;
         }
         if s.view != previous && events.try_send(s.view.clone()).is_ok() {
             previous.clone_from(&s.view);
@@ -659,26 +714,25 @@ pub fn run(
         if let Some(h) = &s.helper {
             sel = sel.recv(&h.events, |r| r.ok().map(Next::Local).unwrap_or(Next::Stop));
         }
-        let next = sel.wait_timeout(Duration::from_millis(250));
+        // A web-only peer needs no periodic device polling. Keep a short
+        // retry while a changed snapshot is waiting for space in the queue.
+        let timeout = if !s.view.ready
+            && !(s.view.can_send_notifications() && s.settings.send_notifications)
+            && s.view.links.is_empty()
+            && s.view.link_sent_at.is_none()
+            && s.view == previous
+        {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_millis(250)
+        };
+        let next = sel.wait_timeout(timeout);
         if commands.is_disconnected() {
             break;
         }
         match next {
             Ok(Next::Port(Command::Settings(p))) => s.configure(p)?,
-            Ok(Next::Port(Command::Handoff(url))) => {
-                if let Some(url) = url {
-                    if s.view.ready
-                        && s.view.peer_links
-                        && let Some(url) = web_link(&url)
-                    {
-                        s.send(json!({"t":"device.handoff","url":url}))?;
-                        s.view.link_status = "链接已发送";
-                    }
-                } else {
-                    s.view.link = None;
-                    s.view.link_status = "";
-                }
-            }
+            Ok(Next::Port(Command::Handoff(action))) => s.handoff(action)?,
             Ok(Next::Port(Command::Act(a))) => s.act(a)?,
             Ok(Next::Port(Command::Wire(m))) => s.wire(m)?,
             Ok(Next::Local(e)) => s.local(e)?,

@@ -23,21 +23,25 @@ pub fn probe() -> Status {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn output(path: &str, args: &[&str]) -> Option<String> {
-    use std::{io::Read, process::Stdio};
     let mut cmd = std::process::Command::new(path);
+    cmd.args(args);
+    query(cmd, Duration::from_secs(2))
+}
+
+pub(super) fn query(mut cmd: std::process::Command, timeout: Duration) -> Option<String> {
+    use std::{io::Read, process::Stdio};
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
     let mut child = cmd
-        .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
     let result = (|| {
         let pipe = child.stdout.take()?;
         let (tx, rx) = flume::bounded(1);
