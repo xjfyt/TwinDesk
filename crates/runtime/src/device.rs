@@ -16,7 +16,7 @@ pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 pub const MAX_APPS: usize = 48;
 type Apps = BTreeSet<String>;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub share_status: bool,
@@ -28,6 +28,22 @@ pub struct Settings {
     pub receive_notifications: bool,
     pub send_apps: Apps,
     pub receive_apps: Apps,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            share_status: true,
+            allow_audio: false,
+            allow_power: false,
+            share_wake: false,
+            wake_addresses: Vec::new(),
+            send_notifications: false,
+            receive_notifications: false,
+            send_apps: Apps::new(),
+            receive_apps: Apps::new(),
+        }
+    }
 }
 
 impl Settings {
@@ -56,6 +72,7 @@ pub struct View {
     pub ready: bool,
     pub local: Status,
     pub remote: Option<Status>,
+    pub status_received: bool,
     pub can_audio: bool,
     pub can_power: bool,
     pub helper: bool,
@@ -440,6 +457,7 @@ impl Session {
         }
         match kind {
             "device.state" => {
+                self.view.status_received = true;
                 self.view.remote = Status::deserialize(&m["status"])
                     .ok()
                     .filter(|s| s.battery.unwrap_or(0) <= 100 && s.volume.unwrap_or(0) <= 100);

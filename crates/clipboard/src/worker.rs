@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     hash::{BuildHasher, RandomState},
+    path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use twindesk_core::clipboard::{Latest, Stamp};
@@ -30,6 +31,7 @@ fn now_ms() -> u64 {
 pub enum Item {
     Text(String),
     Image(image::RgbaImage),
+    Files(Vec<PathBuf>),
 }
 
 impl Item {
@@ -37,6 +39,7 @@ impl Item {
         match self {
             Self::Text(text) => key.hash_one(text),
             Self::Image(image) => key.hash_one((image.dimensions(), image.as_raw())),
+            Self::Files(paths) => key.hash_one(paths),
         }
     }
 }
@@ -103,6 +106,8 @@ struct Session {
     request_due: bool,
     peer_accepts: Option<bool>,
     peer_images: bool,
+    peer_files: bool,
+    changed_due: bool,
     local: Local,
     latest: Latest,
     recent: VecDeque<Origin>,
@@ -155,7 +160,8 @@ impl Session {
         let old = &self.settings;
         self.policy_due |= old.enabled != settings.enabled
             || old.receive != settings.receive
-            || old.pictures != settings.pictures;
+            || old.pictures != settings.pictures
+            || old.receive_files != settings.receive_files;
         self.history.configure(&old.recent, &settings.recent);
         let policy_changed = old.recent.skip_apps != settings.recent.skip_apps
             || old.recent.max_kb != settings.recent.max_kb;
@@ -197,6 +203,7 @@ impl Session {
         self.local = Local::at(seq);
         if fresh {
             self.local.stamp = Some(self.latest.copied(now_ms()));
+            self.changed_due = true;
         }
         if !self.settings.recent.skip_apps.is_empty()
             && (!fresh || !self.settings.send || platform::excluded(&self.settings.recent))
@@ -244,13 +251,16 @@ impl Session {
         let pictures = self.settings.pictures && self.peer_images;
         let read = platform::read(
             pictures,
+            self.settings.files && self.peer_files && self.local.stamp.is_some(),
             trigger == Trigger::Switch,
             expected,
             &self.settings.recent,
         );
-        if matches!(read, Err(READ_FAILED)) {
+        if matches!(read, Err(error) if error == READ_FAILED || error == picture::INVALID) {
             // A switch can occur hours after the copy. Measure contention
-            // from the first failed read, not from the copy itself.
+            // from the first failed read, not from the copy itself. A format
+            // that is declared but not rendered yet (for example a bitmap
+            // being produced by an IM client) gets the same short retry.
             let since = self.local.retry_since.get_or_insert_with(Instant::now);
             if since.elapsed() < Duration::from_secs(1) {
                 self.local.trigger = Some(trigger);
@@ -296,6 +306,17 @@ impl Session {
                     signature = Item::Image(image).fingerprint(&self.key);
                 }
                 (Outgoing::image(png, stamp), record)
+            }
+            Item::Files(paths) => {
+                // File lists travel through the files worker, never the
+                // text/picture wire.
+                if platform::sequence() == self.local.sequence {
+                    self.local.offered = self.events.try_send(Event::Files(paths)).is_ok();
+                    if !self.local.offered {
+                        self.local.trigger = Some(trigger);
+                    }
+                }
+                return Ok(());
             }
         };
         if platform::sequence() != self.local.sequence {
@@ -369,6 +390,7 @@ impl Session {
         let message = match &item {
             Item::Text(_) => "已接收剪贴板文本",
             Item::Image(_) => "已接收剪贴板图片",
+            Item::Files(_) => "已接收对方的剪贴板文件",
         };
         let record = if self.settings.recent.recording() {
             match &item {
@@ -376,6 +398,7 @@ impl Session {
                 Item::Image(pixels) => {
                     png.and_then(|png| Record::image(pixels, png, true, now_ms()).ok())
                 }
+                Item::Files(_) => None,
             }
         } else {
             None
@@ -391,6 +414,7 @@ impl Session {
             self.recent.push_back(origin);
         }
         self.private_write(signature, sequence);
+        self.changed_due = true;
         if let Some(record) = record {
             self.history.add(record, &self.settings.recent);
         }
@@ -422,6 +446,7 @@ impl Session {
             Some("clip.policy") => {
                 self.peer_accepts = Some(m["accept"] == true);
                 self.peer_images = m["images"] == true;
+                self.peer_files = m["files"] == true;
                 self.restrict();
             }
             // A peer request is not a local KVM transition. It can retry
@@ -489,6 +514,7 @@ impl Session {
                 let sequence = self.write(item, true, expected)?;
                 self.latest.copied(now_ms());
                 self.private_write(signature, sequence);
+                self.changed_due = true;
                 self.history.notify("已复制到本机剪贴板");
             }
             Action::Pin(id, on) => self.history.pin(id, on, self.settings.recent.size)?,
@@ -514,6 +540,38 @@ impl Session {
                 self.status("已写入本机剪贴板");
                 self.watch();
             }
+            Command::SetFiles(paths, expected, live) => {
+                if !self.receives()
+                    || !self.settings.receive_files
+                    || paths.is_empty()
+                    || self.local.sequence != Some(expected)
+                    || live.upgrade().is_none()
+                {
+                    return Ok(());
+                }
+                let item = Item::Files(paths);
+                let signature = item.fingerprint(&self.key);
+                // Check the grant again after conversion, under the OS clipboard lock.
+                let result = platform::write(item, true, || {
+                    if self.commands.is_disconnected()
+                        || self.tx.is_disconnected()
+                        || live.upgrade().is_none()
+                        || platform::sequence() != Some(expected)
+                    {
+                        return Err("剪贴板文件已失效");
+                    }
+                    Ok(())
+                });
+                let message = match result {
+                    Ok(sequence) => {
+                        self.latest.copied(now_ms());
+                        self.private_write(signature, sequence);
+                        "已接收对方的剪贴板文件，可直接粘贴"
+                    }
+                    Err(error) => error,
+                };
+                let _ = self.events.try_send(Event::FileStatus(message.into()));
+            }
         }
         Ok(())
     }
@@ -521,7 +579,7 @@ impl Session {
     fn pump(&mut self) {
         if self.policy_due {
             let accept = self.receives();
-            let policy = json!({"t":"clip.policy", "accept":accept, "images":accept && self.settings.pictures, "queue":false});
+            let policy = json!({"t":"clip.policy", "accept":accept, "images":accept && self.settings.pictures, "files":accept && self.settings.receive_files, "queue":false});
             if self.tx.try_send(policy).is_err() {
                 return;
             }
@@ -567,7 +625,16 @@ impl Session {
             if self.echo.is_some_and(|(_, at)| at.elapsed() >= ECHO_WINDOW) {
                 self.echo = None;
             }
+            if self.changed_due
+                && self
+                    .events
+                    .try_send(Event::Local(self.local.sequence))
+                    .is_ok()
+            {
+                self.changed_due = false;
+            }
             if self.commands.is_empty()
+                && !self.changed_due
                 && let Err(e) = self.offer()
             {
                 self.status(e);
@@ -638,6 +705,8 @@ pub fn run(
         request_due: false,
         peer_accepts: None,
         peer_images: false,
+        peer_files: false,
+        changed_due: false,
         local,
         latest: Latest::new(id),
         recent: VecDeque::new(),
@@ -666,6 +735,8 @@ mod tests {
                 receive: true,
                 pictures: true,
                 instant: true,
+                files: false,
+                receive_files: false,
                 recent: Default::default(),
             },
             commands,
@@ -675,6 +746,8 @@ mod tests {
             request_due: true,
             peer_accepts: Some(true),
             peer_images: true,
+            peer_files: false,
+            changed_due: false,
             local: Local::at(Some(1)),
             latest: Latest::new("here".into()),
             recent: VecDeque::new(),
@@ -711,5 +784,30 @@ mod tests {
         assert!(session.local.trigger.is_none());
         assert_eq!(session.history.view().entries.len(), 1);
         assert!(session.is_echo(42));
+
+        // File policy is independent of image support and custom hotkeys.
+        let mut settings = session.settings.clone();
+        settings.receive_files = true;
+        session.configure(settings);
+        session.pump();
+        assert_eq!(network.try_recv().unwrap()["files"], true);
+        session
+            .wire(json!({"t":"clip.policy","accept":true}))
+            .unwrap();
+        assert!(!session.peer_files);
+        session
+            .wire(json!({"t":"clip.policy","accept":true,"files":true}))
+            .unwrap();
+        assert!(session.peer_files);
+        // A stale transfer must be rejected before opening the real clipboard.
+        let live = std::sync::Arc::new(());
+        session
+            .command(Command::SetFiles(
+                vec!["unused".into()],
+                1,
+                std::sync::Arc::downgrade(&live),
+            ))
+            .unwrap();
+        assert_eq!(session.local.sequence, Some(2));
     }
 }

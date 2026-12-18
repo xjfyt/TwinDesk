@@ -12,6 +12,9 @@ pub struct Settings {
     pub receive: bool,
     pub pictures: bool,
     pub instant: bool,
+    /// A local file-list copy (Ctrl+C in Explorer) goes to the files worker.
+    pub files: bool,
+    pub receive_files: bool,
     pub recent: recent::Settings,
 }
 
@@ -20,12 +23,20 @@ pub enum Command {
     Wire(Value),
     Switch,
     CopyText(String),
+    /// Put verified local paths of clipboard files received from the peer on
+    /// the system clipboard, like an ordinary copy.
+    SetFiles(Vec<PathBuf>, u64, std::sync::Weak<()>),
     Recent(recent::Action),
 }
 
 pub enum Event {
     Status(String),
+    FileStatus(String),
     Recent(recent::View),
+    /// The local clipboard now holds this file list.
+    Files(Vec<PathBuf>),
+    /// A newer copy replaced the local clipboard.
+    Local(Option<u64>),
 }
 
 #[cfg(target_os = "macos")]
@@ -43,6 +54,18 @@ mod wire;
 mod worker;
 #[cfg(any(target_os = "macos", windows))]
 use worker::{ClipResult, Item, MAX_TEXT, READ_FAILED, TOO_LARGE, WRITE_FAILED};
+
+/// A snapshot for a pending file transfer. Never read clipboard contents here.
+pub fn sequence() -> Option<u64> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        platform::sequence()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        None
+    }
+}
 
 pub fn run(
     id: String,

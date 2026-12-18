@@ -24,10 +24,10 @@ security-framework = "3"
 zeroize = "1"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString", "NSURL"] }
 image = { version = "0.25", default-features = false, features = ["tiff"] }
 
 [target.'cfg(windows)'.dependencies]
-clipboard-win = "5.4"
-windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+clipboard-win = { version = "5.4", features = ["std"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 image = { version = "0.25", default-features = false, features = ["bmp"] }

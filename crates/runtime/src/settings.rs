@@ -73,6 +73,9 @@ pub struct Preferences {
     pub receive_files: bool,
     pub edge_drag: bool,
     pub file_shortcuts: bool,
+    // Existing profiles never opted in to sending ordinary file copies.
+    #[serde(default)]
+    pub file_clipboard: bool,
     pub directory: PathBuf,
 }
 
@@ -130,15 +133,16 @@ impl Default for Preferences {
             modifier_map: [0; 8],
             copy_shortcut: "Control+Alt+C".into(),
             paste_shortcut: "Control+Alt+V".into(),
-            clipboard: false,
+            clipboard: true,
             send_clip: true,
             receive_clip: true,
-            pictures: false,
+            pictures: true,
             instant: true,
             send_files: true,
             receive_files: directory.is_absolute(),
             edge_drag: !cfg!(target_os = "linux"),
             file_shortcuts: false,
+            file_clipboard: true,
             directory,
         }
     }
@@ -224,6 +228,8 @@ impl Preferences {
             receive: self.receive_clip,
             pictures: self.pictures,
             instant: self.instant,
+            files: self.file_clipboard && self.send_files,
+            receive_files: self.file_clipboard && self.receive_files,
         }
     }
     pub(crate) fn folder_settings(&self) -> crate::folders::Settings {
@@ -234,7 +240,10 @@ impl Preferences {
     // peer. Never migrate these grants to another pairing via a stale form.
     pub(crate) fn revoke_shares(&mut self) {
         self.sharing_peer = None;
-        self.device = Default::default();
+        self.device = crate::device::Settings {
+            share_status: self.device.share_status,
+            ..Default::default()
+        };
         self.folders = Default::default();
     }
     pub(crate) fn files(&self) -> twindesk_files::Settings {
@@ -243,6 +252,12 @@ impl Preferences {
             receive: self.receive_files,
             copy: !cfg!(target_os = "linux") && self.send_files && self.clipboard && self.send_clip,
             paste: !cfg!(target_os = "linux")
+                && self.receive_files
+                && self.clipboard
+                && self.receive_clip,
+            auto_copy: self.file_clipboard,
+            auto_paste: self.file_clipboard
+                && !cfg!(target_os = "linux")
                 && self.receive_files
                 && self.clipboard
                 && self.receive_clip,
@@ -328,6 +343,69 @@ pub(crate) fn profile() -> Result<(PathBuf, File)> {
     lock.try_lock()
         .context("此配置目录正在被另一个 TwinDesk 实例使用")?;
     Ok((dir, lock))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_copy_is_independent_of_custom_hotkeys_and_respects_directions() {
+        let mut p = Preferences::default();
+        assert!(p.clipboard && p.pictures && p.device.share_status && p.file_clipboard);
+        assert!(!p.file_shortcuts);
+        assert!(p.clipboard().files);
+        p.send_files = false;
+        assert!(!p.clipboard().files);
+        assert_eq!(
+            p.files().auto_paste,
+            p.receive_files && !cfg!(target_os = "linux")
+        );
+        p.receive_clip = false;
+        assert!(!p.files().auto_paste);
+        p.device.share_status = false;
+        p.revoke_shares();
+        assert!(!p.device.share_status);
+    }
+
+    #[test]
+    fn upgrade_preserves_opt_out_and_never_silently_starts_copying_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = r#"{"clipboard":false,"pictures":false,"fileShortcuts":true,"device":{"shareStatus":false}}"#;
+        fs::write(&path, raw).unwrap();
+        let mut p = Preferences::load(dir.path()).unwrap();
+        assert!(!p.clipboard && !p.pictures && !p.device.share_status);
+        assert!(p.file_shortcuts && !p.file_clipboard);
+        assert_eq!(fs::read_to_string(path).unwrap(), raw);
+        p.file_clipboard = true;
+        p.save(dir.path()).unwrap();
+        assert_eq!(Preferences::load(dir.path()).unwrap(), p);
+    }
+
+    #[test]
+    fn missing_file_returns_defaults_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = Preferences::load(dir.path()).unwrap();
+        assert_eq!(prefs, Preferences::default());
+        assert!(prefs.clipboard && prefs.device.share_status);
+        assert!(!dir.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn corrupt_file_reports_the_settings_context() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), "{not json").unwrap();
+        let error = Preferences::load(dir.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("设置文件损坏，请检查 settings.json"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("settings.json")).unwrap(),
+            "{not json"
+        );
+    }
 }
 
 pub(crate) fn helper() -> PathBuf {

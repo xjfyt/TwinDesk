@@ -34,8 +34,13 @@ fn session_requires_local_action_and_matching_reply() {
     let (tx, rx) = flume::bounded(8);
     let (events, views) = flume::bounded(8);
     let (outgoing, wire) = flume::bounded(8);
-    let worker =
-        thread::spawn(move || run(Settings::default(), "paired".into(), rx, events, outgoing));
+    let worker = thread::spawn(move || {
+        let settings = Settings {
+            share_status: false,
+            ..Default::default()
+        };
+        run(settings, "paired".into(), rx, events, outgoing)
+    });
     let next = || wire.recv_timeout(Duration::from_secs(2)).unwrap();
     let hello = next();
     assert_eq!(hello, json!({"t":"device.hello","desktop":1}));
@@ -67,8 +72,11 @@ fn session_requires_local_action_and_matching_reply() {
 }
 
 #[test]
-fn default_denies_actions_and_discloses_no_status() {
-    let (mut s, wire) = pair(Settings::default());
+fn explicit_opt_out_denies_actions_and_discloses_no_status() {
+    let (mut s, wire) = pair(Settings {
+        share_status: false,
+        ..Default::default()
+    });
     s.view.helper = true;
     s.view.local.volume = Some(50);
     s.publish().unwrap();
@@ -87,6 +95,65 @@ fn default_denies_actions_and_discloses_no_status() {
     );
     s.wire(msg).unwrap();
     assert!(wire.is_empty());
+}
+
+#[test]
+fn handshake_is_distinct_from_a_peer_declining_status() {
+    let (mut s, _) = pair(Settings::default());
+    assert!(s.view.ready && !s.view.status_received);
+    s.wire(json!({"t":"device.state", "status":null})).unwrap();
+    assert!(s.view.status_received && s.view.remote.is_none());
+    s.wire(json!({"t":"device.state", "status":{"windows":true,"battery":41}}))
+        .unwrap();
+    assert_eq!(s.view.remote.unwrap().battery, Some(41));
+}
+
+#[test]
+fn default_shares_read_only_status_without_granting_controls() {
+    let defaults = Settings::default();
+    assert!(defaults.share_status);
+    assert!(!defaults.allow_audio && !defaults.allow_power && !defaults.share_wake);
+    assert!(!defaults.send_notifications && !defaults.receive_notifications);
+    assert!(defaults.wake_addresses.is_empty() && defaults.send_apps.is_empty());
+
+    let (mut s, wire) = pair(defaults);
+    s.view.helper = true;
+    s.view.local = Status {
+        windows: true,
+        battery: Some(75),
+        plugged: Some(true),
+        charging: Some(true),
+        volume: Some(40),
+        muted: Some(false),
+    };
+    s.publish().unwrap();
+    assert_eq!(
+        wire.recv().unwrap(),
+        json!({
+            "t": "device.state",
+            "status": {
+                "windows": true,
+                "battery": 75,
+                "plugged": true,
+                "charging": true,
+                "volume": 40,
+                "muted": false
+            },
+            "audio": false,
+            "power": false,
+            "macs": []
+        })
+    );
+
+    // Viewing status never grants remote control, even with a live helper.
+    for (id, action) in [(1, "lock"), (2, "mute"), (3, "sleep")] {
+        s.wire(json!({"t":"device.act","id":id,"action":action}))
+            .unwrap();
+        assert_eq!(
+            wire.recv().unwrap(),
+            json!({"t":"device.result","id":id,"ok":false})
+        );
+    }
 }
 
 #[test]

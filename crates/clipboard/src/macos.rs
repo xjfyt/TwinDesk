@@ -1,8 +1,8 @@
 use crate::{ClipResult, Item, MAX_TEXT, READ_FAILED, TOO_LARGE, WRITE_FAILED, picture};
 use objc2::{rc::autoreleasepool, runtime::ProtocolObject};
 use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSWorkspace};
-use objc2_foundation::{NSArray, NSData, NSString, ns_string};
-use std::io::Cursor;
+use objc2_foundation::{NSArray, NSData, NSString, NSURL, ns_string};
+use std::{io::Cursor, path::PathBuf};
 
 pub fn sequence() -> Option<u64> {
     autoreleasepool(|_| {
@@ -35,11 +35,14 @@ enum Access {
     Skip,
     Text,
     All,
+    Files,
 }
 
 fn access(pb: &NSPasteboard, explicit: bool) -> ClipResult<Access> {
     let types = pb.types().ok_or(READ_FAILED)?;
     let mut access = Access::All;
+    let mut file_urls = false;
+    let mut legacy_files = false;
     for ty in types.iter() {
         match ty.to_string().as_str() {
             "org.nspasteboard.ConcealedType"
@@ -48,11 +51,11 @@ fn access(pb: &NSPasteboard, explicit: bool) -> ClipResult<Access> {
             | "com.agilebits.onepassword"
             | "com.1password.1password"
             | "x-kde-passwordManagerHint"
-            | "public.file-url"
-            | "NSFilenamesPboardType"
             | "NSFilesPromisePboardType"
             | "com.apple.pasteboard.promised-file-url"
             | "com.apple.pasteboard.promised-file-content-type" => return Ok(Access::Skip),
+            "public.file-url" => file_urls = true,
+            "NSFilenamesPboardType" => legacy_files = true,
             // As in the 3.3.5 helper, a local switch may fetch remote text,
             // never an image. Keep scanning for private/file types.
             "com.apple.is-remote-clipboard" if explicit => access = Access::Text,
@@ -60,11 +63,18 @@ fn access(pb: &NSPasteboard, explicit: bool) -> ClipResult<Access> {
             _ => {}
         }
     }
-    Ok(access)
+    Ok(if file_urls && access == Access::All {
+        Access::Files
+    } else if file_urls || legacy_files {
+        Access::Skip
+    } else {
+        access
+    })
 }
 
 pub fn read(
     pictures: bool,
+    files: bool,
     explicit: bool,
     expected: u64,
     settings: &crate::recent::Settings,
@@ -81,7 +91,35 @@ pub fn read(
         {
             return Ok(None);
         }
-        let item = if let Some(text) = pb.stringForType(ns_string!("public.utf8-plain-text"))
+        let item = if allowed == Access::Files {
+            if !files {
+                return Ok(None);
+            }
+            let entries = pb.pasteboardItems().ok_or(READ_FAILED)?;
+            if !(1..=10_000).contains(&entries.len()) {
+                return Err(TOO_LARGE);
+            }
+            let mut paths = Vec::with_capacity(entries.len());
+            for entry in entries.iter() {
+                let value = entry
+                    .stringForType(ns_string!("public.file-url"))
+                    .ok_or(READ_FAILED)?;
+                let url = NSURL::URLWithString(&value).ok_or(READ_FAILED)?;
+                if !url.isFileURL()
+                    || url
+                        .host()
+                        .is_some_and(|h| !h.is_empty() && &*h != ns_string!("localhost"))
+                {
+                    return Ok(None);
+                }
+                let path = PathBuf::from(url.path().ok_or(READ_FAILED)?.to_string());
+                if !path.is_absolute() || path.parent().is_none() {
+                    return Ok(None);
+                }
+                paths.push(path);
+            }
+            Item::Files(paths)
+        } else if let Some(text) = pb.stringForType(ns_string!("public.utf8-plain-text"))
             && !text.is_empty()
         {
             if text.len() > MAX_TEXT {
@@ -112,7 +150,8 @@ pub fn read(
         let still_allowed = match access(&pb, explicit)? {
             Access::Skip => false,
             Access::Text => matches!(item, Item::Text(_)),
-            Access::All => true,
+            Access::Files => matches!(item, Item::Files(_)),
+            Access::All => !matches!(item, Item::Files(_)),
         };
         Ok(
             (still_allowed && u64::try_from(pb.changeCount()).ok() == Some(expected))
@@ -127,30 +166,59 @@ pub fn write(
     check: impl FnOnce() -> ClipResult<()>,
 ) -> ClipResult<Option<u64>> {
     autoreleasepool(|_| {
-        let entry = NSPasteboardItem::new();
-        let ok = match item {
-            Item::Text(text) => entry.setString_forType(
-                &NSString::from_str(&text),
-                ns_string!("public.utf8-plain-text"),
-            ),
-            Item::Image(image) => entry.setData_forType(
-                &NSData::with_bytes(&picture::for_system(&image)?),
-                ns_string!("public.png"),
-            ),
+        let mut entries = Vec::new();
+        let mut add = |entry: objc2::rc::Retained<NSPasteboardItem>, ok: bool| -> ClipResult<()> {
+            if !ok {
+                return Err(WRITE_FAILED);
+            }
+            if remote
+                && !entry.setString_forType(
+                    ns_string!("1"),
+                    ns_string!("org.nspasteboard.AutoGeneratedType"),
+                )
+            {
+                return Err(WRITE_FAILED);
+            }
+            entries.push(ProtocolObject::from_retained(entry));
+            Ok(())
         };
-        if !ok {
-            return Err(WRITE_FAILED);
+        match item {
+            Item::Text(text) => {
+                let entry = NSPasteboardItem::new();
+                let ok = entry.setString_forType(
+                    &NSString::from_str(&text),
+                    ns_string!("public.utf8-plain-text"),
+                );
+                add(entry, ok)?;
+            }
+            Item::Image(image) => {
+                let entry = NSPasteboardItem::new();
+                let ok = entry.setData_forType(
+                    &NSData::with_bytes(&picture::for_system(&image)?),
+                    ns_string!("public.png"),
+                );
+                add(entry, ok)?;
+            }
+            Item::Files(paths) => {
+                if !(1..=10_000).contains(&paths.len()) {
+                    return Err(WRITE_FAILED);
+                }
+                for path in paths {
+                    if !path.is_absolute() {
+                        return Err(WRITE_FAILED);
+                    }
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(
+                        path.to_str().ok_or(WRITE_FAILED)?,
+                    ));
+                    let value = url.absoluteString().ok_or(WRITE_FAILED)?;
+                    let file = NSPasteboardItem::new();
+                    let ok = file.setString_forType(&value, ns_string!("public.file-url"));
+                    add(file, ok)?;
+                }
+            }
         }
         let pb = NSPasteboard::generalPasteboard();
-        if remote
-            && !entry.setString_forType(
-                ns_string!("1"),
-                ns_string!("org.nspasteboard.AutoGeneratedType"),
-            )
-        {
-            return Err(WRITE_FAILED);
-        }
-        let entries = NSArray::from_retained_slice(&[ProtocolObject::from_retained(entry)]);
+        let entries = NSArray::from_retained_slice(&entries);
         check()?;
         if remote {
             pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);

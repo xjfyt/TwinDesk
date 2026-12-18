@@ -155,6 +155,13 @@ impl Router {
                 self.drag_ids.entry(tag.to_owned()).or_default();
             }
             self.drag.push(drag::Command::Wire(m))
+        } else if t == "fclip.offer" && m["auto"] == true {
+            if self.settings.files().auto_paste
+                && let Some(sequence) = clip::sequence()
+            {
+                self.files.push(files::Command::AutoOffer(m, sequence))?;
+            }
+            Ok(())
         } else if t.starts_with("fclip.") {
             self.files.push(files::Command::Wire(m))
         } else if t.starts_with("file.") || t.starts_with("files.") {
@@ -478,7 +485,19 @@ fn serve(
                 Next::Input(e) => router.handle_input(e, state)?,
                 Next::Folders(view) => state.edit(|v| v.folders = view),
                 Next::Device(view) => state.edit(|v| v.device = view),
+                Next::Clipboard(clip::Event::Files(paths)) => {
+                    router.files.push(files::Command::AutoCopy(paths))?;
+                }
+                Next::Clipboard(clip::Event::Local(sequence)) => {
+                    router
+                        .files
+                        .push(files::Command::ClipboardChanged(sequence))?;
+                }
                 Next::Clipboard(clip::Event::Recent(view)) => state.edit(|v| v.recent = view),
+                Next::Clipboard(clip::Event::FileStatus(text)) => state.edit(|v| {
+                    v.files.clone_from(&text);
+                    v.clipboard = text;
+                }),
                 Next::Clipboard(clip::Event::Status(text)) => state.edit(|v| v.clipboard = text),
                 Next::Drag(e) => match e {
                     drag::Event::Retired(tag) => {
@@ -494,6 +513,13 @@ fn serve(
                     }
                     drag::Event::Status(text) => state.edit(|v| v.drag = text),
                 },
+                Next::Files(files::Event::ClipboardFiles(paths, sequence, live)) => {
+                    if router.settings.files().auto_paste {
+                        router
+                            .clip
+                            .push(clip::Command::SetFiles(paths, sequence, live))?;
+                    }
+                }
                 Next::Files(e) => state.edit(|v| {
                     v.files = match e {
                         files::Event::SendState { active, paused } => {
@@ -552,6 +578,7 @@ fn serve(
                             v.last_received = Some(path);
                             message
                         }
+                        files::Event::ClipboardFiles(..) => return,
                     }
                 }),
             }
