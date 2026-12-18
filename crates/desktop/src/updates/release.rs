@@ -18,31 +18,59 @@ pub(super) fn target(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
-// Only the canonical format produced by Desktop build may enter a URL or path.
+// Compare the three numeric components first, then rank a stable release
+// above every beta of the same version, including u32::MAX.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(super) struct Beta([u32; 4]);
+enum Channel {
+    Beta(u32),
+    Stable,
+}
 
-impl Beta {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) struct Version([u32; 3], Channel);
+
+impl Version {
+    const FIRST: Self = Self([0, 1, 0], Channel::Beta(1));
     #[cfg(windows)]
-    pub(super) const SERVICE_PAUSE: Self = Self([0, 1, 0, 6]);
+    pub(super) const SERVICE_PAUSE: Self = Self([0, 1, 0], Channel::Beta(6));
 
+    // Only the canonical format produced by Desktop build may enter a URL or path.
     pub(super) fn parse(version: &str) -> Option<Self> {
-        let (base, number) = version.split_once("-beta.")?;
+        let (base, channel) = match version.split_once("-beta.") {
+            Some((base, number)) => {
+                let number = number.parse().ok()?;
+                if number == 0 {
+                    return None;
+                }
+                (base, Channel::Beta(number))
+            }
+            None => (version, Channel::Stable),
+        };
         let mut parts = base.split('.');
-        let beta = Self([
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            number.parse().ok()?,
-        ]);
-        (beta.0[3] > 0 && beta.to_string() == version).then_some(beta)
+        let parsed = Self(
+            [
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            ],
+            channel,
+        );
+        (parsed.to_string() == version).then_some(parsed)
+    }
+
+    pub(super) fn stable(self) -> bool {
+        self.1 == Channel::Stable
     }
 }
 
-impl fmt::Display for Beta {
+impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [major, minor, patch, number] = self.0;
-        write!(f, "{major}.{minor}.{patch}-beta.{number}")
+        let [major, minor, patch] = self.0;
+        write!(f, "{major}.{minor}.{patch}")?;
+        if let Channel::Beta(number) = self.1 {
+            write!(f, "-beta.{number}")?;
+        }
+        Ok(())
     }
 }
 
@@ -63,7 +91,7 @@ struct Asset {
 
 #[derive(Clone)]
 pub(super) struct Package {
-    pub version: Beta,
+    pub version: Version,
     pub name: String,
     pub size: u64,
     digest: Option<String>,
@@ -76,12 +104,12 @@ impl Release {
         ((1..=max).contains(&asset.size) && matches.next().is_none()).then_some(asset)
     }
 
-    fn package(&self, version: Beta, suffix: &str) -> Option<Package> {
+    fn package(&self, version: Version, suffix: &str) -> Option<Package> {
         self.asset(SUMS, MAX_SUMS)?;
         let name = format!("TwinDesk-{version}-{suffix}");
         let (name, asset) = if let Some(asset) = self.asset(&name, MAX_PACKAGE) {
             (name, asset)
-        } else if version == Beta([0, 1, 0, 1]) {
+        } else if version == Version::FIRST {
             let old = format!("TwinDesk-Rust-{version}-{suffix}");
             let asset = self.asset(&old, MAX_PACKAGE)?;
             (old, asset)
@@ -98,37 +126,92 @@ impl Release {
 }
 
 pub(super) struct Catalog {
-    pub latest: Beta,
+    pub latest: Version,
     pub newer: bool,
     pub update: Option<Package>,
     pub previous: Option<Package>,
 }
 
-pub(super) fn catalog(json: &[u8], local: &str, suffix: &str) -> Result<Catalog> {
-    let local = Beta::parse(local).ok_or("无法识别本机 Beta 版本，请查看发布记录")?;
-    let releases: Vec<Release> =
-        serde_json::from_slice(json).map_err(|_| "GitHub 发布信息格式有误")?;
-    let mut betas: Vec<_> = releases
-        .into_iter()
-        .filter(|r| r.prerelease && !r.draft)
-        .filter_map(|r| Some((Beta::parse(r.tag_name.strip_prefix('v')?)?, r)))
-        .collect();
-    betas.sort_unstable_by_key(|(v, _)| std::cmp::Reverse(*v));
-    let (latest, release) = betas.first().ok_or("近期发布中没有找到 Beta 版本")?;
-    let newer = *latest > local;
-    Ok(Catalog {
-        latest: *latest,
-        newer,
-        update: if newer {
-            release.package(*latest, suffix)
-        } else {
-            None
-        },
-        previous: betas
-            .iter()
-            .filter(|(v, _)| *v < local)
-            .find_map(|(v, r)| r.package(*v, suffix)),
-    })
+// Keep just the two relevant packages across pages. A release without
+// its exact package still counts as latest, never silently downgrade it.
+pub(super) struct Search<'a> {
+    local: Version,
+    suffix: &'a str,
+    latest: Option<Version>,
+    update: Option<Package>,
+    previous: Option<Package>,
+}
+
+impl<'a> Search<'a> {
+    pub fn new(local: &str, suffix: &'a str) -> Result<Self> {
+        Ok(Self {
+            local: Version::parse(local).ok_or("无法识别本机版本，请查看发布记录")?,
+            suffix,
+            latest: None,
+            update: None,
+            previous: None,
+        })
+    }
+
+    pub fn page(&mut self, json: &[u8]) -> Result<usize> {
+        let releases: Vec<Release> =
+            serde_json::from_slice(json).map_err(|_| "GitHub 发布信息格式有误")?;
+        let count = releases.len();
+        for release in releases {
+            if release.draft {
+                continue;
+            }
+            let Some(version) = release.tag_name.strip_prefix('v').and_then(Version::parse) else {
+                continue;
+            };
+            if version.stable() == release.prerelease {
+                continue;
+            }
+            if (version.stable() || !self.local.stable())
+                && self.latest.is_none_or(|latest| version > latest)
+            {
+                self.latest = Some(version);
+                if version > self.local {
+                    self.update = release.package(version, self.suffix);
+                }
+            }
+            // Rollback is user-initiated. Prefer a previous stable build for
+            // stable clients, but allow the first stable release to roll back.
+            let rank = |v: Version| (self.local.stable() && v.stable(), v);
+            if version < self.local
+                && self
+                    .previous
+                    .as_ref()
+                    .is_none_or(|p| rank(version) > rank(p.version))
+                && let Some(package) = release.package(version, self.suffix)
+            {
+                self.previous = Some(package);
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn complete(&self) -> bool {
+        // A newer beta may be listed before the stable release of the same
+        // core. Keep scanning within the page budget for that promotion and
+        // for an eligible stable rollback.
+        self.latest.is_some_and(|v| v >= self.local && v.stable())
+            && (self.local == Version::FIRST
+                || self
+                    .previous
+                    .as_ref()
+                    .is_some_and(|p| !self.local.stable() || p.version.stable()))
+    }
+
+    pub fn finish(self) -> Result<Catalog> {
+        let latest = self.latest.ok_or("近期没有找到适用的桌面版本")?;
+        Ok(Catalog {
+            latest,
+            newer: latest > self.local,
+            update: self.update,
+            previous: self.previous,
+        })
+    }
 }
 
 impl Package {
@@ -163,6 +246,12 @@ impl Package {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    fn catalog(json: &[u8], local: &str, suffix: &str) -> Result<Catalog> {
+        let mut search = Search::new(local, suffix)?;
+        search.page(json)?;
+        search.finish()
+    }
 
     fn release(version: &str, name: &str) -> Value {
         json!({
@@ -199,6 +288,59 @@ mod tests {
         for version in ["0.1.0-beta.10", "0.2.0-beta.1"] {
             let list = catalog(&bytes, version, "x64.exe").unwrap();
             assert!(!list.newer && list.update.is_none());
+        }
+    }
+
+    #[test]
+    fn stable_promotes_beta_and_stays_off_the_preview_channel() {
+        let desktop = |v: &str| {
+            let mut entry = release(v, &format!("TwinDesk-{v}-x64.exe"));
+            entry["prerelease"] = json!(v.contains("-beta."));
+            entry
+        };
+        let bytes = serde_json::to_vec(&[
+            desktop("0.1.0-beta.4294967295"),
+            desktop("0.1.0"),
+            release("0.2.0", "TwinDesk-0.2.0-x64.exe"), // metadata disagrees
+            desktop("0.1.0-beta.6"),
+        ])
+        .unwrap();
+        let beta = catalog(&bytes, "0.1.0-beta.7", "x64.exe").unwrap();
+        assert_eq!(beta.update.unwrap().name, "TwinDesk-0.1.0-x64.exe");
+        assert_eq!(beta.previous.unwrap().version.to_string(), "0.1.0-beta.6");
+        let stable = catalog(&bytes, "0.1.0", "x64.exe").unwrap();
+        assert!(!stable.newer && stable.update.is_none());
+        assert_eq!(
+            stable.previous.unwrap().version.to_string(),
+            "0.1.0-beta.4294967295"
+        );
+
+        let bytes = serde_json::to_vec(&[
+            desktop("0.3.0-beta.1"),
+            desktop("0.2.2"),
+            desktop("0.2.0-beta.7"),
+            desktop("0.1.0"),
+        ])
+        .unwrap();
+        let stable = catalog(&bytes, "0.2.0", "x64.exe").unwrap();
+        assert_eq!(stable.update.unwrap().version.to_string(), "0.2.2");
+        assert_eq!(stable.previous.unwrap().version.to_string(), "0.1.0");
+    }
+
+    #[test]
+    fn malformed_tags_cannot_become_paths() {
+        for bad in [
+            "0.01.0",
+            "0.1",
+            "0.1.0.1",
+            "0.1.0+local",
+            "0.1.0-beta.0",
+            "0.1.0-beta.01",
+            "0.1.0/../../",
+            "0.1.0-beta.4294967296",
+            "0.1.0-rc.1",
+        ] {
+            assert!(Version::parse(bad).is_none(), "{bad}");
         }
     }
 
@@ -245,7 +387,7 @@ mod tests {
     fn manifest_must_bind_one_digest_to_the_exact_file() {
         let hash = "ab".repeat(32);
         let package = Package {
-            version: Beta([0, 1, 0, 2]),
+            version: Version([0, 1, 0], Channel::Beta(2)),
             name: "package.exe".into(),
             size: 8,
             digest: Some(format!("sha256:{hash}")),

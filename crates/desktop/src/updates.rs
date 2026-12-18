@@ -1,4 +1,4 @@
-//! Local Beta checks, verified downloads and explicit Windows installer handoff.
+//! Desktop release checks, verified downloads and explicit Windows installer handoff.
 #[cfg(windows)]
 mod install;
 #[cfg(windows)]
@@ -23,7 +23,7 @@ use std::{path::PathBuf, time::Duration};
 use tokio::sync::oneshot;
 use twindesk_runtime::transfer_size;
 
-const RELEASES: &str = "https://github.com/xjfyt/TwinDesk-Rust/releases";
+const RELEASES: &str = "https://github.com/xjfyt/TwinDesk/releases";
 const CURRENT: &str = match option_env!("TWINDESK_BUILD_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
@@ -69,7 +69,7 @@ pub(super) struct Updates {
     catalog: Option<Catalog>,
     // Keep the version bound to the verified bytes even after a catalog
     // refresh or a manual download of a previous release.
-    downloaded: Option<(PathBuf, String, release::Beta)>,
+    downloaded: Option<(PathBuf, String, release::Version)>,
     installing: bool,
     background_download: bool,
     message: Option<(&'static str, Option<Job>)>,
@@ -249,6 +249,11 @@ impl Desktop {
                 .text_color(rgb(if dark { 0xb5b5ba } else { 0x606069 }))
                 .child(tr(label))
         };
+        let channel = if release::Version::parse(CURRENT).is_some_and(release::Version::stable) {
+            "仅接收正式版更新"
+        } else {
+            "接收 Beta 和正式版更新"
+        };
         let mut versions = card(dark)
             .child(
                 row(format!("TwinDesk {CURRENT}")).child(
@@ -261,26 +266,23 @@ impl Desktop {
                         })),
                 ),
             )
-            .child(self.toggle(
-                "启动时和每 12 小时检查 Beta 更新",
-                |p| &mut p.auto_update,
-                cx,
-            ));
+            .child(hint(channel))
+            .child(self.toggle("启动时和每 12 小时检查更新", flag!(auto_update), cx));
         if self.state.settings.auto_update {
             versions = versions.child(self.toggle(
                 "自动下载并校验新版，安装前询问",
-                |p| &mut p.auto_download,
+                flag!(auto_download),
                 cx,
             ));
         }
         if let Some(list) = &updates.catalog {
             let description = match (list.newer, list.update.is_some()) {
-                (false, _) if english => format!("Up to date · Latest Beta {}", list.latest),
+                (false, _) if english => format!("Up to date · Latest {}", list.latest),
                 (true, false) if english => {
                     format!("No compatible package or checksums for {}", list.latest)
                 }
                 (true, true) if english => format!("Version {} is available", list.latest),
-                (false, _) => format!("已是最新版本 · 最新 Beta {}", list.latest),
+                (false, _) => format!("已是最新版本 · 最新发布 {}", list.latest),
                 (true, false) => format!("新版本 {} 暂无适用安装包或校验清单", list.latest),
                 (true, true) => format!("发现新版本 {}", list.latest),
             };
@@ -400,7 +402,7 @@ impl Desktop {
                     versions = versions.child(row("请等待登录与 UAC 操作完成"));
                 } else if gate == Gate::Connected {
                     versions = versions.child(hint(
-                        "请先结束活动任务、取回键鼠并关闭额外连接，旧版安装包还需断开主连接",
+                        "请先结束活动任务、取回键鼠并关闭手机文件和额外连接，旧版安装包还需断开主连接",
                     ));
                 } else {
                     if self.state.peer.is_some() {

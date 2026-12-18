@@ -19,7 +19,9 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName},
 };
 
-const API: &str = "https://api.github.com/repos/xjfyt/TwinDesk-Rust/releases?per_page=30";
+const API: &str = "https://api.github.com/repos/xjfyt/TwinDesk/releases";
+const PAGE_SIZE: usize = 30;
+const MAX_PAGES: usize = 4;
 const MAX_LIST: u64 = 4 * 1024 * 1024;
 const NETWORK: &str = "无法连接 GitHub，请检查网络后重试";
 const TIMEOUT: &str = "请求超时，请检查网络后重试";
@@ -85,7 +87,7 @@ async fn fetch(
     let mut response = timeout(wait, request(tls, &uri))
         .await
         .map_err(|_| TIMEOUT)??;
-    if response.status().is_redirection() && url != API {
+    if response.status().is_redirection() && uri.host() == Some("github.com") {
         let redirect = response
             .headers()
             .get(header::LOCATION)
@@ -225,13 +227,36 @@ pub(super) fn verify(file: &mut fs::File, size: u64, expected: &str) -> Result<(
     Ok(())
 }
 
+async fn check(
+    local: &str,
+    suffix: &str,
+    mut page: impl AsyncFnMut(usize, u64) -> Result<Vec<u8>>,
+) -> Result<release::Catalog> {
+    let mut search = release::Search::new(local, suffix)?;
+    let mut remaining = MAX_LIST;
+    for number in 1..=MAX_PAGES {
+        let bytes = page(number, remaining).await?;
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or("响应超出大小限制")?;
+        if search.page(&bytes)? < PAGE_SIZE || search.complete() || remaining == 0 {
+            break;
+        }
+    }
+    search.finish()
+}
+
 async fn execute(job: Job, events: &flume::Sender<Event>) -> Result<Outcome> {
     let tls = connector()?;
     match job {
         Job::Check { .. } => {
             let suffix = release::target(OS, ARCH).ok_or("暂不支持本机平台")?;
-            let bytes = metadata(&tls, API, MAX_LIST).await?;
-            release::catalog(&bytes, CURRENT, suffix).map(Outcome::Checked)
+            check(CURRENT, suffix, async |number, remaining| {
+                let url = format!("{API}?per_page={PAGE_SIZE}&page={number}");
+                metadata(&tls, &url, remaining).await
+            })
+            .await
+            .map(Outcome::Checked)
         }
         Job::Download(package) => download(&tls, &package, events)
             .await
@@ -267,6 +292,57 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mobile_pages_cannot_hide_desktop_update_and_rollback() {
+        use serde_json::json;
+        let mobile = json!({
+            "tag_name": "mobile-v3.3.5-build.42",
+            "draft": false, "prerelease": true, "assets": []
+        });
+        let mut budget = MAX_LIST;
+        let mut pages = 0;
+        let catalog = check("0.1.0-beta.6", "x64.exe", async |number, remaining| {
+            pages += 1;
+            assert_eq!((number, remaining), (pages, budget));
+            let mut rows = vec![mobile.clone(); PAGE_SIZE];
+            if matches!(number, 2..=4) {
+                let version = match number {
+                    2 => "0.1.0-beta.10",
+                    3 => "0.1.0-beta.5",
+                    _ => "0.1.0",
+                };
+                rows[0] = json!({
+                    "tag_name": format!("v{version}"), "draft": false, "prerelease": number != 4,
+                    "assets": [
+                        {"name": SUMS, "size": 64},
+                        {"name": format!("TwinDesk-{version}-x64.exe"), "size": 128}
+                    ]
+                });
+            }
+            let bytes = serde_json::to_vec(&rows).unwrap();
+            budget -= bytes.len() as u64;
+            Ok(bytes)
+        })
+        .await
+        .unwrap();
+        assert_eq!(pages, 4);
+        assert_eq!(catalog.update.unwrap().version.to_string(), "0.1.0");
+        assert_eq!(
+            catalog.previous.unwrap().version.to_string(),
+            "0.1.0-beta.5"
+        );
+
+        let mut pages = 0;
+        let full = serde_json::to_vec(&vec![mobile; PAGE_SIZE]).unwrap();
+        let result = check("0.1.0-beta.6", "x64.exe", async |_, _| {
+            pages += 1;
+            Ok(full.clone())
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(pages, MAX_PAGES);
+    }
 
     #[test]
     fn redirects_reject_downgrade_credentials_ports_and_lookalikes() {

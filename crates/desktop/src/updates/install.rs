@@ -1,4 +1,4 @@
-use super::{Desktop, Result, release::Beta, transfer};
+use super::{Desktop, Result, release::Version, transfer};
 use gpui_kit::Context;
 use std::{
     fs::{self, File},
@@ -18,13 +18,14 @@ pub(super) enum Gate {
 }
 
 impl Gate {
-    fn check(view: &View, extra: bool, version: Beta) -> Self {
+    fn check(view: &View, extra: bool, version: Version) -> Self {
         let p = &view.professional;
         if p.busy {
             return Self::ServiceBusy;
         }
         if view.port == 0
-            || (view.peer.is_some() && version < Beta::SERVICE_PAUSE)
+            || (view.peer.is_some() && version < Version::SERVICE_PAUSE)
+            || view.phone.active
             || view.alternate_input
             || view.sending
             || view.paused
@@ -43,7 +44,7 @@ impl Gate {
         if p.enabled || p.active || p.system || p.node_running {
             // Setup must independently verify ownership and get local
             // confirmation. The desktop never changes a service here.
-            if version < Beta::SERVICE_PAUSE {
+            if version < Version::SERVICE_PAUSE {
                 return Self::LegacyService;
             }
             return Self::Managed;
@@ -102,7 +103,7 @@ fn launch(path: &Path, _guard: File) -> Result<()> {
 }
 
 impl Desktop {
-    pub(super) fn install_gate(&self, version: Beta) -> Gate {
+    pub(super) fn install_gate(&self, version: Version) -> Gate {
         Gate::check(&self.runtime.snapshot(), self.file_peer.is_some(), version)
     }
     pub(super) fn install_package(&mut self, cx: &mut Context<Self>) {
@@ -141,18 +142,22 @@ impl Desktop {
 
 #[cfg(test)]
 #[test]
-fn service_upgrade_uses_target_beta_and_still_blocks_busy_desktops() {
+fn service_upgrade_uses_target_version_and_still_blocks_busy_desktops() {
     let mut view = View {
         port: 47800,
         ..View::default()
     };
-    let old = Beta::parse("0.1.0-beta.5").unwrap();
-    let current = Beta::parse("0.1.0-beta.6").unwrap();
-    let next = Beta::parse("0.1.0-beta.10").unwrap();
+    let old = Version::parse("0.1.0-beta.5").unwrap();
+    let current = Version::parse("0.1.0-beta.6").unwrap();
+    let next = Version::parse("0.1.0-beta.10").unwrap();
     assert_eq!(Gate::check(&view, false, old), Gate::Ready);
     view.professional.enabled = true;
     assert_eq!(Gate::check(&view, false, old), Gate::LegacyService);
     assert_eq!(Gate::check(&view, false, current), Gate::Managed);
+    assert_eq!(
+        Gate::check(&view, false, Version::parse("0.1.0").unwrap()),
+        Gate::Managed
+    );
     view.professional.active = true;
     view.professional.system = true;
     assert_eq!(Gate::check(&view, false, next), Gate::Managed);
@@ -163,6 +168,9 @@ fn service_upgrade_uses_target_beta_and_still_blocks_busy_desktops() {
     view.peer = Some("desktop".into());
     assert!(!Gate::check(&view, false, old).allowed());
     assert_eq!(Gate::check(&view, false, next), Gate::Managed);
+    view.phone.active = true;
+    assert!(!Gate::check(&view, false, next).allowed());
+    view.phone.active = false;
     view.sending = true;
     assert!(!Gate::check(&view, false, next).allowed());
     view.sending = false;
