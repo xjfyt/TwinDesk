@@ -170,12 +170,12 @@ fn nav_icon(index: usize, dark: bool) -> Div {
 // Reuse image identities during progress repaints.
 static TAB_ICONS: LazyLock<[Arc<Image>; TABS.len()]> =
     LazyLock::new(|| TABS.map(|tab| icon(tab.4)));
-static LOGOS: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
-    let bytes: [&[u8]; 2] = [
-        include_bytes!("../assets/sidebar-icon-light@2x.png"),
-        include_bytes!("../assets/sidebar-icon@2x.png"),
-    ];
-    bytes.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec())))
+// The brand mark stays on the light, coloured artwork in both themes.
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../assets/sidebar-icon-light@2x.png").to_vec(),
+    ))
 });
 
 type Flag = fn(&mut Preferences) -> &mut bool;
@@ -480,7 +480,7 @@ impl Desktop {
             .pt(px(6.))
             .pb(px(if compact { 12. } else { 20. }))
             .child(
-                img(LOGOS[usize::from(dark)].clone())
+                img(LOGO.clone())
                     .flex_none()
                     .size(px(if compact { 48. } else { 60. })),
             )
@@ -725,7 +725,7 @@ impl Desktop {
                 app.submit(Command::Professional(ProOperation::Refresh), cx)
             }));
         let change = button("pro-change", label)
-            .disabled(pro.busy || !pro.available || connected || state.port == 0)
+            .disabled(pro.busy || !pro.available || state.mode != Mode::Home || state.port == 0)
             .on_click(
                 cx.listener(move |app, _, _, cx| app.submit(Command::Professional(operation), cx)),
             );
@@ -742,7 +742,7 @@ impl Desktop {
             .disabled(
                 pro.busy
                     || !pro.available
-                    || connected
+                    || state.mode != Mode::Home
                     || state.port == 0
                     || (!pro.system && missing),
             )
@@ -751,7 +751,7 @@ impl Desktop {
             );
         let mut body = stack()
             .child(tr("使用另一台电脑的键鼠操作管理员窗口、UAC 提示和锁屏，或按 Ctrl+Alt+Del。"))
-            .child(rows(dark, [row(pro.message.clone()).child(refresh), row("当前键鼠通道").child(tr(route))]))
+            .child(rows(dark, [row(i18n::status(&pro.message)).child(refresh), row("当前键鼠通道").child(tr(route))]))
             .child(note(tr("开启后，允许控制本机的已配对电脑也能确认管理员提示。启用和关闭都需要在本机获得管理员批准。"), true))
             .child(rows(dark, [
                 row("登录与 UAC 服务").child(change),
@@ -772,11 +772,16 @@ impl Desktop {
         } else if let Some(peer) = &state.paired {
             body = body.child(note(format!("允许后，Windows 将保留「{}」的机器级配对副本。即使桌面应用未启动，这台设备也能在登录屏幕操作键鼠。",peer.name), true));
         }
-        if connected {
-            body = body.child(tr("更改模式前，请先到「连接」页断开连接或取消配对。"));
+        if state.mode != Mode::Home {
+            body = body.child(hint(dark, "请先将键鼠切回本机。"));
+        } else if connected {
+            body = body.child(hint(
+                dark,
+                "更改模式时会先断开当前连接或取消配对，再请求管理员授权；完成后重新连接即可使用所选模式。",
+            ));
         }
         if !state.input.is_empty() {
-            body = body.child(state.input.clone());
+            body = body.child(i18n::status(&state.input));
         }
         #[cfg(windows)]
         {

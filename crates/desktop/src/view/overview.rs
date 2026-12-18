@@ -104,8 +104,10 @@ impl Desktop {
             .or_else(|| state.paired.as_ref().map(|p| p.name.as_str()));
         let remote = if let Some(s) = v.remote {
             facts(s)
+        } else if v.status_received {
+            tr("已连接 · 对方未开启状态共享").into()
         } else if v.ready {
-            tr("已连接 · 对方未共享状态").into()
+            tr("已连接 · 正在读取对方状态…").into()
         } else if state.peer.is_some() {
             tr("等待桌面响应 · 登录节点和旧版不支持").into()
         } else if peer_name.is_some() {

@@ -639,7 +639,7 @@ impl Desktop {
                 .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Mouse, cx))),
         );
         let files = rows(dark, [
-            self.toggle("使用系统文件快捷键", |p| &mut p.file_shortcuts, cx),
+            self.toggle("使用自定义文件快捷键", |p| &mut p.file_shortcuts, cx),
             self.shortcut_row(Shortcut::Copy, cx),
             self.shortcut_row(Shortcut::Paste, cx),
             if !p.clipboard {

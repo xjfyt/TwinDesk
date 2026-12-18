@@ -525,7 +525,11 @@ fn english(text: &str) -> Option<&'static str> {
         "继续发送" => "Resume",
         "取消全部传输" => "Cancel all",
         "在文件夹中显示" => "Show in folder",
-        "使用系统文件快捷键" => "Use system file shortcuts",
+        "同步系统剪贴板中的文件" => "Sync files on the system clipboard",
+        "两端开启后，复制文件会自动传输到对方的接收目录。传完后用系统粘贴，支持右键菜单。" => {
+            "Enable on both computers to transfer copied files automatically to the receiving folder. Once complete, paste as usual, including from the context menu."
+        }
+        "使用自定义文件快捷键" => "Use custom file shortcuts",
         "在电脑间拖动文件" => "Drag files between computers",
         "快捷键" => "Shortcuts",
         "传输" => "Transfers",
@@ -821,7 +825,7 @@ fn english(text: &str) -> Option<&'static str> {
         "静音" => "Mute",
         "音量不可用" => "Volume unavailable",
         "读取本机状态…" => "Reading status…",
-        "已连接 · 对方未共享状态" => "Connected · Status not shared",
+        "已连接 · 对方未开启状态共享" => "Connected · Peer status sharing is off",
         "等待桌面响应 · 登录节点和旧版不支持" => {
             "Waiting for a compatible desktop"
         }
@@ -862,8 +866,11 @@ fn english(text: &str) -> Option<&'static str> {
         "请先在「剪贴板」开启共享，并允许相应的文件和剪贴板方向。" => {
             "Enable clipboard sharing and the matching file and clipboard directions."
         }
-        "先在系统中复制文件，再点「复制给对方」。对方点击粘贴后，文件才传到接收目录。" => {
-            "Copy files in the system, then choose Copy to peer. Transfer starts when the other computer pastes."
+        "两端都开启系统文件同步后，直接复制文件，传输完成后在另一台电脑粘贴。手动发送可用「复制给对方」。" => {
+            "With file sync on both computers, copy files and paste on the other computer once transferred. Copy to peer also works manually."
+        }
+        "要直接复制粘贴，请在两端的「文件共享 → 设置」开启「同步系统剪贴板中的文件」。也可手动复制给对方。" => {
+            "Enable file clipboard sync under File sharing → Settings on both computers to copy and paste directly. You can also copy to the peer manually."
         }
         "仅在键鼠位于本机时生效，需开启共享剪贴板和相应的文件与剪贴板方向。" => {
             "Requires local input, clipboard sharing and the matching file and clipboard directions."
@@ -896,8 +903,41 @@ fn english(text: &str) -> Option<&'static str> {
         "重启或注销后的登录屏幕" => "Sign-in screen after restart or sign-out",
         "本机配对设备" => "Paired device",
         "登录屏幕节点正在运行。" => "Sign-in node is running.",
-        "更改模式前，请先到「连接」页断开连接或取消配对。" => {
-            "Disconnect or cancel pairing before switching modes."
+        "更改模式时会先断开当前连接或取消配对，再请求管理员授权；完成后重新连接即可使用所选模式。" => {
+            "Switching modes disconnects the current session or cancels pairing first, then asks for administrator approval. Reconnect afterwards to use the selected mode."
+        }
+        "已连接 · 正在读取对方状态…" => "Connected · Reading peer status…",
+        "请先刷新登录与 UAC 服务状态" => "Refresh Sign-in & UAC status first.",
+        "断开连接超时，未更改服务，请重试" => {
+            "Disconnect timed out. Service unchanged. Try again."
+        }
+        "断开连接失败，未更改服务，请重试" => {
+            "Could not disconnect. Service unchanged. Try again."
+        }
+        "当前窗口以管理员身份运行，不接受另一台电脑的键鼠；请使用本机键鼠，或开启登录与 UAC" => {
+            "Remote input was blocked. Use local input or enable Sign-in & UAC for elevated windows."
+        }
+        "已回到本机，请在管理员提示或锁屏界面使用本机键鼠" => {
+            "Control returned. Use local input for the administrator prompt or lock screen."
+        }
+        "键鼠助手已重新启动，已收回控制" => {
+            "Input helper restarted. Control returned."
+        }
+        "已接收对方的剪贴板文件，可直接粘贴" => "Files received. Paste as usual.",
+        "已复制，等待对方接收剪贴板文件" => {
+            "Copied. Waiting for the peer to receive files."
+        }
+        "正在接收对方的剪贴板文件…" => "Receiving clipboard files…",
+        "剪贴板文件接收失败" => "Could not receive clipboard files.",
+        "正在断开当前连接…" => "Disconnecting the current session…",
+        "请在本机确认 Windows 管理员提示…" => {
+            "Confirm the Windows administrator prompt on this computer…"
+        }
+        "请先配对，开启键鼠共享并允许对方控制本机" => {
+            "Pair a device, enable keyboard and mouse sharing and allow this computer to be controlled first."
+        }
+        "请先断开连接或取消配对，再更改登录与 UAC 设置" => {
+            "Disconnect or cancel pairing before changing Sign-in & UAC settings."
         }
         "允许配对的 Mac 用 Touch ID 解锁" => "Allow Touch ID unlock from the paired Mac",
         "仅支持局域网内已启用生物识别的兼容主机。先在对方的登录设置中添加此 Mac。" => {

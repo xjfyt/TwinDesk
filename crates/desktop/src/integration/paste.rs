@@ -95,9 +95,9 @@ impl Desktop {
             (true, true) => {
                 "Switch to your target app within 3 seconds. Files will replace the clipboard."
             }
-            (true, false) => "Enable system file shortcuts in File sharing first.",
+            (true, false) => "Enable custom file shortcuts in File sharing first.",
             (false, true) => "点击后请在 3 秒内切到目标应用，文件将替换剪贴板内容。",
-            (false, false) => "请先在「文件共享」中开启系统文件快捷键。",
+            (false, false) => "请先在「文件共享」中开启自定义文件快捷键。",
         };
         body.child(
             row(label).child(

@@ -220,8 +220,10 @@ impl Desktop {
         }
         let instructions = if !p.clipboard {
             "请先在「剪贴板」开启共享，并允许相应的文件和剪贴板方向。"
+        } else if p.file_clipboard {
+            "两端都开启系统文件同步后，直接复制文件，传输完成后在另一台电脑粘贴。手动发送可用「复制给对方」。"
         } else {
-            "先在系统中复制文件，再点「复制给对方」。对方点击粘贴后，文件才传到接收目录。"
+            "要直接复制粘贴，请在两端的「文件共享 → 设置」开启「同步系统剪贴板中的文件」。也可手动复制给对方。"
         };
         card(dark)
             .child(paste)
@@ -322,7 +324,10 @@ impl Desktop {
         let p = &state.settings;
         let instructions = crate::shortcuts::file_hint(p);
         let shortcuts = card(dark)
-            .child(self.toggle("使用系统文件快捷键", |p| &mut p.file_shortcuts, cx))
+            .child(self.toggle("同步系统剪贴板中的文件", |p| &mut p.file_clipboard, cx))
+            .child(hint(dark, "两端开启后，复制文件会自动传输到对方的接收目录。传完后用系统粘贴，支持右键菜单。").pb(px(10.)))
+            .child(divider(dark))
+            .child(self.toggle("使用自定义文件快捷键", |p| &mut p.file_shortcuts, cx))
             .child(hint(dark, instructions))
             .child(
                 hint(
