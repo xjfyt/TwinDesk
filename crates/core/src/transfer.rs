@@ -108,7 +108,7 @@ fn read_prefix(
 /// No reusable staging pathname or final name is retained. Restore always
 /// rehashes the prefix, including imports from the local restart cache.
 pub struct Prefix {
-    file: File,
+    file: Box<dyn Read + Send>,
     bytes: u64,
     digest: String,
 }
@@ -121,7 +121,7 @@ impl Prefix {
             return Err(invalid("invalid interrupted checkpoint"));
         }
         Ok(Self {
-            file,
+            file: Box::new(file),
             bytes,
             digest,
         })
@@ -133,6 +133,25 @@ impl Prefix {
 
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+
+    pub fn from_reader(
+        file: impl Read + Send + 'static,
+        bytes: u64,
+        digest: String,
+    ) -> io::Result<Self> {
+        if bytes == 0 || bytes > MAX_SIZE {
+            return Err(invalid("invalid checkpoint"));
+        }
+        Ok(Self {
+            file: Box::new(file),
+            bytes,
+            digest,
+        })
+    }
+
+    pub fn into_reader(self) -> impl Read {
+        self.file.take(self.bytes)
     }
 
     pub fn write_to(self, target: &mut File) -> io::Result<()> {
@@ -151,7 +170,7 @@ impl Prefix {
             return Err(invalid("invalid checkpoint"));
         }
         Ok(Self {
-            file,
+            file: Box::new(file),
             bytes,
             digest,
         })
@@ -204,7 +223,7 @@ impl Incoming {
         let bytes = file.stream_position()?;
         file.rewind()?;
         Ok(Prefix {
-            file,
+            file: Box::new(file),
             bytes,
             digest: format!("{:x}", self.hash.finalize()),
         })

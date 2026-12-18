@@ -211,6 +211,9 @@ impl Cached {
                 token: p.token,
                 rel: p.rel,
                 size: p.size,
+                #[cfg(windows)]
+                prefix: crate::resume::protected::prefix(file, p.bytes, p.digest).ok()?,
+                #[cfg(not(windows))]
                 prefix: Prefix::from_cache(file, p.bytes, p.digest).ok()?,
             })
         } else {

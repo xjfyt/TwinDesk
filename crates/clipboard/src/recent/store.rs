@@ -240,14 +240,8 @@ mod native {
 
 #[cfg(windows)]
 mod native {
-    use anyhow::{Result, ensure};
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-        },
-    };
+    use anyhow::Result;
+    use twindesk_core::dpapi;
 
     // DPAPI uses the current user's key. The local device ID is additional
     // entropy for profile separation, not a secret or a substitute for DPAPI.
@@ -261,48 +255,11 @@ mod native {
         }
 
         pub(super) fn encrypt(&self, data: Vec<u8>) -> Result<Vec<u8>> {
-            self.crypt(data, true)
+            Ok(dpapi::protect(&data, &self.0)?)
         }
 
         pub(super) fn decrypt(&self, data: Vec<u8>) -> Result<Vec<u8>> {
-            self.crypt(data, false)
-        }
-
-        fn crypt(&self, data: Vec<u8>, encrypt: bool) -> Result<Vec<u8>> {
-            let blob = |bytes: &[u8]| CRYPT_INTEGER_BLOB {
-                cbData: bytes.len() as u32,
-                pbData: bytes.as_ptr().cast_mut(),
-            };
-            let mut out = CRYPT_INTEGER_BLOB::default();
-            // SAFETY: DPAPI reads the bounded input and entropy for this call
-            // only. On success we copy and release its LocalAlloc buffer once.
-            unsafe {
-                let ok = if encrypt {
-                    CryptProtectData(
-                        &blob(&data),
-                        null(),
-                        &blob(&self.0),
-                        null(),
-                        null(),
-                        CRYPTPROTECT_UI_FORBIDDEN,
-                        &mut out,
-                    )
-                } else {
-                    CryptUnprotectData(
-                        &blob(&data),
-                        null_mut(),
-                        &blob(&self.0),
-                        null(),
-                        null(),
-                        CRYPTPROTECT_UI_FORBIDDEN,
-                        &mut out,
-                    )
-                };
-                ensure!(ok != 0 && !out.pbData.is_null());
-                let result = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-                LocalFree(out.pbData.cast());
-                Ok(result)
-            }
+            Ok(dpapi::unprotect(&data, &self.0)?)
         }
     }
 }

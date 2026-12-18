@@ -17,6 +17,15 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[cfg(windows)]
+pub(super) mod protected;
+#[cfg(windows)]
+use protected::{EXTRA, OVERHEAD};
+#[cfg(not(windows))]
+const EXTRA: u64 = 0;
+#[cfg(not(windows))]
+const OVERHEAD: u64 = 0;
+
 const CACHE: &str = ".transfer-v1";
 const LIVE: &str = ".transfer-live-v1";
 const MAX_HEADER: u64 = 16 * 1024 * 1024;
@@ -74,8 +83,13 @@ impl ResumeStore {
             Ok(meta) => {
                 let file = paths::open_source(&live, meta.len());
                 fs::remove_file(&live)?;
-                ensure!(meta.len() <= MAX_HEADER);
-                let header: LiveHeader = serde_json::from_reader(file?.take(meta.len()))?;
+                ensure!(meta.len() <= MAX_HEADER + EXTRA);
+                let mut data = Vec::new();
+                file?.take(meta.len()).read_to_end(&mut data)?;
+                #[cfg(windows)]
+                let data = twindesk_core::dpapi::unprotect(&data, protected::LIVE)?;
+                ensure!(data.len() as u64 <= MAX_HEADER);
+                let header: LiveHeader = serde_json::from_slice(&data)?;
                 let age = header.at.elapsed()?;
                 let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
                 let partial = header.partial.and_then(|p| p.restore(at));
@@ -106,9 +120,12 @@ impl ResumeStore {
         let mut size = [0; 8];
         file.read_exact(&mut size)?;
         let size = u64::from_le_bytes(size);
-        ensure!(size <= MAX_HEADER && meta.len() <= size + 8 + MAX_PREFIX);
+        ensure!(size <= MAX_HEADER + EXTRA && meta.len() <= size + 8 + MAX_PREFIX + OVERHEAD);
         let mut header = vec![0; size as usize];
         file.read_exact(&mut header)?;
+        #[cfg(windows)]
+        let header = twindesk_core::dpapi::unprotect(&header, protected::HEADER)?;
+        ensure!(header.len() as u64 <= MAX_HEADER);
         let header: Header = serde_json::from_slice(&header)?;
         let age = header.at.elapsed()?;
         if age < TTL && !header.peer.is_empty() {
@@ -155,9 +172,15 @@ impl ResumeStore {
             partial,
         })?;
         ensure!(header.len() as u64 <= MAX_HEADER);
+        #[cfg(windows)]
+        let header = twindesk_core::dpapi::protect(&header, protected::HEADER)?;
+        ensure!(header.len() as u64 <= MAX_HEADER + EXTRA);
         tmp.write_all(&(header.len() as u64).to_le_bytes())?;
         tmp.write_all(&header)?;
         if let Some(prefix) = prefix {
+            #[cfg(windows)]
+            protected::write(prefix, tmp.as_file_mut())?;
+            #[cfg(not(windows))]
             prefix.write_to(tmp.as_file_mut())?;
         }
         tmp.as_file().sync_all()?;
@@ -332,6 +355,9 @@ impl Journal {
         };
         let data = serde_json::to_vec(&header)?;
         ensure!(data.len() as u64 <= MAX_HEADER);
+        #[cfg(windows)]
+        let data = twindesk_core::dpapi::protect(&data, protected::LIVE)?;
+        ensure!(data.len() as u64 <= MAX_HEADER + EXTRA);
         let mut temp = tempfile::NamedTempFile::new_in(root)?;
         temp.write_all(&data)?;
         temp.as_file().sync_data()?;

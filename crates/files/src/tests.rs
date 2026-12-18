@@ -125,6 +125,13 @@ fn interrupted_batch(restart: bool, live: bool) {
                 thread::sleep(Duration::from_millis(40));
             }
             assert!(file.metadata().unwrap().len() < 8192);
+            #[cfg(windows)]
+            assert!(
+                !fs::read(&file)
+                    .unwrap()
+                    .windows(6)
+                    .any(|s| s == br#""peer""#)
+            );
         }
         (
             ResumeStore::load(left.path()).unwrap(),
@@ -143,6 +150,13 @@ fn interrupted_batch(restart: bool, live: bool) {
         let reload = |store: ResumeStore| {
             let profile = tempdir().unwrap();
             store.shutdown(profile.path()).unwrap();
+            #[cfg(windows)]
+            assert!(
+                !fs::read(profile.path().join(".transfer-v1"))
+                    .unwrap()
+                    .windows(6)
+                    .any(|s| s == br#""peer""#)
+            );
             let store = ResumeStore::load(profile.path()).unwrap();
             assert_eq!(fs::read_dir(profile.path()).unwrap().count(), 0);
             store
