@@ -122,7 +122,7 @@ jobs:
 
   release:
     needs: [android, ios]
-    if: github.repository == 'xjfyt/TwinDesk-Rust' && github.ref == 'refs/heads/rust'
+    if: github.repository == 'xjfyt/TwinDesk' && github.ref == 'refs/heads/rust'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -147,8 +147,9 @@ jobs:
           tag="mobile-v$MOBILE_VERSION-build.$BUILD_NUMBER"
           run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          由 [TwinDesk $MOBILE_VERSION 原生客户端源码](https://github.com/InukaAsith/TwinDesk/tree/$UPSTREAM_SHA) 编译，附对应源码和许可。移动端版本独立于 Rust 桌面 Beta。[构建记录]($run)
+          由 [TwinDesk $MOBILE_VERSION 原生客户端源码](https://github.com/InukaAsith/TwinDesk/tree/$UPSTREAM_SHA) 编译，附对应源码和许可。移动端版本独立于桌面版。[构建记录]($run)
 
+          - 电脑端请在「连接 → 手机文件」发起邀请，手机选择名称以「· Mobile」结尾的电脑，核对配对码。[跨端使用说明](https://github.com/xjfyt/TwinDesk/blob/rust/docs/04-modules/02-link.md)
           - Android 10+ 建议先用 standard。full 另含通知读取、短信和无障碍服务，按需授权。两包使用本轮同一临时签名，不能保证覆盖上游或其他轮次的安装，卸载会丢失本地数据。
           - iPhone 和 iPad 需要 iOS/iPadOS 16+。IPA 未签名，需要自行签名后安装。
           - 沿用上游应用标识和更新地址。上游更新包签名可能不同，测试包请从本仓库下载。
