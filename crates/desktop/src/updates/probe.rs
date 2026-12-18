@@ -8,9 +8,10 @@ use std::{
     time::Duration,
 };
 
-const COMPONENTS: [&str; 6] = [
+const COMPONENTS: [&str; 7] = [
     "helpers/macshare-winhelper.exe",
     "helpers/TwinDesk-media.exe",
+    "helpers/TwinDesk-display.exe",
     "helpers/twindesk-pad.exe",
     "windows-helper/bin/macshare-winhelper-agent.exe",
     "windows/fullkvm/bin/twindesk-fullkvm.exe",

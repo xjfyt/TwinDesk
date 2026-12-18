@@ -1,7 +1,7 @@
 use super::*;
 use twindesk_runtime::{
     InputAction,
-    media::{Action as Media, Frame, Kind, Notice, Quality, View},
+    media::{Action as Media, DisplayStatus, Frame, Kind, Notice, Quality, View},
 };
 
 #[derive(Clone, Copy)]
@@ -22,6 +22,36 @@ impl Language {
             Kind::Mic => self.text("麦克风", "Microphone"),
         }
     }
+
+    fn display_status(self, status: Option<DisplayStatus>) -> &'static str {
+        match status {
+            None => self.text("先检测本机驱动。已安装 VddSwitch 的设备可直接使用其虚拟屏。", "Check the local driver. An existing VddSwitch display can be used directly."),
+            Some(DisplayStatus::Missing) => self.text("未找到 MttVDD。安装会添加持久显示设备，停止共享后仍保留。需要管理员确认。", "MttVDD not found. Installation requires administrator approval and adds a persistent display that remains after sharing stops."),
+            Some(DisplayStatus::Active) => self.text("已就绪。连接后刷新列表，选择带 MttVDD 标记的屏幕共享。停止共享后保留该屏幕。", "Ready. Connect and refresh the list to share a display marked MttVDD. The display remains after sharing stops."),
+            Some(DisplayStatus::Inactive) => self.text("驱动已启动，但没有独立屏幕。请在 Windows 显示设置中选择扩展模式，再刷新。", "The driver is running without an independent display. Select Extend in Windows display settings, then refresh."),
+            Some(DisplayStatus::Disabled) => self.text("驱动已停用。若由 VddSwitch 管理，请在该应用选择「开启虚拟屏」以保持开启，然后刷新。", "The driver is disabled. If managed by VddSwitch, choose its always-on mode, then refresh."),
+            Some(DisplayStatus::Restart) => self.text("Windows 需要重启才能启用驱动。重启后请重新检测。", "Windows requires a restart to activate the driver. Check again after restarting."),
+            Some(DisplayStatus::Multiple) => self.text("检测到多个 MttVDD 设备。请按显示器名称选择已有屏幕，不要重复安装。", "Several MttVDD adapters found. Select an existing display by name."),
+            Some(DisplayStatus::Problem) => self.text("MttVDD 未正常启动。请在 Windows 设备管理器中查看设备状态。", "MttVDD failed to start. Check its status in Windows Device Manager."),
+            Some(DisplayStatus::Unknown) => self.text("无法确认驱动状态。请稍后重新检测，或使用已有屏幕。", "Driver status unavailable. Retry later or use an existing display."),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DisplayCheck {
+    offline: Option<DisplayStatus>,
+    checking: bool,
+    opened: bool,
+}
+
+fn can_install(state: &twindesk_runtime::View) -> bool {
+    state.mode == Mode::Home
+        && !state.alternate_input
+        && (state.peer.is_none() || state.media.ready)
+        && !state.media.listing
+        && !state.media.active
+        && state.media.streams.is_empty()
 }
 
 // Keep one texture per viewer and release it explicitly on replacement,
@@ -183,6 +213,125 @@ impl Render for Viewer {
 }
 
 impl Desktop {
+    fn display_card(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let state = &self.state;
+        let lang = Language(state.settings.language == 1);
+        let epoch = state.session;
+        let check = window.use_keyed_state(("mtt-check", epoch as usize), cx, |_, _| {
+            DisplayCheck::default()
+        });
+        let local = check.read(cx);
+        let status = if state.peer.is_some() {
+            state.media.display_status
+        } else {
+            local.offline
+        };
+        let busy = local.checking || state.media.listing;
+        let mut panel = card(dark);
+        let mut row = line().child(literal_details(
+            dark,
+            lang.text("虚拟显示驱动 · MttVDD", "Virtual display driver · MttVDD"),
+            if busy {
+                lang.text("正在检测…", "Checking…")
+            } else {
+                lang.display_status(status)
+            },
+        ));
+        let result = check.clone();
+        row = row.child(
+            button("mtt-check", lang.text("检测状态", "Check status"))
+                .disabled(busy || state.mode != Mode::Home)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if epoch != app.state.session
+                        || app.state.mode != Mode::Home
+                        || app.state.media.listing
+                        || result.read(cx).checking
+                    {
+                        return;
+                    }
+                    result.update(cx, |v, _| v.opened = false);
+                    if app.state.peer.is_some() {
+                        app.action(Action::Media(Media::Refresh), cx);
+                        return;
+                    }
+                    result.update(cx, |v, _| v.checking = true);
+                    cx.notify();
+                    let weak = result.downgrade();
+                    cx.spawn(async move |app, cx| {
+                        let status = cx
+                            .background_executor()
+                            .spawn(async { twindesk_runtime::media::display_status() })
+                            .await;
+                        let _ = weak.update(cx, |v, _| {
+                            v.offline = Some(status);
+                            v.checking = false;
+                        });
+                        let _ = app.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                })),
+        );
+        if status == Some(DisplayStatus::Missing) && !busy && !local.opened {
+            if crate::display_setup::available() {
+                let feedback = check.clone();
+                row = row.child(
+                    button("mtt-install", lang.text("安装驱动", "Install driver"))
+                        .disabled(!can_install(state))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let now = app.runtime.snapshot();
+                            let observed = if now.peer.is_some() {
+                                now.media.display_status
+                            } else {
+                                feedback.read(cx).offline
+                            };
+                            if epoch != now.session
+                                || !can_install(&app.state)
+                                || !can_install(&now)
+                                || feedback.read(cx).checking
+                                || feedback.read(cx).opened
+                                || observed != Some(DisplayStatus::Missing)
+                            {
+                                return;
+                            }
+                            match crate::display_setup::install() {
+                                Ok(()) => feedback.update(cx, |v, _| v.opened = true),
+                                Err(err) => {
+                                    app.message = if lang.0 {
+                                        "Driver setup cancelled or unavailable.".to_owned()
+                                    } else {
+                                        err
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        })),
+                );
+            } else {
+                panel = panel.child(literal_hint(
+                    dark,
+                    lang.text(
+                        "未找到驱动安装助手，请使用完整的 Windows 安装包。",
+                        "Driver setup helper unavailable. Use the full Windows installer.",
+                    ),
+                ));
+            }
+        }
+        panel = panel.child(row);
+        if local.opened && status == Some(DisplayStatus::Missing) && !busy {
+            panel = panel.child(
+                literal_hint(
+                    dark,
+                    lang.text(
+                        "已打开安装确认。安装结束后请重新检测状态。",
+                        "Setup confirmation opened. Check the driver again after setup finishes.",
+                    ),
+                )
+                .pb(px(10.)),
+            );
+        }
+        panel
+    }
+
     fn media_button(
         &self,
         id: impl Into<ElementId>,
@@ -206,6 +355,12 @@ impl Desktop {
         let media = &state.media;
         let lang = Language(state.settings.language == 1);
         let mut body = stack();
+        if cfg!(windows)
+            && (state.peer.is_none() || (media.ready && media.local_helper))
+            && media.streams.is_empty()
+        {
+            body = body.child(self.display_card(dark, window, cx));
+        }
         let Some(peer) = &state.peer else {
             return body.child(note(
                 lang.text(
@@ -670,5 +825,34 @@ impl Desktop {
             lang.text("可同时发送一路画面和一路声音。刷新可选择单个窗口或其他显示器。","Send one video and one audio source at a time. Refresh to select a window or another display.")))
             .child(self.media_button("media-refresh",lang.text("刷新列表","Refresh"),Media::Refresh,cx)
                 .disabled(media.listing || state.mode != Mode::Home))).child(rows(dark,local))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, can_install};
+
+    #[test]
+    fn display_setup_requires_an_idle_local_desktop() {
+        let mut state = twindesk_runtime::View {
+            mode: Mode::Home,
+            ..Default::default()
+        };
+        assert!(can_install(&state));
+        state.mode = Mode::Driven;
+        assert!(!can_install(&state));
+        state.mode = Mode::Home;
+        state.alternate_input = true;
+        assert!(!can_install(&state));
+        state.alternate_input = false;
+        state.peer = Some("login".into());
+        assert!(!can_install(&state));
+        state.media.ready = true;
+        assert!(can_install(&state));
+        state.media.listing = true;
+        assert!(!can_install(&state));
+        state.media.listing = false;
+        state.media.active = true;
+        assert!(!can_install(&state));
     }
 }

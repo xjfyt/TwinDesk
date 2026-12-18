@@ -8,6 +8,27 @@ fn session() -> (Session, Receiver<Value>) {
     (s, wire)
 }
 
+fn listed(items: Vec<Source>) -> Sample {
+    Sample::List(Some(SourceList::Legacy(items)))
+}
+
+#[test]
+fn local_driver_status_is_separate_from_sources_and_never_sent_to_the_peer() {
+    let (mut s, wire) = session();
+    let list = serde_json::from_value(json!({
+        "mtt": "disabled", "sources": []
+    }))
+    .unwrap();
+    s.sample(Sample::List(Some(list)));
+    assert_eq!(s.view.display_status, Some(DisplayStatus::Disabled));
+    assert_eq!(s.view.sources.len(), defaults().len());
+    assert!(wire.is_empty());
+    let old = serde_json::from_str("[]").unwrap();
+    s.sample(Sample::List(Some(old)));
+    assert_eq!(s.view.display_status, None);
+    assert!(wire.is_empty());
+}
+
 #[test]
 fn remote_cannot_choose_capture_or_enable_it_by_itself() {
     let (mut s, wire) = session();
@@ -40,7 +61,7 @@ fn stale_offer_cannot_reopen_capture_and_titles_stay_private() {
     };
     s.act(Action::Offer(source.clone()));
     assert!(wire.is_empty());
-    s.sample(Sample::List(Some(vec![source.clone()])));
+    s.sample(listed(vec![source.clone()]));
     s.act(Action::Offer(source));
     let offer = wire.recv().unwrap();
     assert!(offer.get("key").is_none() && offer.get("name").is_none());
@@ -63,7 +84,7 @@ fn creating_a_display_requires_an_explicit_current_local_offer() {
     assert!(!source.move_target());
     s.act(Action::Offer(source.clone()));
     assert!(wire.is_empty());
-    s.sample(Sample::List(Some(vec![source.clone()])));
+    s.sample(listed(vec![source.clone()]));
     s.mode = Mode::Driven;
     s.act(Action::Offer(source.clone()));
     assert!(wire.is_empty());
@@ -90,12 +111,12 @@ fn existing_extension_requires_a_current_local_selection_and_keeps_device_data_p
     };
     s.act(Action::Offer(monitor.clone()));
     assert!(wire.is_empty());
-    s.sample(Sample::List(Some(vec![monitor.clone()])));
+    s.sample(listed(vec![monitor.clone()]));
     let replacement = Source {
         key: "replacement-identity".into(),
         ..monitor.clone()
     };
-    s.sample(Sample::List(Some(vec![replacement.clone()])));
+    s.sample(listed(vec![replacement.clone()]));
     s.act(Action::Offer(monitor));
     assert!(wire.is_empty());
     s.act(Action::Offer(replacement.clone()));
@@ -114,7 +135,7 @@ fn move_requests_cannot_use_a_remote_window_or_replay_old_completion() {
         key: "named-monitor".into(),
         name: "Monitor".into(),
     };
-    s.sample(Sample::List(Some(vec![display.clone()])));
+    s.sample(listed(vec![display.clone()]));
     let mut incoming = Channel::new(id.into(), Kind::Window, None);
     incoming.stream.live = true;
     s.channels.push(incoming);

@@ -18,6 +18,7 @@
 | `crates/clipboard` | [系统剪贴板、同步策略、最近记录与加密存储](04-sharing.md) |
 | `crates/files` | [普通文件、断点恢复、目录批次与粘贴回执](04-sharing.md)、[只读共享、增量同步与归档恢复](06-folders.md) |
 | `crates/runtime` | [会话编排、偏好和传输记录、登录节点与生物识别](../01-overview/02-architecture.md)、[设备与通知](07-device.md)、[影音共享](08-media.md)与额外设备的输入授权 |
+| `crates/display-setup` | [Windows 虚拟显示驱动安装助手](08-media.md)，独立本机确认，无网络和服务入口 |
 | `crates/desktop` | [GPUI 窗口、权限引导、诊断、常驻与启动](../11-hosts/01-desktop/01-overview.md)、[系统分享](../11-hosts/01-desktop/02-integration.md)、[Beta 更新](../06-build/03-updates.md) |
 
 ## 二、依赖方向

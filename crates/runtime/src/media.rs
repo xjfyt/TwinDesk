@@ -3,6 +3,7 @@
 mod native;
 mod outputs;
 mod rate;
+pub use native::display_status;
 pub use rate::{Quality, VideoStats};
 
 use anyhow::Result;
@@ -47,6 +48,32 @@ pub struct Source {
     pub kind: Kind,
     pub key: String,
     pub name: String,
+}
+
+/// Local read-only PnP observation. Never included in session messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayStatus {
+    Missing,
+    Active,
+    Inactive,
+    Disabled,
+    Restart,
+    Problem,
+    Multiple,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SourceList {
+    Windows {
+        mtt: DisplayStatus,
+        sources: Vec<Source>,
+    },
+    // macOS and previous Windows helper versions return a flat array.
+    Legacy(Vec<Source>),
 }
 
 impl Source {
@@ -140,6 +167,7 @@ pub struct View {
     pub peer_audio_output: bool,
     pub active: bool,
     pub listing: bool,
+    pub display_status: Option<DisplayStatus>,
     pub sources: Arc<Vec<Source>>,
     pub outputs: Arc<Vec<Source>>,
     pub checked_outputs: bool,
@@ -163,7 +191,7 @@ struct Movement {
 }
 
 enum Sample {
-    List(Option<Vec<Source>>),
+    List(Option<SourceList>),
     Outputs(Option<Vec<Source>>),
     Moved(Uuid, MoveEvent),
     Data(String, Vec<u8>, Instant),
@@ -457,6 +485,7 @@ impl Session {
                 }
             }
             Action::Refresh if self.view.local_helper && self.list.is_none() => {
+                self.view.display_status = None;
                 match native::Worker::list(self.samples.clone()) {
                     Ok(worker) => {
                         self.list = Some((worker, Instant::now()));
@@ -754,8 +783,16 @@ impl Session {
             Sample::List(items) => {
                 self.list = None;
                 self.view.listing = false;
+                self.view.display_status = None;
                 let mut sources = defaults();
                 if let Some(items) = items {
+                    let items = match items {
+                        SourceList::Windows { mtt, sources } => {
+                            self.view.display_status = Some(mtt);
+                            sources
+                        }
+                        SourceList::Legacy(sources) => sources,
+                    };
                     sources.extend(
                         items
                             .into_iter()

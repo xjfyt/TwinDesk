@@ -15,3 +15,11 @@ sources with a local device-readiness signal. The Windows client includes
 ViGEmClient. See helpers/ViGEmClient-LICENSE.txt in the Windows package.
 Rust desktop implementation and adaptations through 2026-12-18.
 See LICENSE for the GNU General Public License, version 3.
+
+Windows: TwinDesk-display includes Virtual Display Driver 25.7.23 (MttVDD),
+Copyright (c) 2024 Virtual Display, MIT, see helpers/MttVDD-LICENSE.txt.
+https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23
+Driver payload and portions of device detection and setup are from VddSwitch
+https://github.com/xjfyt/VddSwitch/tree/cebc78793301a35586ca7cc3d44e200117eee493
+Copyright (c) 2026 xjfyt, MIT, see helpers/VddSwitch-LICENSE.txt.
+Both notices are also available under crates/display-setup in the source.

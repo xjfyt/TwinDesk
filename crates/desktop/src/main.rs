@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod display_setup;
 mod foreground;
 mod general;
 mod i18n;

@@ -32,6 +32,9 @@ Compression=lzma2
 SolidCompression=yes
 
 [Files]
+Source: "..\target\{#RustTarget}\release\twindesk-display.exe"; DestDir: "{app}\helpers"; DestName: "TwinDesk-display.exe"; Flags: ignoreversion
+Source: "..\crates\display-setup\mttvdd\LICENSE"; DestDir: "{app}\helpers"; DestName: "MttVDD-LICENSE.txt"; Flags: ignoreversion
+Source: "..\crates\display-setup\LICENSE-VddSwitch"; DestDir: "{app}\helpers"; DestName: "VddSwitch-LICENSE.txt"; Flags: ignoreversion
 Source: "..\target\{#RustTarget}\release\twindesk-desktop.exe"; DestDir: "{app}"; DestName: "TwinDesk.exe"; Flags: ignoreversion
 Source: "..\target\helpers\macshare-winhelper.exe"; DestDir: "{app}\helpers"; Flags: ignoreversion
 Source: "..\target\helpers\TwinDesk-media.exe"; DestDir: "{app}\helpers"; Flags: ignoreversion
@@ -63,11 +66,11 @@ const
   LoginName = 'TwinDesk';
   LegacyLogin = 'xjfyt.TwinDesk';
   LegacyName = 'TwinDesk Rust';
-  LastPayload = 11;
+  LastPayload = 14;
 
 var
-  OldPathList: array[0..11] of String;
-  OldHash: array[0..11] of String;
+  OldPathList: array[0..14] of String;
+  OldHash: array[0..14] of String;
   SnapshotDir: String;
   IsUpgrade, HaveSnapshot, Validated, ProbeFailed: Boolean;
 
@@ -109,6 +112,9 @@ begin
   OldPathList[9] := Root + 'LICENSE';
   OldPathList[10] := Root + 'NOTICE';
   OldPathList[11] := Root + 'twindesk-desktop.exe';
+  OldPathList[12] := Root + 'helpers\TwinDesk-display.exe';
+  OldPathList[13] := Root + 'helpers\MttVDD-LICENSE.txt';
+  OldPathList[14] := Root + 'helpers\VddSwitch-LICENSE.txt';
   for I := 0 to LastPayload do begin
     if FileExists(OldPathList[I]) then begin
       OldHash[I] := GetSHA256OfFile(OldPathList[I]);

@@ -61,6 +61,27 @@ fn start(args: &[&str]) -> std::io::Result<Worker> {
     spawn(&path(), args)
 }
 
+/// Local-only check for the disconnected media page. Run on a background
+/// executor. The helper does not enumerate any window titles in this mode.
+pub fn display_status() -> DisplayStatus {
+    if !cfg!(windows) {
+        return DisplayStatus::Unknown;
+    }
+    let Ok(mut worker) = start(&["display-status"]) else {
+        return DisplayStatus::Unknown;
+    };
+    let until = Instant::now() + Duration::from_secs(4);
+    while !worker.ended() {
+        if Instant::now() >= until {
+            return DisplayStatus::Unknown;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    packet(worker.child.stdout.as_mut().unwrap(), false)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(DisplayStatus::Unknown)
+}
+
 fn spawn(program: &std::path::Path, args: &[&str]) -> std::io::Result<Worker> {
     let mut cmd = std::process::Command::new(program);
     #[cfg(windows)]
@@ -259,7 +280,7 @@ impl Worker {
         let mut stdout = worker.child.stdout.take().unwrap();
         thread::spawn(move || {
             let items = packet(&mut stdout, false)
-                .and_then(|bytes| serde_json::from_slice::<Vec<Source>>(&bytes).ok());
+                .and_then(|bytes| serde_json::from_slice::<SourceList>(&bytes).ok());
             let _ = tx.send(Sample::List(items));
         });
         Ok(worker)

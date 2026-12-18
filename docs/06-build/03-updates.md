@@ -25,7 +25,7 @@
 
 ### 1、Windows 覆盖安装自检
 
-已登记的安装目录包含旧版主程序时，安装器先备份清单内程序文件至新建的 `.twindesk-upgrade` 并核对摘要。已有同名目录时停止覆盖。写入后先核对主程序 SHA-256，再用 [ExecAsOriginalUser](https://jrsoftware.org/inno-setup/documentation/topic_isxfunc_execasoriginaluser.htm) 启动 `--check-install`，核对应用版本、六个组件的 PE 文件头和隐藏窗口初始化。静默安装略过窗口检查。探测过程不加载用户配置，不连接设备，不启动助手。
+已登记的安装目录包含旧版主程序时，安装器先备份清单内程序文件至新建的 `.twindesk-upgrade` 并核对摘要。已有同名目录时停止覆盖。写入后先核对主程序 SHA-256，再用 [ExecAsOriginalUser](https://jrsoftware.org/inno-setup/documentation/topic_isxfunc_execasoriginaluser.htm) 启动 `--check-install`，核对应用版本、七个组件的 PE 文件头（含虚拟显示驱动安装助手）和隐藏窗口初始化。静默安装略过窗口检查。探测过程不加载用户配置，不连接设备，不启动助手。
 
 升级中止或自检失败时，安装器会在[退出事件](https://jrsoftware.org/inno-setup/documentation/topic_scriptevents.htm)尝试按摘要恢复旧文件。自检失败不自动启动应用，安装完成路径返回错误码 11。恢复失败请保留备份并重新安装旧版。此机制不恢复注册表、快捷方式、卸载元数据或用户配置，不覆盖断电、强杀安装器或日后运行崩溃。首次安装没有旧版可恢复。
 

@@ -74,6 +74,7 @@ namespace MacShare
                 }) { IsBackground = true }.Start();
                 switch (args[0])
                 {
+                    case "display-status": ListSources(true); break;
                     case "list": ListSources(); break;
                     case "move": Packet(new byte[] { (byte)(MoveWindowToDisplay(args[1], args[2]) ? 1 : 0) }); break;
                     case "screen": case "extend": case "window": Desktop(args[0], args[1]); break;
@@ -135,6 +136,12 @@ namespace MacShare
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
         }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct AdapterName {
+            public uint Type, Size;
+            public Endpoint Adapter;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Device;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct TargetName {
             public uint Type, Size;
             public Endpoint Target;
@@ -158,13 +165,108 @@ namespace MacShare
             ref uint modeCount, [Out] ModeInfo[] modes, IntPtr topology);
         [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref SourceName name);
         [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref TargetName name);
+        [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref AdapterName name);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        static extern uint CM_Locate_DevNodeW(out uint node, string id, uint flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        static extern uint CM_Get_DevNode_Registry_PropertyW(uint node, uint property, out uint type,
+            [Out] byte[] data, ref uint count, uint flags);
+
+        // VddSwitch's MttVDD is a persistent PnP display adapter. Keep device
+        // management out of this helper, including when the adapter is disabled.
+        sealed class Mtt
+        {
+            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+            static extern uint CM_Get_Device_ID_ListW(string filter, [Out] char[] ids, uint count, uint flags);
+            [DllImport("cfgmgr32.dll")]
+            static extern uint CM_Get_DevNode_Status(out uint flags, out uint problem, uint node, uint options);
+            readonly HashSet<string> devices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string state = "missing";
+
+            static bool HardwareId(string id)
+            {
+                return String.Equals(id, @"Root\MttVDD", StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(id, "MttVDD", StringComparison.OrdinalIgnoreCase);
+            }
+
+            static string Status(uint flags, uint problem)
+            {
+                if (problem == 14) return "restart";
+                if (problem == 22) return "disabled";
+                return (flags & 0x408) == 8 && problem == 0 ? "inactive" : "problem";
+            }
+
+            public static Mtt Scan()
+            {
+                const string displayClass = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+                var ids = new char[16384];
+                // CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT
+                if (CM_Get_Device_ID_ListW(displayClass, ids, (uint)ids.Length, 0x300) != 0)
+                    return new Mtt { state = "unknown" };
+                var result = new Mtt();
+                var data = new byte[8192];
+                foreach (var id in new string(ids).Split(new[] {'\0'}, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    uint node, type, flags, problem, count = (uint)data.Length;
+                    uint status = CM_Locate_DevNodeW(out node, id, 0);
+                    if (status == 5 || status == 13) continue; // removed during enumeration
+                    if (status != 0) return new Mtt { state = "unknown" };
+                    status = CM_Get_DevNode_Registry_PropertyW(node, 2, out type, data, ref count, 0);
+                    if (status == 5 || status == 13 || status == 0x25) continue; // no hardware ID
+                    if (status != 0 || type != 7 || count > data.Length)
+                    {
+                        if (result.devices.Count == 0) result.state = "unknown";
+                        continue;
+                    }
+                    if (!Encoding.Unicode.GetString(data, 0, (int)count).Split('\0').Any(HardwareId)) continue;
+                    result.devices.Add(id);
+                    result.state = CM_Get_DevNode_Status(out flags, out problem, node, 0) == 0 ?
+                        Status(flags, problem) : "unknown";
+                }
+                return result;
+            }
+
+            public string State(IEnumerable<Display> displays)
+            {
+                if (devices.Count > 1) return "multiple";
+                return displays.Any(d => d.MttDisplay) ? "active" : state;
+            }
+
+            public bool Matches(Endpoint target)
+            {
+                if (devices.Count == 0) return false;
+                var adapter = new AdapterName { Type = 4, Size = (uint)Marshal.SizeOf(typeof(AdapterName)),
+                    Adapter = new Endpoint { Low = target.Low, High = target.High } };
+                if (DisplayConfigGetDeviceInfo(ref adapter) != 0 || String.IsNullOrEmpty(adapter.Device)) return false;
+                // The interface symbolic link is opaque. Read the underlying
+                // instance ID instead of assuming a particular link spelling.
+                string id = InterfaceInstance(adapter.Device);
+                return id != null && devices.Contains(id);
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct Property { public Guid Format; public uint Id; }
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        static extern uint CM_Get_Device_Interface_PropertyW(string path, ref Property key, out uint type,
+            [Out] byte[] data, ref uint count, uint flags);
+
+        static string InterfaceInstance(string path)
+        {
+            var key = new Property { Format = new Guid("78c34fc8-104a-4aca-9ea4-524d52996e57"), Id = 256 };
+            var data = new byte[2048];
+            uint size = (uint)data.Length, type;
+            if (CM_Get_Device_Interface_PropertyW(path, ref key, out type, data, ref size, 0) != 0 ||
+                type != 18 || size < 4 || size > data.Length) return null;
+            return Encoding.Unicode.GetString(data, 0, (int)size).TrimEnd('\0');
+        }
 
         sealed class Display
         {
             public IntPtr Handle;
             public Endpoint Target;
             public string Key, Label;
-            public bool Virtual, Primary;
+            public bool Virtual, Primary, MttDisplay;
             public Rectangle Bounds, Work;
 
             // A GDI display number by itself can be reused after unplugging.
@@ -194,7 +296,7 @@ namespace MacShare
                 return new ActivePath[0];
             }
 
-            public static List<Display> Current(bool allowPrimaryClone = false, bool requireAll = false)
+            public static List<Display> Current(bool allowPrimaryClone = false, bool requireAll = false, Mtt mtt = null)
             {
                 // Screen.AllScreens caches topology until a message pump sees
                 // WM_DISPLAYCHANGE. This console helper uses fresh snapshots.
@@ -232,13 +334,17 @@ namespace MacShare
                     }
                     if (identities.Count != group.Count()) continue;
                     identities.Sort(StringComparer.Ordinal);
-                    // Windows INDIRECT_VIRTUAL or the MTT1337 identity used
-                    // by TwinDesk 3.3.5's Virtual Display Driver provider.
-                    display.Virtual = !cloned && (path.Technology == 17 || dst.Technology == 17 ||
-                        dst.Device.IndexOf("#MTT1337#", StringComparison.OrdinalIgnoreCase) >= 0);
+                    // Resolve custom EDIDs against PnP only at selection and
+                    // launch. Do not enumerate adapter devices on every frame.
+                    display.MttDisplay = !cloned && (
+                        dst.Device.IndexOf("#MTT1337#", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        dst.Device.IndexOf("#MTTVDD#", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        String.Equals(dst.Name, "VDD by MTT", StringComparison.OrdinalIgnoreCase) ||
+                        (mtt != null && mtt.Matches(path.Target)));
+                    display.Virtual = !cloned && (path.Technology == 17 || dst.Technology == 17 || display.MttDisplay);
                     display.Key = String.Join(".", identities);
                     display.Target = path.Target;
-                    display.Label = src.Name.Replace(@"\\.\", "") + (String.IsNullOrWhiteSpace(dst.Name) ? "" : " · " + dst.Name)
+                    display.Label = (display.MttDisplay ? "MttVDD · " : "") + src.Name.Replace(@"\\.\", "") + (String.IsNullOrWhiteSpace(dst.Name) ? "" : " · " + dst.Name)
                         + " · " + display.Bounds.Width + " × " + display.Bounds.Height;
                     result.Add(display);
                 }
@@ -250,7 +356,7 @@ namespace MacShare
             public bool Unchanged()
             {
                 return Current(Primary).Any(d => d.Handle == Handle && d.Key == Key &&
-                    d.Primary == Primary && d.Virtual == Virtual && d.Bounds == Bounds);
+                    d.Primary == Primary && (MttDisplay || d.Virtual == Virtual) && d.Bounds == Bounds);
             }
         }
 
@@ -279,18 +385,8 @@ namespace MacShare
         {
             public const string Key = "sudovda-temporary";
             static readonly Guid Interface = new Guid("e5bcc234-1e0c-418a-a0d4-ef8b7501414d");
-            [StructLayout(LayoutKind.Sequential)]
-            struct Property { public Guid Format; public uint Id; }
             [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
             static extern uint CM_Get_Device_Interface_ListW(ref Guid cls, string id, [Out] char[] list, uint count, uint flags);
-            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            static extern uint CM_Get_Device_Interface_PropertyW(string path, ref Property key, out uint type,
-                [Out] byte[] data, ref uint count, uint flags);
-            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            static extern uint CM_Locate_DevNodeW(out uint node, string id, uint flags);
-            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            static extern uint CM_Get_DevNode_Registry_PropertyW(uint node, uint property, out uint type,
-                [Out] byte[] data, ref uint count, uint flags);
             [DllImport("cfgmgr32.dll")] static extern uint CM_Get_Child(out uint child, uint node, uint flags);
             [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
             static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
@@ -308,13 +404,10 @@ namespace MacShare
                 if (CM_Get_Device_Interface_ListW(ref cls, null, list, (uint)list.Length, 0) != 0) return null;
                 var paths = new string(list).Split(new[] {'\0'}, StringSplitOptions.RemoveEmptyEntries);
                 if (paths.Length != 1) return null;
-                var key = new Property { Format = new Guid("78c34fc8-104a-4aca-9ea4-524d52996e57"), Id = 256 };
+                string id = InterfaceInstance(paths[0]);
+                if (String.IsNullOrEmpty(id)) return null;
                 var data = new byte[2048];
                 uint size = (uint)data.Length, type, node, child;
-                if (CM_Get_Device_Interface_PropertyW(paths[0], ref key, out type, data, ref size, 0) != 0 ||
-                    type != 18 || size < 4 || size > data.Length) return null;
-                string id = Encoding.Unicode.GetString(data, 0, (int)size).TrimEnd('\0');
-                size = (uint)data.Length;
                 if (CM_Locate_DevNodeW(out node, id, 0) != 0 ||
                     CM_Get_DevNode_Registry_PropertyW(node, 2, out type, data, ref size, 0) != 0 ||
                     type != 7 || size > data.Length ||
@@ -502,12 +595,17 @@ namespace MacShare
             finally { RemoveProp(hwnd, marker); }
         }
 
-        static void ListSources()
+        static void ListSources(bool statusOnly = false)
         {
+            var mtt = Mtt.Scan();
+            var displays = Display.Current(mtt: mtt);
+            var status = mtt.State(displays);
+            var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+            if (statusOnly) { Packet(Encoding.UTF8.GetBytes(json.Serialize(status))); return; }
             var rows = new List<object>();
             if (TemporaryScreen.Find() != null)
                 rows.Add(new { kind = "extend", key = TemporaryScreen.Key, name = "SudoVDA" });
-            foreach (var screen in Display.Current().OrderByDescending(d => d.Virtual))
+            foreach (var screen in displays.OrderByDescending(d => d.Virtual))
                 rows.Add(new { kind = screen.Virtual ? "extend" : "screen", key = screen.Key, name = screen.Label });
             EnumWindows(delegate(IntPtr hwnd, IntPtr arg) {
                 var title = new StringBuilder(128);
@@ -520,7 +618,7 @@ namespace MacShare
                 }
                 return rows.Count < 64;
             }, IntPtr.Zero);
-            Packet(Encoding.UTF8.GetBytes(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(rows)));
+            Packet(Encoding.UTF8.GetBytes(json.Serialize(new { mtt = status, sources = rows })));
         }
 
         // Never fall back to screen coordinates for a window. Another app may cover it.
@@ -538,7 +636,8 @@ namespace MacShare
             }
             else
             {
-                selected = pinned ?? Display.Current(key == "default").FirstOrDefault(d => key == "default" ? d.Primary : d.Key == key);
+                selected = pinned ?? Display.Current(key == "default", mtt: kind == "extend" ? Mtt.Scan() : null)
+                    .FirstOrDefault(d => key == "default" ? d.Primary : d.Key == key);
                 if (selected == null || (kind == "extend" && !selected.Virtual)) return;
             }
             Bitmap bitmap = null;

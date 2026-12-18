@@ -7466,6 +7466,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "twindesk-display"
+version = "0.1.0-beta.1"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "twindesk-drag"
 version = "0.1.0-beta.1"
 dependencies = [

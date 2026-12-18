@@ -1,8 +1,8 @@
 # 屏幕、窗口与音视频共享
 
 > **维护提示** — 调整邀请权限、媒体助手、画面或音频格式、通道上限与平台支持时同步本页和[模块总览](01-overview.md)
-> **最后验证** — 2026-12-18（源码核对、Windows 助手编译、临时屏请求与显示路径模拟、Rust 媒体单元测试，未调用虚拟显示驱动或验证双机效果）
-> **对应代码** — `crates/runtime/src/media.rs`、`crates/runtime/src/media/`、`crates/desktop/src/view/media.rs`、`scripts/Media.cs`、`scripts/Media.swift`、`scripts/build-helper.ps1`、`scripts/build-helper.sh`
+> **最后验证** — 2026-12-18（Windows 助手编译、MttVDD 硬件标识与状态模拟、临时屏请求与显示路径模拟、Rust 媒体单元测试，未实际安装或调用虚拟显示驱动，未验证双机效果）
+> **对应代码** — `crates/runtime/src/media.rs`、`crates/runtime/src/media/`、`crates/desktop/src/view/media.rs`、`crates/desktop/src/display_setup.rs`、`crates/display-setup/`、`scripts/Media.cs`、`scripts/Media.swift`、`scripts/build-helper.ps1`、`scripts/build-helper.sh`
 
 ## 一、开始与停止
 
@@ -21,6 +21,7 @@
 | 单个窗口 | Windows 按窗口句柄和进程标识调用 PrintWindow，macOS 用 ScreenCaptureKit 的独立窗口过滤器。受保护、最小化或硬件加速的窗口可能黑屏或中止，不会回退到整屏。 |
 | 扩展显示器 | macOS 可临时创建 1280 × 720 显示器，把本机应用窗口拖入即可跨机查看。也可对指定窗口点「移到扩展屏并共享」，在对方接受后通过辅助功能移动窗口。此时整个扩展屏对对方可见。停止时释放虚拟显示器，窗口位置由系统调整。 |
 | Windows 扩展显示器 | 「刷新列表」可选择 Windows 已启用的物理或虚拟扩展屏。与其他整屏共享一样，对方可见此屏幕上的所有内容。停止共享后保留系统原有的显示设置。 |
+| Windows 持久虚拟屏 | 可复用 VddSwitch 的 MttVDD。缺少驱动时，在本机「影音共享」点「检测状态」，可单独选择安装。停止共享或卸载 TwinDesk 后设备仍保留。 |
 | Windows 临时扩展屏（实验） | 仅限已运行、空闲且全局看门狗已关闭的 SudoVDA 0.2.1。刷新后选择「邀请创建临时屏」。对方接受后创建并共享整屏，结束时移除。 |
 | Windows 多屏移窗 | 先刷新列表并共享单个窗口。已接入多个独立显示器时，在发送端本机选择「临时移入」或「移到此屏」。请先退出最大化，移动后仍只共享该窗口。 |
 | 边看边控 | 观看屏幕或窗口时，「键鼠控制」沿用双方已有的键鼠授权和锁定设置。控制作用于整台电脑，操作范围不限于被分享的窗口。按配置的返回本机快捷键交还控制。媒体邀请不授予键鼠权限。 |
@@ -31,18 +32,34 @@
 
 [TD-029](../08-progress/04-iteration-ledger.md) 通过 Windows 的 [QueryDisplayConfig](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-querydisplayconfig) 只读查询当前活动显示路径。系统标为[间接虚拟输出](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ne-wingdi-displayconfig_video_output_technology)或符合 [TwinDesk 3.3.5 识别规则](https://github.com/InukaAsith/TwinDesk/blob/3f1671592f6dd94fff7ad9b9904aca481a447766/windows/vdd.js)的 MTT1337 屏幕会显示为虚拟扩展屏。其他能够独立识别的屏幕按普通显示器列出。复制模式下的多个目标不能单独作为扩展屏使用。
 
-助手根据本机显示路径和目标设备标识核对选择，不向对方发送设备路径或名称。共享期间遇到拔插、显示编号复用、复制模式或布局变化，无法继续匹配同一屏幕时丢弃本帧并停止共享。恢复连接后刷新列表，再次邀请。Windows 版本不创建、启停或卸载显示驱动，不执行原版的系统计划任务，也不主动切换系统显示模式。
+助手根据本机显示路径和目标设备标识核对选择，不向对方发送设备路径或名称。共享期间遇到拔插、显示编号复用、复制模式或布局变化，无法继续匹配同一屏幕时丢弃本帧并停止共享。恢复连接后刷新列表，再次邀请。普通共享不安装、启停或卸载显示驱动，不执行系统计划任务，也不主动切换系统显示模式。
 
-### 2、Windows 临时扩展屏（实验）
+### 2、Windows 持久虚拟屏与 VddSwitch
 
-[TD-031](../08-progress/04-iteration-ledger.md) 仅对接已有的 [SudoVDA 0.2.1 协议](https://github.com/SudoMaker/SudoVDA/blob/a4b09fa2aa731a964d0cb5d139cb1e6240e4da12/Common/Include/sudovda-ioctl.h)。TwinDesk 不下载、安装、重启驱动，不修改注册表或请求提权。没有兼容设备时，可使用上一节的已有屏幕共享。
+[TD-035](../08-progress/04-iteration-ledger.md) 支持 [VddSwitch 采用的 MttVDD](https://github.com/xjfyt/VddSwitch/tree/cebc78793301a35586ca7cc3d44e200117eee493/packaging/mttvdd)。Windows 安装包中的独立安装助手随附对应架构的驱动文件。安装 TwinDesk 本身不会向 Windows 注册显示设备。
+
+1. 在发送端打开「影音共享」并点「检测状态」。尚未连接时也可以检测，本机只查询显示设备。连接后检测还会刷新可共享列表。助手按显示设备类及硬件 ID `Root\MttVDD` 或 `MttVDD` 查询即插即用状态，再核对当前活动的独立显示路径。设备和窗口信息留在本机。
+2. 已有 MttVDD 时直接使用。检测到驱动缺失且完整安装助手可用时，才提供「安装驱动」。需要本机操作，受控、正在共享、已有待处理邀请或连接登录节点时不能安装。先保存工作，再确认 Windows 管理员提示和独立安装窗口。Windows 可能短暂闪屏、重排窗口或要求重启。
+3. 安装助手只处理内置驱动，不注册 VddSwitch 服务，不改写已有 `C:\VirtualDisplayDriver\vdd_settings.xml`。安装确认窗口打开并不代表已安装成功。请等待助手结果，再点「检测状态」。
+4. 在 Windows 显示设置中确认使用扩展模式。连接后刷新列表，选择带有 MttVDD 标记的屏幕并邀请对方。把要展示的窗口移入该屏幕即可。对方会看到整个屏幕，停止共享时保留设备和显示设置。
+
+| 检测结果 | 建议操作 |
+|---|---|
+| 已停用 | 若由 VddSwitch 接管，其自动策略可能在出现其他可用屏幕后停用备用屏。可在 [VddSwitch 中选择「开启虚拟屏」](https://github.com/xjfyt/VddSwitch/blob/cebc78793301a35586ca7cc3d44e200117eee493/docs/02-getting-started/01-install-and-verify.md)保持开启。TwinDesk 不代为切换。 |
+| 已启动但没有独立屏幕 | 检查 Windows 显示设置中是否已启用并扩展该屏幕，复制模式无法单独共享。 |
+| 等待重启或设备故障 | 按 Windows 要求重启，或查看设备管理器中的状态后再检测。 |
+| 多个 MttVDD 设备 | 按名称和分辨率选取已启用的屏幕，避免重复安装。 |
+
+### 3、Windows 临时扩展屏（实验）
+
+[TD-031](../08-progress/04-iteration-ledger.md) 仅对接已有的 [SudoVDA 0.2.1 协议](https://github.com/SudoMaker/SudoVDA/blob/a4b09fa2aa731a964d0cb5d139cb1e6240e4da12/Common/Include/sudovda-ioctl.h)。临时屏功能不下载、安装、重启驱动，不修改注册表或请求提权。MttVDD 只提供持久屏幕，不支持此临时创建与释放流程。
 
 1. 发送端点「刷新列表」。本机仅查询即插即用设备，找到唯一匹配且没有子显示器的适配器时才列出入口。此时尚未打开驱动。点击「邀请创建临时屏」后，对方只能接受或拒绝普通扩展屏邀请，不能指定设备或触发本机创建其他屏幕。
 2. 对方接受后，本机助手尝试独占打开该设备并再次确认空闲。先查[驱动全局看门狗](https://github.com/SudoMaker/SudoVDA/blob/a4b09fa2aa731a964d0cb5d139cb1e6240e4da12/Virtual%20Display%20Driver%20%28HDR%29/SudoVDA/Driver.cpp)，该计时器超时可能断开所有虚拟屏。默认开启的设备会被拒绝，TwinDesk 不改变计时器设置。仅当超时值和倒计时均为零且版本匹配时，才按本次新生成的 GUID 请求 1280 × 720、60 Hz 的虚拟屏。
 3. 等待 Windows 自动接入，最多 6 秒。只有新屏与驱动返回的适配器标识和目标编号一致、独立扩展、非主屏且原有屏幕位置和主屏保持不变时才共享。复制模式、无法辨认原布局或超时都会放弃。不会回退共享主屏，也不会设置系统显示模式。Windows 可能自行重排窗口，请先保存工作。
 4. 停止、断线、退出、切换安全桌面或检查失败时，助手仅尝试移除本次 GUID。桌面进程意外退出时，管道关闭也会触发清理。若助手本身崩溃、驱动无响应或操作超时被终止，虚拟屏仍可能保留，需要在本机手动处理。切勿通过重置全部显示器来清理某次共享。
 
-### 3、Windows 临时移窗与归位
+### 4、Windows 临时移窗与归位
 
 - 「移到此屏」会保留新位置。「临时移入」会在本机记录原位置，目标应为另一个独立显示器。可点「立即归位」，也可在停止共享、断开连接或目标屏幕消失时由助手尝试归位。
 - 归位前复核窗口句柄、进程和临时标记。窗口已关闭、最小化、最大化或已被手动移到可见位置时保留当前状态。原屏幕已断开时，优先让标题栏留在可见区域，必要时移回仍可识别的主屏。

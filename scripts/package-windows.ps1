@@ -31,9 +31,17 @@ try {
     if ($null -ne $env:TWINDESK_BUILD_VERSION) { $version = $env:TWINDESK_BUILD_VERSION }
     if ($version -cnotmatch '^\d+\.\d+\.\d+(-beta\.[1-9]\d*)?\z') { throw 'Invalid desktop version.' }
     $numeric = $version -replace '-beta\.', '.'
-    & cargo build --locked --release --target $target --target-dir target -p twindesk-desktop
+    $driver = Join-Path $PWD "crates\display-setup\mttvdd\$($tools.Arch)"
+    Assert-NativeMachine "$driver\MttVDD.dll" $tools.Arch
+    $signTool = Join-Path (Split-Path -Parent $tools.Fxc) 'signtool.exe'
+    foreach ($file in @('MttVDD.inf', 'MttVDD.dll')) {
+        & $signTool verify /pa /c "$driver\mttvdd.cat" "$driver\$file"
+        if ($LASTEXITCODE -ne 0) { throw "Invalid MttVDD catalog or payload: $file" }
+    }
+    & cargo build --locked --release --target $target --target-dir target -p twindesk-desktop -p twindesk-display
     if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
     Assert-NativeMachine "$PWD\target\$target\release\twindesk-desktop.exe" $tools.Arch
+    Assert-NativeMachine "$PWD\target\$target\release\twindesk-display.exe" $tools.Arch
     & "$PSScriptRoot\build-helper.ps1" @options
     $desktopHash = (Get-FileHash -LiteralPath "$PWD\target\$target\release\twindesk-desktop.exe" -Algorithm SHA256).Hash
     & $compiler "/DDesktopHash=$desktopHash" "/DDesktopVersion=$version" "/DNumericVersion=$numeric" "/DDesktopArch=$($tools.Arch)" "/DRustTarget=$target" "$PSScriptRoot\windows.iss"

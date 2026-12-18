@@ -33,6 +33,8 @@ rustup target add aarch64-pc-windows-msvc
 .\scripts\package-windows.ps1 -Arch arm64
 ```
 
+Windows 包还包含 `helpers/TwinDesk-display.exe` 及 MttVDD 与 VddSwitch 的许可。安装助手在编译期嵌入 [VddSwitch 固定版本](https://github.com/xjfyt/VddSwitch/tree/cebc78793301a35586ca7cc3d44e200117eee493/packaging/mttvdd) 对应架构的 INF、DLL、签名目录与配置模板，来源及许可见 [NOTICE](../../NOTICE)。这些文件按原始字节保存在 `crates/display-setup/mttvdd`，无需相邻源码目录。构建要求 SDK 的 `signtool.exe`，检查 DLL 架构及 INF、DLL 与签名目录的一致性。安装 TwinDesk、静默更新、卸载均不修改显示设备。启用步骤和已有驱动的处理见[影音共享](../04-modules/08-media.md)。
+
 脚本按 MSVC 目标编译桌面、调用 `build-helper.ps1`，在 ISCC 打包前检查桌面、手柄助手和凭据 DLL 的 PE 机器类型，向安装器传入主程序 SHA-256。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向含上游固定提交的本地 Git 仓库。两个安装包都含桌面、助手、Agent、服务、凭据提供程序及许可，构建和安装都不启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。
 
 桌面、安装器、快捷方式和托盘使用的浅色彩色图标只放在本仓库 `crates/desktop/assets/`，打包脚本不再从上游检出取图标。Windows 桌面构建由 `crates/desktop/build.rs` 经 winresource 在编译期把 `TwinDesk.ico` 按资源 ID `1` 和产品版本信息嵌入 `twindesk-desktop.exe`（需要 Windows SDK 的 `rc.exe`），标题栏、任务栏和资源管理器直接显示该图标，无需联网或额外图标文件；`build-helper.ps1` 再把同一文件复制为 `target/helpers/TwinDesk.ico` 供安装器读取。
