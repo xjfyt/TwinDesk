@@ -20,6 +20,8 @@ impl Worker {
             send: true,
             copy: true,
             paste: true,
+            auto_copy: true,
+            auto_paste: true,
         };
         let (commands, cmd) = flume::bounded(16);
         let (tx, events) = flume::bounded(64);
@@ -439,4 +441,110 @@ fn paste_to_is_fenced_to_one_manifest_and_never_redirects_concurrent_sends() {
         assert_eq!(fs::read(dir.join("item")).unwrap(), b"abc");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn system_clipboard_copy_is_auto_received_and_published_to_the_local_clipboard() {
+    let root = tempdir().unwrap();
+    let src = root.path().join("source.txt");
+    fs::write(&src, b"abc").unwrap();
+    let dst = root.path().join("incoming");
+    let a = Worker::start(root.path(), &ResumeStore::default(), "B");
+    let b = Worker::start(&dst, &ResumeStore::default(), "A");
+
+    a.command(Command::AutoCopy(vec![src]));
+    let manifest = a.next("fclip.offer");
+    assert_eq!(manifest["auto"], true);
+    b.command(Command::AutoOffer(manifest.clone(), 42));
+    assert_eq!(b.next("fclip.paste")["id"], manifest["id"]);
+    a.deliver(json!({"t":"fclip.paste","id":manifest["id"]}));
+
+    let offer = a.next("file.offer");
+    assert_eq!(offer["drop"], "paste");
+    assert_eq!(offer["batch"], manifest["id"]);
+    b.deliver(offer.clone());
+    assert_eq!(b.next("file.accept")["id"], offer["id"]);
+    a.deliver(json!({"t":"file.accept","id":offer["id"]}));
+    b.deliver(a.next("file.chunk"));
+    b.deliver(a.next("file.end"));
+    let done = b.next("file.done");
+    assert_eq!(done["ok"], true);
+    a.deliver(done);
+    a.deliver(b.next("files.done"));
+
+    let Event::ClipboardFiles(paths, seq, live) =
+        b.wait_for(|e| matches!(e, Event::ClipboardFiles(..)))
+    else {
+        unreachable!()
+    };
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].starts_with(dst.canonicalize().unwrap()));
+    assert_eq!(seq, 42);
+    assert!(live.upgrade().is_some());
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"abc");
+    let added = paths[0].with_file_name("unrelated");
+    fs::write(&added, b"keep").unwrap();
+    b.command(Command::ClipboardChanged(Some(43)));
+    b.deliver(json!({"t":"file.offer","id":"probe","name":"probe","size":0}));
+    b.next("file.accept");
+    assert!(live.upgrade().is_none());
+    assert!(!paths[0].exists());
+    assert!(added.exists());
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn auto_folder_paste_keeps_top_level_selection_and_revokes_pending_handoff() {
+    let root = tempdir().unwrap();
+    let mut output = Output::new(flume::bounded(4).0);
+    let mut clipboard = paste::Clipboard::default();
+    let settings = Settings {
+        send: false,
+        receive: true,
+        copy: false,
+        paste: true,
+        auto_copy: false,
+        auto_paste: true,
+        directory: root.path().into(),
+    };
+    let offer = json!({"t":"fclip.offer","auto":true,"id":"batch","list":[
+        {"rel":"folder/a","size":1},{"rel":"folder/b","size":1}],"files":2,"bytes":2});
+    let manifest = paste::Manifest::automatic(&offer).unwrap();
+    clipboard.auto_offer(manifest, 7, &settings, &mut output);
+    let mut grant = clipboard.take_grant("batch").unwrap();
+    let folder = grant.directory.as_ref().unwrap().join("folder");
+    fs::create_dir(&folder).unwrap();
+    for name in ["a", "b"] {
+        let file = folder.join(name);
+        fs::write(&file, [0]).unwrap();
+        assert!(grant.committed(&file));
+    }
+    grant.finish();
+    let paths = clipboard.auto_receiver().unwrap().recv();
+    clipboard.auto_done(paths, &mut output);
+    assert!(
+        matches!(output.clipboard, Some(Event::ClipboardFiles(ref items, 7, _)) if items == std::slice::from_ref(&folder))
+    );
+    stop_auto(&mut clipboard, &mut receive::Queue::default(), &mut output);
+    assert!(output.clipboard.is_none());
+    assert!(!folder.exists());
+}
+
+#[test]
+fn newer_copy_withdraws_only_system_file_offers() {
+    let root = tempdir().unwrap();
+    let src = root.path().join("a");
+    fs::write(&src, b"text").unwrap();
+    let a = Worker::start(root.path(), &ResumeStore::default(), "B");
+    a.command(Command::AutoCopy(vec![src.clone()]));
+    let auto = a.next("fclip.offer");
+    a.command(Command::ClipboardChanged(Some(1)));
+    assert_eq!(a.next("fclip.gone")["id"], auto["id"]);
+    a.command(Command::Copy(vec![src]));
+    let manual = a.next("fclip.offer");
+    a.command(Command::ClipboardChanged(Some(2)));
+    a.deliver(json!({"t":"fclip.paste","id":manual["id"]}));
+    assert_eq!(a.next("file.offer")["batch"], manual["id"]);
+    a.stop();
 }

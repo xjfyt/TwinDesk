@@ -147,7 +147,7 @@ impl Plan {
         Ok(plan)
     }
 
-    pub fn manifest(&self, id: &str) -> Value {
+    pub fn manifest(&self, id: &str, auto: bool) -> Value {
         use std::collections::{BTreeMap, BTreeSet};
         let mut roots = BTreeMap::new();
         let mut dirs = BTreeSet::new();
@@ -166,7 +166,16 @@ impl Plan {
             .into_iter()
             .map(|(name, (dir, size))| json!({"name":name,"dir":dir,"size":size}))
             .collect();
-        json!({"t":"fclip.offer","id":id,"items":items,"dirs":dirs,"list":list,"bytes":self.bytes,"files":self.files.len()})
+        let mut manifest = json!({
+            "t":"fclip.offer","id":id,"items":items,"dirs":dirs,
+            "list":list,"bytes":self.bytes,"files":self.files.len()
+        });
+        if auto {
+            // Ask a peer that understands it to download and put the files
+            // on its own clipboard, like a text or picture copy.
+            manifest["auto"] = json!(true);
+        }
+        manifest
     }
 }
 

@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use twindesk_core::transfer::drag_path;
+use uuid::Uuid;
 
 pub fn linked(meta: &Metadata) -> bool {
     #[cfg(windows)]
@@ -146,6 +147,25 @@ pub fn check_root(path: &Path) -> io::Result<()> {
         return Err(io::Error::other("接收目录已更改"));
     }
     Ok(())
+}
+
+// A private, freshly created folder for files that will be published on the
+// local clipboard. The name never comes from the peer, and the result is
+// rechecked before any file is written into it.
+pub fn clipboard_root(base: &Path) -> io::Result<PathBuf> {
+    let root = root(base)?;
+    for _ in 0..8 {
+        let path = root.join(format!("clipboard-{}", Uuid::new_v4()));
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                check_root(&path)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("无法创建剪贴板接收目录"))
 }
 
 /// Recheck the entire chain immediately before publishing or removing an

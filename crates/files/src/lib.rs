@@ -25,6 +25,10 @@ pub struct Settings {
     pub send: bool,
     pub copy: bool,
     pub paste: bool,
+    pub auto_copy: bool,
+    /// Automatically accept a clipboard file offer from the peer and put the
+    /// received files on this computer's clipboard.
+    pub auto_paste: bool,
     pub directory: PathBuf,
 }
 
@@ -32,6 +36,8 @@ impl Settings {
     fn effective(mut self) -> Self {
         self.copy &= self.send;
         self.paste &= self.receive;
+        self.auto_copy &= self.copy;
+        self.auto_paste &= self.paste;
         self
     }
 }
@@ -41,7 +47,15 @@ pub enum Command {
     Settings(Settings),
     Wire(Value),
     Send(Vec<PathBuf>),
+    /// An explicit local copy (shortcut or UI) of selected files.
     Copy(Vec<PathBuf>),
+    /// Files copied with the system clipboard (Ctrl+C in Explorer).
+    AutoCopy(Vec<PathBuf>),
+    /// The local clipboard changed; an older incoming clipboard transfer no
+    /// longer applies.
+    ClipboardChanged(Option<u64>),
+    /// Sequence sampled locally on arrival, never taken from the peer.
+    AutoOffer(Value, u64),
     Paste(String),
     /// One local, existing folder scoped to this exact clipboard grant.
     PasteTo(String, PathBuf),
@@ -81,6 +95,8 @@ pub enum Event {
     },
     /// A verified local receive path, never a path supplied by the peer.
     Done(PathBuf),
+    /// Verified paths of files received for the system clipboard.
+    ClipboardFiles(Vec<PathBuf>, u64, std::sync::Weak<()>),
 }
 
 const MAX_FILES: usize = 10_000;
@@ -106,6 +122,7 @@ struct Output {
     sent_state: (bool, bool),
     transferring: (bool, bool),
     paste: Option<Event>,
+    clipboard: Option<Event>,
     completed: VecDeque<Event>,
     wire: VecDeque<Value>,
     stalled: Option<Instant>,
@@ -118,6 +135,7 @@ impl Output {
             sent_state: (false, false),
             transferring: (false, false),
             paste: None,
+            clipboard: None,
             completed: VecDeque::new(),
             wire: VecDeque::new(),
             stalled: None,
@@ -190,6 +208,11 @@ impl Output {
         {
             self.paste = Some(event);
         }
+        if let Some(event) = self.clipboard.take()
+            && let Err(TrySendError::Full(event)) = self.events.try_send(event)
+        {
+            self.clipboard = Some(event);
+        }
         // A busy UI may miss intermediate progress. Preserve the actual
         // saved paths without ever blocking the session router on itself.
         while let Some(event) = self.completed.pop_front() {
@@ -226,6 +249,21 @@ enum Input {
     Restored(Result<receive::Restored, flume::RecvError>),
     Command(Result<Command, flume::RecvError>),
     Source(Result<send::Update, flume::RecvError>),
+    Auto(Result<Vec<PathBuf>, flume::RecvError>),
+}
+
+// A newer local copy, a peer withdrawal or a new offer ends an in-flight
+// clipboard file receive and removes its private staging directory.
+fn stop_auto(
+    clipboard: &mut paste::Clipboard,
+    receiving: &mut receive::Queue,
+    output: &mut Output,
+) {
+    if let Some(state) = clipboard.take_auto() {
+        receiving.revoke_paste(Some(&state.id), output);
+        clipboard.drop_grant(&state.id, output);
+        output.clipboard = None;
+    }
 }
 
 fn revokes_retry(command: &Command) -> bool {
@@ -305,6 +343,9 @@ pub fn run_with_resume(
         if let Some(preparing) = &clipboard.preparing {
             select = select.recv(preparing, Input::Prepared);
         }
+        if let Some(auto) = clipboard.auto_receiver() {
+            select = select.recv(auto, Input::Auto);
+        }
         let wait = if output.wire.is_empty() {
             if output.completed.len() < MAX_FILES
                 && let Some(source) = sending.source(&mut output)
@@ -313,6 +354,7 @@ pub fn run_with_resume(
             }
             if output.completed.is_empty()
                 && output.paste.is_none()
+                && output.clipboard.is_none()
                 && output.sent_state == state
                 && output.transferring == transfers
             {
@@ -339,6 +381,10 @@ pub fn run_with_resume(
                 clipboard.prepared(result, &mut output);
                 continue;
             }
+            Input::Auto(result) => {
+                clipboard.auto_done(result, &mut output);
+                continue;
+            }
             Input::Source(update) => {
                 sending.update(update, &mut output);
                 continue;
@@ -356,16 +402,23 @@ pub fn run_with_resume(
                     sending.revoke_paste(&mut output);
                 }
                 let changed = next.directory != settings.directory;
+                if !next.auto_copy {
+                    clipboard.withdraw_copy(&mut sending, &mut output);
+                }
                 clipboard.restrict(&next, changed, &mut output);
                 if !next.receive || changed {
                     receiving.cancel(&mut output);
                 } else if !next.paste {
                     receiving.revoke_paste(None, &mut output);
                 }
+                if !next.auto_paste || changed {
+                    stop_auto(&mut clipboard, &mut receiving, &mut output);
+                }
                 settings = next;
             }
             Command::Pause(on) => sending.pause(on, &mut output),
             Command::Cancel => {
+                stop_auto(&mut clipboard, &mut receiving, &mut output);
                 clipboard.cancel(&mut output);
                 sending.cancel(&mut output);
                 receiving.cancel(&mut output);
@@ -373,7 +426,25 @@ pub fn run_with_resume(
             }
             Command::Send(paths) if settings.send => sending.enqueue(paths, &output),
             Command::Send(_) => output.status("文件发送已关闭"),
-            Command::Copy(paths) if settings.copy => clipboard.copy(paths, &mut output),
+            Command::Copy(paths) if settings.copy => clipboard.copy(paths, false, &mut output),
+            Command::AutoCopy(paths) if settings.auto_copy => {
+                clipboard.copy(paths, true, &mut output)
+            }
+            Command::AutoCopy(_) => {}
+            Command::ClipboardChanged(sequence) => {
+                clipboard.withdraw_copy(&mut sending, &mut output);
+                if clipboard.superseded(sequence) {
+                    stop_auto(&mut clipboard, &mut receiving, &mut output);
+                }
+            }
+            Command::AutoOffer(m, sequence) => {
+                if settings.auto_paste
+                    && let Some(manifest) = paste::Manifest::automatic(&m)
+                {
+                    stop_auto(&mut clipboard, &mut receiving, &mut output);
+                    clipboard.auto_offer(manifest, sequence, &settings, &mut output);
+                }
+            }
             Command::Paste(token) if settings.paste && settings.directory.is_absolute() => {
                 clipboard.paste(token, None, None, &mut output)
             }
@@ -391,6 +462,12 @@ pub fn run_with_resume(
             }
             Command::Wire(m) => match m["t"].as_str() {
                 Some("fclip.offer" | "fclip.paste" | "fclip.gone") => {
+                    if m["auto"] == true && m["t"] == "fclip.offer" {
+                        continue;
+                    }
+                    if m["t"] == "fclip.gone" && clipboard.auto_id() == m["id"].as_str() {
+                        stop_auto(&mut clipboard, &mut receiving, &mut output);
+                    }
                     if m["t"] == "fclip.gone"
                         && let Some(id) = identifier(&m["id"])
                     {

@@ -4,13 +4,15 @@ use crate::{Event, IDLE, MAX_FILES, MAX_SIZE, Output, Settings, identifier, path
 use flume::{Receiver, RecvError};
 use serde_json::{Value, json};
 use std::{
+    fs,
     path::PathBuf,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-pub type Prepared = Result<send::Plan, &'static str>;
+pub type Prepared = Result<(send::Plan, bool), &'static str>;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 const MAX_GRANTS: usize = 8;
 
@@ -20,11 +22,19 @@ pub(super) struct Manifest {
     pub directory: Option<PathBuf>,
     receipt: Option<flume::Sender<Vec<PathBuf>>>,
     saved: Vec<PathBuf>,
+    stage: Option<Arc<Stage>>,
     entries: Vec<(String, u64)>,
     touched: Instant,
 }
 
 impl Manifest {
+    pub fn automatic(m: &Value) -> Option<Self> {
+        if m["t"] != "fclip.offer" || m["auto"] != true {
+            return None;
+        }
+        Self::parse(m)
+    }
+
     fn parse(m: &Value) -> Option<Self> {
         let id = identifier(&m["id"])?;
         let list = m["list"].as_array()?;
@@ -50,16 +60,23 @@ impl Manifest {
             directory: None,
             receipt: None,
             saved: Vec::new(),
+            stage: None,
             entries,
             touched: Instant::now(),
         })
     }
 
     // A cancelled, failed or expired batch drops the sender without a receipt.
-    pub fn committed(&mut self, path: &std::path::Path) {
+    pub fn committed(&mut self, path: &std::path::Path) -> bool {
+        if let Some(stage) = &self.stage
+            && let Some(stamp) = file_stamp(path)
+        {
+            stage.files.lock().unwrap().push((path.to_owned(), stamp));
+        }
         if self.receipt.is_some() {
             self.saved.push(path.to_owned());
         }
+        self.stage.is_some()
     }
 
     pub fn finish(self) {
@@ -83,18 +100,86 @@ impl Manifest {
     }
 }
 
+// Delete only files committed by this batch. Users may have added other
+// files to the receiving directory while the clipboard was active.
+struct Stage {
+    root: PathBuf,
+    files: Mutex<Vec<(PathBuf, FileStamp)>>,
+}
+
+#[derive(PartialEq)]
+struct FileStamp(u64, std::time::SystemTime, Option<std::time::SystemTime>);
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || paths::linked(&meta) {
+        return None;
+    }
+    Some(FileStamp(
+        meta.len(),
+        meta.modified().ok()?,
+        meta.created().ok(),
+    ))
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let root = &self.root;
+        for (file, original) in self.files.get_mut().unwrap().iter() {
+            if paths::check_parent(root, file).is_err()
+                || file_stamp(file).as_ref() != Some(original)
+            {
+                continue;
+            }
+            let _ = fs::remove_file(file);
+            for dir in file.ancestors().skip(1).take_while(|p| *p != root) {
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+            }
+        }
+        if paths::check_root(root).is_ok() {
+            let _ = fs::remove_dir(root);
+        }
+    }
+}
+
+pub(super) struct Auto {
+    pub id: String,
+    stage: Arc<Stage>,
+    sequence: u64,
+    live: Arc<()>,
+    receiver: Option<Receiver<Vec<PathBuf>>>,
+}
+
 #[derive(Default)]
 pub struct Clipboard {
     pub preparing: Option<Receiver<Prepared>>,
-    local: Option<(String, send::Plan, Instant)>,
+    local: Option<(String, send::Plan, Instant, bool)>,
     remote: Option<Manifest>,
     grants: Vec<Manifest>,
+    auto: Option<Auto>,
+    preparing_auto: bool,
+    sending_auto: Option<String>,
 }
 
 impl Clipboard {
+    pub fn withdraw_copy(&mut self, sending: &mut send::Queue, output: &mut Output) {
+        if self.preparing.is_some() && self.preparing_auto
+            || self.local.as_ref().is_some_and(|m| m.3)
+        {
+            self.clear_local(output);
+        }
+        if let Some(id) = self.sending_auto.take()
+            && sending.is_pasting(&id)
+        {
+            sending.revoke_paste(output);
+        }
+    }
+
     fn clear_local(&mut self, output: &mut Output) {
         self.preparing = None;
-        if let Some((id, _, _)) = self.local.take() {
+        if let Some((id, _, _, _)) = self.local.take() {
             output
                 .wire
                 .retain(|m| m["t"] != "fclip.offer" || m["id"] != id);
@@ -141,7 +226,7 @@ impl Clipboard {
         if self
             .local
             .as_ref()
-            .is_some_and(|(_, _, at)| at.elapsed() > LIFETIME)
+            .is_some_and(|(_, _, at, _)| at.elapsed() > LIFETIME)
         {
             self.clear_local(output);
         }
@@ -155,16 +240,17 @@ impl Clipboard {
         self.revoke(true, output);
     }
 
-    pub fn copy(&mut self, paths: Vec<PathBuf>, output: &mut Output) {
+    pub fn copy(&mut self, paths: Vec<PathBuf>, auto: bool, output: &mut Output) {
         self.clear_local(output);
         let (tx, rx) = flume::bounded(1);
         if thread::Builder::new()
             .name("file-clipboard".into())
             .spawn(move || {
-                let _ = tx.send(send::Plan::build(paths, &tx));
+                let _ = tx.send(send::Plan::build(paths, &tx).map(|plan| (plan, auto)));
             })
             .is_ok()
         {
+            self.preparing_auto = auto;
             self.preparing = Some(rx);
             output.status("正在整理剪贴板文件…");
         } else {
@@ -174,18 +260,22 @@ impl Clipboard {
 
     pub fn prepared(&mut self, result: Result<Prepared, RecvError>, output: &mut Output) {
         self.preparing = None;
-        let plan = match result.unwrap_or(Err("复制已中断")) {
+        let (plan, auto) = match result.unwrap_or(Err("复制已中断")) {
             Ok(p) => p,
             Err(e) => return output.status(e),
         };
         let id = Uuid::new_v4().to_string();
-        let offer = plan.manifest(&id);
+        let offer = plan.manifest(&id, auto);
         if serde_json::to_vec(&offer).map_or(true, |data| data.len() > 2_000_000) {
             return output.status("文件清单过大，请分批复制");
         }
         output.push(offer);
-        self.local = Some((id, plan, Instant::now()));
-        output.status("已复制，等待对方粘贴");
+        self.local = Some((id, plan, Instant::now(), auto));
+        output.status(if auto {
+            "已复制，等待对方接收剪贴板文件"
+        } else {
+            "已复制，等待对方粘贴"
+        });
     }
 
     pub fn wire(
@@ -229,9 +319,12 @@ impl Clipboard {
                     && self
                         .local
                         .as_ref()
-                        .is_some_and(|(key, _, at)| key == id && at.elapsed() < LIFETIME)
-                    && let Some((id, plan, _)) = self.local.take()
+                        .is_some_and(|(key, _, at, _)| key == id && at.elapsed() < LIFETIME)
+                    && let Some((id, plan, _, auto)) = self.local.take()
                 {
+                    if auto {
+                        self.sending_auto = Some(id.clone());
+                    }
                     queue.paste(id, plan, output);
                 } else {
                     output.push(json!({"t":"fclip.gone","id":id}));
@@ -270,6 +363,104 @@ impl Clipboard {
         self.grants.push(self.remote.take().unwrap());
         output.paste = Some(Event::Paste(None));
         output.status("等待对方发送剪贴板文件");
+    }
+
+    /// Accept a peer's system-clipboard file copy without any UI, staging the
+    /// files under the approved receive directory until the local clipboard
+    /// moves on. Only the `auto` flag on a verified offer can trigger this.
+    pub fn auto_offer(
+        &mut self,
+        mut manifest: Manifest,
+        sequence: u64,
+        settings: &Settings,
+        output: &mut Output,
+    ) {
+        if self.grants.len() >= MAX_GRANTS || self.grants.iter().any(|m| m.id == manifest.id) {
+            return output.status("正在等待前面的剪贴板文件");
+        }
+        let root = match paths::clipboard_root(&settings.directory) {
+            Ok(root) => root,
+            Err(_) => return output.status("无法准备剪贴板文件接收目录"),
+        };
+        let (tx, rx) = flume::bounded(1);
+        self.clear_remote(output);
+        let id = manifest.id.clone();
+        let stage = Arc::new(Stage {
+            root: root.clone(),
+            files: Mutex::default(),
+        });
+        manifest.stage = Some(stage.clone());
+        manifest.directory = Some(root.clone());
+        manifest.receipt = Some(tx);
+        output.push(json!({"t":"fclip.paste","id":id}));
+        self.grants.push(manifest);
+        self.auto = Some(Auto {
+            id,
+            stage,
+            sequence,
+            live: Arc::new(()),
+            receiver: Some(rx),
+        });
+        output.status("正在接收对方的剪贴板文件…");
+    }
+
+    pub fn auto_receiver(&self) -> Option<&Receiver<Vec<PathBuf>>> {
+        self.auto.as_ref()?.receiver.as_ref()
+    }
+
+    pub fn auto_done(&mut self, result: Result<Vec<PathBuf>, RecvError>, output: &mut Output) {
+        let Some(auto) = &mut self.auto else {
+            return;
+        };
+        auto.receiver = None;
+        let root = &auto.stage.root;
+        // Derive top-level selections only from completed local paths. A
+        // folder copy must paste a folder, not a flattened list of children.
+        let targets = result.ok().and_then(|paths| {
+            let mut items = std::collections::BTreeSet::new();
+            for path in paths {
+                paths::check_parent(root, &path).ok()?;
+                if !path.symlink_metadata().ok()?.is_file() || path.canonicalize().ok()? != path {
+                    return None;
+                }
+                let top = path.strip_prefix(root).ok()?.iter().next()?;
+                items.insert(root.join(top));
+            }
+            (!items.is_empty()).then(|| items.into_iter().collect())
+        });
+        if let Some(paths) = targets {
+            output.clipboard = Some(Event::ClipboardFiles(
+                paths,
+                auto.sequence,
+                Arc::downgrade(&auto.live),
+            ));
+        } else {
+            self.auto = None;
+            output.status("剪贴板文件接收失败");
+        }
+    }
+
+    pub fn superseded(&self, sequence: Option<u64>) -> bool {
+        self.auto
+            .as_ref()
+            .is_some_and(|a| Some(a.sequence) != sequence)
+    }
+
+    pub fn take_auto(&mut self) -> Option<Auto> {
+        self.auto.take()
+    }
+
+    pub fn auto_id(&self) -> Option<&str> {
+        self.auto.as_ref().map(|a| a.id.as_str())
+    }
+
+    pub fn drop_grant(&mut self, id: &str, output: &mut Output) {
+        if let Some(index) = self.grants.iter().position(|m| m.id == id) {
+            self.grants.swap_remove(index);
+            output
+                .wire
+                .retain(|v| v["t"] != "fclip.paste" || v["id"] != id);
+        }
     }
 
     pub fn take_grant(&mut self, key: &str) -> Option<Manifest> {
