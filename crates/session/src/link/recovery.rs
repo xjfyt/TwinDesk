@@ -6,6 +6,7 @@ use std::{net::SocketAddrV4, time::Duration};
 use tokio::time::Instant;
 
 const RETRIES: usize = 5;
+const COOLDOWN: Duration = Duration::from_secs(90);
 // Leave room for a long sleep or network outage after timed retries run out.
 const LIMIT: usize = RETRIES + 2;
 
@@ -16,6 +17,7 @@ enum Plan {
         rediscovered: bool,
     },
     At(Instant),
+    Cooling(Instant),
     Discovery {
         invite_only: bool,
         at: Option<Instant>,
@@ -95,9 +97,9 @@ impl Recovery {
             *rediscovered = !self.routes.is_empty() && (*rediscovered || fresh || invite);
         }
         if let Plan::Discovery { invite_only, at } = &mut self.plan {
-            if self.routes.is_empty() || (*invite_only && !invited) {
+            if *invite_only && (!invited || self.routes.is_empty()) {
                 *at = None;
-            } else if at.is_none() && (invite || (!*invite_only && fresh)) {
+            } else if !self.routes.is_empty() && (invite || (!*invite_only && fresh)) {
                 self.tried.clear();
                 *at = Some(Instant::now() + Duration::from_millis(300));
             }
@@ -106,14 +108,22 @@ impl Recovery {
 
     pub fn deadline(&self) -> Option<Instant> {
         match self.plan {
-            Plan::At(at) if self.enabled => Some(at),
+            Plan::At(at) | Plan::Cooling(at) if self.enabled => Some(at),
             Plan::Discovery { at, .. } if self.enabled => at,
             _ => None,
         }
     }
 
     pub fn dial(&mut self, store: &Store) -> Option<SocketAddrV4> {
-        self.deadline()?;
+        let deadline = self.deadline()?;
+        // A changed beacon never shortens this interval. Only one probe per
+        // interval until the link is stable, even if the network flaps.
+        if matches!(self.plan, Plan::Cooling(_)) {
+            if Instant::now() < deadline {
+                return None;
+            }
+            self.attempts = LIMIT - 1;
+        }
         self.plan = Plan::Stopped;
         if store.is_machine() || self.attempts >= LIMIT {
             return None;
@@ -147,12 +157,17 @@ impl Recovery {
         if stable {
             self.stop();
         }
-        if eligible && self.enabled && self.attempts < LIMIT {
+        if eligible && self.enabled {
             if err.is::<wire::Asleep>() {
+                self.attempts = self.attempts.min(LIMIT - 1);
                 self.plan = Plan::wait(true);
                 return format!("{err}，等待唤醒邀请");
             }
             if err.is::<wire::Interrupted>() {
+                if self.attempts >= LIMIT {
+                    self.plan = Plan::Cooling(Instant::now() + COOLDOWN);
+                    return format!("{err}，90 秒后重试");
+                }
                 if self.attempts >= RETRIES {
                     // Discovery only publishes changes. A new IP can arrive
                     // during the very last timeout on the old address.
@@ -164,8 +179,11 @@ impl Recovery {
                         };
                         return format!("{err}，准备尝试重新发现的设备");
                     }
-                    self.plan = Plan::wait(false);
-                    return format!("{err}，等待重新发现设备");
+                    self.plan = Plan::Discovery {
+                        invite_only: false,
+                        at: Some(Instant::now() + COOLDOWN),
+                    };
+                    return format!("{err}，等待重新发现设备或延时重试");
                 }
                 let delay = Duration::from_secs((self.attempts + 1).min(3) as u64);
                 self.plan = Plan::At(Instant::now() + delay);
@@ -272,16 +290,22 @@ mod tests {
         }
         let seen = || vec![sighting("host", MOVED, false)];
         for _ in RETRIES..LIMIT {
-            assert!(r.deadline().is_none());
+            assert!(r.deadline().unwrap() > Instant::now() + Duration::from_secs(80));
             r.discovered(Some("host"), vec![]);
             r.discovered(Some("host"), seen());
             assert_eq!(r.dial(&store), Some(MOVED));
             r.lost(wire::Interrupted.into(), true, false);
             r.discovered(Some("host"), seen());
-            assert!(r.deadline().is_none());
+            assert!(r.deadline().unwrap() > Instant::now() + Duration::from_secs(80));
         }
         r.discovered(Some("host"), vec![]);
         r.discovered(Some("host"), seen());
+        assert!(r.dial(&store).is_none());
+        r.plan = Plan::Cooling(Instant::now());
+        assert_eq!(r.dial(&store), Some(SAVED));
+        r.lost(wire::Interrupted.into(), true, false);
+        assert!(r.dial(&store).is_none());
+        r.stop();
         assert!(r.deadline().is_none());
     }
 
@@ -298,7 +322,7 @@ mod tests {
         r.lost(wire::Interrupted.into(), true, false);
         assert_eq!(r.dial(&store), Some(MOVED));
         r.lost(wire::Interrupted.into(), true, false);
-        assert!(r.deadline().is_none());
+        assert!(r.deadline().unwrap() > Instant::now() + Duration::from_secs(80));
     }
 
     #[test]

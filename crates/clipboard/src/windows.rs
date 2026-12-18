@@ -253,6 +253,12 @@ fn decode_dib(mut data: Vec<u8>) -> ClipResult<RgbaImage> {
     picture::native(decoder)
 }
 
+fn decode_jpeg(data: &[u8]) -> ClipResult<RgbaImage> {
+    let decoder =
+        image::codecs::jpeg::JpegDecoder::new(Cursor::new(data)).map_err(|_| READ_FAILED)?;
+    picture::native(decoder)
+}
+
 fn decode_bmp(data: &[u8]) -> ClipResult<RgbaImage> {
     let decoder =
         image::codecs::bmp::BmpDecoder::new(Cursor::new(data)).map_err(|_| picture::INVALID)?;
@@ -335,6 +341,12 @@ pub fn read(
 ) -> ClipResult<Option<(Item, u64)>> {
     let png = format("PNG")?;
     let mime_png = format("image/png")?;
+    let jpeg = [
+        format("JFIF")?,
+        format("JPEG")?,
+        format("image/jpeg")?,
+        format("image/jpg")?,
+    ];
     let mut expected = expected;
     let dibs = {
         // Hold the same OpenClipboard lock for the privacy flags and payload.
@@ -345,7 +357,12 @@ pub fn read(
         {
             return Ok(None);
         }
-        let has_image = has(png) || has(mime_png) || has(CF_DIBV5) || has(CF_DIB) || has(CF_BITMAP);
+        let has_image = has(png)
+            || has(mime_png)
+            || jpeg.into_iter().any(has)
+            || has(CF_DIBV5)
+            || has(CF_DIB)
+            || has(CF_BITMAP);
         // A bitmap can have a text placeholder or a temporary file alongside it.
         // Do not turn that into a text or file copy when pictures are disabled.
         if !has_image && has(CF_HDROP) {
@@ -394,7 +411,12 @@ pub fn read(
     // the sequence while it is read; keep that sequence so the worker does not
     // mistake our own read for a new copy.
     let mut last_error = None;
-    for id in [png, mime_png, dibs[0], dibs[1], CF_BITMAP] {
+    for id in [png, mime_png]
+        .into_iter()
+        .chain(dibs)
+        .chain(jpeg)
+        .chain([CF_BITMAP])
+    {
         if !has(id) {
             continue;
         }
@@ -455,6 +477,8 @@ pub fn read(
             decode_bmp(&data)
         } else if id == png || id == mime_png {
             picture::decode(&data)
+        } else if jpeg.contains(&id) {
+            decode_jpeg(&data)
         } else {
             decode_dib(data)
         };
@@ -579,6 +603,16 @@ pub fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_representation_is_bounded_and_invalid_data_can_fall_back() {
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut data)
+            .encode(&[12, 60, 120], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(decode_jpeg(&data).unwrap().dimensions(), (1, 1));
+        assert!(decode_jpeg(&data[..8]).is_err());
+    }
 
     fn header(size: usize, width: i32, height: i32, bpp: u16, compression: u32) -> Vec<u8> {
         let mut data = vec![0u8; size];
