@@ -11,6 +11,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Crossing {
+    Edge,
+    Shortcut,
+    Through,
+}
+
+pub(super) struct SwitchBack {
+    at: Instant,
+    // Keyboard shortcuts use the center. A through gesture enters at the edge.
+    offset: Option<f64>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct EdgeHit {
     pub token: u64,
@@ -19,7 +32,8 @@ pub struct EdgeHit {
     flags: u64,
     offset: f64,
     shortcut_allowed: bool,
-    shortcut: bool,
+    through_allowed: bool,
+    crossing: Crossing,
     at: Instant,
 }
 
@@ -37,7 +51,7 @@ struct Parked {
     helper: Helper,
     topology: Value,
     // Only the visiting local helper may request an immediate return.
-    switch_back: Option<Instant>,
+    switch_back: Option<SwitchBack>,
 }
 
 /// One in-process slot. The former owner stops consuming events before the
@@ -74,16 +88,17 @@ impl Handoff {
             // Disable native crossings while neither worker is consuming
             // the helper's events. Keep the configured emergency shortcut.
             let visiting = std::mem::replace(&mut worker.visiting, true);
+            let switch_back = worker
+                .switch_back
+                .take()
+                .filter(|_| visiting && worker.switch_enabled);
             let released = worker.bring_home();
             worker.visiting = visiting;
             released?;
             *self.slot.lock().unwrap() = worker.helper.take().map(|helper| Parked {
                 helper,
                 topology: worker.monitors.advertised.take(),
-                switch_back: worker
-                    .switch_back
-                    .take()
-                    .filter(|_| visiting && worker.switch_enabled),
+                switch_back,
             });
         }
         Ok(())
@@ -109,15 +124,25 @@ impl Handoff {
             worker.monitors.clear_local();
             worker.visiting = true;
             worker.switch_enabled = self.hit.shortcut_allowed;
+            worker.through_enabled = self.hit.through_allowed && worker.switch_enabled;
             worker.pending_edge = Some((self.clone(), topology));
-        } else if let Some(at) = switch_back
+        } else if let Some(request) = switch_back
             && self.hit.shortcut_allowed
             && worker.switch_enabled
             && worker.extra_edge == Some((self.hit.token, self.hit.side))
         {
             let mut back = self.clone();
-            back.hit.at = at;
-            back.hit.shortcut = true;
+            back.hit.at = request.at;
+            back.hit.flags = 0;
+            if let Some(offset) = request.offset {
+                if !self.hit.through_allowed || !worker.through_available() {
+                    return Ok(true);
+                }
+                back.hit.crossing = Crossing::Through;
+                back.hit.offset = offset;
+            } else {
+                back.hit.crossing = Crossing::Shortcut;
+            }
             back.hit.side = worker.settings.side;
             if back.valid() {
                 worker.monitors.clear_local();
@@ -179,8 +204,10 @@ impl Worker {
     pub(super) fn may_lend(&self, hit: EdgeHit) -> bool {
         self.extra_edge == Some((hit.token, hit.side))
             && self.switch_enabled == hit.shortcut_allowed
-            && (!hit.shortcut
+            && self.through_enabled == hit.through_allowed
+            && (hit.crossing == Crossing::Edge
                 || (self.switch_enabled && self.settings.keyboard && self.peer.keyboard))
+            && (hit.crossing != Crossing::Through || self.through_available())
             && hit.generation == self.controls.generation
             && self.settings.side != hit.side
             && self.target_available()
@@ -223,7 +250,8 @@ impl Worker {
             side,
             offset,
             shortcut_allowed: self.switch_enabled,
-            shortcut: false,
+            through_allowed: self.through_enabled,
+            crossing: Crossing::Edge,
             flags: m["crossingFlags"]
                 .as_u64()
                 .filter(|n| *n <= 15)
@@ -263,26 +291,44 @@ impl Worker {
             && !self.excluded()
     }
 
-    // Invoked exclusively by the local helper's completed shortcut. Sending
-    // Home first puts the old route's release ahead of the new local grant.
-    pub(super) fn switch_remote(&mut self) -> Result<()> {
-        if !self.shortcut_available() {
-            return Ok(());
+    pub(super) fn through_available(&self) -> bool {
+        self.through_enabled
+            && self.switch_enabled
+            && self.settings.crossing_modifier.is_empty()
+            && (self.visiting
+                || self
+                    .extra_edge
+                    .is_some_and(|(_, side)| side == self.settings.layout().reverse().side))
+    }
+
+    // A shortcut or a local fast push corroborated by a return from the
+    // current route. Always release the old route before handing off.
+    pub(super) fn switch_remote(&mut self, offset: Option<f64>) -> Result<()> {
+        if !self.shortcut_available() || (offset.is_some() && !self.through_available()) {
+            return if offset.is_some() {
+                self.home(false, offset)
+            } else {
+                Ok(())
+            };
         }
         let at = Instant::now();
+        self.home(true, offset)?;
         if self.visiting {
-            self.home(true, None)?;
-            self.switch_back = Some(at);
+            self.switch_back = Some(SwitchBack { at, offset });
         } else if let Some((token, side)) = self.extra_edge {
-            self.home(true, None)?;
             self.notify(Event::Cross(EdgeHit {
                 token,
                 generation: self.controls.generation,
                 side,
                 flags: 0,
-                offset: 0.5,
+                offset: offset.unwrap_or(0.5),
                 shortcut_allowed: true,
-                shortcut: true,
+                through_allowed: self.through_enabled,
+                crossing: if offset.is_some() {
+                    Crossing::Through
+                } else {
+                    Crossing::Shortcut
+                },
                 at,
             }));
         }
@@ -295,8 +341,9 @@ impl Worker {
         };
         if !transfer.valid()
             || self.settings.side != transfer.hit.side
-            || (transfer.hit.shortcut
+            || (transfer.hit.crossing != Crossing::Edge
                 && (!self.switch_enabled || !self.settings.keyboard || !self.peer.keyboard))
+            || (transfer.hit.crossing == Crossing::Through && !self.through_available())
             || (!self.visiting && self.extra_edge.map(|e| e.0) != Some(transfer.hit.token))
             || (!self.monitors.advertised.is_null() && self.monitors.advertised != *expected)
         {
@@ -316,7 +363,7 @@ impl Worker {
         }
         let hit = transfer.hit;
         self.pending_edge = None;
-        if hit.shortcut {
+        if hit.crossing == Crossing::Shortcut {
             // Explicit switches follow normal manual Take placement (center).
             return self.start_drive(true, None, None);
         }

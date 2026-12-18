@@ -109,7 +109,7 @@ pub enum Command {
     Wire(Value),
     Home,
     DragPolicy(bool),
-    ArmTarget(Option<(u64, Side)>, bool),
+    ArmTarget(Option<(u64, Side)>, bool, bool),
     ArmDrag {
         wire_id: String,
         command: Value,
@@ -215,7 +215,8 @@ struct Worker {
     // Drop the native helper before releasing the process-wide slot.
     extra_edge: Option<(u64, Side)>,
     switch_enabled: bool,
-    switch_back: Option<Instant>,
+    through_enabled: bool,
+    switch_back: Option<edge_target::SwitchBack>,
     pending_edge: Option<(Handoff, Value)>,
     visiting: bool,
     focus: focus::Focus,
@@ -364,6 +365,7 @@ impl Worker {
             restart_delay: RESTART_MIN,
             extra_edge: None,
             switch_enabled: false,
+            through_enabled: false,
             switch_back: None,
             pending_edge: None,
             visiting: false,
@@ -387,13 +389,19 @@ impl Worker {
             // parking a selector on every mouse sample. Preserve each FIFO.
             prefer_native = matches!(wake, Some(Wake::Command(_)));
             if self.disconnected(commands) {
+                self.preserve_emergency(&wake);
                 break;
             }
             // A delayed wake (e.g. after sleep) may carry an already late
             // accept, keepalive or native dragStarted. Expire before dispatch.
             if let Err(error) = self.expire_route().and_then(|()| self.tick_drag()) {
+                self.preserve_emergency(&wake);
                 self.failed(error)?;
-                continue;
+                // Discard stale helper samples. Keep changes in local target
+                // authorization, especially a disarm after losing the peer.
+                if !matches!(wake, Some(Wake::Command(Command::ArmTarget(..)))) {
+                    continue;
+                }
             }
             let result = match wake {
                 None => continue,
@@ -401,10 +409,8 @@ impl Worker {
                 Some(Wake::Exited) => Err(anyhow::anyhow!("键鼠助手已退出")),
                 Some(Wake::Native(message)) => self.native_message(message),
                 Some(Wake::Command(command)) => match command {
-                    Command::ArmTarget(edge, shortcut) => {
-                        self.extra_edge = edge;
-                        self.switch_enabled = shortcut && edge.is_some();
-                        self.configure()
+                    Command::ArmTarget(edge, shortcut, through) => {
+                        self.arm_target(edge, shortcut, through)
                     }
                     Command::Focus {
                         change,
@@ -538,8 +544,15 @@ impl Worker {
         self.notify(Event::Status(text.into()));
     }
 
+    fn cancel_handoff(&mut self) {
+        if let Some((pending, _)) = self.pending_edge.take() {
+            pending.revoke();
+        }
+        self.switch_back = None;
+    }
+
     fn bring_home(&mut self) -> Result<()> {
-        self.pending_edge = None;
+        self.cancel_handoff();
         if self.route.is_some() {
             self.home(true, None)?;
             // As in the idle case, fence an edge queued just before Home.
@@ -847,9 +860,7 @@ impl Worker {
             }
             Some(name) if name.starts_with("drag") => self.native_drag_event(message),
             Some("emergency") => {
-                self.focus.set_stopped(true);
-                self.emergency = true;
-                self.restart_at = None;
+                self.mark_emergency();
                 self.stop();
                 self.status("已紧急收回键鼠，请关闭后重新开启共享");
                 self.policy()
@@ -857,6 +868,7 @@ impl Worker {
             Some("secureDesktop") => {
                 self.secure_desktop = message["on"] == true;
                 if self.secure_desktop {
+                    self.cancel_handoff();
                     self.close_direct(true)?;
                     let active = self.route.is_some();
                     self.home(true, None)?;
@@ -942,6 +954,20 @@ impl Worker {
             .map_err(|_| anyhow::anyhow!("拖放事件队列不可用"))
     }
 
+    fn preserve_emergency(&mut self, wake: &Option<Wake>) {
+        // Once dequeued, stop() can no longer see this emergency in
+        // the helper FIFO. Latch it even if expiry or disconnect wins.
+        if matches!(wake, Some(Wake::Native(m)) if m["event"] == "emergency") {
+            self.mark_emergency();
+        }
+    }
+
+    fn mark_emergency(&mut self) {
+        self.focus.set_stopped(true);
+        self.emergency = true;
+        self.restart_at = None;
+    }
+
     fn stop(&mut self) {
         // On EOF, queue failure or disconnect the reader can still have an
         // emergency event queued. Preserve it before dropping stale samples.
@@ -953,14 +979,12 @@ impl Worker {
                     .any(|m| m["event"] == "emergency")
             })
         {
-            self.focus.set_stopped(true);
-            self.emergency = true;
-            self.restart_at = None;
+            self.mark_emergency();
         }
-        self.pending_edge = None;
-        self.switch_back = None;
+        self.cancel_handoff();
         if self.visiting {
             self.switch_enabled = false;
+            self.through_enabled = false;
         }
         self.visiting = false;
         let _ = self.close_direct(true);

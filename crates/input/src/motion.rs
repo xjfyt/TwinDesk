@@ -1,7 +1,11 @@
 //! A single relative displacement per route. Send immediately when the
 //! source drains; even a continuously busy input queue gets a turn every ms.
+use super::Side;
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 const BURST: Duration = Duration::from_millis(1);
 const RETRY: Duration = Duration::from_millis(2);
@@ -11,6 +15,62 @@ const LIMIT: f64 = 65536.;
 pub(super) fn delta(m: &Value) -> Option<[f64; 2]> {
     let axis = |k: &str| m[k].as_f64().filter(|v| v.abs() <= LIMIT);
     Some([axis("dx")?, axis("dy")?])
+}
+
+// Only the local capture stream feeds this detector. Bucket samples to
+// keep even high-polling-rate mice bounded to eight entries per route.
+#[derive(Default)]
+pub(super) struct FastPush {
+    buckets: VecDeque<(Instant, f64, u8)>,
+}
+
+impl FastPush {
+    const WINDOW: Duration = Duration::from_millis(120);
+    const BUCKET: Duration = Duration::from_millis(16);
+
+    pub fn reset(&mut self) {
+        self.buckets.clear();
+    }
+
+    pub fn observe(&mut self, side: Side, [dx, dy]: [f64; 2], now: Instant) {
+        let (forward, across) = match side {
+            Side::Left => (dx, dy),
+            Side::Right => (-dx, dy),
+            Side::Top => (dy, dx),
+            Side::Bottom => (-dy, dx),
+        };
+        if forward <= 0. || forward < across.abs() {
+            self.reset();
+            return;
+        }
+        while self
+            .buckets
+            .front()
+            .is_some_and(|(at, ..)| now.duration_since(*at) > Self::WINDOW)
+        {
+            self.buckets.pop_front();
+        }
+        if let Some((at, distance, samples)) = self.buckets.back_mut()
+            && now.duration_since(*at) < Self::BUCKET
+        {
+            *distance += forward;
+            *samples = samples.saturating_add(1);
+        } else {
+            self.buckets.push_back((now, forward, 1));
+        }
+    }
+
+    pub fn qualifies(&self, now: Instant) -> bool {
+        let mut distance = 0.;
+        let mut samples = 0u16;
+        for &(at, delta, count) in &self.buckets {
+            if now.duration_since(at) <= Self::WINDOW {
+                distance += delta;
+                samples += u16::from(count);
+            }
+        }
+        samples >= 2 && distance >= 120.
+    }
 }
 
 #[derive(Default)]
@@ -36,6 +96,12 @@ impl Motion {
     // rather than polling the normal network queue every two milliseconds.
     pub fn batch_for_bluetooth(&mut self) {
         self.retry = self.first.map(|t| t + MAX_HOLD);
+    }
+
+    // Keep one merged displacement while the last FIFO slots are reserved
+    // for heartbeats, keys and buttons. An ordered event can still take it.
+    pub fn retry_after_pressure(&mut self, now: Instant) {
+        self.retry = Some(now + RETRY);
     }
 
     pub fn due(&mut self, now: Instant, busy: bool, congested: bool) -> bool {
@@ -64,6 +130,22 @@ impl Motion {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fast_push_is_directional_bounded_and_expires() {
+        let start = Instant::now();
+        for (side, sign) in [(Side::Top, 1.), (Side::Bottom, -1.)] {
+            let mut push = FastPush::default();
+            for i in 0..200 {
+                push.observe(side, [0., sign * 2.], start + Duration::from_millis(i));
+                assert!(push.buckets.len() <= 8);
+            }
+            assert!(push.qualifies(start + Duration::from_millis(200)));
+            assert!(!push.qualifies(start + Duration::from_millis(330)));
+            push.observe(side, [0., -sign], start + Duration::from_millis(331));
+            assert!(push.buckets.is_empty());
+        }
+    }
 
     #[test]
     fn first_idle_turn_or_bounded_burst() {
@@ -97,6 +179,21 @@ mod tests {
         assert_eq!(moves.take(), Some([2., 0.]));
         assert!(moves.take().is_none());
         assert!(delta(&json!({"dx":0, "dy":65537})).is_none());
+    }
+
+    #[test]
+    fn pressure_retry_preserves_the_last_displacement_until_capacity_returns() {
+        let mut moves = Motion::default();
+        let start = Instant::now();
+        moves.add([5., 2.], start);
+        let full = start + MAX_HOLD;
+        assert!(moves.due(full, true, true));
+        moves.retry_after_pressure(full);
+        moves.add([-1., 3.], full + BURST);
+        assert_eq!(moves.deadline(), Some(full + RETRY));
+        assert!(moves.due(full + RETRY, false, false));
+        assert_eq!(moves.take(), Some([4., 5.]));
+        assert!(moves.deadline().is_none());
     }
 
     #[test]

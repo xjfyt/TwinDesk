@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-const MODS: [&str; 8] = [
+pub(super) const MODS: [&str; 8] = [
     "ControlLeft",
     "ControlRight",
     "MetaLeft",

@@ -126,7 +126,21 @@ fn explicit_home_fences_stale_edges_and_timed_out_drag_releases_input() {
 }
 
 fn driving_pair() -> (Desktop, Desktop) {
+    driving_pair_with_shortcut(false)
+}
+
+fn driving_pair_with_shortcut(enabled: bool) -> (Desktop, Desktop) {
+    driving_pair_with_permissions(enabled, false)
+}
+
+fn driving_pair_with_permissions(shortcut: bool, through: bool) -> (Desktop, Desktop) {
     let mut driver = desktop(true);
+    driver.worker.switch_enabled = shortcut;
+    if through {
+        driver.worker.settings.crossing_modifier = "";
+        driver.worker.extra_edge = Some((7, Side::Right));
+        driver.worker.through_enabled = true;
+    }
     let mut peer = desktop(true);
     driver.worker.helper_event("hotkey", &Value::Null).unwrap();
     let take = driver.wire.try_recv().unwrap();
@@ -148,6 +162,107 @@ fn driving_pair() -> (Desktop, Desktop) {
     driver.events.drain().for_each(drop);
     peer.events.drain().for_each(drop);
     (driver, peer)
+}
+
+#[test]
+fn wheel_burst_preserves_release_and_does_not_leak_after_return() {
+    let (mut driver, mut peer) = driving_pair();
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"KeyA"}}))
+        .unwrap();
+    peer.worker.wire(driver.wire.try_recv().unwrap()).unwrap();
+    for _ in 0..8 {
+        driver.worker.outgoing.try_send(Value::Null).unwrap();
+    }
+    let wheel = json!({"ev":{"t":"k.wh","mode":"pixel","dx":0,"dy":2}});
+    for _ in 0..160 {
+        driver.worker.helper_event("ev", &wheel).unwrap();
+    }
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.mm","dx":4,"dy":1}}))
+        .unwrap();
+    driver.worker.helper_event("ev", &wheel).unwrap();
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.ku","code":"KeyA"}}))
+        .unwrap();
+    let sent: Vec<_> = driver.wire.drain().skip(8).collect();
+    assert_eq!(
+        sent.iter()
+            .map(|v| v["t"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["k.wh", "k.mm", "k.wh", "k.ku"]
+    );
+    assert_eq!(sent[0]["dy"], 320.);
+    for event in sent {
+        peer.worker.wire(event).unwrap();
+    }
+    let injected: Vec<_> = peer
+        .native
+        .drain()
+        .filter(|m| m["cmd"] == "inject")
+        .collect();
+    assert_eq!(injected.first().unwrap()["ev"]["t"], "k.kd");
+    assert_eq!(injected.last().unwrap()["ev"]["t"], "k.ku");
+
+    for _ in 0..8 {
+        driver.worker.outgoing.try_send(Value::Null).unwrap();
+    }
+    driver.worker.helper_event("ev", &wheel).unwrap();
+    driver.worker.bring_home().unwrap();
+    let release = driver.wire.drain().nth(8).unwrap();
+    assert_eq!(release["t"], "kvm.release");
+    peer.worker.wire(release).unwrap();
+    assert!(
+        peer.native
+            .drain()
+            .any(|message| message["cmd"] == "releaseAll")
+    );
+    confirm_config(&mut driver.worker, &driver.native);
+    driver.worker.helper_event("hotkey", &Value::Null).unwrap();
+    let take = driver.wire.try_recv().unwrap();
+    assert_eq!(take["t"], "kvm.take");
+    peer.worker.wire(take).unwrap();
+    driver.worker.wire(peer.wire.try_recv().unwrap()).unwrap();
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"KeyB"}}))
+        .unwrap();
+    assert_eq!(driver.wire.try_recv().unwrap()["code"], "KeyB");
+}
+
+#[test]
+fn saturated_motion_preserves_slots_for_a_final_move_and_key_release() {
+    let (mut driver, _peer) = driving_pair();
+    let (_tx, commands) = flume::bounded(1);
+    driver.worker.tick_route(&commands).unwrap();
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"KeyA"}}))
+        .unwrap();
+    driver.wire.drain().for_each(drop);
+    for _ in 0..62 {
+        driver.worker.outgoing.try_send(Value::Null).unwrap();
+    }
+    let motion = json!({"ev":{"t":"k.mm","dx":3,"dy":-2}});
+    driver.worker.helper_event("ev", &motion).unwrap();
+    // Even after the normal 16 ms deadline, do not consume either slot
+    // before a following key-up can flush the merged displacement.
+    std::thread::sleep(Duration::from_millis(20));
+    driver.worker.tick_route(&commands).unwrap();
+    assert_eq!(driver.wire.len(), 62);
+    driver.worker.helper_event("ev", &motion).unwrap();
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.ku","code":"KeyA"}}))
+        .unwrap();
+    let sent: Vec<_> = driver.wire.drain().skip(62).collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], json!({"t":"k.mm","route":1,"dx":6.,"dy":-4.}));
+    assert_eq!(sent[1]["t"], "k.ku");
+    assert!(driver.worker.route.is_some());
 }
 
 #[test]
@@ -228,6 +343,24 @@ fn only_current_valid_snapshots_clear_stuck_modifiers() {
         .wire(json!({"t":"k.ku","code":"ControlLeft","route":1}))
         .unwrap();
     assert!(peer.native.drain().all(|m| m["cmd"] != "inject"));
+}
+
+#[test]
+fn dequeued_emergency_survives_connection_loss_before_dispatch() {
+    let (mut main, _other) = driving_pair();
+    let (_tx, commands) = flume::bounded(1);
+    let (send, rx) = flume::bounded(1);
+    main.worker.helper.as_mut().unwrap().messages = rx;
+    send.try_send(json!({"event":"emergency"})).unwrap();
+    let wake = main.worker.next_wake(&commands, true);
+    drop(main.wire);
+    assert!(main.worker.disconnected(&commands));
+    main.worker.preserve_emergency(&wake);
+    main.worker.stop();
+    assert!(main.worker.emergency);
+    assert!(main.worker.route.is_none());
+    assert!(main.worker.restart_at.is_none());
+    assert!(main.native.drain().any(|m| m["cmd"] == "releaseAll"));
 }
 
 #[test]
@@ -430,6 +563,23 @@ fn switch_keys(worker: &mut Worker) {
     }
 }
 
+fn switch_middle(worker: &mut Worker) {
+    for event in [
+        json!({"t":"k.kd","code":"ControlLeft"}),
+        json!({"t":"k.kd","code":"ShiftRight"}),
+        json!({"t":"k.md","b":2}),
+        json!({"t":"k.ku","code":"ShiftRight"}),
+        json!({"t":"k.ku","code":"ControlLeft"}),
+        json!({"t":"k.mu","b":2}),
+    ] {
+        assert!(
+            worker.route.is_some(),
+            "wait until the last key or button is up"
+        );
+        worker.helper_event("ev", &json!({"ev":event})).unwrap();
+    }
+}
+
 fn confirm_config(worker: &mut Worker, native: &Receiver<Value>) {
     let config = native
         .drain()
@@ -452,31 +602,102 @@ fn confirm_visit(worker: &mut Worker, native: &Receiver<Value>, screens: &Value)
 
 #[test]
 fn shortcut_releases_each_peer_before_switching_directly_both_ways() {
-    direct_roundtrip(false);
+    direct_roundtrip(false, false);
 }
 
 #[test]
 fn revoked_return_restores_helper_without_taking_peer() {
-    direct_roundtrip(true);
+    direct_roundtrip(true, false);
 }
 
-fn direct_roundtrip(revoke: bool) {
+fn push_pointer(worker: &mut Worker, dx: f64) {
+    for _ in 0..2 {
+        worker
+            .helper_event("ev", &json!({"ev":{"t":"k.mm","dx":dx,"dy":1}}))
+            .unwrap();
+    }
+}
+
+#[test]
+fn fast_push_enters_the_corresponding_edge_and_honors_revocation_both_ways() {
+    direct_roundtrip(false, true);
+    direct_roundtrip(true, true);
+}
+
+#[test]
+fn only_a_local_fast_push_and_a_clean_center_return_can_skip_home() {
+    for (through, dx, offset, block) in [
+        (false, 80., 0.5, ""),
+        (true, 0., 0.5, "wire"),
+        (true, -80., 0.5, ""),
+        (true, 8., 0.5, ""),
+        (true, 80., 0.2, ""),
+        (true, 80., 0.5, "button"),
+        (true, 80., 0.5, "drag"),
+        (true, 80., 0.5, "key"),
+        (true, 80., 0.5, "missing"),
+    ] {
+        let (mut main, _peer) = driving_pair_with_permissions(true, through);
+        main.worker.path = Some("simulated".into());
+        main.worker.portal_capable = true;
+        main.worker.extra_edge = Some((7, Side::Right));
+        main.worker
+            .monitors
+            .update_local(json!([{"id":"0","x":0,"y":0,"w":900,"h":600}]));
+        let mut home = json!({"t":"kvm.home","route":1,"offset":offset});
+        match block {
+            "wire" => {
+                for _ in 0..2 {
+                    main.worker
+                        .wire(json!({"t":"k.mm","route":1,"dx":80,"dy":1}))
+                        .unwrap();
+                }
+            }
+            "button" => main
+                .worker
+                .helper_event("ev", &json!({"ev":{"t":"k.md","b":0}}))
+                .unwrap(),
+            "key" => main
+                .worker
+                .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"KeyA"}}))
+                .unwrap(),
+            "drag" => home["drag"] = json!({"id":"files","count":1}),
+            "missing" => home["offset"] = Value::Null,
+            _ => {}
+        }
+        if dx != 0. {
+            push_pointer(&mut main.worker, dx);
+        }
+        main.worker.wire(home).unwrap();
+        assert!(main.worker.route.is_none());
+        assert!(!main.events.drain().any(|e| matches!(e, Event::Cross(_))));
+        assert!(main.native.drain().any(|m| m["cmd"] == "releaseAll"));
+    }
+}
+
+fn direct_roundtrip(revoke: bool, through: bool) {
     use crate::{
         FocusChange, Handoff,
         focus::{Focus, TEST_LEASE},
     };
     let _lease = TEST_LEASE.lock().unwrap();
     let screens = json!([{"id":"screen","x":0,"y":0,"w":1920,"h":1080}]);
-    let (mut main, mut primary) = driving_pair();
+    let (mut main, mut primary) = driving_pair_with_permissions(true, through);
     main.worker.focus = Focus::initial(true);
     main.worker.path = Some("simulated".into());
     main.worker.portal_capable = true;
     main.worker.extra_edge = Some((7, Side::Right));
-    main.worker.switch_enabled = true;
     main.worker.display_change(screens.clone()).unwrap();
     confirm_config(&mut main.worker, &main.native);
     main.events.drain().for_each(drop);
-    switch_keys(&mut main.worker);
+    if through {
+        push_pointer(&mut main.worker, 80.);
+        main.worker
+            .wire(json!({"t":"kvm.home","route":1,"offset":0.4}))
+            .unwrap();
+    } else {
+        switch_keys(&mut main.worker);
+    }
     assert!(matches!(
         main.events.try_recv(),
         Ok(Event::Mode(crate::Mode::Home))
@@ -502,6 +723,7 @@ fn direct_roundtrip(revoke: bool) {
     extra.worker.helper = None;
     extra.worker.path = Some("simulated".into());
     extra.worker.settings.side = Side::Right;
+    extra.worker.settings.crossing_modifier = main.worker.settings.crossing_modifier;
     extra.worker.settings.driven = false;
     assert!(
         extra
@@ -512,13 +734,28 @@ fn direct_roundtrip(revoke: bool) {
     assert!(main.worker.helper.is_none());
     confirm_visit(&mut extra.worker, &main.native, &screens);
     let take = extra.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
-    assert!(take.get("offset").is_none(), "manual center placement");
+    if through {
+        assert_eq!(take["offset"], 0.4);
+        assert_eq!(take["side"], "left");
+    } else {
+        assert!(take.get("offset").is_none(), "manual center placement");
+    }
     extra
         .worker
-        .wire(json!({"t":"kvm.accept","route":take["route"],"keyboard":true}))
+        .wire(json!({"t":"kvm.accept","route":take["route"],"keyboard":true,"heartbeat":true,"crossingModifierV1":true}))
         .unwrap();
-    switch_keys(&mut extra.worker);
-    assert!(extra.wire.drain().any(|m| m["t"] == "kvm.release"));
+    if through {
+        push_pointer(&mut extra.worker, -80.);
+        extra
+            .worker
+            .wire(json!({"t":"kvm.home","route":take["route"],"offset":0.6}))
+            .unwrap();
+    } else {
+        switch_middle(&mut extra.worker);
+    }
+    let return_events: Vec<_> = extra.wire.drain().collect();
+    assert!(return_events.iter().all(|m| m["b"] != 2));
+    assert!(return_events.iter().any(|m| m["t"] == "kvm.release"));
     assert!(extra.worker.switch_back.is_some());
     assert!(
         extra
@@ -544,32 +781,26 @@ fn direct_roundtrip(revoke: bool) {
         return;
     }
     let take = main.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
-    assert!(take.get("side").is_none());
+    if through {
+        assert_eq!(take["offset"], 0.6);
+        assert_eq!(take["side"], "right");
+    } else {
+        assert!(take.get("side").is_none());
+    }
     assert!(main.worker.pending_edge.is_none());
     assert!(main.worker.switch_enabled && !main.worker.visiting);
 }
 
 #[test]
 fn shortcut_requires_local_authorization_and_an_idle_mouse() {
-    let (mut main, mut other) = driving_pair();
-    main.worker.path = Some("simulated".into());
-    main.worker.portal_capable = true;
-    main.worker.extra_edge = Some((7, Side::Right));
-    main.worker
-        .monitors
-        .update_local(json!([{"id":"0","x":0,"y":0,"w":900,"h":600}]));
-    switch_keys(&mut main.worker);
-    assert!(
-        main.wire.drain().any(|m| m["code"] == "F12"),
-        "ordinary shortcuts remain available unless enabled"
-    );
-    main.worker.switch_enabled = true;
+    let (mut main, mut other) = switching_pair(true);
     other.worker.switch_enabled = true;
     other.worker.extra_edge = main.worker.extra_edge;
     main.worker
         .helper_event("ev", &json!({"ev":{"t":"k.md","b":0}}))
         .unwrap();
     switch_keys(&mut main.worker);
+    switch_middle(&mut main.worker);
     main.worker
         .helper_event("ev", &json!({"ev":{"t":"k.mu","b":0}}))
         .unwrap();
@@ -586,6 +817,124 @@ fn shortcut_requires_local_authorization_and_an_idle_mouse() {
     switch_keys(&mut main.worker);
     assert!(main.worker.route.is_some());
     assert!(main.events.is_empty());
+}
+
+fn switching_pair(enabled: bool) -> (Desktop, Desktop) {
+    let (mut main, other) = driving_pair_with_shortcut(enabled);
+    main.worker.path = Some("simulated".into());
+    main.worker.portal_capable = true;
+    main.worker.extra_edge = Some((7, Side::Right));
+    main.worker
+        .monitors
+        .update_local(json!([{"id":"0","x":0,"y":0,"w":900,"h":600}]));
+    (main, other)
+}
+
+#[test]
+fn ordinary_shortcuts_and_held_keys_do_not_switch_targets() {
+    for enabled in [false, true] {
+        let (mut main, _other) = switching_pair(enabled);
+        if enabled {
+            main.worker
+                .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"KeyA"}}))
+                .unwrap();
+        }
+        switch_keys(&mut main.worker);
+        switch_middle(&mut main.worker);
+        let sent: Vec<_> = main.wire.drain().collect();
+        assert!(sent.iter().any(|m| m["code"] == "F12"));
+        assert_eq!(sent.iter().filter(|m| m["b"] == 2).count(), 2);
+        assert!(main.worker.route.is_some());
+        assert!(main.events.is_empty());
+    }
+}
+
+#[test]
+fn ordinary_buttons_and_an_already_held_f12_stay_on_the_original_peer() {
+    let (mut main, _other) = switching_pair(true);
+    for button in [2, 3, 4] {
+        for kind in ["k.md", "k.mu"] {
+            main.worker
+                .helper_event("ev", &json!({"ev":{"t":kind,"b":button}}))
+                .unwrap();
+            let message = main.wire.try_recv().unwrap();
+            assert_eq!(message["t"], kind);
+            assert_eq!(message["b"], button);
+        }
+    }
+    main.worker
+        .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"F12"}}))
+        .unwrap();
+    switch_keys(&mut main.worker);
+    assert_eq!(main.wire.drain().filter(|m| m["code"] == "F12").count(), 4);
+    assert!(main.worker.route.is_some());
+    assert!(main.events.is_empty());
+}
+
+#[test]
+fn disarm_mid_chord_consumes_repeats_and_release_without_switching() {
+    for (down, up) in [
+        (
+            json!({"t":"k.kd","code":"F12"}),
+            json!({"t":"k.ku","code":"F12"}),
+        ),
+        (json!({"t":"k.md","b":2}), json!({"t":"k.mu","b":2})),
+    ] {
+        let (mut main, _other) = switching_pair(true);
+        for code in ["ControlLeft", "ShiftRight"] {
+            main.worker
+                .helper_event("ev", &json!({"ev":{"t":"k.kd","code":code}}))
+                .unwrap();
+        }
+        main.worker.helper_event("ev", &json!({"ev":down})).unwrap();
+        main.worker.arm_target(None, false, false).unwrap();
+        main.worker.helper_event("ev", &json!({"ev":down})).unwrap();
+        main.worker.helper_event("ev", &json!({"ev":up})).unwrap();
+        main.worker
+            .arm_target(Some((8, Side::Right)), true, false)
+            .unwrap();
+        confirm_config(&mut main.worker, &main.native);
+        for code in ["ControlLeft", "ShiftRight"] {
+            main.worker
+                .helper_event("ev", &json!({"ev":{"t":"k.ku","code":code}}))
+                .unwrap();
+        }
+        assert!(main.wire.drain().all(|m| m["code"] != "F12" && m["b"] != 2));
+        assert!(main.worker.route.is_some());
+        assert!(main.events.is_empty());
+    }
+}
+
+#[test]
+fn transient_secure_desktop_or_peer_revoke_invalidates_pending_switch() {
+    for secure in [true, false] {
+        let (mut main, _other) = switching_pair(true);
+        switch_keys(&mut main.worker);
+        let hit = main
+            .events
+            .drain()
+            .find_map(|event| match event {
+                Event::Cross(hit) => Some(hit),
+                _ => None,
+            })
+            .unwrap();
+        let handoff = crate::Handoff::new(hit);
+        main.worker.pending_edge = Some((handoff.clone(), Value::Null));
+        if secure {
+            for on in [true, false] {
+                main.worker
+                    .native_message(json!({"event":"secureDesktop","on":on}))
+                    .unwrap();
+            }
+        } else {
+            for on in [false, true] {
+                main.worker.wire(json!({"t":"kvm.link","on":on})).unwrap();
+            }
+        }
+        assert!(!handoff.valid());
+        assert!(main.worker.pending_edge.is_none());
+        assert!(main.worker.route.is_none());
+    }
 }
 
 #[test]

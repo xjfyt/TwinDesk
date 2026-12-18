@@ -1,7 +1,7 @@
 //! Route ownership and the ordered relative-input stream. A native edge has
 //! already captured locally. Buffer until the peer accepts, then send in order.
 use super::{
-    Command, Event, Mode, Peer, Worker,
+    Command, Event, Mode, Peer, Side, Worker,
     drag::local_paths,
     geometry::Layout,
     gesture::{self, Gestures},
@@ -11,6 +11,7 @@ use super::{
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -21,37 +22,94 @@ const BEAT: Duration = Duration::from_millis(400);
 const REFRESH_LAYOUT: Duration = Duration::from_millis(400);
 // Reserve queue space for releases, clicks and heartbeats during bulk sends.
 const MOVE_BACKLOG: usize = 8;
+const CONTROL_RESERVE: usize = 8;
+const WHEEL_BURST: Duration = Duration::from_millis(8);
+const THROUGH_BAND: std::ops::RangeInclusive<f64> = 1.0 / 3.0..=2.0 / 3.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    F12,
+    Middle,
+}
+
+impl Trigger {
+    fn from_event(event: &Value) -> Option<Self> {
+        match event["t"].as_str()? {
+            "k.kd" | "k.ku" if event["code"] == "F12" => Some(Self::F12),
+            "k.md" | "k.mu" if event["b"] == 2 => Some(Self::Middle),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 struct SwitchChord {
     buttons: u8,
-    // None = up, Some(true) = consumed, Some(false) = sent to peer.
-    f12: Option<bool>,
+    keys: BTreeSet<String>,
+    consumed: Option<Trigger>,
+    through: Option<motion::FastPush>,
     requested: bool,
+    disabled: bool,
 }
 
 impl SwitchChord {
-    // Only called for checked events read from our local helper. Never use
-    // wire input to arm this chord. Repeats and the matching up stay local.
-    fn update(&mut self, event: &Value, ctrl_shift: bool, allowed: bool) -> bool {
+    fn disable(&mut self) {
+        self.requested = false;
+        self.disabled = true;
+        self.through = None;
+    }
+
+    fn idle(&self) -> bool {
+        !self.disabled
+            && !self.requested
+            && self.consumed.is_none()
+            && self.buttons == 0
+            && self.keys.is_empty()
+    }
+
+    // Only checked events from the local helper can request a switch.
+    // After revocation, still eat the matching repeat/up of a consumed down.
+    fn update(&mut self, event: &Value, allowed: bool) -> bool {
+        if let Some(push) = &mut self.through
+            && (event["t"] != "k.mod" || event["flags"] != 0)
+        {
+            push.reset();
+        }
+        let trigger = Trigger::from_event(event);
+        let down = matches!(event["t"].as_str(), Some("k.kd" | "k.md"));
+        if trigger.is_some() && trigger == self.consumed {
+            if !down {
+                self.consumed = None;
+            }
+            return true;
+        }
+        if self.disabled {
+            return false;
+        }
+        if down {
+            self.requested = false;
+            if trigger.is_some() && self.idle() && allowed {
+                self.consumed = trigger;
+                self.requested = true;
+                return true;
+            }
+        }
         match event["t"].as_str() {
-            Some("k.md") => {
-                self.buttons |= 1 << event["b"].as_u64().unwrap();
-                self.requested = false;
-            }
+            Some("k.md") => self.buttons |= 1 << event["b"].as_u64().unwrap(),
             Some("k.mu") => self.buttons &= !(1 << event["b"].as_u64().unwrap()),
-            Some("k.kd") if event["code"] == "F12" => {
-                if let Some(consumed) = self.f12 {
-                    return consumed;
+            Some("k.kd" | "k.ku") => {
+                let code = event["code"].as_str().unwrap();
+                if !down {
+                    self.keys.remove(code);
+                } else if !keyboard::MODS.contains(&code) && !self.keys.contains(code) {
+                    if self.keys.len() >= 128 {
+                        self.disable();
+                    } else {
+                        self.keys.insert(code.to_owned());
+                    }
                 }
-                self.requested = allowed && self.buttons == 0 && ctrl_shift;
-                self.f12 = Some(self.requested);
-                return self.requested;
             }
-            Some("k.ku") if event["code"] == "F12" => {
-                return self.f12.take().unwrap_or(false);
-            }
-            Some("k.kd" | "k.wh" | "k.ge") => self.requested = false,
+            Some("k.wh" | "k.ge") => self.requested = false,
             _ => {}
         }
         false
@@ -91,18 +149,39 @@ pub(super) struct Route {
     last_rx: Instant,
     next_beat: Instant,
     motion: Motion,
+    pending_wheel: Option<(Instant, Value)>,
     holding_drag: bool,
     queued: Vec<Value>,
     // Only an edge reported by our own helper can supply these paths.
     held_drag: Option<(String, Vec<PathBuf>)>,
     left_down: bool,
-    switch: SwitchChord,
+    switch: Option<SwitchChord>,
     drag_escape: bool,
     wheel: [f64; 2],
     wheel_lines: bool,
 }
 
 impl Route {
+    fn fast_return(&self) -> bool {
+        !self.pending
+            && self.heartbeat
+            && self.modifiers
+            && self.mouse
+            && self.keyboard
+            && !self.bluetooth
+            && self.portal.is_none()
+            && !self.holding_drag
+            && self.held_drag.is_none()
+            && !self.left_down
+            && self.keys.modifiers_up()
+            && self
+                .switch
+                .as_ref()
+                .filter(|chord| chord.idle())
+                .and_then(|chord| chord.through.as_ref())
+                .is_some_and(|push| push.qualifies(Instant::now()))
+    }
+
     pub(super) fn sending_drag(&self) -> bool {
         self.held_drag.is_some()
     }
@@ -134,11 +213,12 @@ impl Route {
             last_rx: now,
             next_beat: now,
             motion: Motion::default(),
+            pending_wheel: None,
             holding_drag: false,
             queued: Vec::new(),
             held_drag: None,
             left_down: false,
-            switch: SwitchChord::default(),
+            switch: None,
             drag_escape: false,
             wheel: [0.; 2],
             wheel_lines: false,
@@ -148,6 +228,9 @@ impl Route {
     pub fn wait(&self) -> Duration {
         let now = Instant::now();
         let mut deadline = self.next_beat.min(self.last_rx + self.timeout());
+        if let Some((due, _)) = &self.pending_wheel {
+            deadline = deadline.min(*due);
+        }
         if !self.pending
             && !self.holding_drag
             && let Some(flush) = self.motion.deadline()
@@ -180,6 +263,11 @@ impl Route {
     fn enqueue(&mut self, event: Value) -> Result<()> {
         // Only used while waiting for accept or for the native drag to arm.
         self.queue_motion()?;
+        if let Some(last) = self.queued.last_mut()
+            && merge_scroll(last, &event)
+        {
+            return Ok(());
+        }
         ensure!(self.queued.len() < 128, "等待对端确认时键鼠输入过多");
         self.queued.push(event);
         Ok(())
@@ -345,6 +433,16 @@ impl Worker {
         let Some(route) = self.route.as_mut() else {
             return Ok(());
         };
+        if route
+            .pending_wheel
+            .as_ref()
+            .is_some_and(|(due, _)| *due <= now)
+        {
+            self.flush_wheel()?;
+        }
+        let Some(route) = self.route.as_mut() else {
+            return Ok(());
+        };
         if !route.pending && !route.holding_drag && route.motion.deadline().is_some() {
             let driving = route.mode == Mode::Driving;
             let busy = if driving {
@@ -352,12 +450,22 @@ impl Worker {
             } else {
                 !commands.is_empty()
             };
-            if route.motion.due(
-                now,
-                busy,
-                driving && !route.bluetooth && self.outgoing.len() >= MOVE_BACKLOG,
-            ) {
-                self.flush_motion()?;
+            let queued = if driving && !route.bluetooth {
+                self.outgoing.len()
+            } else {
+                0
+            };
+            if route.motion.due(now, busy, queued >= MOVE_BACKLOG) {
+                if queued >= MOVE_BACKLOG
+                    && self
+                        .outgoing
+                        .capacity()
+                        .is_some_and(|cap| cap.saturating_sub(queued) <= CONTROL_RESERVE)
+                {
+                    route.motion.retry_after_pressure(now);
+                } else {
+                    self.flush_motion()?;
+                }
             }
         }
         if let Some(route) = &mut self.route
@@ -376,7 +484,15 @@ impl Worker {
         Ok(())
     }
 
+    fn flush_wheel(&mut self) -> Result<()> {
+        if let Some((_, event)) = self.route.as_mut().and_then(|r| r.pending_wheel.take()) {
+            self.routed_event(event)?;
+        }
+        Ok(())
+    }
+
     fn flush_motion(&mut self) -> Result<()> {
+        self.flush_wheel()?;
         let Some(route) = &mut self.route else {
             return Ok(());
         };
@@ -401,7 +517,23 @@ impl Worker {
             return route.enqueue(event);
         }
         event["route"] = json!(route.id);
+        // Only coalesce a consecutive run, never scroll across a pointer
+        // move, a modifier change, or an event that changes the target.
+        if route.motion.deadline().is_none()
+            && let Some((_, last)) = &mut route.pending_wheel
+            && merge_scroll(last, &event)
+        {
+            return Ok(());
+        }
+        let batch = event["t"] == "k.wh"
+            && !route.bluetooth
+            && !route.left_down
+            && self.outgoing.len() >= MOVE_BACKLOG;
         self.flush_motion()?;
+        if batch && let Some(route) = &mut self.route {
+            route.pending_wheel = Some((Instant::now() + WHEEL_BURST, event));
+            return Ok(());
+        }
         self.routed_event(event)
     }
 
@@ -500,6 +632,15 @@ impl Worker {
                 if self.route.as_ref().is_some_and(|r| !r.mouse) {
                     return self.home(false, None);
                 }
+                // A remote return supplies only the landing coordinate. It
+                // cannot select a target or substitute for a local gesture.
+                if let Some(point) = offset(m).filter(|p| THROUGH_BAND.contains(p))
+                    && m.get("drag").is_none()
+                    && self.incoming_drag.is_none()
+                    && self.route.as_ref().is_some_and(Route::fast_return)
+                {
+                    return self.switch_remote(Some(point));
+                }
                 let returning = offset(m).is_some()
                     && self
                         .route
@@ -579,6 +720,10 @@ impl Worker {
                 && (m["os"] == "win" || (m["os"] == "mac" && cfg!(windows)));
         }
         if peer != self.peer {
+            if !peer.linked || !peer.driven || !peer.mouse || (self.peer.keyboard && !peer.keyboard)
+            {
+                self.cancel_handoff();
+            }
             if self.route.as_ref().is_some_and(|r| {
                 !peer.linked
                     || (r.mode == Mode::Driving && !peer.driven)
@@ -602,6 +747,27 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) fn arm_target(
+        &mut self,
+        edge: Option<(u64, Side)>,
+        shortcut: bool,
+        through: bool,
+    ) -> Result<()> {
+        // Each authorization belongs to a new route. A chord started under
+        // a previous token must never be retargeted, even after rearming.
+        self.cancel_handoff();
+        if let Some(chord) = self.route.as_mut().and_then(|r| r.switch.as_mut()) {
+            chord.disable();
+        }
+        self.extra_edge = edge;
+        self.switch_enabled = shortcut && edge.is_some();
+        self.through_enabled = through
+            && self.switch_enabled
+            && self.settings.crossing_modifier.is_empty()
+            && edge.is_some_and(|(_, side)| side == self.settings.layout().reverse().side);
+        self.configure()
+    }
+
     pub(super) fn helper_event(&mut self, name: &str, m: &Value) -> Result<()> {
         match name {
             "edge" => self.edge(m)?,
@@ -611,7 +777,17 @@ impl Worker {
                     if let Some(route) = self.route.as_mut().filter(|r| r.mouse)
                         && let Some(delta) = motion::delta(&m["ev"])
                     {
-                        route.motion.add(delta, Instant::now());
+                        let now = Instant::now();
+                        route.motion.add(delta, now);
+                        if !route.pending
+                            && let Some(chord) = &mut route.switch
+                            && chord.through.is_some()
+                            && chord.idle()
+                            && route.keys.modifiers_up()
+                            && let Some(push) = &mut chord.through
+                        {
+                            push.observe(route.layout.side, delta, now);
+                        }
                         if route.bluetooth {
                             route.motion.batch_for_bluetooth();
                         }
@@ -619,13 +795,14 @@ impl Worker {
                     return Ok(());
                 }
                 let can_start_chord = self.switch_enabled
-                    && m["ev"]["code"] == "F12"
-                    && m["ev"]["t"] == "k.kd"
+                    && matches!(m["ev"]["t"].as_str(), Some("k.kd" | "k.md"))
+                    && Trigger::from_event(&m["ev"]).is_some()
+                    && self.route.as_ref().is_some_and(|r| r.keys.ctrl_shift())
                     && self.shortcut_available();
                 if let Some(r) = &mut self.route
                     && let Some(event) = checked_event(&m["ev"], r)
                 {
-                    if self.switch_enabled {
+                    if let Some(chord) = &mut r.switch {
                         let allowed = r.mouse
                             && r.keyboard
                             && !r.pending
@@ -635,18 +812,14 @@ impl Worker {
                             && r.held_drag.is_none()
                             && r.portal.is_none()
                             && self.incoming_drag.is_none();
-                        let consumed = r.switch.update(
-                            &event,
-                            r.keys.ctrl_shift(),
-                            allowed && can_start_chord,
-                        );
-                        if r.switch.requested && r.switch.f12.is_none() && r.keys.modifiers_up() {
-                            r.switch.requested = false;
+                        let consumed = chord.update(&event, allowed && can_start_chord);
+                        if chord.requested && chord.consumed.is_none() && r.keys.modifiers_up() {
+                            chord.requested = false;
                             if !consumed {
                                 self.drive_event(event)?;
                             }
                             if allowed {
-                                self.switch_remote()?;
+                                self.switch_remote(None)?;
                             }
                             return Ok(());
                         }
@@ -711,10 +884,14 @@ impl Worker {
             // A restarted helper has no capture or armed return left. Any
             // active route must be released so both sides agree.
             "ready" => {
+                self.cancel_handoff();
                 if self.route.is_some() {
                     self.home(true, None)?;
                     self.status("键鼠助手已重新启动，已收回控制");
                 }
+            }
+            "hotkey" if self.pending_edge.is_some() || self.switch_back.is_some() => {
+                self.cancel_handoff();
             }
             "hotkey" if self.mode() != Mode::Home => self.home(true, None)?,
             // A native return can arrive just after a remote release. It must
@@ -861,6 +1038,15 @@ impl Worker {
         route.portal = destination.map(|(_, index)| index);
         route.mouse = mouse;
         route.modifiers = modifiers;
+        if self.switch_enabled && mouse && keyboard && !route.bluetooth && route.portal.is_none() {
+            route.switch = Some(SwitchChord {
+                through: (self.through_available()
+                    && edge.is_none_or(|m| bits(&m["crossingFlags"]) == 0)
+                    && paths.is_empty())
+                .then(motion::FastPush::default),
+                ..SwitchChord::default()
+            });
+        }
         self.route_features(&mut route);
         if route.lock_feedback.enabled {
             take["lockEchoV1"] = json!(true);
@@ -1333,6 +1519,27 @@ impl Worker {
     }
 }
 
+fn merge_scroll(last: &mut Value, next: &Value) -> bool {
+    if last["t"] != "k.wh" || next["t"] != "k.wh" || last["mode"] != next["mode"] {
+        return false;
+    }
+    let (Some(a), Some(b)) = (motion::delta(last), motion::delta(next)) else {
+        return false;
+    };
+    // Preserve direction reversals and keep the combined Windows wheel
+    // amount inside signed 16 bits even at 400% scroll speed.
+    let limit = if last["mode"] == "line" { 64. } else { 2048. };
+    if a.into_iter()
+        .zip(b)
+        .any(|(x, y)| (x == 0.) != (y == 0.) || x * y < 0. || (x + y).abs() > limit)
+    {
+        return false;
+    }
+    last["dx"] = json!(a[0] + b[0]);
+    last["dy"] = json!(a[1] + b[1]);
+    true
+}
+
 fn offset(m: &Value) -> Option<f64> {
     m["offset"].as_f64().filter(|v| (0.0..=1.0).contains(v))
 }
@@ -1393,6 +1600,34 @@ fn checked_event(m: &Value, route: &mut Route) -> Option<Value> {
 mod tests {
     use super::*;
     use twindesk_core::crossing::Side;
+
+    #[test]
+    fn pending_wheel_burst_does_not_exhaust_the_accept_queue_or_merge_reversals() {
+        let mut r = Route::new(
+            Mode::Driving,
+            1,
+            Layout {
+                side: Side::Left,
+                along: 0,
+            },
+            true,
+        );
+        for _ in 0..200 {
+            r.enqueue(json!({"t":"k.wh","mode":"pixel","dx":0,"dy":1}))
+                .unwrap();
+        }
+        r.enqueue(json!({"t":"k.wh","mode":"pixel","dx":0,"dy":-1}))
+            .unwrap();
+        r.enqueue(json!({"t":"k.wh","mode":"line","dx":0,"dy":-1}))
+            .unwrap();
+        r.enqueue(json!({"t":"k.wh","mode":"line","dx":-1,"dy":0}))
+            .unwrap();
+        r.enqueue(json!({"t":"k.ku","code":"KeyA"})).unwrap();
+        assert_eq!(r.queued.len(), 5);
+        assert_eq!(r.queued[0]["dy"], 200.);
+        assert_eq!(r.queued[1]["dy"], -1);
+        assert_eq!(r.queued[4]["t"], "k.ku");
+    }
 
     #[test]
     fn pending_accept_and_drag_hold_preserve_fences_and_cancel_drops_motion() {
