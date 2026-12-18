@@ -129,6 +129,8 @@ impl Viewer {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
+            #[cfg(windows)]
+            crate::taskbar::set_icons(window);
             cx.set_global(ViewerHandle(window.window_handle()));
             cx.new(|cx| {
                 cx.observe_in(

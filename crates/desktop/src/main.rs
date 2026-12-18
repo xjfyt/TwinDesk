@@ -8,6 +8,8 @@ mod integration;
 mod permissions;
 mod resident;
 mod shortcuts;
+#[cfg(windows)]
+mod taskbar;
 mod updates;
 mod view;
 
@@ -406,6 +408,8 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
+            #[cfg(windows)]
+            cx.set_app_identity(taskbar::APP_ID, "TwinDesk");
             gpui_kit::init(cx);
             let (initial, minimum) = if cfg!(windows) {
                 (size(px(900.), px(680.)), size(px(720.), px(480.)))
@@ -431,6 +435,8 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
+                #[cfg(windows)]
+                taskbar::set_icons(window);
                 cx.new(|cx| Desktop::new(window, cx))
             })
             .detach_and_log_err(cx);

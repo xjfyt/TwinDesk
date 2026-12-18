@@ -1,9 +1,9 @@
 # 本地构建
 
-> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`crates/desktop/build.rs`、`crates/desktop/assets/`
+> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-18（记录图标资源迁入 `crates/desktop/assets/` 及 Windows 编译期资源嵌入；已核对 Cargo.lock 解析与文档检查，未重新打包）
+> **最后验证** — 2026-12-18（核对 Windows 快捷方式与进程标识，验证本机 x64 可执行文件的七种尺寸图标提取。未安装或验证真实任务栏）
 
 ## 一、环境
 
@@ -37,7 +37,11 @@ Windows 包还包含 `helpers/TwinDesk-display.exe` 及 MttVDD 与 VddSwitch 的
 
 脚本按 MSVC 目标编译桌面、调用 `build-helper.ps1`，在 ISCC 打包前检查桌面、手柄助手和凭据 DLL 的 PE 机器类型，向安装器传入主程序 SHA-256。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向含上游固定提交的本地 Git 仓库。两个安装包都含桌面、助手、Agent、服务、凭据提供程序及许可，构建和安装都不启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。
 
-桌面、安装器、快捷方式和托盘使用的浅色彩色图标只放在本仓库 `crates/desktop/assets/`，打包脚本不再从上游检出取图标。Windows 桌面构建由 `crates/desktop/build.rs` 经 winresource 在编译期把 `TwinDesk.ico` 按资源 ID `1` 和产品版本信息嵌入 `twindesk-desktop.exe`（需要 Windows SDK 的 `rc.exe`），标题栏、任务栏和资源管理器直接显示该图标，无需联网或额外图标文件；`build-helper.ps1` 再把同一文件复制为 `target/helpers/TwinDesk.ico` 供安装器读取。
+桌面、安装器和托盘的浅色彩色图标来自 `crates/desktop/assets/`。Windows 构建由 `crates/desktop/build.rs` 调用 winresource 和 Windows SDK 的 `rc.exe`，将 `TwinDesk.ico` 按资源 ID `1` 与产品版本信息嵌入桌面程序。`build-helper.ps1` 还会复制同一文件到 `target/helpers/TwinDesk.ico` 供安装器使用。
+
+[TD-048](../08-progress/04-iteration-ledger.md) 为 Windows 桌面进程与开始菜单快捷方式统一设置 [AppUserModelID](https://learn.microsoft.com/en-us/windows/win32/shell/appids) `org.twindesk.rust`。开始菜单和卸载列表使用 `TwinDesk.exe` 的第一组图标（索引 `0`）。主窗口和独立观看窗口通过 [WM_SETICON](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-seticon) 设置大、小图标。可运行 `cargo test --locked -p twindesk-desktop taskbar::` 检查快捷方式与进程标识是否一致，以及 Windows 能否提取嵌入的图标。
+
+安装自检通过后，安装器通过 [SHChangeNotify](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotify) 通知资源管理器刷新主程序、兼容旧快捷方式的 `TwinDesk.ico` 和开始菜单链接。不会删除用户固定项或清空系统图标缓存。若仅旧的任务栏固定项仍是白纸图标，请检查它是否指向已移除的 `twindesk-desktop.exe`。确认后可取消固定该旧项，再从开始菜单将 TwinDesk 固定到任务栏。
 
 [Inno Setup 6 的引导程序](https://jrsoftware.org/ishelp/topic_setup_setuparchitecture.htm)是 x86；内置载荷按目标编译。安装器通过 [x64os / arm64](https://jrsoftware.org/ishelp/topic_archidentifiers.htm) 限定系统并使用 64 位安装模式，ARM64 要求 Windows 11 和 .NET Framework 4.8.1。请勿以安装器外壳的 PE 机器类型判断桌面架构。
 

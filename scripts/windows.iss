@@ -24,7 +24,7 @@ UsePreviousAppDir=yes
 UninstallDisplayName=TwinDesk
 DisableProgramGroupPage=yes
 SetupIconFile=..\target\helpers\TwinDesk.ico
-UninstallDisplayIcon={app}\TwinDesk.ico
+UninstallDisplayIcon={app}\TwinDesk.exe,0
 LicenseFile=..\LICENSE
 OutputDir=..\target\installer
 OutputBaseFilename=TwinDesk-{#DesktopVersion}-{#DesktopArch}
@@ -55,7 +55,7 @@ Type: dirifempty; Name: "{commonprograms}\xjfyt"
 Type: files; Name: "{app}\twindesk-desktop.exe"
 
 [Icons]
-Name: "{commonprograms}\TwinDesk"; Filename: "{app}\TwinDesk.exe"; IconFilename: "{app}\TwinDesk.ico"; AppUserModelID: "org.twindesk.rust"
+Name: "{commonprograms}\TwinDesk"; Filename: "{app}\TwinDesk.exe"; WorkingDir: "{app}"; IconFilename: "{app}\TwinDesk.exe"; IconIndex: 0; AppUserModelID: "org.twindesk.rust"
 
 [Run]
 Filename: "{app}\TwinDesk.exe"; Description: "Launch TwinDesk"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: CanLaunch
@@ -226,6 +226,25 @@ begin
     RegWriteStringValue(HKCU, RunKey, Name, NewPath);
 end;
 
+procedure NotifyShell(Event, Flags: Integer; Path: String; Reserved: Integer);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+procedure RefreshApplicationIcons();
+const
+  SHCNE_UPDATEITEM = $2000;
+  SHCNF_PATHW = $0005;
+  SHCNF_FLUSHNOWAIT = $3000;
+var
+  Flags: Integer;
+begin
+  { Existing pins may still use the separate .ico. Notify only these files,
+    never invalidate the global cache or edit the user's taskbar pins. }
+  Flags := SHCNF_PATHW or SHCNF_FLUSHNOWAIT;
+  NotifyShell(SHCNE_UPDATEITEM, Flags, ExpandConstant('{app}\TwinDesk.exe'), 0);
+  NotifyShell(SHCNE_UPDATEITEM, Flags, ExpandConstant('{app}\TwinDesk.ico'), 0);
+  NotifyShell(SHCNE_UPDATEITEM, Flags, ExpandConstant('{commonprograms}\TwinDesk.lnk'), 0);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if (CurStep = ssInstall) and IsUpgrade then SavePayload();
@@ -242,6 +261,7 @@ begin
     UpdateLogin(LegacyLogin, False);
     UpdateLogin(LegacyName, False);
     UpdateLogin(LoginName, False);
+    RefreshApplicationIcons();
   end;
 end;
 
