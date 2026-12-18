@@ -9,6 +9,7 @@ mod transfer;
 
 use crate::paths;
 use anyhow::{Result, anyhow, ensure};
+pub use disk::Version;
 use disk::{Catalog, Index, Scan};
 use flume::{Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,7 @@ pub struct Settings {
     sync: Option<PathBuf>,
     sync_id: String,
     pub follow_removals: bool,
+    pub keep_versions: bool,
     #[serde(skip)]
     receive: bool,
 }
@@ -93,6 +95,7 @@ impl Settings {
             self.sync = Some(root);
             self.sync_id = token();
             self.follow_removals = false;
+            self.keep_versions = false;
         } else {
             self.share = Some(root);
         }
@@ -104,6 +107,7 @@ impl Settings {
             self.sync = None;
             self.sync_id.clear();
             self.follow_removals = false;
+            self.keep_versions = false;
         } else {
             self.share = None;
         }
@@ -135,6 +139,7 @@ pub struct View {
     pub sync_status: String,
     pub follow_removals: bool,
     pub mounted: bool,
+    pub reused_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +169,8 @@ enum Message {
         sync: Option<String>,
         #[serde(default)]
         removals: bool,
+        #[serde(default)]
+        block_bytes: usize,
     },
     #[serde(rename = "folder.list")]
     List { epoch: String },
@@ -187,7 +194,11 @@ enum Message {
         sync: bool,
         path: String,
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocks: Option<String>,
     },
+    #[serde(rename = "folder.reuse")]
+    Reuse { id: String, seq: u64 },
     #[serde(rename = "folder.chunk")]
     Chunk { id: String, seq: u64, data: String },
     #[serde(rename = "folder.credit")]
@@ -221,6 +232,8 @@ struct Session {
     remote: String,
     remote_sync: Option<String>,
     remote_removals: bool,
+    remote_delta: bool,
+    full_only: bool,
     share: Listing,
     sync: Listing,
     index: Option<Index>,
@@ -258,6 +271,8 @@ impl Session {
         self.read = None;
         self.mount = None;
         self.view.mounted = false;
+        self.view.reused_bytes = 0;
+        self.full_only = false;
         self.share = Listing::default();
         self.sync = Listing::default();
         self.index = None;
@@ -291,6 +306,7 @@ impl Session {
             epoch: self.epoch.clone(),
             share,
             removals: sync.is_some() && self.settings.follow_removals,
+            block_bytes: if sync.is_some() { transfer::REGION } else { 0 },
             sync,
         });
     }
@@ -400,12 +416,19 @@ impl Session {
 
     fn pull(&mut self, entry: Entry, root: PathBuf, sync: bool) -> Result<()> {
         let local = sync.then(|| self.sync.published.get(&entry.path)).flatten();
-        let down = Download::new(root, entry, local, sync)?;
+        let mut down = Download::new(root, entry, local, sync)?;
+        down.keep_versions = sync && self.settings.keep_versions;
+        let blocks = if self.remote_delta && !self.full_only {
+            down.signatures()
+        } else {
+            None
+        };
         self.wire.push_back(Message::Get {
             epoch: self.remote.clone(),
             sync,
             id: down.id.clone(),
             path: down.entry.path.clone(),
+            blocks,
         });
         self.down = Some(down);
         self.view.busy = true;
@@ -421,6 +444,7 @@ impl Session {
                 share,
                 sync,
                 removals,
+                block_bytes,
             } if valid_id(&epoch)
                 && epoch != self.remote
                 && sync.as_deref().is_none_or(valid_id)
@@ -432,6 +456,7 @@ impl Session {
                 self.remote = epoch;
                 self.remote_sync = sync;
                 self.remote_removals = removals;
+                self.remote_delta = block_bytes == transfer::REGION;
                 self.view.supported = true;
                 self.view.share = share;
                 self.start();
@@ -514,28 +539,27 @@ impl Session {
                 sync,
                 path,
                 id,
+                blocks,
             } if epoch == self.epoch && valid_id(&id) => {
                 let listing = if sync { &self.sync } else { &self.share };
                 let source = self.root(sync).zip(listing.published.get(&path));
                 if self.up.is_none()
                     && let Some((root, item)) = source
-                    && let Ok(up) = Upload::new(id.clone(), root, item, sync)
+                    && let Ok(mut up) = Upload::new(id.clone(), root, item, sync)
                 {
+                    if self.remote_delta
+                        && sync
+                        && let Some(blocks) = blocks
+                    {
+                        up.compare_blocks(item, &blocks);
+                    }
                     self.up = Some(up);
                 } else {
                     self.wire.push_back(Message::Stop { id });
                 }
             }
-            Message::Chunk { id, seq, data } if self.down.as_ref().is_some_and(|d| d.id == id) => {
-                if self.down.as_mut().unwrap().write(seq, data).is_err() {
-                    self.failed();
-                } else if (seq + 1).is_multiple_of(4) {
-                    self.wire.push_back(Message::Credit {
-                        id,
-                        received: seq + 1,
-                    });
-                }
-            }
+            Message::Chunk { id, seq, data } => self.block(id, seq, Some(data))?,
+            Message::Reuse { id, seq } => self.block(id, seq, None)?,
             Message::Credit { id, received } => {
                 if let Some(up) = self.up.as_mut().filter(|u| u.id == id) {
                     up.credit(received);
@@ -543,7 +567,7 @@ impl Session {
             }
             Message::End { id, sha256 } if self.down.as_ref().is_some_and(|d| d.id == id) => {
                 if self.down.as_mut().unwrap().finish(sha256).is_err() {
-                    self.failed();
+                    self.retry_full()?;
                 }
             }
             Message::Stop { id } => {
@@ -572,6 +596,45 @@ impl Session {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, id: String, seq: u64, data: Option<String>) -> Result<()> {
+        let Some(down) = self.down.as_mut().filter(|d| d.id == id) else {
+            return Ok(());
+        };
+        let result = match data {
+            Some(bytes) => down.write(seq, bytes),
+            None => down.reuse(seq),
+        };
+        if result.is_err() {
+            self.retry_full()?;
+        } else if (seq + 1).is_multiple_of(4) {
+            self.wire.push_back(Message::Credit {
+                id,
+                received: seq + 1,
+            });
+        }
+        Ok(())
+    }
+
+    // Replay at most once, with a fresh ID and a fresh empty staging file.
+    // Never retry a remote stop, a timeout, cancellation or a changed grant.
+    fn retry_full(&mut self) -> Result<()> {
+        if !self.down.as_ref().is_some_and(Download::incremental) {
+            self.failed();
+            return Ok(());
+        }
+        let down = self.down.take().unwrap();
+        self.wire.push_back(Message::Stop { id: down.id });
+        self.full_only = true;
+        self.view.busy = false;
+        self.notify("增量校验未通过，正在重新接收完整文件");
+        if let Err(e) = self.pull(down.entry, self.root(true).unwrap().to_owned(), true) {
+            self.skipped += 1;
+            self.report();
+            return Err(e);
         }
         Ok(())
     }
@@ -763,6 +826,7 @@ impl Session {
                 let id = down.id.clone();
                 let entry = down.entry.clone();
                 let sync = down.sync;
+                let reused = down.reused;
                 if let Some(reply) = self.read.take() {
                     self.wire.push_back(Message::Done { id });
                     let _ = reply.try_send(down.into_verified_file()?);
@@ -772,6 +836,8 @@ impl Session {
                         Ok((target, conflict)) => {
                             self.wire.push_back(Message::Done { id });
                             if sync {
+                                self.view.reused_bytes =
+                                    self.view.reused_bytes.saturating_add(reused);
                                 let index = self.index.as_mut().unwrap();
                                 index.record(&entry);
                                 index.flush()?;

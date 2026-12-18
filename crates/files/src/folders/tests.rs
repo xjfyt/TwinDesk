@@ -11,6 +11,10 @@ struct Pair {
     bv: Receiver<View>,
     jobs: Vec<thread::JoinHandle<Result<()>>>,
     gets: usize,
+    chunks: usize,
+    reused: usize,
+    legacy: bool,
+    corrupt_ref: bool,
 }
 
 impl Pair {
@@ -35,6 +39,10 @@ impl Pair {
             bv,
             jobs,
             gets: 0,
+            chunks: 0,
+            reused: 0,
+            legacy: false,
+            corrupt_ref: false,
         }
     }
 
@@ -43,9 +51,18 @@ impl Pair {
         let (mut left, mut right) = (View::default(), View::default());
         loop {
             for (rx, tx) in [(&self.ax, &self.b), (&self.bx, &self.a)] {
-                for frame in rx.drain() {
+                for mut frame in rx.drain() {
                     assert!(serde_json::to_vec(&frame).unwrap().len() <= 128 * 1024);
                     self.gets += usize::from(frame["t"] == "folder.get");
+                    self.chunks += usize::from(frame["t"] == "folder.chunk");
+                    self.reused += usize::from(frame["t"] == "folder.reuse");
+                    if self.legacy && frame["t"] == "folder.hello" {
+                        frame.as_object_mut().unwrap().remove("block_bytes");
+                    }
+                    if self.corrupt_ref && frame["t"] == "folder.reuse" {
+                        frame["seq"] = serde_json::json!(444);
+                        self.corrupt_ref = false;
+                    }
                     tx.send_timeout(Command::Wire(frame), Duration::from_secs(1))
                         .unwrap();
                 }
@@ -73,6 +90,62 @@ impl Pair {
             job.join().unwrap().unwrap();
         }
     }
+}
+
+#[test]
+fn incremental_sync_preserves_versions_and_falls_back_without_overwriting() {
+    use super::transfer::REGION;
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (mut a, mut b) = (
+        grant("right", left.path(), true),
+        grant("left", right.path(), true),
+    );
+    a.keep_versions = true;
+    b.keep_versions = true;
+    let lhs = left.path().join("report.bin");
+    let rhs = right.path().join("report.bin");
+    let original = vec![0x41; 3 * REGION + 11];
+    fs::write(&lhs, &original).unwrap();
+    fs::write(&rhs, &original).unwrap();
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|l, r| l.sync_status.contains("完成") && r.sync_status.contains("完成"));
+    pair.stop();
+
+    let mut data = original.clone();
+    for pass in 0..3 {
+        data[REGION + 123] += 1;
+        fs::write(&lhs, &data).unwrap();
+        let mut pair = Pair::start(&a, &b);
+        pair.corrupt_ref = pass == 1;
+        pair.legacy = pass == 2;
+        pair.until(|_, r| {
+            !r.busy && r.sync_status.contains("完成") && fs::read(&rhs).unwrap() == data
+        });
+        match pass {
+            0 => {
+                assert_eq!(pair.reused, 2);
+                assert_eq!(pair.chunks, 9);
+            }
+            1 => assert_eq!(pair.gets, 2),
+            _ => {
+                assert_eq!(pair.reused, 0);
+                assert_eq!(pair.chunks, 25);
+            }
+        }
+        pair.stop();
+    }
+    let versions = b.versions().unwrap();
+    assert_eq!(versions.len(), 3);
+    let mut restored = Vec::new();
+    for version in versions {
+        assert!(version.restore_copy(&a).is_err());
+        let target = version.restore_copy(&b).unwrap();
+        assert_ne!(target, rhs);
+        restored.push(fs::read(target).unwrap()[REGION + 123]);
+    }
+    restored.sort();
+    assert_eq!(restored, [0x41, 0x42, 0x43]);
+    assert_eq!(fs::read(&rhs).unwrap(), data);
 }
 
 fn grant(peer: &str, dir: &Path, sync: bool) -> Settings {
@@ -236,6 +309,7 @@ fn peer_gate_limits_and_no_unsolicited_writes() {
             sync: true,
             path: "../x".into(),
             id: token(),
+            blocks: None,
         })
         .unwrap();
     assert!(session.up.is_none() && session.down.is_none() && contents(dir.path()).is_empty());

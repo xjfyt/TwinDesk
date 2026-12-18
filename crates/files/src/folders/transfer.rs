@@ -4,11 +4,14 @@ use disk::Item;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
 };
 use tempfile::NamedTempFile;
 
 const BLOCK: usize = 64 * 1024;
+// 1 GiB / 512 KiB * 32 bytes, base64-encoded, fits in a single GET.
+pub(super) const REGION: usize = 512 * 1024;
+const MAX_DIGESTS: usize = (MAX_FILE as usize / REGION) * 32;
 
 pub(super) struct Upload {
     pub id: String,
@@ -19,6 +22,7 @@ pub(super) struct Upload {
     file: File,
     seq: u64,
     acked: u64,
+    same: Vec<bool>,
     hash: Sha256,
     remaining: u64,
 }
@@ -34,9 +38,28 @@ impl Upload {
             file: item.open(root)?,
             seq: 0,
             acked: 0,
+            same: Vec::new(),
             hash: Sha256::new(),
             remaining: item.entry.size,
         })
+    }
+
+    pub fn compare_blocks(&mut self, item: &Item, encoded: &str) {
+        if !self.sync || encoded.is_empty() || encoded.len() > MAX_DIGESTS.div_ceil(3) * 4 {
+            return;
+        }
+        let Ok(raw) = STANDARD.decode(encoded) else {
+            return;
+        };
+        if raw.len() > MAX_DIGESTS || !raw.len().is_multiple_of(32) {
+            return;
+        }
+        self.same = item
+            .blocks
+            .iter()
+            .zip(raw.as_chunks::<32>().0)
+            .map(|(a, b)| a == b)
+            .collect();
     }
 
     pub fn credit(&mut self, received: u64) {
@@ -60,11 +83,19 @@ impl Upload {
             return Ok(Message::End { id, sha256 });
         }
         let seq = self.seq;
-        let mut buf = vec![0; self.remaining.min(BLOCK as u64) as usize];
+        let offset = self.entry.size - self.remaining;
+        let same = offset.is_multiple_of(REGION as u64)
+            && self.remaining >= REGION as u64
+            && self.same.get(offset as usize / REGION) == Some(&true);
+        let len = if same { REGION } else { BLOCK };
+        let mut buf = vec![0; self.remaining.min(len as u64) as usize];
         self.file.read_exact(&mut buf)?;
         self.hash.update(&buf);
         self.seq += 1;
         self.remaining -= buf.len() as u64;
+        if same {
+            return Ok(Message::Reuse { id, seq });
+        }
         Ok(Message::Chunk {
             id,
             seq,
@@ -86,6 +117,10 @@ pub(super) struct Download {
     remaining: u64,
     finished: bool,
     check: Option<(File, u64, Sha256)>,
+    basis: Option<File>,
+    pub reused: u64,
+    pub keep_versions: bool,
+    backup: Option<NamedTempFile>,
 }
 
 impl Download {
@@ -110,15 +145,69 @@ impl Download {
             sync,
             finished: false,
             check: None,
+            basis: None,
+            reused: 0,
+            keep_versions: false,
+            backup: None,
         })
+    }
+
+    pub fn signatures(&mut self) -> Option<String> {
+        let old = self.local.as_ref()?;
+        let count = old.blocks.len().min(self.entry.size as usize / REGION);
+        if !self.sync || count == 0 {
+            return None;
+        }
+        self.basis = Some(old.open(&self.root).ok()?);
+        Some(STANDARD.encode(old.blocks[..count].as_flattened()))
+    }
+
+    pub fn incremental(&self) -> bool {
+        self.basis.is_some()
+    }
+
+    /// A reference always means exactly the next aligned block. A peer
+    /// cannot supply a local offset, a length, or another file's path.
+    pub fn reuse(&mut self, seq: u64) -> Result<()> {
+        let offset = self.entry.size - self.remaining;
+        ensure!(
+            !self.finished
+                && self.seq == seq
+                && offset.is_multiple_of(REGION as u64)
+                && self.remaining >= REGION as u64
+        );
+        let old = self
+            .local
+            .as_ref()
+            .ok_or_else(|| anyhow!("缺少本机基准文件"))?;
+        let expected = old
+            .blocks
+            .get(offset as usize / REGION)
+            .ok_or_else(|| anyhow!("块偏移无效"))?;
+        let basis = self
+            .basis
+            .as_mut()
+            .ok_or_else(|| anyhow!("未协商增量同步"))?;
+        let mut buf = vec![0; REGION];
+        basis.seek(SeekFrom::Start(offset))?;
+        basis.read_exact(&mut buf)?;
+        let actual: [u8; 32] = Sha256::digest(&buf).into();
+        ensure!(actual == *expected, "本机基准文件已改变");
+        self.append(&buf)?;
+        self.reused += REGION as u64;
+        Ok(())
     }
 
     pub fn write(&mut self, seq: u64, data: String) -> Result<()> {
         ensure!(!self.finished && self.seq == seq && data.len() <= BLOCK.div_ceil(3) * 4);
         let bytes = STANDARD.decode(data)?;
         ensure!(!bytes.is_empty() && bytes.len() == self.remaining.min(BLOCK as u64) as usize);
-        self.temp.write_all(&bytes)?;
-        self.hash.update(&bytes);
+        self.append(&bytes)
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        self.temp.write_all(bytes)?;
+        self.hash.update(bytes);
         self.seq += 1;
         self.remaining -= bytes.len() as u64;
         self.at = Instant::now();
@@ -133,6 +222,9 @@ impl Download {
                 && sha256 == format!("{:x}", self.hash.clone().finalize())
         );
         self.temp.as_file().sync_all()?;
+        // Windows may deny atomic replacement while our basis handle is
+        // open. Reopen via Item::open for the final independent check.
+        self.basis = None;
         self.finished = true;
         // Check the actual current content, not just mtime, before replacing
         // any version previously observed as a common ancestor.
@@ -140,6 +232,9 @@ impl Download {
             && !old.entry.changed
         {
             self.check = Some((old.open(&self.root)?, old.entry.size, Sha256::new()));
+            if self.keep_versions {
+                self.backup = Some(NamedTempFile::new_in(&self.root)?);
+            }
         }
         Ok(())
     }
@@ -159,7 +254,12 @@ impl Download {
         if let Some((file, remaining, hash)) = &mut self.check {
             let n = (*remaining).min(256 * 1024) as usize;
             let mut buf = vec![0; n];
-            if file.read_exact(&mut buf).is_err() {
+            if file.read_exact(&mut buf).is_err()
+                || self
+                    .backup
+                    .as_mut()
+                    .is_some_and(|backup| backup.write_all(&buf).is_err())
+            {
                 self.local.as_mut().unwrap().entry.changed = true;
                 self.check = None;
                 return true;
@@ -219,6 +319,11 @@ impl Download {
                 // under a visible name and is picked up on the next scan.
                 self.temp.persist_noclobber(&target)?;
                 return Ok((target, true));
+            }
+            if let Some(backup) = self.backup {
+                backup.as_file().sync_all()?;
+                backup.persist_noclobber(old.archive_target(&self.root)?)?;
+                old.open(&self.root)?;
             }
             self.temp.persist(&target)?;
         } else {
