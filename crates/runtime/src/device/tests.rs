@@ -178,15 +178,17 @@ fn both_directions_require_the_same_app_and_revocation_stops_delivery() {
     b.wire(ab.recv().unwrap()).unwrap();
     assert!(b.view.offered.contains(&app));
     a.wire(ba.recv().unwrap()).unwrap();
-    a.local(native::Event::Notification(app.clone())).unwrap();
+    a.local(native::Event::Notification(app.clone(), String::new()))
+        .unwrap();
     assert!(ab.is_empty());
     b.settings.receive_apps.insert(app.clone());
     b.policy().unwrap();
     a.wire(ba.recv().unwrap()).unwrap();
-    a.local(native::Event::Notification("other".into()))
+    a.local(native::Event::Notification("other".into(), String::new()))
         .unwrap();
     assert!(ab.is_empty());
-    a.local(native::Event::Notification(app.clone())).unwrap();
+    a.local(native::Event::Notification(app.clone(), String::new()))
+        .unwrap();
     let item = ab.recv().unwrap();
     assert_eq!(item, json!({"t":"notify.item","app":app,"seq":1}));
     // Suppress real system pop-ups in this protocol test.
@@ -202,8 +204,46 @@ fn both_directions_require_the_same_app_and_revocation_stops_delivery() {
     for m in ba.try_iter() {
         a.wire(m).unwrap();
     }
-    a.local(native::Event::Notification(app)).unwrap();
+    a.local(native::Event::Notification(app, String::new()))
+        .unwrap();
     assert!(ab.is_empty());
+}
+
+#[test]
+fn links_and_notification_previews_require_local_opt_in() {
+    for invalid in [
+        "file:///path",
+        "javascript:void(0)",
+        "https://me:secret@example.org",
+        "https://a/\nx",
+    ] {
+        assert!(web_link(invalid).is_none());
+    }
+    let (mut b, _) = pair(Settings::default());
+    let message = json!({"t":"device.handoff","url":"https://example.org/v#t=62"});
+    b.wire(message.clone()).unwrap();
+    assert!(b.view.link.is_none());
+    b.settings.receive_links = true;
+    b.wire(message).unwrap();
+    assert_eq!(b.view.link.as_deref(), Some("https://example.org/v#t=62"));
+    let app = "com.example.chat".to_string();
+    b.settings.receive_notifications = true;
+    b.settings.quiet = true;
+    b.settings.receive_apps.insert(app.clone());
+    b.view.offered.insert(app.clone());
+    let item = |seq| json!({"t":"notify.item","app":app,"seq":seq,"preview":"hello\nworld"});
+    b.wire(item(1)).unwrap();
+    assert_eq!(b.view.recent[0].1, "");
+    b.settings.receive_preview = true;
+    b.wire(item(2)).unwrap();
+    assert_eq!(b.view.recent[0].1, "helloworld");
+    assert!(b.popup_at.is_none());
+    b.settings.priority_only = true;
+    b.wire(item(3)).unwrap();
+    assert_eq!(b.view.received, 2);
+    b.settings.priority_apps.insert(app.clone());
+    b.wire(item(4)).unwrap();
+    assert_eq!(b.view.received, 3);
 }
 
 #[test]

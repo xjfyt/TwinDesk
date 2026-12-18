@@ -39,9 +39,15 @@ impl Desktop {
                         ),
                     )),
             )
+            .child(rows(dark, [
+                self.device_toggle("发送通知预览", |p| &mut p.device.send_preview, cx),
+                self.device_toggle("显示对方的通知预览", |p| &mut p.device.receive_preview, cx),
+                self.device_toggle("只接收优先应用", |p| &mut p.device.priority_only, cx),
+                self.device_toggle("勿扰 · 仅在这里显示", |p| &mut p.device.quiet, cx),
+            ]))
             .child(hint(
                 dark,
-                "双方都选中同一应用后才同步。只发送应用标识和新通知序号，隐藏标题、正文与验证码。",
+                "双方都选中同一应用后才同步。双方开启预览后，标题和正文可能含验证码，最多显示 180 个字符。",
             ));
         if !v.ready {
             body = body.child(note(
@@ -112,12 +118,16 @@ impl Desktop {
                     v.received
                 ),
             )));
-            for id in &v.recent {
+            for (id, body) in &v.recent {
                 recent = recent.child(divider(dark)).child(
                     line()
                         .child(dot(rgb(ACCENT), 6.))
                         .child(div().flex_1().min_w_0().truncate().child(id.clone()))
-                        .child(hint(dark, "有新通知")),
+                        .child(if body.is_empty() {
+                            hint(dark, "有新通知")
+                        } else {
+                            literal_hint(dark, body.clone()).flex_1().min_w_0()
+                        }),
                 );
             }
             body = body.child(titled("最近通知", recent));
@@ -174,6 +184,9 @@ impl Desktop {
                             };
                             if !*checked {
                                 set.remove(&app_id);
+                                if !sending {
+                                    prefs.device.priority_apps.remove(&app_id);
+                                }
                             } else if set.len() < device::MAX_APPS {
                                 set.insert(app_id.clone());
                             }
@@ -182,6 +195,35 @@ impl Desktop {
                     );
                 }));
             let mut item = line().child(div().flex_1().min_w_0().child(id.clone()));
+            if !sending && on {
+                let priority = p.priority_apps.contains(id);
+                let app_id = id.clone();
+                item = item.child(
+                    button(
+                        ("mark-priority", index),
+                        if priority {
+                            "取消优先"
+                        } else {
+                            "设为优先"
+                        },
+                    )
+                    .disabled(self.saving || state.mode != Mode::Home)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if app.state.session == epoch && app.state.mode == Mode::Home {
+                            app.save(
+                                |p| {
+                                    if priority {
+                                        p.device.priority_apps.remove(&app_id);
+                                    } else if p.device.receive_apps.contains(&app_id) {
+                                        p.device.priority_apps.insert(app_id.clone());
+                                    }
+                                },
+                                cx,
+                            );
+                        }
+                    })),
+                );
+            }
             if sending && on {
                 item = item.child(hint(
                     dark,

@@ -56,6 +56,85 @@ impl Desktop {
         )
     }
 
+    fn handoff(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        use gpui_kit::component::input::{Input, InputState};
+        let state = &self.state;
+        let epoch = state.session;
+        let draft = window.use_keyed_state(("handoff", epoch as usize), cx, |window, cx| {
+            InputState::new(window, cx).placeholder(tr("粘贴网页、在线文档或带进度的视频链接"))
+        });
+        let mut pane = card(dark)
+            .child(self.device_toggle("允许接收链接", |p| &mut p.device.receive_links, cx))
+            .child(
+                line()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&draft).small().cleanable(true)),
+                    )
+                    .child(
+                        button("send-link", "发送链接")
+                            .disabled(!state.device.peer_links || state.mode != Mode::Home)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let current = app.runtime.snapshot();
+                                if current.session != epoch
+                                    || current.mode != Mode::Home
+                                    || !current.device.peer_links
+                                {
+                                    return;
+                                }
+                                let Some(url) = device::web_link(&draft.read(cx).value()) else {
+                                    app.message = "请使用有效的 HTTP 或 HTTPS 链接".into();
+                                    cx.notify();
+                                    return;
+                                };
+                                app.action(Action::Handoff(Some(url)), cx);
+                                draft.update(cx, |input, cx| input.set_value("", window, cx));
+                            })),
+                    ),
+            );
+        if !state.device.peer_links {
+            pane = pane.child(hint(dark, "请让对方开启「允许接收链接」。"));
+        } else if !state.device.link_status.is_empty() {
+            pane = pane.child(hint(dark, state.device.link_status));
+        }
+        if let Some(url) = state.device.link.clone() {
+            let host = url.split('/').nth(2).unwrap_or_default().to_owned();
+            pane = pane
+                .child(divider(dark))
+                .child(literal_hint(dark, url.clone()))
+                .child(
+                    line()
+                        .child(div().flex_1().min_w_0().truncate().child(host))
+                        .child(button("drop-link", "忽略").on_click(cx.listener(
+                            move |app, _, _, cx| {
+                                if app.state.session == epoch {
+                                    app.action(Action::Handoff(None), cx);
+                                }
+                            },
+                        )))
+                        .child(
+                            button("open-link", "在浏览器打开")
+                                .disabled(state.mode != Mode::Home)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    let current = app.runtime.snapshot();
+                                    if current.mode == Mode::Home
+                                        && current.session == epoch
+                                        && current.device.link.as_ref() == Some(&url)
+                                        && current.settings.device.receive_links
+                                        && current.peer.is_some()
+                                    {
+                                        cx.open_url(&url);
+                                        app.action(Action::Handoff(None), cx);
+                                    }
+                                })),
+                        ),
+                );
+        }
+        pane
+    }
+
     pub(super) fn overview(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let v = &state.device;
@@ -149,7 +228,9 @@ impl Desktop {
             }
             computers = computers.child(hint(dark, link).pb(px(10.)));
         }
-        let mut body = stack().child(computers);
+        let mut body = stack()
+            .child(computers)
+            .child(titled("任务接续", self.handoff(dark, window, cx)));
         if v.ready {
             body = body.child(titled("操作对方电脑", self.quick_actions(dark, window, cx)));
         }

@@ -26,6 +26,12 @@ pub struct Settings {
     pub wake_addresses: Vec<[u8; 6]>,
     pub send_notifications: bool,
     pub receive_notifications: bool,
+    pub send_preview: bool,
+    pub receive_preview: bool,
+    pub quiet: bool,
+    pub priority_only: bool,
+    pub priority_apps: Apps,
+    pub receive_links: bool,
     pub send_apps: Apps,
     pub receive_apps: Apps,
 }
@@ -40,6 +46,12 @@ impl Default for Settings {
             wake_addresses: Vec::new(),
             send_notifications: false,
             receive_notifications: false,
+            send_preview: false,
+            receive_preview: false,
+            quiet: false,
+            priority_only: false,
+            priority_apps: Apps::new(),
+            receive_links: false,
             send_apps: Apps::new(),
             receive_apps: Apps::new(),
         }
@@ -47,6 +59,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn allows(&self, id: &str) -> bool {
+        self.receive_notifications
+            && self.receive_apps.contains(id)
+            && (!self.priority_only || self.priority_apps.contains(id))
+    }
+
     pub fn needs_helper(&self) -> bool {
         self.share_status
             || self.allow_audio
@@ -87,7 +105,11 @@ pub struct View {
     pub offered: Apps,
     pub sent: u32,
     pub received: u32,
-    pub recent: Vec<String>,
+    pub recent: Vec<(String, String)>,
+    pub peer_preview: bool,
+    pub peer_links: bool,
+    pub link: Option<String>,
+    pub link_status: &'static str,
     pub notice: &'static str,
 }
 
@@ -115,11 +137,35 @@ impl Action {
 pub enum Command {
     Settings(Settings),
     Act(Action),
+    Handoff(Option<String>),
     Wire(Value),
 }
 
-// No executable paths, site URLs, display names, control characters or
-// notification text. Exclude the local popup providers on both platforms.
+// Strip controls and bidirectional overrides before displaying a preview.
+fn preview(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(180)
+        .collect()
+}
+
+pub fn web_link(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.len() > 2048 || raw.contains(['\\', '\r', '\n', '\t']) {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "https" | "http")
+        && url.has_host()
+        && url.password().is_none()
+        && url.username().is_empty()
+        && url.as_str().len() <= 2048)
+        .then(|| url.to_string())
+}
+
+// Only stable application identifiers. Exclude local popup providers.
 fn app_id(s: &str) -> bool {
     if s.is_empty() || s.len() > 128 {
         return false;
@@ -147,6 +193,12 @@ fn apps(v: &Value) -> Option<Apps> {
 }
 
 fn filter(settings: &mut Settings) {
+    settings
+        .priority_apps
+        .retain(|id| settings.receive_apps.contains(id) && app_id(id));
+    if settings.priority_apps.len() > MAX_APPS {
+        settings.priority_apps.clear();
+    }
     for list in [&mut settings.send_apps, &mut settings.receive_apps] {
         list.retain(|id| app_id(id));
         if list.len() > MAX_APPS {
@@ -226,9 +278,10 @@ impl Session {
             .view
             .offered
             .intersection(&p.receive_apps)
+            .filter(|id| p.allows(id))
             .cloned()
             .collect();
-        self.send(json!({"t":"notify.policy","receive":p.receive_notifications,"offer":offer,"accept":accept}))
+        self.send(json!({"t":"notify.policy","receive":p.receive_notifications,"preview":p.receive_notifications && p.receive_preview,"links":p.receive_links,"offer":offer,"accept":accept}))
     }
 
     fn configure(&mut self, mut next: Settings) -> Result<()> {
@@ -245,7 +298,15 @@ impl Session {
             self.view.recent.clear();
             self.view.notice = "";
         }
-        self.view.recent.retain(|id| p.receive_apps.contains(id));
+        self.view.recent.retain(|(id, _)| p.allows(id));
+        if !p.receive_preview {
+            for (_, body) in &mut self.view.recent {
+                body.clear();
+            }
+        }
+        if !p.receive_links {
+            self.view.link = None;
+        }
         if !self.view.ready {
             return Ok(());
         }
@@ -255,6 +316,8 @@ impl Session {
         // Closing the helper ends the watcher and discards queued private events.
         if old.needs_helper() != self.settings.needs_helper()
             || old.send_notifications != self.settings.send_notifications
+            || old.send_preview != self.settings.send_preview
+            || old.send_apps != self.settings.send_apps
             || old.allow_audio && !self.settings.allow_audio
             || old.allow_power && !self.settings.allow_power
         {
@@ -322,7 +385,9 @@ impl Session {
         status.muted = self.view.local.muted;
         self.view.local = status;
         if self.helper.is_none() {
-            self.helper = native::Helper::open(self.settings.send_notifications).ok();
+            self.helper =
+                native::Helper::open(self.settings.send_notifications, self.settings.send_preview)
+                    .ok();
         }
         if let Some(h) = &self.helper {
             if h.audio(false) {
@@ -361,7 +426,7 @@ impl Session {
             }
             native::Event::Done(ok) => self.finish(ok)?,
             native::Event::Readable(ok) => self.view.readable = Some(ok),
-            native::Event::Notification(id) => {
+            native::Event::Notification(id, body) => {
                 let p = &self.settings;
                 if !p.send_notifications || self.view.readable != Some(true) || !app_id(&id) {
                     return Ok(());
@@ -374,7 +439,11 @@ impl Session {
                     && self.view.allowed.contains(&id)
                 {
                     self.sequence += 1;
-                    self.send(json!({"t":"notify.item","app":id,"seq":self.sequence}))?;
+                    let mut item = json!({"t":"notify.item","app":id,"seq":self.sequence});
+                    if p.send_preview && self.view.peer_preview && !body.is_empty() {
+                        item["preview"] = Value::String(preview(&body));
+                    }
+                    self.send(item)?;
                     self.view.sent = self.view.sent.saturating_add(1);
                 }
             }
@@ -484,6 +553,11 @@ impl Session {
                     };
                 }
             }
+            "device.handoff" if self.settings.receive_links => {
+                if let Some(link) = m["url"].as_str().and_then(web_link) {
+                    self.view.link = Some(link);
+                }
+            }
             "notify.policy" => {
                 let (Some(receive), Some(mut offer), Some(mut accept)) = (
                     m["receive"].as_bool(),
@@ -501,6 +575,8 @@ impl Session {
                         && self.settings.send_apps.contains(id)
                 });
                 self.view.allowed = accept;
+                self.view.peer_preview = receive && m["preview"] == true;
+                self.view.peer_links = m["links"] == true;
                 if receive != self.view.peer_receives || self.view.offered != offer {
                     self.view.peer_receives = receive;
                     self.view.offered = offer;
@@ -512,15 +588,21 @@ impl Session {
                     && let Some(seq) = m["seq"].as_u64()
                     && seq > self.last_sequence
                     && self.view.offered.contains(id)
-                    && self.settings.receive_apps.contains(id)
+                    && self.settings.allows(id)
                 {
                     self.last_sequence = seq;
                     self.view.received = self.view.received.saturating_add(1);
-                    self.view.recent.insert(0, id.to_owned());
+                    let body = if self.settings.receive_preview {
+                        m["preview"].as_str().map(preview).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    self.view.recent.insert(0, (id.to_owned(), body));
                     self.view.recent.truncate(8);
-                    if self
-                        .popup_at
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                    if !self.settings.quiet
+                        && self
+                            .popup_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                     {
                         self.popup_at = Some(Instant::now());
                         self.view.notice = if native::popup(self.helper.as_ref()) {
@@ -575,6 +657,20 @@ pub fn run(
         }
         match next {
             Ok(Next::Port(Command::Settings(p))) => s.configure(p)?,
+            Ok(Next::Port(Command::Handoff(url))) => {
+                if let Some(url) = url {
+                    if s.view.ready
+                        && s.view.peer_links
+                        && let Some(url) = web_link(&url)
+                    {
+                        s.send(json!({"t":"device.handoff","url":url}))?;
+                        s.view.link_status = "链接已发送";
+                    }
+                } else {
+                    s.view.link = None;
+                    s.view.link_status = "";
+                }
+            }
             Ok(Next::Port(Command::Act(a))) => s.act(a)?,
             Ok(Next::Port(Command::Wire(m))) => s.wire(m)?,
             Ok(Next::Local(e)) => s.local(e)?,

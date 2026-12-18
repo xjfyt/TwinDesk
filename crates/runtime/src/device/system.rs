@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, UdpSocket};
 pub fn probe() -> Status {
     let mut status = power();
     if SUPPORTED
-        && let Ok(h) = native::Helper::open(false)
+        && let Ok(h) = native::Helper::open(false, false)
         && h.audio(false)
     {
         let deadline = Instant::now() + Duration::from_secs(3);

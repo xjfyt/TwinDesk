@@ -14,10 +14,10 @@ pub(super) enum Event {
     },
     Done(bool),
     Readable(bool),
-    Notification(String),
+    Notification(String, String),
 }
 
-// Skip title/body, icon, microphone, device names, error strings and all
+// Skip icon, microphone, device names, error strings and all
 // unrelated events while deserializing, before crossing the reader queue.
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -26,16 +26,27 @@ struct Reply {
     event: String,
     state: String,
     app: String,
+    title: String,
+    body: String,
     ok: bool,
     readable: bool,
     volume: Option<f64>,
     muted: Option<bool>,
 }
 
-fn decode(line: &[u8]) -> Option<Event> {
+fn decode(line: &[u8], include_text: bool) -> Option<Event> {
     let r = serde_json::from_slice::<Reply>(line).ok()?;
     match r.event.as_str() {
-        "notif" if app_id(&r.app) => Some(Event::Notification(r.app)),
+        "notif" if app_id(&r.app) => Some(Event::Notification(
+            r.app,
+            if include_text {
+                preview(&format!("{} {}", r.title, r.body))
+                    .trim()
+                    .to_owned()
+            } else {
+                String::new()
+            },
+        )),
         "notifState" => Some(Event::Readable(r.state == "ok")),
         "" => match r.id.as_u64()? {
             id @ (1 | 4) => Some(Event::Audio {
@@ -70,7 +81,7 @@ impl Drop for Helper {
 }
 
 impl Helper {
-    pub fn open(watch: bool) -> Result<Self> {
+    pub fn open(watch: bool, include_text: bool) -> Result<Self> {
         let mut cmd = std::process::Command::new(settings::helper());
         #[cfg(windows)]
         {
@@ -110,7 +121,7 @@ impl Helper {
                     {
                         break;
                     }
-                    if let Some(e) = decode(&line)
+                    if let Some(e) = decode(&line, include_text)
                         && output.try_send(e).is_err()
                     {
                         break;
@@ -201,8 +212,16 @@ mod tests {
     #[test]
     fn notification_id_is_not_a_command_reply() {
         let line = br#"{"event":"notif","id":"3","title":"private","body":"secret","app":"com.example.chat"}"#;
-        assert!(matches!(decode(line), Some(Event::Notification(id)) if id == "com.example.chat"));
-        assert!(decode(br#"{"event":"notif","app":"C:\\Users\\name\\App.exe"}"#).is_none());
-        assert!(decode(br#"{"event":"notif","app":"org.twindesk.rust"}"#).is_none());
+        assert!(
+            matches!(decode(line, false), Some(Event::Notification(id, body)) if body.is_empty() && id == "com.example.chat")
+        );
+        assert!(
+            decode(
+                br#"{"event":"notif","app":"C:\\Users\\name\\App.exe"}"#,
+                false
+            )
+            .is_none()
+        );
+        assert!(decode(br#"{"event":"notif","app":"org.twindesk.rust"}"#, false).is_none());
     }
 }
