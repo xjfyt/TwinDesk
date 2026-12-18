@@ -14,12 +14,24 @@ use macos as platform;
 pub(super) mod windows;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(any(target_os = "linux", test))]
+mod autostart;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+mod icon;
 #[cfg(any(target_os = "macos", windows))]
 mod tray;
+#[cfg(target_os = "linux")]
+use autostart as platform;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod notifier;
 
 pub(super) struct Resident {
     #[cfg(any(target_os = "macos", windows))]
     icon: tray_icon::TrayIcon,
+    #[cfg(target_os = "linux")]
+    icon: linux::Tray,
     registered: Option<bool>,
     hint: Option<String>,
     busy: bool,
@@ -45,11 +57,18 @@ impl Resident {
         #[cfg(target_os = "macos")]
         macos::app_menu(window, cx);
 
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         {
+            #[cfg(any(target_os = "macos", windows))]
             let icon = tray::install(window, cx)?;
+            #[cfg(target_os = "linux")]
+            let icon = linux::install(window, cx);
             cx.observe_window_activation(window, |app, window, cx| {
                 if window.is_window_active() {
+                    #[cfg(target_os = "linux")]
+                    if let Some(r) = &app.resident {
+                        r.icon.activated();
+                    }
                     app.sync_login(None, cx);
                 }
             })
@@ -68,7 +87,7 @@ impl Resident {
                 busy: false,
             })
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
             window.on_window_should_close(cx, |_, cx| {
                 cx.quit();
@@ -79,9 +98,22 @@ impl Resident {
     }
 
     pub(super) fn localize(&self) {
+        #[cfg(target_os = "linux")]
+        self.icon.localize();
         #[cfg(any(target_os = "macos", windows))]
         if let Some(menu) = tray::menu() {
             self.icon.set_menu(Some(Box::new(menu)));
+        }
+    }
+
+    pub(super) fn tray_ready(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.icon.ready()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
         }
     }
 
@@ -95,6 +127,8 @@ impl Resident {
             .on_click(cx.listener(|app, on: &bool, _, cx| app.set_launch_at_login(*on, cx)));
         let mut group = div().v_flex().child(row(label).child(toggle));
         if let Some(hint) = &self.hint {
+            #[cfg(target_os = "linux")]
+            let hint = platform::translated(hint, crate::i18n::tr(label) != label).to_owned();
             group = group.child(
                 div()
                     .text_size(px(12.))
@@ -131,12 +165,12 @@ impl Desktop {
         r.busy = true;
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
             {
                 let error = change.and_then(|enabled| platform::set_login(enabled).err());
                 (platform::login(), error)
             }
-            #[cfg(not(any(target_os = "macos", windows)))]
+            #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
             (
                 Err::<(bool, Option<&str>), String>("此平台不支持登录启动".into()),
                 None::<String>,
@@ -153,9 +187,23 @@ impl Desktop {
                 };
                 if let Some(enabled) = change {
                     if let Some(error) = error {
+                        #[cfg(target_os = "linux")]
+                        if app.state.settings.language == 1 {
+                            app.message = format!(
+                                "Could not update autostart. {}",
+                                platform::translated(&error, true)
+                            );
+                            cx.notify();
+                            return;
+                        }
                         app.message = format!("无法更改登录启动：{error}");
                     } else if r.registered != Some(enabled) {
-                        app.message = "系统未确认登录项更改，请检查启动设置。".into();
+                        app.message = if app.state.settings.language == 1 {
+                            "The system did not confirm the change. Check startup settings."
+                        } else {
+                            "系统未确认登录项更改，请检查启动设置。"
+                        }
+                        .into();
                     } else {
                         app.message.clear();
                     }

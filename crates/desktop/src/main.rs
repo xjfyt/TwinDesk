@@ -398,6 +398,8 @@ fn main() {
             })
             .detach();
             let options = WindowOptions {
+                #[cfg(target_os = "linux")]
+                app_id: Some("io.github.xjfyt.TwinDesk".into()),
                 window_bounds: Some(WindowBounds::centered(None, initial, cx)),
                 window_min_size: Some(minimum),
                 titlebar: Some(TitlebarOptions {

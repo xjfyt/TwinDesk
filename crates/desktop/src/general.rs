@@ -37,17 +37,30 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> crate::view::Sections {
         let mut startup = card(dark);
+        let ready = self.resident.as_ref().is_some_and(|r| r.tray_ready());
         if let Some(resident) = &self.resident {
-            startup = startup.child(resident.startup_row(cx)).child(self.toggle(
-                "关闭窗口后继续运行",
-                |p| &mut p.keep_running,
-                cx,
-            ));
+            startup = startup.child(resident.startup_row(cx));
+        }
+        if ready {
+            startup = startup.child(self.toggle("关闭窗口后继续运行", |p| &mut p.keep_running, cx));
         } else {
             startup = startup.child(row("后台菜单不可用，关闭窗口将退出应用"));
         }
         let placement = if cfg!(windows) {
             "从任务栏通知区域打开窗口或退出 TwinDesk。"
+        } else if cfg!(target_os = "linux") {
+            match (ready, self.state.settings.language == 1) {
+                (true, true) => {
+                    "Background mode minimizes the window. Use the tray or taskbar to restore it. Wayland may limit focus requests."
+                }
+                (true, false) => {
+                    "常驻时窗口会最小化，可从托盘或任务栏恢复。Wayland 可能限制窗口主动聚焦。"
+                }
+                (false, true) => {
+                    "A StatusNotifier tray is required for background mode. Login startup works independently."
+                }
+                (false, false) => "常驻需要桌面支持 StatusNotifier 托盘。登录启动可独立使用。",
+            }
         } else {
             "从菜单栏打开窗口或退出 TwinDesk。"
         };
