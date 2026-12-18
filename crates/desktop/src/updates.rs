@@ -1,6 +1,8 @@
 //! Local Beta checks, verified downloads and explicit Windows installer handoff.
 #[cfg(windows)]
 mod install;
+#[cfg(windows)]
+pub(crate) mod probe;
 mod release;
 mod transfer;
 
@@ -67,6 +69,7 @@ pub(super) struct Updates {
     catalog: Option<Catalog>,
     downloaded: Option<(PathBuf, String)>,
     installing: bool,
+    background_download: bool,
     message: Option<(&'static str, Option<Job>)>,
     stopping: bool,
 }
@@ -110,6 +113,12 @@ impl Updates {
 
 impl Desktop {
     fn sync_update_schedule(&mut self, cx: &mut Context<Self>) {
+        if self.updates.background_download
+            && (!self.state.settings.auto_download || !self.state.settings.auto_update)
+            && let Some(task) = &mut self.updates.running
+        {
+            task.cancel();
+        }
         let enabled =
             !self.updates.stopping && self.state.port != 0 && self.state.settings.auto_update;
         if enabled == self.updates.schedule.is_some() {
@@ -152,6 +161,7 @@ impl Desktop {
             self.updates.downloaded = None;
         }
         self.updates.message = None;
+        self.updates.background_download = false;
         let (stop, cancel) = oneshot::channel();
         let (finished, done) = oneshot::channel();
         // At most one progress event in flight, leaving a slot for completion.
@@ -190,7 +200,25 @@ impl Desktop {
                                     task.bytes = bytes;
                                 }
                             }
-                            Event::Finished(result) => app.updates.finish(result),
+                            Event::Finished(result) => {
+                                let download = app.updates.running.as_ref().is_some_and(|task| {
+                                    matches!(task.job, Job::Check { automatic: true })
+                                        && task.stop.is_some()
+                                }) && app.state.settings.auto_download
+                                    && app.state.settings.auto_update
+                                    && !app.updates.stopping;
+                                app.updates.finish(result);
+                                if download
+                                    && let Some(package) = app
+                                        .updates
+                                        .catalog
+                                        .as_ref()
+                                        .and_then(|list| list.update.clone())
+                                {
+                                    app.start_update(Job::Download(package), cx);
+                                    app.updates.background_download = app.updates.running.is_some();
+                                }
+                            }
                         }
                         cx.notify();
                     })
@@ -232,6 +260,13 @@ impl Desktop {
                 |p| &mut p.auto_update,
                 cx,
             ));
+        if self.state.settings.auto_update {
+            versions = versions.child(self.toggle(
+                "自动下载并校验新版，安装前询问",
+                |p| &mut p.auto_download,
+                cx,
+            ));
+        }
         if let Some(list) = &updates.catalog {
             let description = match (list.newer, list.update.is_some()) {
                 (false, _) if english => format!("Up to date · Latest Beta {}", list.latest),
@@ -354,7 +389,7 @@ impl Desktop {
                         ),
                     );
                 } else if self.install_blocked() {
-                    versions = versions.child(row("请先断开连接并关闭额外文件连接"));
+                    versions = versions.child(row("请先断开连接并关闭额外设备"));
                 } else {
                     versions = versions.child(
                         row("确认来源后启动安装向导").child(
@@ -379,15 +414,27 @@ impl Desktop {
         } else {
             "升级或回退前，请退出 TwinDesk，解压所选版本的 ZIP，将应用拖入「应用程序」并替换原版本。"
         };
-        div().v_flex().gap(px(10.))
+        div()
+            .v_flex()
+            .gap(px(10.))
             .child(versions)
-            .child(hint("自动检查只读取 GitHub 发布信息。选择下载后，安装包保存到本机下载目录下的 TwinDesk 文件夹。"))
+            .child(hint(
+                "自动下载默认关闭。安装包保存在下载目录的 TwinDesk 文件夹中，仍需本机确认安装。",
+            ))
             .child(tr("安装与回退"))
-            .child(card(dark).child(row("更多版本和发布说明").child(
-                Button::new("beta-releases").small().label(tr("查看 GitHub 发布记录"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(RELEASES))),
-            )))
-            .child(hint("当前安装包未经发行签名和公证。SHA-256 仅核对文件完整性，请确认来源后再安装。"))
+            .child(
+                card(dark).child(
+                    row("更多版本和发布说明").child(
+                        Button::new("beta-releases")
+                            .small()
+                            .label(tr("查看 GitHub 发布记录"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.open_url(RELEASES))),
+                    ),
+                ),
+            )
+            .child(hint(
+                "当前安装包未经发行签名和公证。SHA-256 仅核对文件完整性，请确认来源后再安装。",
+            ))
             .child(hint(install))
     }
 }

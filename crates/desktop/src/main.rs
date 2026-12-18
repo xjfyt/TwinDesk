@@ -369,6 +369,10 @@ impl Desktop {
 
 fn main() {
     #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-install")) {
+        updates::probe::run();
+    }
+    #[cfg(windows)]
     if std::env::var_os("TWINDESK_MACHINE_DIR").is_some() {
         if twindesk_runtime::run_machine().is_err() {
             std::process::exit(1);

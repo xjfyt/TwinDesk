@@ -23,7 +23,7 @@
 
 新配置默认开启双向鼠标控制、键盘跟随、文件收发、跨屏拖放、双向剪贴板与图片同步，以及系统剪贴板文件同步，仅在认证后启动共享。Windows 和 macOS 可通过系统快捷键或右键菜单复制粘贴文件。Linux 暂不提供跨屏拖放、系统剪贴板和文件快捷键，即使从其他系统带入开启的配置也不启用。文件接收位置默认在「下载」目录下的 `TwinDesk`，找不到下载目录时回退到用户主目录的 `TwinDesk`。两者都不可用时，先关闭文件接收，待用户选择绝对路径。
 
-新增 `historyShortcut`、`device.sendPreview`、`device.receivePreview`、`device.quiet`、`device.priorityOnly` 和 `device.receiveLinks`，缺省均关闭。额外文件连接使用 `file-peer/` 独立身份与配对记录，只在本机点击「添加电脑」时启动，不继承主连接的授权。暂存架只在内存保留本机路径，退出清空。
+新增 `historyShortcut`、`device.sendPreview`、`device.receivePreview`、`device.quiet`、`device.priorityOnly` 和 `device.receiveLinks`，缺省均关闭。`autoDownload` 默认关闭，仅在 `autoUpdate` 开启后自动下载新版。`companionSide` 保存额外电脑方位，默认右侧。额外连接使用 `file-peer/` 独立身份与配对记录，只在本机点击「添加电脑」时启动，不继承主连接的授权。暂存架只在内存保留本机路径，退出清空。
 
 新配置的 `device.shareStatus`（共享本机系统、电源和音量状态）默认开启，对方可在「概览」查看只读状态；`allowAudio`、`allowPower`、`shareWake`、通知发送与接收仍默认关闭，查看状态不会授予操作权限。
 
