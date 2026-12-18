@@ -68,6 +68,81 @@ pub(super) struct Parked {
     pub at: Instant,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Cached {
+    first: String,
+    root: Arc<PathBuf>,
+    tree: paths::Tree,
+    partial: Option<CachedPrefix>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedPrefix {
+    token: Uuid,
+    rel: PathBuf,
+    size: u64,
+    bytes: u64,
+    digest: String,
+}
+
+impl Parked {
+    pub(super) fn into_cache(self) -> (Cached, Option<Prefix>) {
+        let mut prefix = None;
+        let partial = self.partial.map(|p| {
+            let bytes = p.prefix.bytes();
+            let digest = p.prefix.digest().to_owned();
+            prefix = Some(p.prefix);
+            CachedPrefix {
+                token: p.token,
+                rel: p.rel,
+                size: p.size,
+                bytes,
+                digest,
+            }
+        });
+        (
+            Cached {
+                first: self.first,
+                root: self.root,
+                tree: self.tree,
+                partial,
+            },
+            prefix,
+        )
+    }
+}
+
+impl Cached {
+    pub(super) fn restore(self, file: std::fs::File, at: Instant) -> Option<Parked> {
+        if !self.root.is_absolute()
+            || !self.tree.valid_cache(&self.root)
+            || identifier(&json!(self.first)).is_none()
+        {
+            return None;
+        }
+        let partial = if let Some(p) = self.partial {
+            if p.bytes > MAX_PREFIX || p.bytes > p.size || p.size > MAX_SIZE {
+                return None;
+            }
+            Some(Partial {
+                token: p.token,
+                rel: p.rel,
+                size: p.size,
+                prefix: Prefix::from_cache(file, p.bytes, p.digest).ok()?,
+            })
+        } else {
+            None
+        };
+        Some(Parked {
+            first: self.first,
+            root: self.root,
+            tree: self.tree,
+            partial,
+            at,
+        })
+    }
+}
+
 pub(super) type Restored = std::io::Result<(Incoming, String)>;
 
 struct Restoring {

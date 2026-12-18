@@ -15,6 +15,7 @@ use uuid::Uuid;
 const ANSWER: Duration = Duration::from_secs(15);
 const MAX_BATCHES: usize = 64;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Source {
     resume_id: Uuid,
     path: PathBuf,
@@ -49,7 +50,7 @@ impl Source {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Plan {
     files: Vec<Source>,
     bytes: u64,
@@ -210,10 +211,10 @@ pub(super) enum Update {
 enum Work {
     Paths(Vec<PathBuf>),
     Resume(Retry),
-    Paste(String, Plan),
+    Paste(String, Plan, Instant),
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Retry {
     plan: Arc<Plan>,
     start: usize,
@@ -221,6 +222,27 @@ pub(super) struct Retry {
     paused: bool,
     // A lost acknowledgement is not permission to create a second copy.
     prefix_required: bool,
+}
+
+impl Retry {
+    pub(super) fn after_restart(mut self) -> Option<Self> {
+        let files = &self.plan.files;
+        if self.start >= files.len()
+            || files.len() > MAX_FILES
+            || Uuid::try_parse(&self.cont).is_err()
+            || files.iter().any(|f| {
+                !f.path.is_absolute()
+                    || paths::relative(&f.rel).is_none()
+                    || f.size > MAX_SIZE
+                    || f.modified.is_none()
+            })
+        {
+            return None;
+        }
+        // Resending after a restart requires an explicit local Continue.
+        self.paused = true;
+        Some(self)
+    }
 }
 
 enum Answer {
@@ -239,7 +261,7 @@ fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<Answer>) {
             }
         },
         Work::Resume(retry) => (retry.plan, retry.start),
-        Work::Paste(_, plan) => (Arc::new(plan), 0),
+        Work::Paste(_, plan, _) => (Arc::new(plan), 0),
     };
     let files = &plan.files[start..];
     let count = files.len();
@@ -331,7 +353,7 @@ impl Batch {
         let (kind, id, cont) = match &work {
             Work::Paths(_) => ("send", Uuid::new_v4().to_string(), None),
             Work::Resume(retry) => ("send", Uuid::new_v4().to_string(), Some(retry.cont.clone())),
-            Work::Paste(id, _) => ("paste", id.clone(), None),
+            Work::Paste(id, ..) => ("paste", id.clone(), None),
         };
         let (tx, updates) = flume::bounded(2);
         let (accepted, rx) = flume::bounded(1);
@@ -403,7 +425,8 @@ impl Queue {
     }
 
     pub fn checkpoint(&mut self) -> Option<Retry> {
-        let mut retry = if let Some(b) = self.current.take() {
+        self.pending.retain(|w| !matches!(w, Work::Paste(..)));
+        let mut retry = if let Some(b) = self.current.take().filter(|b| b.kind == "send") {
             let mut retry = b.retry?;
             retry.prefix_required |= b.phase == Phase::Confirming;
             retry
@@ -493,11 +516,19 @@ impl Queue {
     }
 
     pub fn paste(&mut self, id: String, plan: Plan, output: &mut Output) {
-        if self.current.is_some() || !self.pending.is_empty() {
+        // One waiting grant can overlap the previous batch's final ACK.
+        // Do not let it outlive the receiver's grant or block ordinary sends.
+        if self.pending.len() >= MAX_BATCHES
+            || self.pending.iter().any(|w| matches!(w, Work::Paste(..)))
+        {
             output.push(json!({"t":"fclip.gone","id":id}));
             output.status("正在传输其他文件，请稍后再复制");
         } else {
-            self.pending.push_back(Work::Paste(id, plan));
+            if self.current.is_some() {
+                output.status("当前传输结束后将发送剪贴板文件");
+            }
+            self.pending
+                .push_front(Work::Paste(id, plan, Instant::now()));
         }
     }
 
@@ -508,18 +539,27 @@ impl Queue {
             || self
                 .pending
                 .iter()
-                .any(|w| matches!(w, Work::Paste(key, _) if key == id))
+                .any(|w| matches!(w, Work::Paste(key, ..) if key == id))
     }
 
     pub fn revoke_paste(&mut self, output: &mut Output) {
+        self.revoke_grant(None, output);
+    }
+
+    pub fn revoke_grant(&mut self, grant: Option<&str>, output: &mut Output) {
         self.pending.retain(|w| {
-            if let Work::Paste(id, _) = w {
+            if let Work::Paste(id, ..) = w
+                && grant.is_none_or(|key| key == id)
+            {
                 output.push(json!({"t":"fclip.gone","id":id}));
                 return false;
             }
             true
         });
-        if self.current.as_ref().is_some_and(|b| b.kind == "paste")
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|b| b.kind == "paste" && grant.is_none_or(|key| key == b.id))
             && let Some(b) = self.current.take()
         {
             b.discard(output, true);
@@ -533,7 +573,7 @@ impl Queue {
             }
             let paths = self.pending.pop_front()?;
             let paste = match &paths {
-                Work::Paste(id, _) => Some(id.clone()),
+                Work::Paste(id, ..) => Some(id.clone()),
                 _ => None,
             };
             match Batch::start(paths) {
@@ -629,7 +669,7 @@ impl Queue {
     pub fn answer(&mut self, message: &Value, output: &mut Output) {
         if message["t"] == "files.done" && message["ok"] == false {
             self.pending
-                .retain(|w| !matches!(w, Work::Paste(id, _) if message["batch"] == *id));
+                .retain(|w| !matches!(w, Work::Paste(id, ..) if message["batch"] == *id));
         }
         let owns = self.owns(message);
         let Some(b) = &mut self.current else { return };
@@ -772,8 +812,12 @@ impl Queue {
         let matches = |r: &Retry| {
             m["cont"] == r.cont && m["id"] == r.plan.files[r.start].resume_id.to_string()
         };
-        if matches!(self.pending.front(), Some(Work::Resume(r)) if matches(r)) {
-            self.pending.pop_front();
+        if let Some(i) = self
+            .pending
+            .iter()
+            .position(|w| matches!(w, Work::Resume(r) if matches(r)))
+        {
+            self.pending.remove(i);
         } else if let Some(b) = self
             .current
             .take_if(|b| b.retry.as_ref().is_some_and(matches))
@@ -799,6 +843,16 @@ impl Queue {
     }
 
     pub fn expire(&mut self, output: &mut Output) {
+        self.pending.retain(|w| {
+            if let Work::Paste(id, _, since) = w
+                && since.elapsed() >= IDLE - ANSWER
+            {
+                output.push(json!({"t":"fclip.gone","id":id}));
+                output.status("剪贴板文件排队超时，请重新复制");
+                return false;
+            }
+            true
+        });
         if let Some(b) = &self.current {
             if b.suspended(self.paused) {
                 return;

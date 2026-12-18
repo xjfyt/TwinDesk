@@ -173,7 +173,7 @@ impl Clipboard {
         if let Some(id) = self.sending_auto.take()
             && sending.is_pasting(&id)
         {
-            sending.revoke_paste(output);
+            sending.revoke_grant(Some(&id), output);
         }
     }
 

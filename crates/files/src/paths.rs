@@ -186,13 +186,35 @@ pub fn check_parent(root: &Path, target: &Path) -> io::Result<()> {
 
 // Only directories atomically created by this batch may be reused. Thus a
 // pre-existing Photos (even a symlink) becomes Photos 2 for the entire tree.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Tree {
     dirs: HashMap<PathBuf, PathBuf>,
+    #[serde(skip)]
     created: Vec<PathBuf>,
 }
 
 impl Tree {
+    pub fn valid_cache(&self, root: &Path) -> bool {
+        self.dirs.len() <= MAX_FILES
+            && self.dirs.iter().all(|(key, path)| {
+                let normal = |p: &Path| {
+                    p.to_str().is_some_and(|rel| {
+                        relative(&rel.replace(std::path::MAIN_SEPARATOR, "/")).as_deref() == Some(p)
+                    })
+                };
+                normal(key)
+                    && path.strip_prefix(root).is_ok_and(normal)
+                    && key.parent().is_some_and(|parent| {
+                        let expected = if parent.as_os_str().is_empty() {
+                            Some(root)
+                        } else {
+                            self.dirs.get(parent).map(PathBuf::as_path)
+                        };
+                        expected.is_some() && expected == path.parent()
+                    })
+            })
+    }
+
     pub fn target(
         &mut self,
         root: &Path,

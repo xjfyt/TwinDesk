@@ -69,6 +69,15 @@ impl Worker {
 
 #[test]
 fn interrupted_batch_resumes_only_missing_bytes_with_fresh_ids_and_confirmed_history() {
+    interrupted_batch(false);
+}
+
+#[test]
+fn restart_requires_continue_and_reuses_verified_prefix_and_directory() {
+    interrupted_batch(true);
+}
+
+fn interrupted_batch(restart: bool) {
     let root = tempdir().unwrap();
     let src = root.path().join("src");
     let dst = root.path().join("dst");
@@ -98,8 +107,32 @@ fn interrupted_batch_resumes_only_missing_bytes_with_fresh_ids_and_confirmed_his
     assert!(outbox.take("C").1.is_none());
     assert!(inbox.take("C").2.is_none());
 
+    let (outbox, inbox) = if restart {
+        let reload = |store: ResumeStore| {
+            let profile = tempdir().unwrap();
+            store.shutdown(profile.path()).unwrap();
+            let store = ResumeStore::load(profile.path()).unwrap();
+            assert_eq!(fs::read_dir(profile.path()).unwrap().count(), 0);
+            store
+        };
+        (reload(outbox), reload(inbox))
+    } else {
+        (outbox, inbox)
+    };
     let a = Worker::start(&src, &outbox, "B");
     let b = Worker::start(&dst, &inbox, "A");
+    if restart {
+        a.wait_for(|e| {
+            matches!(
+                e,
+                Event::SendState {
+                    active: true,
+                    paused: true
+                }
+            )
+        });
+        a.command(Command::Pause(false));
+    }
     let retry = a.next("file.offer");
     assert_eq!(retry["count"], 1);
     assert_eq!(retry["cont"], offer["batch"]);
@@ -529,6 +562,30 @@ fn auto_folder_paste_keeps_top_level_selection_and_revokes_pending_handoff() {
     stop_auto(&mut clipboard, &mut receive::Queue::default(), &mut output);
     assert!(output.clipboard.is_none());
     assert!(!folder.exists());
+}
+
+#[test]
+fn queued_clipboard_waits_for_previous_send_and_honors_replacement() {
+    let root = tempdir().unwrap();
+    let src = root.path().join("a");
+    fs::write(&src, b"text").unwrap();
+    let a = Worker::start(root.path(), &ResumeStore::default(), "B");
+    a.command(Command::Send(vec![src.clone()]));
+    let regular = a.next("file.offer");
+    a.command(Command::AutoCopy(vec![src.clone()]));
+    let first = a.next("fclip.offer");
+    a.deliver(json!({"t":"fclip.paste", "id":first["id"]}));
+    a.command(Command::ClipboardChanged(Some(7)));
+    assert_eq!(a.next("fclip.gone")["id"], first["id"]);
+    a.command(Command::AutoCopy(vec![src]));
+    let next = a.next("fclip.offer");
+    a.deliver(json!({"t":"fclip.paste", "id":next["id"]}));
+    a.deliver(json!({"t":"file.accept","id":regular["id"]}));
+    a.next("file.chunk");
+    a.next("file.end");
+    a.deliver(json!({"t":"file.done","id":regular["id"],"ok":true}));
+    assert_eq!(a.next("file.offer")["batch"], next["id"]);
+    a.stop();
 }
 
 #[test]

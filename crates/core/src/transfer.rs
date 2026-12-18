@@ -105,8 +105,8 @@ fn read_prefix(
     Ok(())
 }
 
-/// Only an open handle survives a disconnect. No reusable staging pathname
-/// or final name is retained. The last handle closes on eviction or cancel.
+/// No reusable staging pathname or final name is retained. Restore always
+/// rehashes the prefix, including imports from the local restart cache.
 pub struct Prefix {
     file: File,
     bytes: u64,
@@ -116,6 +116,32 @@ pub struct Prefix {
 impl Prefix {
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub fn write_to(self, target: &mut File) -> io::Result<()> {
+        if io::copy(&mut self.file.take(self.bytes), target)? != self.bytes {
+            return Err(invalid("incomplete checkpoint"));
+        }
+        Ok(())
+    }
+
+    /// The handle is positioned at the start of the binary payload.
+    pub fn from_cache(mut file: File, bytes: u64, digest: String) -> io::Result<Self> {
+        if bytes == 0
+            || bytes > MAX_SIZE
+            || file.metadata()?.len().checked_sub(file.stream_position()?) != Some(bytes)
+        {
+            return Err(invalid("invalid checkpoint"));
+        }
+        Ok(Self {
+            file,
+            bytes,
+            digest,
+        })
     }
 }
 
