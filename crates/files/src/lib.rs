@@ -95,7 +95,8 @@ pub enum Event {
         bytes: u64,
     },
     /// A verified local receive path, never a path supplied by the peer.
-    Done(PathBuf),
+    /// Optional batch is correlation metadata only, never a local path.
+    Done(PathBuf, Option<String>),
     /// Verified paths of files received for the system clipboard.
     ClipboardFiles(Vec<PathBuf>, u64, std::sync::Weak<()>),
 }
@@ -103,6 +104,9 @@ pub enum Event {
 const MAX_FILES: usize = 10_000;
 const MAX_SIZE: u64 = 16 * 1024_u64.pow(4);
 const IDLE: Duration = Duration::from_secs(120);
+const NOTICE: Duration = Duration::from_secs(10);
+// Restoring a large prefix rehashes it on both machines before any new data.
+const VERIFY_IDLE: Duration = Duration::from_secs(300);
 
 // Called on core-generated or core-verified standard base64 chunks only.
 fn decoded_len(data: &str) -> u64 {
@@ -189,6 +193,17 @@ impl Output {
         }));
     }
 
+    fn flush_completed(&mut self) {
+        // A busy UI may miss intermediate progress. Preserve the actual
+        // saved paths without ever blocking the session router on itself.
+        while let Some(event) = self.completed.pop_front() {
+            if let Err(TrySendError::Full(event)) = self.events.try_send(event) {
+                self.completed.push_front(event);
+                break;
+            }
+        }
+    }
+
     // At most one unsent data frame here. Keep servicing peer traffic and
     // cancellations even if the session writer or UI has stopped draining.
     fn flush(
@@ -227,14 +242,7 @@ impl Output {
         {
             self.clipboard = Some(event);
         }
-        // A busy UI may miss intermediate progress. Preserve the actual
-        // saved paths without ever blocking the session router on itself.
-        while let Some(event) = self.completed.pop_front() {
-            if let Err(TrySendError::Full(event)) = self.events.try_send(event) {
-                self.completed.push_front(event);
-                break;
-            }
-        }
+        self.flush_completed();
         if let Some(event) = self.pending_status.take()
             && let Err(TrySendError::Full(event)) = self.events.try_send(event)
         {
@@ -251,7 +259,11 @@ impl Output {
                     self.wire.push_front(m);
                     break;
                 }
-                Err(TrySendError::Disconnected(_)) => bail!("文件传输连接已断开"),
+                Err(TrySendError::Disconnected(m)) => {
+                    // Keep proof that this frame never entered the session.
+                    self.wire.push_front(m);
+                    bail!("文件传输连接已断开")
+                }
             }
         }
         if self.wire.is_empty() {
@@ -268,6 +280,7 @@ enum Input {
     Restored(Result<receive::Restored, flume::RecvError>),
     Command(Result<Command, flume::RecvError>),
     Source(Result<send::Update, flume::RecvError>),
+    Queued(Result<send::Prepared, flume::RecvError>),
     Auto(Result<Vec<PathBuf>, flume::RecvError>),
 }
 
@@ -294,6 +307,33 @@ fn revokes_retry(command: &Command) -> bool {
         }
         _ => false,
     }
+}
+
+// A link can close between selecting a command and applying it. Only
+// reconcile already-confirmed work or make the snapshot more restrictive.
+// Never process an offer, local selection, file.end, accept or unpause here.
+fn settle_disconnect(
+    commands: impl Iterator<Item = Command>,
+    sending: &mut send::Queue,
+    output: &mut Output,
+) -> bool {
+    for cmd in commands {
+        if revokes_retry(&cmd) {
+            return false;
+        }
+        match cmd {
+            Command::Pause(true) => sending.suspend_recovery(),
+            Command::Wire(m)
+                if m["ok"] == true
+                    && matches!(m["t"].as_str(), Some("file.done" | "files.done")) =>
+            {
+                sending.answer(&m, output);
+            }
+            _ => {}
+        }
+    }
+    output.flush_completed();
+    true
 }
 
 /// Blocking session worker. Dropping the last command sender invalidates
@@ -343,7 +383,7 @@ pub fn run_with_resume(
     let mut clipboard = paste::Clipboard::default();
     let mut tick = Instant::now();
     let mut result = Ok(());
-    let mut revoked = false;
+    let mut selected = None;
     while !commands.is_disconnected() && !outgoing.is_disconnected() {
         if tick.elapsed() >= Duration::from_secs(1) {
             sending.expire(&mut output);
@@ -362,10 +402,17 @@ pub fn run_with_resume(
             output.status("无法保存异常退出断点，当前传输继续");
         }
         if let Err(error) = output.flush(&outgoing, state, transfers) {
+            if output.stalled.is_some_and(|at| at.elapsed() >= IDLE) {
+                sending.suspend_recovery();
+            }
             result = Err(error);
             break;
         }
+        let preparing = sending.preparing();
         let mut select = flume::Selector::new().recv(&commands, Input::Command);
+        if let Some(rx) = &preparing {
+            select = select.recv(rx, Input::Queued);
+        }
         if let Some(restoring) = receiving.restoring() {
             select = select.recv(restoring, Input::Restored);
         }
@@ -399,7 +446,12 @@ pub fn run_with_resume(
             continue;
         };
         if commands.is_disconnected() || outgoing.is_disconnected() {
-            revoked = matches!(input, Input::Command(Ok(ref cmd)) if revokes_retry(cmd));
+            match input {
+                Input::Command(Ok(cmd)) => selected = Some(cmd),
+                Input::Queued(result) => sending.prepared(result, &output),
+                Input::Restored(Ok(result)) => receiving.park_restored(result),
+                _ => {}
+            }
             break;
         }
         let command = match input {
@@ -413,6 +465,10 @@ pub fn run_with_resume(
             }
             Input::Auto(result) => {
                 clipboard.auto_done(result, &mut output);
+                continue;
+            }
+            Input::Queued(result) => {
+                sending.prepared(result, &output);
                 continue;
             }
             Input::Source(update) => {
@@ -529,11 +585,17 @@ pub fn run_with_resume(
     journal.retire();
     // A queued cancellation or permission change wins a race with teardown.
     // Never start queued work (or publish a queued file.end) after disconnect.
-    if !revoked && !peer_id.is_empty() && !commands.drain().any(|cmd| revokes_retry(&cmd)) {
+    if !peer_id.is_empty()
+        && settle_disconnect(
+            selected.into_iter().chain(commands.drain()),
+            &mut sending,
+            &mut output,
+        )
+    {
         resume.save(
             generation,
             peer_id,
-            sending.checkpoint(),
+            sending.checkpoint(&output),
             receiving.checkpoint(),
         );
     }

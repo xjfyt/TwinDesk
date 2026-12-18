@@ -217,7 +217,7 @@ fn interrupted_batch(restart: bool, live: bool) {
                 thread::sleep(Duration::from_millis(40));
             }
             assert!(file.metadata().unwrap().len() < 8192);
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             assert!(
                 !fs::read(&file)
                     .unwrap()
@@ -242,7 +242,7 @@ fn interrupted_batch(restart: bool, live: bool) {
         let reload = |store: ResumeStore| {
             let profile = tempdir().unwrap();
             store.shutdown(profile.path()).unwrap();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             assert!(
                 !fs::read(profile.path().join(".transfer-v1"))
                     .unwrap()
@@ -308,7 +308,7 @@ fn interrupted_batch(restart: bool, live: bool) {
             if *received == direction && *bytes == data.len() as u64 && name.ends_with('b'))
         });
     }
-    b.wait_for(|e| matches!(e, Event::Done(path) if path.ends_with("src/b")));
+    b.wait_for(|e| matches!(e, Event::Done(path, Some(_)) if path.ends_with("src/b")));
     assert_eq!(fs::read(dst.join("src/b")).unwrap(), data);
     assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
     a.stop();
