@@ -1,7 +1,7 @@
 # 屏幕、窗口与音视频共享
 
 > **维护提示** — 调整邀请权限、媒体助手、画面或音频格式、通道上限与平台支持时同步本页和[模块总览](01-overview.md)
-> **最后验证** — 2026-12-18（源码核对、Windows 助手编译和 Rust 媒体单元测试，未验证双机效果）
+> **最后验证** — 2026-12-18（源码核对、Windows 助手编译、播放设备枚举和 Rust 媒体单元测试，未验证双机效果或第三方设备）
 > **对应代码** — `crates/runtime/src/media.rs`、`crates/runtime/src/media/`、`crates/desktop/src/view/media.rs`、`scripts/Media.cs`、`scripts/Media.swift`、`scripts/build-helper.ps1`、`scripts/build-helper.sh`
 
 ## 一、开始与停止
@@ -30,16 +30,35 @@
 | --- | --- |
 | Windows | 画面、摄像头、麦克风、系统声音及播放。系统声音依赖进程回环录音，需要内部版本 20348 或更高。检查系统的桌面应用摄像头和麦克风权限。助手检测到锁屏或 UAC 安全桌面时终止采集，回到桌面后需要重新邀请。 |
 | macOS 13 及以上 | 上述能力及临时扩展屏。屏幕、窗口和系统声音依赖屏幕录制授权，移动窗口需要辅助功能权限，摄像头与麦克风由系统单独授权。 |
-| Linux 或缺少媒体助手 | 仅接收画面和打开观看窗口。 |
+| Linux | 接收画面、打开观看窗口。可将单独授权的摄像头与麦克风内容输出至已配置的设备，条件见下节。 |
+| Windows 或 macOS 缺少媒体助手 | 仅接收画面和打开观看窗口。 |
 
-媒体助手随 Windows 和 macOS 安装包放入 `helpers`。Windows 复用 [TwinDesk 3.3.5](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766) 的进程回环采集，macOS 复用同一版本的系统声音、虚拟显示器及窗口定位代码。摄像头画面显示在 TwinDesk，声音由接收端默认播放设备播放。没有向其他软件注册虚拟摄像头或麦克风，也没有为 Windows 安装额外显示驱动。
+媒体助手随 Windows 和 macOS 安装包放入 `helpers`。Windows 复用 [TwinDesk 3.3.5](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766) 的进程回环采集，macOS 复用同一版本的系统声音、虚拟显示器及窗口定位代码。普通邀请的画面显示在 TwinDesk，声音由接收端默认播放设备播放。
 
-## 四、协议与资源上限
+## 四、在会议应用中使用对方的摄像头或麦克风
+
+[TD-017](../08-progress/04-iteration-ledger.md) 对接用户已经配置的设备。TwinDesk 不安装驱动，不更改系统默认设备，不启用后台服务。输出到虚拟设备后，接收端其他有权使用该设备的应用也能获取内容。
+
+1. 发送端在摄像头或麦克风旁点「提供给对方应用」。普通「邀请」不能在接收端改为提供给应用。屏幕、窗口、扩展屏和系统声音不提供此操作。
+2. 接收端点「查找输出」，确认本机目标设备后点「接受并输出」。输出设备名称与标识只在本机处理。目标不符时请拒绝邀请。若两端没有协商出相应能力，发送端不显示该入口。
+3. 在接收端的会议应用中选择对应的摄像头或录音设备。使用虚拟音频线时，TwinDesk 选择播放端，会议应用选择录音端。误选物理扬声器会直接外放。
+4. 任一端点「停止」即可结束对应输出。更换目标需要重新邀请。换设备、拔插或重连后重新查找，再确认实际输出位置。
+
+| 接收平台 | 摄像头输出 | 麦克风输出 |
+| --- | --- | --- |
+| Windows | 已注册的 OBS Virtual Camera。先停止 OBS 的虚拟摄像头输出，避免两个程序竞争同一设备。 | 由 WinMM 列出播放设备。使用已安装的虚拟音频线时，例如 VB-CABLE，在 TwinDesk 选 CABLE Input，在会议应用选 CABLE Output。 |
+| macOS | 仅在 TwinDesk 中观看。 | 选已有 Core Audio 输出，例如 BlackHole 双声道设备。会议应用选择对应输入。 |
+| Linux | 需要已加载的 v4l2loopback、可写的虚拟视频节点和 `/usr/bin/ffmpeg`。目标需接受 1280 × 720、10 帧每秒的 YUV420P。 | 需要 PulseAudio 或 PipeWire 的 PulseAudio 兼容服务及 `/usr/bin/pactl`、`/usr/bin/pacat`。选已有虚拟输出，在会议应用选它的监听源或配套虚拟麦克风。 |
+
+Windows 的摄像头输出按 [OBS Studio 的 Windows 虚拟摄像头队列布局](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/shared-memory-queue.c) 和[状态定义](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/shared-memory-queue.h) 写入三个 NV12 帧槽，仅创建新映射。此接口属于 OBS 内部实现，版本变动可能影响兼容性。macOS 参考 [TwinDesk 3.3.5 的 Core Audio 设备枚举](https://github.com/InukaAsith/TwinDesk/blob/3f1671592f6dd94fff7ad9b9904aca481a447766/mac-helper/Sources/macshare-helper/Deck.swift)，用 [Audio Unit 的 CurrentDevice 属性](https://developer.apple.com/documentation/audiotoolbox/kaudiooutputunitproperty_currentdevice) 设置单路播放器。Linux 按 [v4l2loopback 文档](https://github.com/v4l2loopback/v4l2loopback#readme) 识别虚拟视频节点。以上驱动和外部工具由本机提供，不随安装包分发。
+
+## 五、协议与资源上限
 
 - 桌面双方发送 `media.hello`，带桌面版本和声音支持标志。每路使用随机标识，依次处理 `media.offer`、`media.accept`、`media.frame` 或 `media.audio`、`media.ack` 和 `media.stop`。只有本机选择的来源能启动采集，网络数据不能指定进程参数或系统命令。
+- `cameraOutput`、`micOutput` 声明接收端支持相应输出方式，具体设备由本机按需查找。`forApp` 必须在邀请与接受时一致，缺省为关闭。摄像头输出独立转换到固定尺寸的 NV12，等比例缩放，队列只保留一个待处理画面。
 - 视频按最高 1280 × 720、约每秒 10 帧的 JPEG 发送，单帧最多 360 KiB，解码前校验尺寸。声音为 48 kHz、16 位双声道小端 PCM，每块 20 毫秒。Base64 编码后每条消息不超过 512 KiB。分享画面优先考虑桌面阅读，不适合高帧率游戏。
 - 每路最多两帧视频或六块声音等待确认。排队时丢弃新样本，静止画面减少重复传输。心跳间隔两秒，连续十二秒收不到对方数据或确认则停止。播放队列有上限，图像纹理随画面替换释放。媒体助手从匿名管道提供画面或声音，不保存录制文件。
 
-## 五、待实机验证
+## 六、待实机验证
 
-本机单元测试覆盖拒绝远端指定采集源、被控时禁止授权、过期邀请、窗口信息隔离、异常帧与 JPEG 尺寸上限。待双机验证权限弹窗、系统回环录音、蓝牙耳机、摄像头占用、关窗或锁屏、扩展屏位置恢复、弱网下键鼠延迟及断线回收。macOS 助手需要在对应架构的构建机和真机上验证。
+本机单元测试覆盖拒绝远端指定采集源、被控时禁止授权、过期邀请、窗口信息隔离、异常帧、JPEG 尺寸上限、应用授权隔离与 NV12 色度顺序。待双机验证权限弹窗、系统回环录音、蓝牙耳机、摄像头占用、关窗或锁屏、扩展屏位置恢复、弱网下键鼠延迟及断线回收。macOS 助手、Linux 虚拟设备、OBS 和会议应用的实际接收效果需要在对应系统验证。

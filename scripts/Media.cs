@@ -7,6 +7,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.IO.Pipes;
+using System.IO.MemoryMappedFiles;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -41,6 +42,9 @@ namespace MacShare
             try
             {
                 if (args[0] == "play") { Wave(false); return 0; }
+                if (args[0] == "outputs") { Outputs(); return 0; }
+                if (args[0] == "route-mic") { Wave(false, ResolveAudio(args[1])); return 0; }
+                if (args[0] == "route-camera" && args[1] == "obs" && ObsInstalled()) { VirtualCamera(); return 0; }
                 RequireUserDesktop();
                 // Stop even if the camera stalls or the audio source goes silent.
                 new Thread(delegate() {
@@ -316,9 +320,122 @@ namespace MacShare
         [DllImport("winmm.dll")] static extern int waveOutPrepareHeader(IntPtr handle, IntPtr header, int n);
         [DllImport("winmm.dll")] static extern int waveInAddBuffer(IntPtr handle, IntPtr header, int n);
         [DllImport("winmm.dll")] static extern int waveOutWrite(IntPtr handle, IntPtr header, int n);
+        [DllImport("winmm.dll")] static extern uint waveOutGetNumDevs();
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+        static extern int waveOutGetDevCaps(IntPtr id, out OutputCaps caps, int size);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct OutputCaps
+        {
+            public ushort Manufacturer, Product;
+            public uint Version;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+            public uint Formats;
+            public ushort Channels, Reserved;
+            public uint Support;
+        }
+
+        // The numeric index may be recycled when a device is unplugged. Reject
+        // changed device names instead of silently playing on another output.
+        static string AudioKey(int index, out string name)
+        {
+            OutputCaps caps;
+            name = "";
+            if (waveOutGetDevCaps(new IntPtr(index), out caps, Marshal.SizeOf(typeof(OutputCaps))) != 0) return null;
+            name = caps.Name;
+            return index + "-" + Convert.ToBase64String(Encoding.UTF8.GetBytes(name));
+        }
+
+        static int ResolveAudio(string key)
+        {
+            string name;
+            for (int n = 0; n < Math.Min(48, waveOutGetNumDevs()); n++)
+                if (key == AudioKey(n, out name)) return n;
+            throw new IOException("Output has changed");
+        }
+
+        static bool ObsInstalled()
+        {
+            const string category = @"CLSID\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\Instance";
+            using (var devices = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(category))
+            {
+                if (devices == null) return false;
+                foreach (var id in devices.GetSubKeyNames())
+                {
+                    using (var key = devices.OpenSubKey(id))
+                    {
+                        if (key == null || (key.GetValue("FriendlyName") as string) != "OBS Virtual Camera") continue;
+                        Guid cls;
+                        if (!Guid.TryParse(key.GetValue("CLSID") as string, out cls)) continue;
+                        using (var server = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(@"CLSID\" + cls.ToString("B") + @"\InprocServer32"))
+                            if (server != null && File.Exists(server.GetValue(null) as string)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        static void Outputs()
+        {
+            var rows = new List<object>();
+            if (ObsInstalled()) rows.Add(new { kind = "camera", key = "obs", name = "OBS Virtual Camera" });
+            for (int n = 0; n < Math.Min(48, waveOutGetNumDevs()); n++)
+            {
+                string name;
+                string key = AudioKey(n, out name);
+                if (key != null) rows.Add(new { kind = "mic", key, name = (n + 1) + " · " + name });
+            }
+            Packet(Encoding.UTF8.GetBytes(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(rows)));
+        }
+
+        // OBS Studio's Windows virtual camera ABI, shared-memory-queue.c.
+        // CreateNew refuses an active producer. Never attach to an existing map.
+        static void VirtualCamera()
+        {
+            const int Width = 1280, Height = 720, Bytes = Width * Height * 3 / 2;
+            const int Header = 96, Slot = Bytes + 32, Capacity = Header + Slot * 3;
+            using (var map = MemoryMappedFile.CreateNew("OBSVirtualCamVideo", Capacity))
+            using (var view = map.CreateViewAccessor())
+            using (var input = Console.OpenStandardInput())
+            {
+                view.Write(8, 1); // starting
+                for (int i = 0; i < 3; i++) view.Write(12 + 4 * i, Header + i * Slot);
+                view.Write(28, Width);
+                view.Write(32, Height);
+                view.Write(40, 1000000L); // 10 fps, 100 ns units
+                var clock = Stopwatch.StartNew();
+                var frame = new byte[Bytes];
+                uint sequence = 0;
+                try
+                {
+                    while (true)
+                    {
+                        for (int offset = 0; offset < Bytes; )
+                        {
+                            int n = input.Read(frame, offset, Bytes - offset);
+                            if (n == 0) return;
+                            offset += n;
+                        }
+                        int slot = Header + (int)(++sequence % 3) * Slot;
+                        view.Write(0, sequence);
+                        view.Write(slot, clock.Elapsed.Ticks);
+                        view.WriteArray(slot + 32, frame, 0, Bytes);
+                        Thread.MemoryBarrier();
+                        view.Write(4, sequence);
+                        view.Write(8, 2); // ready
+                    }
+                }
+                finally
+                {
+                    view.Write(8, 3); // stopping, even when the parent exits
+                    Array.Clear(frame, 0, Bytes);
+                    for (int i = 0; i < 3; i++) view.WriteArray(Header + i * Slot + 32, frame, 0, Bytes);
+                }
+            }
+        }
 
         // Three prepared buffers live exactly as long as this single-stream process.
-        static void Wave(bool capture)
+        static void Wave(bool capture, int outputDevice = -1)
         {
             var format = new Format { Tag = 1, Channels = 2, Rate = 48000, Bytes = 192000, Align = 4, Bits = 16 };
             IntPtr handle;
@@ -327,7 +444,7 @@ namespace MacShare
             {
                 var signal = ready.SafeWaitHandle.DangerousGetHandle();
                 if ((capture ? waveInOpen(out handle, -1, ref format, signal, zero, 0x50000)
-                    : waveOutOpen(out handle, -1, ref format, signal, zero, 0x50000)) != 0) return;
+                    : waveOutOpen(out handle, outputDevice, ref format, signal, zero, 0x50000)) != 0) return;
                 int n = Marshal.SizeOf(typeof(Header));
                 int offset = Marshal.OffsetOf(typeof(Header), "Flags").ToInt32();
                 var ring = new IntPtr[3];

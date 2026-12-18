@@ -1,6 +1,7 @@
 //! TD-013. Media is opt-in per stream, per authenticated desktop session.
 //! Keep capture, JPEG decode, playback and helper lifecycle off the GPUI thread.
 mod native;
+mod outputs;
 
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -50,6 +51,9 @@ pub struct Source {
 pub enum Action {
     Refresh,
     Offer(Source),
+    OfferToApp(Source),
+    RefreshOutputs,
+    Route(String, Source),
     ExtendWindow(Source),
     Accept(String, Kind),
     Stop(String),
@@ -67,6 +71,7 @@ pub struct Stream {
     pub kind: Kind,
     pub sending: bool,
     pub live: bool,
+    pub for_app: bool,
     /// Local selection only. No window titles or process IDs in invitations.
     pub name: String,
 }
@@ -78,6 +83,7 @@ pub enum Notice {
     Invalid,
     List,
     Busy,
+    Output,
 }
 
 #[derive(Clone, Default)]
@@ -85,9 +91,13 @@ pub struct View {
     pub ready: bool,
     pub local_helper: bool,
     pub peer_audio: bool,
+    pub peer_camera_output: bool,
+    pub peer_audio_output: bool,
     pub active: bool,
     pub listing: bool,
     pub sources: Arc<Vec<Source>>,
+    pub outputs: Arc<Vec<Source>>,
+    pub checked_outputs: bool,
     pub streams: Vec<Stream>,
     pub frame: Option<Arc<image::Frame>>,
     pub notice: Option<Notice>,
@@ -95,6 +105,7 @@ pub struct View {
 
 enum Sample {
     List(Option<Vec<Source>>),
+    Outputs(Option<Vec<Source>>),
     Data(String, Vec<u8>),
     Failed(String),
 }
@@ -120,6 +131,7 @@ impl Channel {
                 kind,
                 sending: local.is_some(),
                 live: false,
+                for_app: false,
                 name: local.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
             },
             local,
@@ -222,6 +234,16 @@ impl Session {
         if !c.stream.sending && !c.stream.kind.audio() {
             self.view.frame = None;
         }
+        if c.stream.for_app
+            && !c.stream.sending
+            && !self
+                .channels
+                .iter()
+                .any(|other| other.stream.for_app && !other.stream.sending && !other.stream.live)
+        {
+            self.view.outputs = Arc::default();
+            self.view.checked_outputs = false;
+        }
         if notify_peer {
             let _ = self
                 .wire
@@ -242,7 +264,26 @@ impl Session {
             return;
         }
         let extend = matches!(action, Action::ExtendWindow(_));
+        let for_app = matches!(action, Action::OfferToApp(_));
         match action {
+            Action::RefreshOutputs
+                if self.list.is_none()
+                    && self
+                        .channels
+                        .iter()
+                        .any(|c| c.stream.for_app && !c.stream.sending && !c.stream.live) =>
+            {
+                self.view.outputs = Arc::default();
+                self.view.checked_outputs = false;
+                match native::Worker::outputs(self.samples.clone()) {
+                    Ok(worker) => {
+                        self.list = worker.map(|w| (w, Instant::now()));
+                        self.view.listing = true;
+                        self.notice(None);
+                    }
+                    Err(_) => self.notice(Some(Notice::Output)),
+                }
+            }
             Action::Refresh if self.view.local_helper && self.list.is_none() => {
                 match native::Worker::list(self.samples.clone()) {
                     Ok(worker) => {
@@ -253,12 +294,17 @@ impl Session {
                     Err(_) => self.notice(Some(Notice::List)),
                 }
             }
-            Action::Offer(mut source) | Action::ExtendWindow(mut source)
+            Action::Offer(mut source)
+            | Action::ExtendWindow(mut source)
+            | Action::OfferToApp(mut source)
                 if self.view.local_helper
-                    && (!source.kind.audio() || self.view.peer_audio)
+                    && (for_app || !source.kind.audio() || self.view.peer_audio)
                     && self.view.sources.contains(&source)
                     && !self.busy(source.kind, true) =>
             {
+                if for_app && !self.view.can_offer_to_app(source.kind) {
+                    return;
+                }
                 if extend {
                     if !cfg!(target_os = "macos") || source.kind != Kind::Window {
                         return;
@@ -268,29 +314,49 @@ impl Session {
                 let id = Uuid::new_v4().simple().to_string();
                 if self
                     .wire
-                    .try_send(json!({"t":"media.offer","id":id,"kind":source.kind}))
+                    .try_send(
+                        json!({"t":"media.offer","id":id,"kind":source.kind,"forApp":for_app}),
+                    )
                     .is_err()
                 {
                     self.notice(Some(Notice::Busy));
                     return;
                 }
-                self.channels
-                    .push(Channel::new(id, source.kind, Some(source)));
+                let mut channel = Channel::new(id, source.kind, Some(source));
+                channel.stream.for_app = for_app;
+                self.channels.push(channel);
                 self.notice(None);
             }
-            Action::Accept(id, kind) => {
+            Action::Accept(_, _) | Action::Route(_, _) => {
+                let (id, kind, output) = match action {
+                    Action::Accept(id, kind) => (id, kind, None),
+                    Action::Route(id, device) if self.view.outputs.contains(&device) => {
+                        (id, device.kind, Some(device))
+                    }
+                    _ => return,
+                };
                 let Some(i) = self.position(&id) else { return };
                 let c = &mut self.channels[i];
                 // A stale button cannot approve a replacement invitation of
                 // another kind, even if a peer reuses the same wire id.
                 if c.stream.kind != kind
+                    || c.stream.for_app != output.is_some()
                     || c.stream.sending
                     || c.stream.live
                     || c.seen.elapsed() >= OFFER_TIMEOUT
                 {
                     return;
                 }
-                if c.stream.kind.audio() {
+                if let Some(output) = output {
+                    let Ok(worker) =
+                        native::Worker::route(id.clone(), &output, self.samples.clone())
+                    else {
+                        self.notice(Some(Notice::Output));
+                        return;
+                    };
+                    c.stream.name = output.name;
+                    c.worker = Some(worker);
+                } else if c.stream.kind.audio() {
                     let Ok(worker) = native::Worker::play(id.clone(), self.samples.clone()) else {
                         self.stop(i, true, Some(Notice::Device));
                         return;
@@ -299,7 +365,7 @@ impl Session {
                 }
                 if self
                     .wire
-                    .try_send(json!({"t":"media.accept","id":id}))
+                    .try_send(json!({"t":"media.accept","id":id,"forApp":c.stream.for_app}))
                     .is_err()
                 {
                     self.stop(i, true, Some(Notice::Busy));
@@ -318,6 +384,8 @@ impl Session {
         if t == "media.hello" && msg["desktop"] == 1 && !self.view.ready {
             self.view.ready = true;
             self.view.peer_audio = msg["audio"] == true;
+            self.view.peer_camera_output = msg["cameraOutput"] == true;
+            self.view.peer_audio_output = msg["micOutput"] == true;
             self.dirty = true;
             return;
         }
@@ -337,11 +405,17 @@ impl Session {
             if self.position(id).is_some() {
                 return;
             }
-            if self.busy(kind, false) || (kind.audio() && !self.view.local_helper) {
+            let for_app = msg["forApp"] == true;
+            if self.busy(kind, false)
+                || (for_app && !self.view.supports_output(kind))
+                || (!for_app && kind.audio() && !self.view.local_helper)
+            {
                 let _ = self.wire.try_send(json!({"t":"media.stop","id":id}));
                 return;
             }
-            self.channels.push(Channel::new(id.into(), kind, None));
+            let mut channel = Channel::new(id.into(), kind, None);
+            channel.stream.for_app = for_app;
+            self.channels.push(channel);
             self.dirty = true;
             return;
         }
@@ -350,6 +424,9 @@ impl Session {
         match t {
             "media.stop" => self.stop(i, false, None),
             "media.accept" if c.stream.sending && !c.stream.live => {
+                if c.stream.for_app != (msg["forApp"] == true) {
+                    return;
+                }
                 if self.mode != Mode::Home || c.seen.elapsed() >= OFFER_TIMEOUT {
                     self.stop(i, true, Some(Notice::Timeout));
                     return;
@@ -420,7 +497,11 @@ impl Session {
                         self.stop(i, true, Some(Notice::Invalid));
                         return;
                     };
-                    self.view.frame = Some(Arc::new(frame));
+                    let frame = Arc::new(frame);
+                    if let Some(worker) = &c.worker {
+                        worker.video(frame.clone());
+                    }
+                    self.view.frame = Some(frame);
                     self.dirty = true;
                 }
                 c.ack(&self.wire);
@@ -431,6 +512,38 @@ impl Session {
 
     fn sample(&mut self, sample: Sample) {
         match sample {
+            Sample::Outputs(items) => {
+                self.list = None;
+                self.view.listing = false;
+                if !self
+                    .channels
+                    .iter()
+                    .any(|c| c.stream.for_app && !c.stream.sending && !c.stream.live)
+                {
+                    self.dirty = true;
+                    return;
+                }
+                self.view.checked_outputs = true;
+                self.view.outputs = Arc::new(
+                    items
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|s| {
+                            self.view.supports_output(s.kind)
+                                && !s.name.is_empty()
+                                && !s.key.is_empty()
+                                && s.key.len() <= 256
+                                && s.name.len() <= 512
+                        })
+                        .take(64)
+                        .collect(),
+                );
+                self.notice(if self.view.outputs.is_empty() {
+                    Some(Notice::Output)
+                } else {
+                    None
+                });
+            }
             Sample::List(items) => {
                 self.list = None;
                 self.view.listing = false;
@@ -455,7 +568,13 @@ impl Session {
             }
             Sample::Failed(id) => {
                 if let Some(i) = self.position(&id) {
-                    self.stop(i, true, Some(Notice::Device));
+                    let stream = &self.channels[i].stream;
+                    let issue = if stream.for_app && !stream.sending {
+                        Notice::Output
+                    } else {
+                        Notice::Device
+                    };
+                    self.stop(i, true, Some(issue));
                 }
             }
             Sample::Data(id, data) => {
@@ -468,6 +587,7 @@ impl Session {
                     || !c.stream.live
                     || self.wire.len() >= if audio { 8 } else { 4 }
                     || (!audio
+                        && !c.stream.for_app
                         && c.previous_video == data
                         && c.last_frame
                             .is_some_and(|at| at.elapsed() < Duration::from_secs(2)))
@@ -483,7 +603,7 @@ impl Session {
                     .is_ok()
                 {
                     c.seq = seq;
-                    if !audio {
+                    if !audio && !c.stream.for_app {
                         c.previous_video = data;
                         c.last_frame = Some(Instant::now());
                     }
@@ -513,7 +633,12 @@ impl Session {
             {
                 self.stop(i, true, Some(Notice::Timeout));
             } else if c.worker.as_mut().is_some_and(native::Worker::ended) {
-                self.stop(i, true, Some(Notice::Device));
+                let issue = if c.stream.for_app && !c.stream.sending {
+                    Notice::Output
+                } else {
+                    Notice::Device
+                };
+                self.stop(i, true, Some(issue));
             } else if c.stream.live && c.heartbeat.elapsed() >= Duration::from_secs(2) {
                 c.ack(&self.wire);
             }
@@ -534,7 +659,8 @@ pub fn run(
     let mut s = Session::new(outgoing, tx);
     // Linux can view pictures. Offer audio playback only with a packaged helper.
     s.wire.send_timeout(
-        json!({"t":"media.hello","desktop":1,"audio":s.view.local_helper}),
+        json!({"t":"media.hello","desktop":1,"audio":s.view.local_helper,
+            "cameraOutput":s.view.supports_output(Kind::Camera),"micOutput":s.view.supports_output(Kind::Mic)}),
         Duration::from_millis(250),
     )?;
     enum Next {

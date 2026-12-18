@@ -68,3 +68,50 @@ fn jpeg_is_bounded_and_in_gpui_channel_order() {
     assert!(pixel[2] > 240 && pixel[0] < 10 && pixel[3] == 255);
     assert!(decode(&jpeg(1281)).is_none());
 }
+
+#[test]
+fn app_invitation_requires_capability_and_local_device() {
+    let (mut s, wire) = session();
+    let camera = defaults()
+        .into_iter()
+        .find(|d| d.kind == Kind::Camera)
+        .unwrap();
+    s.act(Action::OfferToApp(camera.clone()));
+    assert!(wire.is_empty());
+    s.view.peer_camera_output = true;
+    s.act(Action::OfferToApp(camera));
+    let offer = wire.recv().unwrap();
+    assert_eq!(offer["forApp"], true);
+    s.wire(json!({"t":"media.accept","id":offer["id"]}));
+    assert!(!s.channels[0].stream.live);
+    let id = "123456789abcdef0123456789abcdef0";
+    let mut incoming = Channel::new(id.into(), Kind::Camera, None);
+    incoming.stream.for_app = true;
+    s.channels.push(incoming);
+    s.act(Action::Accept(id.into(), Kind::Camera));
+    s.act(Action::Route(
+        id.into(),
+        Source {
+            kind: Kind::Camera,
+            key: "obs".into(),
+            name: "unlisted".into(),
+        },
+    ));
+    assert!(wire.is_empty() && !s.channels[1].stream.live);
+}
+
+#[test]
+fn nv12_has_even_black_letterboxing_and_correct_chroma_order() {
+    let frame = Frame::new(image::RgbaImage::from_pixel(
+        3,
+        3,
+        image::Rgba([0, 0, 255, 255]),
+    ));
+    let bytes = outputs::nv12(&frame);
+    let chroma = 1280 * 720;
+    assert_eq!(bytes.len(), chroma * 3 / 2);
+    assert_eq!(bytes[0], 16);
+    assert_eq!(bytes[chroma], 128);
+    assert_eq!(bytes[640], 82);
+    assert_eq!(&bytes[chroma + 640..chroma + 642], &[90, 240]);
+}

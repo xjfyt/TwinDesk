@@ -1,5 +1,5 @@
 //! Isolated, one-purpose child per selected stream. Capture pipes carry JPEG
-//! packets or PCM only. The playback pipe accepts only fixed-size PCM blocks.
+//! packets or PCM only. Outputs receive fixed-size PCM blocks or NV12 frames.
 use super::*;
 use std::{
     io::{Read, Write},
@@ -11,10 +11,22 @@ use std::{
 pub(super) struct Worker {
     child: Child,
     playback: Option<Sender<Vec<u8>>>,
+    video: Option<Sender<Arc<Frame>>>,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        if self.video.take().is_some() {
+            // Give the writer a bounded opportunity to send black and close
+            // the OBS mapping on EOF. Never wait indefinitely on a driver.
+            let until = Instant::now() + Duration::from_millis(180);
+            while Instant::now() < until {
+                if self.ended() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -33,7 +45,11 @@ pub(super) fn path() -> PathBuf {
 }
 
 fn start(args: &[&str]) -> std::io::Result<Worker> {
-    let mut cmd = std::process::Command::new(path());
+    spawn(&path(), args)
+}
+
+fn spawn(program: &std::path::Path, args: &[&str]) -> std::io::Result<Worker> {
+    let mut cmd = std::process::Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -48,6 +64,7 @@ fn start(args: &[&str]) -> std::io::Result<Worker> {
     Ok(Worker {
         child,
         playback: None,
+        video: None,
     })
 }
 
@@ -68,6 +85,125 @@ fn packet(reader: &mut impl Read, pcm: bool) -> Option<Vec<u8>> {
 }
 
 impl Worker {
+    pub(super) fn outputs(tx: Sender<Sample>) -> std::io::Result<Option<Self>> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut devices = outputs::loopbacks();
+            let Ok(mut worker) = spawn(
+                std::path::Path::new("/usr/bin/pactl"),
+                &["list", "short", "sinks"],
+            ) else {
+                tx.try_send(Sample::Outputs(Some(devices)))
+                    .map_err(|_| std::io::ErrorKind::WouldBlock)?;
+                return Ok(None);
+            };
+            let stdout = worker.child.stdout.take().unwrap();
+            thread::spawn(move || {
+                let mut list = Vec::new();
+                if stdout.take(128 * 1024).read_to_end(&mut list).is_ok() {
+                    devices.extend(outputs::pulse_targets(&list));
+                }
+                let _ = tx.send(Sample::Outputs(Some(devices)));
+            });
+            Ok(Some(worker))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut worker = start(&["outputs"])?;
+            let mut stdout = worker.child.stdout.take().unwrap();
+            thread::spawn(move || {
+                let items = packet(&mut stdout, false)
+                    .and_then(|bytes| serde_json::from_slice::<Vec<Source>>(&bytes).ok());
+                let _ = tx.send(Sample::Outputs(items));
+            });
+            Ok(Some(worker))
+        }
+    }
+
+    pub(super) fn route(id: String, device: &Source, tx: Sender<Sample>) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let mut worker = match device.kind {
+            Kind::Camera if outputs::loopbacks().contains(device) => spawn(
+                std::path::Path::new("/usr/bin/ffmpeg"),
+                &[
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "nv12",
+                    "-video_size",
+                    "1280x720",
+                    "-framerate",
+                    "10",
+                    "-i",
+                    "pipe:0",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "v4l2",
+                    &device.key,
+                ],
+            )?,
+            Kind::Mic => spawn(
+                std::path::Path::new("/usr/bin/pacat"),
+                &[
+                    "--playback",
+                    "--raw",
+                    "--rate=48000",
+                    "--channels=2",
+                    "--format=s16le",
+                    "--latency-msec=40",
+                    &format!("--device={}", device.key),
+                ],
+            )?,
+            _ => return Err(std::io::ErrorKind::NotFound.into()),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut worker = match device.kind {
+            Kind::Camera if cfg!(windows) && device.key == "obs" => {
+                start(&["route-camera", "obs"])?
+            }
+            Kind::Mic => start(&["route-mic", &device.key])?,
+            _ => return Err(std::io::ErrorKind::NotFound.into()),
+        };
+        if device.kind.audio() {
+            return Ok(worker.audio_pipe(id, tx));
+        }
+        let mut pipe = worker.child.stdin.take().unwrap();
+        let (output, input) = flume::bounded::<Arc<Frame>>(1);
+        worker.video = Some(output);
+        thread::spawn(move || {
+            while let Ok(frame) = input.recv() {
+                if input.is_disconnected() {
+                    break;
+                }
+                let bytes = outputs::nv12(&frame);
+                if input.is_disconnected() {
+                    break;
+                }
+                if pipe.write_all(&bytes).is_err() {
+                    let _ = tx.send(Sample::Failed(id));
+                    return;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let mut blank = vec![128; 1280 * 720 * 3 / 2];
+                blank[..1280 * 720].fill(16);
+                let _ = pipe.write_all(&blank);
+            }
+        });
+        Ok(worker)
+    }
+
+    pub(super) fn video(&self, frame: Arc<Frame>) {
+        if let Some(tx) = &self.video {
+            let _ = tx.try_send(frame);
+        }
+    }
+
     pub(super) fn list(tx: Sender<Sample>) -> std::io::Result<Self> {
         let mut worker = start(&["list"])?;
         let mut stdout = worker.child.stdout.take().unwrap();
@@ -108,10 +244,13 @@ impl Worker {
     }
 
     pub(super) fn play(id: String, tx: Sender<Sample>) -> std::io::Result<Self> {
-        let mut worker = start(&["play"])?;
-        let mut pipe = worker.child.stdin.take().unwrap();
+        Ok(start(&["play"])?.audio_pipe(id, tx))
+    }
+
+    fn audio_pipe(mut self, id: String, tx: Sender<Sample>) -> Self {
+        let mut pipe = self.child.stdin.take().unwrap();
         let (output, input) = flume::bounded::<Vec<u8>>(4);
-        worker.playback = Some(output);
+        self.playback = Some(output);
         thread::spawn(move || {
             while let Ok(bytes) = input.recv() {
                 if pipe.write_all(&bytes).is_err() {
@@ -120,7 +259,7 @@ impl Worker {
                 }
             }
         });
-        Ok(worker)
+        self
     }
 
     pub(super) fn write(&self, samples: Vec<u8>) {

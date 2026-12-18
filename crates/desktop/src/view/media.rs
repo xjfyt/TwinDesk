@@ -244,6 +244,10 @@ impl Desktop {
                         "媒体设备不可用，请检查权限、窗口状态或设备占用。",
                         "Media unavailable. Check permissions, window state and device use.",
                     ),
+                    Notice::Output => lang.text(
+                        "未找到可用输出。请检查本机设备、权限和占用情况，再刷新。",
+                        "Output unavailable. Check local devices, permissions and other applications, then refresh.",
+                    ),
                 },
                 true,
             ));
@@ -272,11 +276,14 @@ impl Desktop {
                 (false, true) => lang.text("正在接收", "Receiving"),
                 (false, false) => lang.text("对方邀请", "Invitation"),
             };
-            let title = if s.name.is_empty() {
+            let mut title = if s.name.is_empty() {
                 lang.kind(s.kind).to_owned()
             } else {
                 format!("{} · {}", lang.kind(s.kind), s.name)
             };
+            if s.for_app {
+                title = format!("{} · {title}", lang.text("提供给应用", "App access"));
+            }
             let mut row = line().child(
                 div()
                     .flex_1()
@@ -284,13 +291,24 @@ impl Desktop {
                     .truncate()
                     .child(format!("{label} · {title}")),
             );
-            if !s.sending && !s.live {
+            if !s.sending && !s.live && !s.for_app {
                 row = row.child(self.media_button(
                     ("media-accept", i),
                     lang.text("接受", "Accept"),
                     Media::Accept(s.id.clone(), s.kind),
                     cx,
                 ));
+            }
+            if !s.sending && !s.live && s.for_app {
+                row = row.child(
+                    self.media_button(
+                        ("media-outputs", i),
+                        lang.text("查找输出", "Find outputs"),
+                        Media::RefreshOutputs,
+                        cx,
+                    )
+                    .disabled(media.listing || state.mode != Mode::Home),
+                );
             }
             if !s.sending && s.live && !s.kind.audio() {
                 let id = s.id.clone();
@@ -323,8 +341,59 @@ impl Desktop {
                 Media::Stop(s.id.clone()),
                 cx,
             )));
+            if s.for_app && !s.sending && !s.live {
+                let help = match s.kind {
+                    Kind::Camera if cfg!(windows) => lang.text(
+                        "仅支持已安装的 OBS Virtual Camera。请先在 OBS 停止虚拟摄像头，再点「查找输出」。",
+                        "Requires OBS Virtual Camera. Stop virtual camera output in OBS, then find outputs."),
+                    Kind::Camera => lang.text(
+                        "需要已配置的 v4l2loopback 设备、写入权限和 FFmpeg。",
+                        "Requires a writable v4l2loopback device and FFmpeg."),
+                    _ => lang.text(
+                        "请选择虚拟音频线的播放端。在通话应用中选择对应的录音端。选择扬声器会直接外放。",
+                        "Choose a virtual cable's playback endpoint. Select its recording endpoint in your call app. Speakers play out loud."),
+                };
+                streams.push(line().child(literal_hint(dark, help)));
+                if media.checked_outputs && !media.outputs.iter().any(|o| o.kind == s.kind) {
+                    streams.push(line().child(literal_hint(
+                        dark,
+                        lang.text(
+                            "没有找到匹配的设备。请检查设备配置后重新查找。",
+                            "No matching output found. Check device setup and refresh.",
+                        ),
+                    )));
+                }
+                for (index, output) in media
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.kind == s.kind)
+                {
+                    streams.push(
+                        line()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(output.name.clone()),
+                            )
+                            .child(self.media_button(
+                                ("media-route", i * 64 + index),
+                                lang.text("接受并输出", "Accept & route"),
+                                Media::Route(s.id.clone(), output.clone()),
+                                cx,
+                            )),
+                    );
+                }
+            }
         }
         if !streams.is_empty() {
+            if media.streams.iter().any(|s| s.for_app) {
+                body = body.child(note(lang.text(
+                    "提供给应用后，接收端使用该设备的其他应用也能获取内容。点「停止」可结束输出。",
+                    "Other apps using the selected device can access this feed. Stop to end output."),true));
+            }
             body = body.child(rows(dark, streams));
         }
         if media.frame.is_some() {
@@ -354,7 +423,7 @@ impl Desktop {
             }
         }
         if !media.local_helper {
-            return body.child(note(lang.text("本机仅支持接收画面。发送或播放声音需要 Windows 或 macOS 媒体助手。","View only. Sending or playing sound requires the Windows or macOS media helper."),false));
+            return body.child(note(lang.text("本机可接收画面。Linux 可将专门授权的邀请输出到已配置的虚拟设备。","This computer can view video. Linux can route app invitations to configured virtual devices."),false));
         }
         let mut local = vec![];
         for (i, source) in media.sources.iter().enumerate() {
@@ -400,6 +469,17 @@ impl Desktop {
                 .iter()
                 .any(|s| s.sending && s.kind.audio() == kind.audio());
             let mut item = line().child(literal_details(dark, title, help));
+            if media.can_offer_to_app(kind) {
+                item = item.child(
+                    self.media_button(
+                        ("media-app", i),
+                        lang.text("提供给对方应用", "Share with peer apps"),
+                        Media::OfferToApp(source.clone()),
+                        cx,
+                    )
+                    .disabled(state.mode != Mode::Home || busy),
+                );
+            }
             if cfg!(target_os = "macos") && kind == Kind::Window {
                 item = item.child(
                     self.media_button(

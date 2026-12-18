@@ -2,6 +2,8 @@
 import Cocoa
 import CoreImage
 import AVFoundation
+import AudioToolbox
+import CoreAudio
 import ScreenCaptureKit
 
 // Hooks used by the pinned VirtualDisplay.swift and Audio.swift. Neither
@@ -172,7 +174,48 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
 private let engine = AVAudioEngine()
 private let stereo = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
 
-private func play() {
+// Core Audio enumeration adapted from TwinDesk 3.3.5, Deck.swift
+// (C) 2026 inukaasith. The route is per player only; never set the system default.
+private func endpoints() -> [(id: AudioDeviceID, uid: String, name: String)] {
+    func prop(_ key: AudioObjectPropertySelector,
+              _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: key, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+    func text(_ device: AudioDeviceID, _ key: AudioObjectPropertySelector) -> String? {
+        var address = prop(key)
+        var value: Unmanaged<CFString>?
+        var bytes = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &bytes, &value) == noErr,
+              let string = value?.takeRetainedValue() else { return nil }
+        return string as String
+    }
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var property = prop(kAudioHardwarePropertyDevices)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr,
+          size > 0, size <= 65536 else { return [] }
+    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(system, &property, 0, nil, &size, &ids) == noErr else { return [] }
+    return ids.compactMap { id in
+        var streams = prop(kAudioDevicePropertyStreams, kAudioDevicePropertyScopeOutput)
+        var count: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &count) == noErr, count > 0,
+              let uid = text(id, kAudioDevicePropertyDeviceUID), !uid.isEmpty,
+              let name = text(id, kAudioObjectPropertyName) else { return nil }
+        return (id, uid, name)
+    }
+}
+
+private func play(_ destination: String? = nil) {
+    var expected: AudioDeviceID?
+    if let destination = destination {
+        guard var id = endpoints().first(where: { $0.uid == destination })?.id,
+              let unit = engine.outputNode.audioUnit,
+              AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+                                   kAudioUnitScope_Global, 0, &id,
+                                   UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr else { exit(1) }
+        expected = id
+    }
     let player = AVAudioPlayerNode()
     engine.attach(player)
     engine.connect(player, to: engine.mainMixerNode, format: stereo)
@@ -181,6 +224,14 @@ private func play() {
     let slots = DispatchSemaphore(value: 3)
     let input = FileHandle.standardInput
     while true {
+        if let expected = expected {
+            guard let unit = engine.outputNode.audioUnit else { exit(1) }
+            var current = AudioDeviceID(0)
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+                                       kAudioUnitScope_Global, 0, &current, &size) == noErr,
+                  current == expected else { exit(1) }
+        }
         var packet = Data()
         while packet.count < 3840 {
             let next = input.readData(ofLength: 3840 - packet.count)
@@ -236,6 +287,13 @@ let args = CommandLine.arguments
 guard args.count >= 2 else { exit(1) }
 let kind = args[1]
 if kind == "play" { play(); exit(0) }
+if kind == "outputs" {
+    let items = endpoints().prefix(48).map { ["kind": "mic", "key": $0.uid, "name": $0.name] }
+    guard let bytes = try? JSONSerialization.data(withJSONObject: items) else { exit(1) }
+    packet(bytes)
+    exit(0)
+}
+if kind == "route-mic", args.count == 3 { play(args[2]); exit(0) }
 for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification] {
     _ = NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: nil) { _ in exit(1) }
 }
