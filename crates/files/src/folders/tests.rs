@@ -497,15 +497,31 @@ fn browse_download_and_revoke() {
     pair.stop();
 }
 
-fn contents(dir: &Path) -> Vec<String> {
-    let mut values: Vec<_> = fs::read_dir(dir)
-        .unwrap()
-        .flatten()
-        .filter(|f| !f.file_name().to_string_lossy().starts_with('.'))
-        .map(|f| fs::read_to_string(f.path()).unwrap())
-        .collect();
+fn read_contents(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut values = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with('.') {
+            values.push(fs::read_to_string(entry.path())?);
+        }
+    }
     values.sort();
-    values
+    Ok(values)
+}
+
+fn contents(dir: &Path) -> Vec<String> {
+    read_contents(dir).unwrap()
+}
+
+// A conflict moves the old name aside before publishing the new version.
+// If a name vanished between listing and opening, retry the whole sample
+// on the next bounded Pair::until iteration, never compare partial results.
+fn sample(dir: &Path) -> Option<Vec<String>> {
+    match read_contents(dir) {
+        Ok(files) => Some(files),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("cannot read {dir:?}: {e}"),
+    }
 }
 
 #[test]
@@ -539,13 +555,22 @@ fn offline_edits_conflict_and_delete_recovery() {
     fs::write(left.join("two"), "version-A").unwrap();
     fs::write(right.join("two"), "version-B").unwrap();
     let mut pair = Pair::start(&a, &b);
-    pair.until(|_, _| contents(left).len() == 3 || contents(right).len() == 3);
+    pair.until(|_, _| {
+        [left, right]
+            .iter()
+            .any(|dir| sample(dir).is_some_and(|files| files.len() == 3))
+    });
     pair.a.send(Command::Act(Action::Refresh)).unwrap();
     pair.b.send(Command::Act(Action::Refresh)).unwrap();
+    let expected = ["edited", "version-A", "version-B"];
     pair.until(|_, _| {
-        contents(left) == ["edited", "version-A", "version-B"] && contents(right) == contents(left)
+        [left, right]
+            .iter()
+            .all(|dir| sample(dir).is_some_and(|files| files == expected))
     });
     pair.stop();
+    assert_eq!(contents(left), expected);
+    assert_eq!(contents(right), expected);
 }
 
 #[test]
