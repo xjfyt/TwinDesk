@@ -1194,6 +1194,13 @@ impl Worker {
             }
         }
         if event["t"] == "k.mod" {
+            // Reconcile on delivery, not while a pending drag buffers input.
+            let releases = route
+                .keys
+                .release_missing(bits(&event["flags"]), route.swap)?;
+            for command in releases {
+                self.native(command)?;
+            }
             return self.native(json!({"cmd":"crossingFlags", "flags":event["flags"]}));
         }
         if event["t"] == "k.kd" || event["t"] == "k.ku" {
@@ -1359,6 +1366,9 @@ fn checked_event(m: &Value, route: &mut Route) -> Option<Value> {
         }
         "k.mod" if route.modifiers => {
             let flags = m["flags"].as_u64().filter(|n| *n <= 15)?;
+            if route.mode == Mode::Driving {
+                route.keys.reconcile_source(flags);
+            }
             json!({"t":kind, "flags":flags})
         }
         "k.kd" | "k.ku" if route.keyboard => {

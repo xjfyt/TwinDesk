@@ -14,6 +14,9 @@ const MODS: [&str; 8] = [
     "ShiftLeft",
     "ShiftRight",
 ];
+// Physical k.mod families, before Ctrl/Command swapping or user mappings.
+// A set bit cannot tell which side is down, so only reconcile absent families.
+const MOD_BITS: [u64; 8] = [2, 2, 1, 1, 4, 4, 8, 8];
 
 /// Refresh after a possible layout switch, without asking the OS for its
 /// entire keymap after ordinary spaces, shifted text and editing shortcuts.
@@ -247,6 +250,24 @@ impl Keys {
         !self.modifiers.contains(&true)
     }
 
+    pub fn reconcile_source(&mut self, flags: u64) {
+        for (held, bit) in self.modifiers.iter_mut().zip(MOD_BITS) {
+            *held &= flags & bit != 0;
+        }
+    }
+
+    pub fn release_missing(&mut self, flags: u64, swap: bool) -> Result<Vec<Value>> {
+        let mut commands = Vec::new();
+        for (code, bit) in MODS.into_iter().zip(MOD_BITS) {
+            if flags & bit == 0 && self.held.contains_key(code) {
+                // Use the original held mapping, including shared targets.
+                // The helper may send this snapshot just before the real up.
+                commands.extend(self.receive(&json!({"t":"k.ku","code":code}), swap)?);
+            }
+        }
+        Ok(commands)
+    }
+
     pub fn busy(&self) -> bool {
         !self.held.is_empty()
     }
@@ -380,6 +401,21 @@ mod tests {
     fn deliver(keys: &mut Keys, wire: Value) -> Vec<Value> {
         let event = keys.checked(&wire, false).unwrap();
         keys.receive(&event, true).unwrap()
+    }
+
+    #[test]
+    fn snapshots_respect_merged_mappings_and_never_press_modifiers() {
+        let mut keys = Keys::default();
+        keys.modifier_map[0] = 5;
+        assert!(keys.release_missing(15, true).unwrap().is_empty());
+        deliver(&mut keys, json!({"t":"k.kd","code":"ControlLeft"}));
+        deliver(&mut keys, json!({"t":"k.kd","code":"AltLeft"}));
+        assert!(keys.release_missing(4, true).unwrap().is_empty());
+        assert_eq!(
+            keys.release_missing(0, true).unwrap(),
+            vec![json!({"cmd":"inject","ev":{"t":"k.ku","code":"AltLeft"}})]
+        );
+        assert!(keys.modifiers_up() && !keys.busy());
     }
 
     #[test]

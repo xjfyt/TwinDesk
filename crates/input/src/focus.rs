@@ -3,6 +3,10 @@ use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static IN_USE: AtomicBool = AtomicBool::new(false);
+// The emergency shortcut stops the whole desktop, not only the session
+// currently driving it. A companion can return its lease immediately after
+// a stop. Independent workers (including the login node) never share this.
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Lease;
 
@@ -33,6 +37,16 @@ impl Focus {
 
     pub fn active(&self) -> bool {
         !matches!(self, Self::Standby)
+    }
+
+    pub fn set_stopped(&self, stopped: bool) {
+        if matches!(self, Self::Owner(_)) {
+            STOPPED.store(stopped, Ordering::Release);
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        matches!(self, Self::Owner(_)) && STOPPED.load(Ordering::Acquire)
     }
 }
 
@@ -80,7 +94,12 @@ impl Worker {
         if !self.focus.active() {
             return Ok(false);
         }
-        if let Some(h) = handoff {
+        self.emergency = self.focus.stopped();
+        if self.emergency && visit {
+            self.focus = Focus::Standby;
+            return Ok(false);
+        }
+        if let Some(h) = handoff.filter(|_| !self.emergency) {
             if visit
                 && (!h.valid()
                     || self.settings.side != h.hit.side
@@ -89,7 +108,6 @@ impl Worker {
                     || !self.settings.drive
                     || !self.peer.driven
                     || !self.peer.mouse
-                    || self.emergency
                     || !self.peer.linked)
             {
                 self.focus = Focus::Standby;

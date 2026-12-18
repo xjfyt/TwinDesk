@@ -151,6 +151,112 @@ fn driving_pair() -> (Desktop, Desktop) {
 }
 
 #[test]
+fn emergency_blocks_automatic_resume_on_the_primary_desktop() {
+    use crate::{
+        FocusChange,
+        focus::{Focus, TEST_LEASE},
+    };
+    let _guard = TEST_LEASE.lock().unwrap();
+    let (mut visitor, _) = driving_pair();
+    visitor.worker.focus = Focus::initial(true);
+    visitor.worker.visiting = true;
+    visitor.worker.path = Some("simulated".into());
+    visitor
+        .worker
+        .native_message(json!({"event":"emergency"}))
+        .unwrap();
+    assert!(visitor.worker.helper.is_none() && visitor.worker.route.is_none());
+    assert!(visitor.worker.restart_at.is_none());
+    assert!(visitor.native.drain().any(|m| m["cmd"] == "releaseAll"));
+    assert!(visitor.wire.drain().any(|m| m["t"] == "kvm.release"));
+
+    let mut primary = desktop(true);
+    primary.worker.helper = None;
+    primary.worker.focus = Focus::Standby;
+    primary.worker.path = Some("simulated".into());
+    let active = primary.worker.settings.clone();
+    let mut disabled = active.clone();
+    disabled.enabled = false;
+    disabled.keyboard = false;
+    primary.worker.apply(disabled.clone()).unwrap();
+    primary.worker.apply(active).unwrap();
+    assert!(visitor.worker.focus.stopped());
+    assert!(
+        visitor
+            .worker
+            .set_focus(FocusChange::Release, None)
+            .unwrap()
+    );
+    assert!(
+        primary
+            .worker
+            .set_focus(FocusChange::Acquire, None)
+            .unwrap()
+    );
+    assert!(primary.worker.emergency && primary.worker.helper.is_none());
+    assert!(primary.worker.focus.stopped() && !Focus::Independent.stopped());
+    primary
+        .worker
+        .wire(json!({"t":"kvm.take","route":11}))
+        .unwrap();
+    assert!(primary.wire.drain().any(|m| m["t"] == "kvm.refuse"));
+    primary.worker.apply(disabled).unwrap();
+    assert!(!primary.worker.emergency && !primary.worker.focus.stopped());
+}
+
+#[test]
+fn only_current_valid_snapshots_clear_stuck_modifiers() {
+    let (_, mut peer) = driving_pair();
+    peer.worker
+        .wire(json!({"t":"k.kd","code":"ControlLeft","route":1}))
+        .unwrap();
+    assert_eq!(peer.native.try_recv().unwrap()["ev"]["t"], "k.kd");
+    for (route, flags) in [(1, 16), (2, 0), (1, 2)] {
+        peer.worker
+            .wire(json!({"t":"k.mod","flags":flags,"route":route}))
+            .unwrap();
+    }
+    assert!(peer.native.drain().all(|m| m["cmd"] != "inject"));
+    peer.worker
+        .wire(json!({"t":"k.mod","flags":0,"route":1}))
+        .unwrap();
+    assert_eq!(
+        peer.native.try_recv().unwrap()["ev"],
+        json!({"t":"k.ku","code":"ControlLeft"})
+    );
+    peer.worker
+        .wire(json!({"t":"k.ku","code":"ControlLeft","route":1}))
+        .unwrap();
+    assert!(peer.native.drain().all(|m| m["cmd"] != "inject"));
+}
+
+#[test]
+fn dead_helper_preempts_wire_backlog_and_only_preserves_emergency() {
+    use crate::Command;
+    let (commands, requests) = flume::bounded(1);
+    commands.send(Command::Wire(json!({"t":"k.mm"}))).unwrap();
+    for emergency in [false, true] {
+        let (mut d, _) = driving_pair();
+        d.worker.path = Some("simulated".into());
+        let (tx, rx) = flume::bounded(2);
+        tx.send(json!({"event":"ev","ev":{"t":"k.kd","code":"KeyA"}}))
+            .unwrap();
+        if emergency {
+            tx.send(json!({"event":"emergency"})).unwrap();
+        }
+        drop(tx);
+        d.worker.helper.as_mut().unwrap().messages = rx;
+        let error = d.worker.tick(&requests).unwrap_err();
+        d.worker.failed(error).unwrap();
+        assert_eq!(d.worker.emergency, emergency);
+        assert_eq!(d.worker.restart_at.is_none(), emergency);
+        assert!(d.worker.helper.is_none() && d.worker.route.is_none());
+        assert!(d.wire.drain().all(|m| m["t"] != "k.kd"));
+        assert_eq!(requests.len(), 1);
+    }
+}
+
+#[test]
 #[cfg(not(target_os = "linux"))]
 fn a_confirmed_lock_key_change_is_applied_only_after_capture_stops() {
     let (mut driver, mut peer) = driving_pair();

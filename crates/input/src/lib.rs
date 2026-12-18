@@ -600,13 +600,18 @@ impl Worker {
         let old = &self.settings;
         let changed_layout = old.side != next.side || old.along != next.along;
         let rearm = old.resistance_px != next.resistance_px || old.take_back != next.take_back;
-        if !next.active() {
-            self.emergency = false;
+        if next.active() && self.focus.stopped() {
+            self.emergency = true;
+            self.status("已紧急收回键鼠，请关闭后重新开启共享");
         }
         if !next.active() || self.emergency {
             self.restart_at = None;
             self.restart_delay = RESTART_MIN;
             self.stop();
+            if !next.active() {
+                self.focus.set_stopped(false);
+                self.emergency = false;
+            }
             self.settings = next;
             return self.policy();
         }
@@ -810,7 +815,9 @@ impl Worker {
             }
             Some(name) if name.starts_with("drag") => self.native_drag_event(message),
             Some("emergency") => {
+                self.focus.set_stopped(true);
                 self.emergency = true;
+                self.restart_at = None;
                 self.stop();
                 self.status("已紧急收回键鼠，请关闭后重新开启共享");
                 self.policy()
@@ -900,6 +907,20 @@ impl Worker {
     }
 
     fn stop(&mut self) {
+        // On EOF, queue failure or disconnect the reader can still have an
+        // emergency event queued. Preserve it before dropping stale samples.
+        if !self.emergency
+            && self.helper.as_ref().is_some_and(|h| {
+                h.messages
+                    .try_iter()
+                    .take(512)
+                    .any(|m| m["event"] == "emergency")
+            })
+        {
+            self.focus.set_stopped(true);
+            self.emergency = true;
+            self.restart_at = None;
+        }
         self.pending_edge = None;
         self.switch_back = None;
         if self.visiting {
@@ -941,16 +962,21 @@ impl Worker {
     fn failed(&mut self, error: anyhow::Error) -> Result<()> {
         #[cfg(windows)]
         let fallback = self.helper.as_ref().is_some_and(|h| h.via_service);
-        let restartable =
-            self.focus.active() && self.path.is_some() && self.settings.active() && !self.emergency;
         self.stop();
-        self.status(error.to_string());
+        if self.emergency {
+            self.status("已紧急收回键鼠，请关闭后重新开启共享");
+        } else {
+            self.status(error.to_string());
+        }
         if self.outgoing.is_disconnected() {
             bail!("键鼠连接已断开");
         }
         #[cfg(windows)]
         if self.path.is_none() {
             bail!("登录屏幕输入通道已停止");
+        }
+        if self.emergency {
+            return self.policy();
         }
         #[cfg(windows)]
         if fallback {
@@ -961,7 +987,7 @@ impl Worker {
             self.status("登录与 UAC 服务不可用，已退回普通模式。请检查服务后重新连接");
             return Ok(());
         }
-        if restartable {
+        if self.focus.active() && self.path.is_some() && self.settings.active() {
             self.schedule_restart();
             // A congested session must not tear down the worker while the
             // helper restarts; the peer times out on its own if the link fails.
