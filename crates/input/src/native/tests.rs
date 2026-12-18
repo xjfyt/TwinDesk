@@ -1,6 +1,6 @@
 //! Exercise the real route engine with a pair of bounded helper/wire queues.
 use super::*;
-use crate::{Event, Settings, Side, Worker};
+use crate::{Event, InputAction, Settings, Side, Worker};
 
 struct Desktop {
     worker: Worker,
@@ -103,6 +103,194 @@ fn driving_pair() -> (Desktop, Desktop) {
     driver.events.drain().for_each(drop);
     peer.events.drain().for_each(drop);
     (driver, peer)
+}
+
+#[test]
+fn session_lock_releases_capture_rejects_stale_edges_and_blocks_incoming_take() {
+    let (mut driver, _) = driving_pair();
+    driver.worker.path = Some("ordinary".into());
+    driver.worker.local_action(InputAction::Lock(true)).unwrap();
+    assert!(driver.worker.route.is_none());
+    let messages = driver.wire.drain().collect::<Vec<_>>();
+    assert!(messages.iter().any(|m| m["t"] == "kvm.release"));
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["t"] == "kvm.policy" && m["drive"] == false && m["driven"] == false)
+    );
+    let commands = driver.native.drain().collect::<Vec<_>>();
+    assert!(commands.iter().any(|m| m["cmd"] == "releaseAll"));
+    let config = commands.iter().find(|m| m["cmd"] == "kvmConfig").unwrap();
+    assert_eq!(config["driveOther"], false);
+    driver
+        .worker
+        .native_message(json!({"ok":true,"id":config["id"]}))
+        .unwrap();
+    driver
+        .worker
+        .native_message(json!({"event":"edge","offset":0.5}))
+        .unwrap();
+    assert_eq!(
+        driver.native.try_recv().unwrap(),
+        json!({"cmd":"capture","on":false})
+    );
+    driver
+        .worker
+        .wire(json!({"t":"kvm.take","route":1}))
+        .unwrap();
+    assert_eq!(driver.wire.try_recv().unwrap()["t"], "kvm.refuse");
+    driver
+        .worker
+        .local_action(InputAction::Lock(false))
+        .unwrap();
+    assert!(
+        driver
+            .native
+            .drain()
+            .any(|m| m["cmd"] == "kvmConfig" && m["driveOther"] == true)
+    );
+}
+
+#[test]
+fn mapped_monitor_waits_for_native_placement_and_rejects_old_topology() {
+    let mut driver = desktop(true);
+    let mut peer = desktop(true);
+    for desktop in [&mut driver, &mut peer] {
+        desktop.worker.path = Some("ordinary".into());
+        desktop.worker.peer.portals = true;
+        desktop.worker.portal_capable = true;
+        desktop
+            .worker
+            .display_change(json!([
+                {"id":"12","x":0,"y":0,"w":1920,"h":1080},
+                {"id":"42","x":-1920,"y":0,"w":1920,"h":1080}
+            ]))
+            .unwrap();
+    }
+    driver.worker.wire(peer.wire.try_recv().unwrap()).unwrap();
+    peer.worker.wire(driver.wire.try_recv().unwrap()).unwrap();
+    let generation = driver.worker.controls.generation;
+    driver
+        .worker
+        .local_action(InputAction::Map {
+            generation,
+            source: 0,
+            edge: Some((Side::Right, 1)),
+        })
+        .unwrap();
+    let config = driver.native.drain().last().unwrap();
+    assert_eq!(config["zones"], "none");
+    assert_eq!(config["portals"][0]["source"]["cx"], 0.75);
+    driver
+        .worker
+        .native_message(json!({"ok":true,"id":config["id"]}))
+        .unwrap();
+    driver
+        .worker
+        .native_message(json!({"event":"portal","id":config["portals"][0]["id"],"offset":0.35}))
+        .unwrap();
+    let mut take = driver.wire.try_recv().unwrap();
+    assert_eq!(take["portal"]["index"], 1);
+    take["portal"]["display"] = json!("untrusted");
+    peer.worker.wire(take.clone()).unwrap();
+    assert!(peer.wire.is_empty());
+    let place = peer
+        .native
+        .drain()
+        .find(|m| m["cmd"] == "placePortal")
+        .unwrap();
+    assert_eq!(place["display"], "42");
+    assert_eq!(place["cx"], 0.25);
+    assert_eq!(place["side"], "left");
+    peer.worker
+        .native_message(json!({"id":place["id"], "ok":true}))
+        .unwrap();
+    driver.worker.wire(peer.wire.try_recv().unwrap()).unwrap();
+    assert!(
+        peer.native
+            .drain()
+            .any(|m| m["cmd"] == "armReturn" && m["portal"]["display"] == "42")
+    );
+    peer.worker
+        .display_change(json!([{"id":"12","x":0,"y":0,"w":1920,"h":1080}]))
+        .unwrap();
+    assert!(peer.worker.route.is_none());
+    peer.wire.drain().for_each(drop);
+    take["route"] = json!(2);
+    take["portal"]["index"] = json!(0);
+    peer.worker.wire(take).unwrap();
+    assert_eq!(peer.wire.try_recv().unwrap()["t"], "kvm.refuse");
+}
+
+#[cfg(windows)]
+#[test]
+fn bluetooth_handshake_and_disconnect_return_to_the_normal_lane() {
+    use crate::Bluetooth;
+    let mut a = desktop(true);
+    let mut b = desktop(true);
+    for d in [&mut a, &mut b] {
+        d.worker.path = Some("ordinary".into());
+        d.worker.local_action(InputAction::Bluetooth(true)).unwrap();
+        assert_eq!(d.worker.controls.bluetooth, Bluetooth::Waiting);
+    }
+    a.worker.wire(b.wire.try_recv().unwrap()).unwrap();
+    b.worker.wire(a.wire.try_recv().unwrap()).unwrap();
+    let first = a.native.try_recv().unwrap();
+    let second = b.native.try_recv().unwrap();
+    let (mut host, mut guest, info) = if first["cmd"] == "bleStart" {
+        (a, b, first["info"].clone())
+    } else {
+        (b, a, second["info"].clone())
+    };
+    guest
+        .worker
+        .native_message(json!({"event":"ble.found","info":info,"dev":"h"}))
+        .unwrap();
+    assert!(guest.native.drain().any(|m| m["cmd"] == "bleOpen"));
+    guest
+        .worker
+        .native_message(json!({"event":"ble.opened","dev":"h"}))
+        .unwrap();
+    let probe = guest.native.try_recv().unwrap();
+    host.worker
+        .native_message(json!({"event":"ble.data","dev":"g","data":probe["data"]}))
+        .unwrap();
+    let proof = host.native.drain().find(|m| m["cmd"] == "bleSend").unwrap();
+    guest
+        .worker
+        .native_message(json!({"event":"ble.data","dev":"h","data":proof["data"]}))
+        .unwrap();
+    assert_eq!(guest.worker.controls.bluetooth, Bluetooth::Ready);
+    guest.worker.local_action(InputAction::Take).unwrap();
+    host.worker.wire(guest.wire.try_recv().unwrap()).unwrap();
+    guest.worker.wire(host.wire.try_recv().unwrap()).unwrap();
+    guest
+        .worker
+        .native_message(json!({"event":"ev","ev":{"t":"k.md","b":0}}))
+        .unwrap();
+    assert!(guest.wire.is_empty());
+    let packet = guest
+        .native
+        .drain()
+        .find(|m| m["cmd"] == "bleSend")
+        .unwrap();
+    host.worker
+        .native_message(json!({"event":"ble.data","dev":"g","data":packet["data"]}))
+        .unwrap();
+    assert!(host.native.drain().any(|m| m["ev"]["t"] == "k.md"));
+    guest
+        .worker
+        .native_message(json!({"event":"ble.gone","dev":"h"}))
+        .unwrap();
+    assert!(guest.worker.route.is_none());
+    assert_eq!(guest.worker.controls.bluetooth, Bluetooth::Failed);
+    for frame in guest.wire.drain() {
+        host.worker.wire(frame).unwrap();
+    }
+    assert!(host.worker.route.is_none());
+    assert!(host.native.drain().any(|m| m["cmd"] == "releaseAll"));
+    guest.worker.local_action(InputAction::Take).unwrap();
+    assert!(guest.wire.try_recv().unwrap().get("bleV1").is_none());
 }
 
 #[test]

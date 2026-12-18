@@ -32,6 +32,12 @@ impl Motion {
         self.retry.or_else(|| self.first.map(|t| t + BURST))
     }
 
+    // A GATT connection sends in intervals. Schedule one wake per batch,
+    // rather than polling the normal network queue every two milliseconds.
+    pub fn batch_for_bluetooth(&mut self) {
+        self.retry = self.first.map(|t| t + MAX_HOLD);
+    }
+
     pub fn due(&mut self, now: Instant, busy: bool, congested: bool) -> bool {
         let Some(first) = self.first else {
             return false;
@@ -91,5 +97,20 @@ mod tests {
         assert_eq!(moves.take(), Some([2., 0.]));
         assert!(moves.take().is_none());
         assert!(delta(&json!({"dx":0, "dy":65537})).is_none());
+    }
+
+    #[test]
+    fn bluetooth_batches_keep_the_first_deadline_and_allow_early_clicks() {
+        let mut moves = Motion::default();
+        let now = Instant::now();
+        for n in 0..10 {
+            let t = now + Duration::from_millis(n);
+            moves.add([1., 0.], t);
+            moves.batch_for_bluetooth();
+            assert_eq!(moves.deadline(), Some(now + MAX_HOLD));
+            assert!(!moves.due(t, false, false));
+        }
+        assert_eq!(moves.take(), Some([10., 0.]));
+        assert_eq!(moves.deadline(), None);
     }
 }

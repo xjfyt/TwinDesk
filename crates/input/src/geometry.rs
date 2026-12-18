@@ -30,8 +30,8 @@ impl Layout {
 
 #[derive(Default)]
 pub struct Monitors {
-    local: Vec<Display>,
-    remote: Vec<Display>,
+    pub(super) local: Vec<Display>,
+    pub(super) remote: Vec<Display>,
     advertised: Value,
     // The driver's layout determines the return path. A remote message must
     // never overwrite the local preference for outbound crossings.
@@ -39,6 +39,37 @@ pub struct Monitors {
 }
 
 impl Monitors {
+    /// Helpers use different identifiers. Never accept native coordinates,
+    /// display IDs or a placement deadline from the network.
+    pub fn portal(&self, index: usize, side: Side, margin: u8) -> Option<Value> {
+        let screen = self.local.get(index)?;
+        if screen.w < 5 || screen.h < 5 {
+            return None;
+        }
+        let id = self.advertised[index]["id"].as_str()?;
+        let center = |x: bool| {
+            let axis = |d: &Display| {
+                if x {
+                    (f64::from(d.x), f64::from(d.w))
+                } else {
+                    (f64::from(d.y), f64::from(d.h))
+                }
+            };
+            let (origin, length) = axis(screen);
+            let (lo, hi) = self
+                .local
+                .iter()
+                .map(axis)
+                .fold((origin, origin + length), |(lo, hi), (p, len)| {
+                    (lo.min(p), hi.max(p + len))
+                });
+            (origin + length / 2.0 - lo) / (hi - lo)
+        };
+        let from = f64::from(margin.min(20)) / 100.0;
+        Some(
+            json!({"side":side, "display":id, "cx":center(true), "cy":center(false), "from":from, "to":1.0-from}),
+        )
+    }
     pub fn clear_local(&mut self) {
         // The peer may stay enabled while our helper is stopped. Its last
         // display list remains valid until it announces a change.
@@ -55,20 +86,18 @@ impl Monitors {
         Some(json!({"t":"kvm.displays", "displays":self.advertised}))
     }
 
-    pub fn update_remote(&mut self, displays: &Value) -> bool {
-        let Some(next) = parse(displays) else {
-            return false;
-        };
+    pub fn update_remote(&mut self, displays: &Value) -> Option<bool> {
+        let next = parse(displays)?;
         if next.len() == self.remote.len()
             && next
                 .iter()
                 .zip(&self.remote)
                 .all(|(a, b)| (a.x, a.y, a.w, a.h) == (b.x, b.y, b.w, b.h))
         {
-            return false;
+            return Some(false);
         }
         self.remote = next;
-        true
+        Some(true)
     }
 
     pub fn zones(&self, layout: Layout) -> Option<String> {

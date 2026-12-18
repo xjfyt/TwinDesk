@@ -35,6 +35,9 @@ pub(super) struct Route {
     pub mode: Mode,
     id: u64,
     layout: Layout,
+    pub(super) portal: Option<usize>,
+    placement: Option<String>,
+    pub(super) bluetooth: bool,
     mouse: bool,
     keyboard: bool,
     keys: Keys,
@@ -66,6 +69,9 @@ impl Route {
             mode,
             id,
             layout,
+            portal: None,
+            placement: None,
+            bluetooth: false,
             mouse: true,
             keyboard,
             keys: Keys::default(),
@@ -244,7 +250,11 @@ impl Worker {
             } else {
                 "对端响应超时，键鼠已回到本机"
             };
-            self.home(true, None)?;
+            if route.bluetooth {
+                self.end_bluetooth(true)?;
+            } else {
+                self.home(true, None)?;
+            }
             self.status(message);
         }
         Ok(())
@@ -252,6 +262,20 @@ impl Worker {
 
     pub(super) fn tick_route(&mut self, commands: &flume::Receiver<Command>) -> Result<()> {
         self.expire_route()?;
+        #[cfg(windows)]
+        if let Some(pad) = &mut self.gamepad {
+            match pad.poll() {
+                Some(events) => {
+                    for event in events {
+                        self.drive_event(event)?;
+                    }
+                }
+                None => {
+                    self.home(true, None)?;
+                    self.status("手柄控制已结束");
+                }
+            }
+        }
         let Some(route) = self.route.as_mut() else {
             return Ok(());
         };
@@ -265,7 +289,7 @@ impl Worker {
                 helper.keepalive(driven)?;
             }
             if beat {
-                self.send(json!({"t":"kvm.keepalive", "route":id}))?;
+                self.routed_event(json!({"t":"kvm.keepalive", "route":id}))?;
             }
         }
         let Some(route) = self.route.as_mut() else {
@@ -278,10 +302,11 @@ impl Worker {
             } else {
                 !commands.is_empty()
             };
-            if route
-                .motion
-                .due(now, busy, driving && self.outgoing.len() >= MOVE_BACKLOG)
-            {
+            if route.motion.due(
+                now,
+                busy,
+                driving && !route.bluetooth && self.outgoing.len() >= MOVE_BACKLOG,
+            ) {
                 self.flush_motion()?;
             }
         }
@@ -320,7 +345,7 @@ impl Worker {
                 return self.inject_move(dx, dy);
             }
             let id = route.id;
-            self.send(json!({"t":"k.mm", "route":id, "dx":dx, "dy":dy}))?;
+            self.routed_event(json!({"t":"k.mm", "route":id, "dx":dx, "dy":dy}))?;
         }
         Ok(())
     }
@@ -334,10 +359,14 @@ impl Worker {
         }
         event["route"] = json!(route.id);
         self.flush_motion()?;
-        self.send(event)
+        self.routed_event(event)
     }
 
     pub(super) fn wire(&mut self, message: Value) -> Result<()> {
+        self.wire_from(message, false)
+    }
+
+    pub(super) fn wire_from(&mut self, message: Value, bluetooth: bool) -> Result<()> {
         let m = &message;
         let Some(kind) = m["t"].as_str() else {
             return Ok(());
@@ -346,13 +375,23 @@ impl Worker {
             .as_u64()
             .filter(|n| (1..=9_007_199_254_740_991).contains(n));
         let current = self.route.as_ref().is_some_and(|r| Some(r.id) == id);
+        if (kind.starts_with("k.") || matches!(kind, "kvm.caps" | "kvm.keepalive"))
+            && self
+                .route
+                .as_ref()
+                .is_none_or(|r| r.bluetooth != bluetooth || r.pending)
+        {
+            return Ok(());
+        }
         let legacy = m.get("route").is_none() && self.route.as_ref().is_some_and(|r| !r.heartbeat);
         match kind {
+            "kvm.ble" => self.ble_offer(m)?,
             "kvm.layout" => {
                 if let Some(layout) = Layout::from_wire(&m["pcSide"], &m["along"]) {
                     self.monitors.incoming = Some(layout.reverse());
                     if let Some(route) = &mut self.route
                         && route.mode == Mode::Driven
+                        && route.portal.is_none()
                     {
                         route.layout = layout.reverse();
                         self.arm_return()?;
@@ -360,7 +399,12 @@ impl Worker {
                 }
             }
             "kvm.displays" => {
-                if self.monitors.update_remote(&m["displays"]) {
+                let epoch = m["displayEpoch"].as_u64().unwrap_or(0);
+                if let Some(changed) = self.monitors.update_remote(&m["displays"])
+                    && (changed || self.controls.remote_epoch != epoch)
+                {
+                    self.controls.remote_epoch = epoch;
+                    self.reset_layout()?;
                     self.configure()?;
                     self.arm_return()?;
                 }
@@ -457,6 +501,7 @@ impl Worker {
             peer.mouse = m["mouse"] != false;
             peer.keyboard = m["keyboard"] == true;
             peer.swap = swap(m, peer);
+            peer.portals = m["displayRoutesV1"] == true;
         }
         if peer != self.peer {
             if self.route.as_ref().is_some_and(|r| {
@@ -465,10 +510,12 @@ impl Worker {
                     || (r.mode == Mode::Driven && !peer.drive)
                     || (r.mouse && !peer.mouse)
                     || (r.keyboard && !peer.keyboard)
+                    || (r.portal.is_some() && !peer.portals)
             }) {
                 self.home(true, None)?;
             }
             self.peer = peer;
+            self.publish_controls();
             self.configure()?;
         }
         Ok(())
@@ -477,12 +524,16 @@ impl Worker {
     pub(super) fn helper_event(&mut self, name: &str, m: &Value) -> Result<()> {
         match name {
             "edge" => self.edge(m)?,
+            "portal" => self.edge(m)?,
             "ev" if self.mode() == Mode::Driving => {
                 if m["ev"]["t"] == "k.mm" {
                     if let Some(route) = self.route.as_mut().filter(|r| r.mouse)
                         && let Some(delta) = motion::delta(&m["ev"])
                     {
                         route.motion.add(delta, Instant::now());
+                        if route.bluetooth {
+                            route.motion.batch_for_bluetooth();
+                        }
                     }
                     return Ok(());
                 }
@@ -513,12 +564,15 @@ impl Worker {
                 }
             }
             "return" if self.mode() == Mode::Driven => {
-                let paths =
-                    if self.drag_files && offset(m).is_some() && self.incoming_drag.is_none() {
-                        local_paths(m)
-                    } else {
-                        Vec::new()
-                    };
+                let paths = if self.drag_files
+                    && offset(m).is_some()
+                    && self.incoming_drag.is_none()
+                    && self.route.as_ref().is_some_and(|r| r.portal.is_none())
+                {
+                    local_paths(m)
+                } else {
+                    Vec::new()
+                };
                 self.home_with_files(true, offset(m), paths)?;
             }
             "local" if self.mode() == Mode::Driven => self.home(true, None)?,
@@ -548,10 +602,10 @@ impl Worker {
                 if self.can_drive() {
                     match self.settings.hotkey_switch {
                         1 if self.settings.enabled && self.peer.mouse => {
-                            self.start_drive(true, None)?
+                            self.start_drive(true, None, None)?
                         }
                         2 if self.settings.keyboard && self.peer.keyboard => {
-                            self.start_drive(false, None)?
+                            self.start_drive(false, None, None)?
                         }
                         2 => self.status("仅切换键盘需要双方都开启共享键盘"),
                         _ => {}
@@ -576,8 +630,9 @@ impl Worker {
         Ok(())
     }
 
-    fn can_drive(&self) -> bool {
+    pub(super) fn can_drive(&self) -> bool {
         self.ready()
+            && !self.controls.locked
             && self.settings.drive
             && self.peer.linked
             && self.peer.driven
@@ -589,13 +644,29 @@ impl Worker {
     }
 
     fn edge(&mut self, m: &Value) -> Result<()> {
+        let destination = if m["event"] == "portal" && self.portal_capable && self.peer.portals {
+            m["id"]
+                .as_str()
+                .and_then(|id| id.split_once(':'))
+                .and_then(|(generation, index)| {
+                    if generation.parse::<u64>().ok()? != self.controls.generation {
+                        return None;
+                    }
+                    *self.controls.edges.get(index.parse::<usize>().ok()?)?
+                })
+        } else {
+            None
+        };
         let margin = f64::from(self.settings.corner_percent) / 100.;
         let allowed = self.can_drive()
             && self.settings.enabled
             && self.peer.mouse
             && !self.excluded()
             && offset(m).is_some_and(|v| (margin..=1. - margin).contains(&v))
-            && self.monitors.zones(self.settings.layout()).as_deref() != Some("none");
+            && (destination.is_some()
+                || (m["event"] != "portal"
+                    && !self.custom_layout()
+                    && self.monitors.zones(self.settings.layout()).as_deref() != Some("none")));
         if !allowed || (m.get("drag").is_some() && !self.drag_files) {
             // Both helpers grab the pointer BEFORE reporting an edge.
             if self.mode() == Mode::Driving {
@@ -603,12 +674,17 @@ impl Worker {
             }
             return self.native(json!({"cmd":"capture", "on":false}));
         }
-        self.start_drive(true, Some(m))
+        self.start_drive(true, Some(m), destination)
     }
 
-    fn start_drive(&mut self, mouse: bool, edge: Option<&Value>) -> Result<()> {
-        let layout = self.settings.layout();
-        let keyboard = self.settings.keyboard && self.peer.keyboard;
+    pub(super) fn start_drive(
+        &mut self,
+        mouse: bool,
+        edge: Option<&Value>,
+        destination: Option<(twindesk_core::crossing::Side, usize)>,
+    ) -> Result<()> {
+        let mut layout = self.settings.layout();
+        let keyboard = self.settings.keyboard && self.peer.keyboard && !self.using_gamepad();
         let modifiers = mouse && keyboard && self.ordinary_desktop();
         self.local_route += 1;
         let id = self.local_route;
@@ -616,7 +692,15 @@ impl Worker {
             "t":"kvm.take", "route":id, "mouse":mouse, "keyboard":keyboard, "os":super::OS,
             "heartbeat":true, "crossingModifierV1":modifiers,
         });
-        if let Some(m) = edge {
+        if let Some((side, target)) = destination {
+            layout.side = side;
+            take["portal"] = json!({"index":target, "epoch":self.controls.remote_epoch});
+            take["side"] = json!(layout.reverse().side);
+            take["offset"] = json!(edge.and_then(offset).unwrap_or(0.5));
+            if modifiers && let Some(m) = edge {
+                take["crossingFlags"] = json!(bits(&m["crossingFlags"]));
+            }
+        } else if let Some(m) = edge {
             take["side"] = json!(layout.reverse().side);
             take["offset"] = json!(self.monitors.to_peer(layout, offset(m).unwrap_or(0.5)));
             take["along"] = json!(layout.along);
@@ -626,6 +710,11 @@ impl Worker {
         }
         let paths = edge.map(local_paths).unwrap_or_default();
         let mut route = Route::new(Mode::Driving, id, layout, keyboard);
+        route.bluetooth = self.controls.bluetooth == super::Bluetooth::Ready;
+        if route.bluetooth {
+            take["bleV1"] = json!(true);
+        }
+        route.portal = destination.map(|(_, index)| index);
         route.mouse = mouse;
         route.modifiers = modifiers;
         self.route_features(&mut route);
@@ -640,7 +729,8 @@ impl Worker {
         // capturing itself, and the Windows service keeps the last capture
         // command to replay to a new agent after a desktop switch. Skipping
         // it left that replay as a stale "off" (UAC/lock screen loses input).
-        if edge.is_none() || (cfg!(windows) && !self.ordinary_desktop()) {
+        if !self.using_gamepad() && (edge.is_none() || (cfg!(windows) && !self.ordinary_desktop()))
+        {
             self.native(json!({"cmd":"capture","on":true,"mouse":mouse,"keyboard":keyboard}))?;
         }
         self.native(json!({"cmd":"emergencyActive", "on":true}))?;
@@ -658,6 +748,9 @@ impl Worker {
         };
         if !r.pending {
             return Ok(());
+        }
+        if r.bluetooth && (m["bleV1"] != true || m["heartbeat"] != true) {
+            return self.end_bluetooth(true);
         }
         if r.keyboard && m["keyboard"] == false {
             // Native edge capture cannot drop just its keyboard mid-route.
@@ -679,7 +772,7 @@ impl Worker {
         }
         for mut event in queued {
             event["route"] = json!(id);
-            self.send(event)?;
+            self.routed_event(event)?;
         }
         Ok(())
     }
@@ -690,14 +783,33 @@ impl Worker {
         }
         self.peer_route = id;
         let mouse = m["mouse"] != false;
+        let portal = m["portal"]["index"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .filter(|&index| {
+                mouse
+                    && self.peer.portals
+                    && self.portal_capable
+                    && self.path.is_some()
+                    && self.ordinary_desktop()
+                    && self.controls.local_epoch > 0
+                    && m["portal"]["epoch"] == self.controls.local_epoch
+                    && index < self.monitors.local.len()
+                    && offset(m).is_some()
+                    && Layout::from_wire(&m["side"], &m["along"]).is_some()
+                    && m.get("drag").is_none()
+            });
         let keyboard = self.settings.keyboard && self.peer.keyboard && m["keyboard"] != false;
         let permitted = self.ready()
+            && (m["bleV1"] != true
+                || (self.controls.bluetooth == super::Bluetooth::Ready && m["heartbeat"] == true))
+            && !self.controls.locked
             && self.settings.driven
             && self.peer.linked
             && self.peer.drive
             && (!mouse || (self.settings.enabled && self.peer.mouse))
             && (mouse || keyboard)
-            && m.get("portal").is_none();
+            && (m.get("portal").is_none() || portal.is_some());
         if !permitted || self.mode() == Mode::Driving {
             let reason = if permitted { "busy" } else { "not_allowed" };
             return self.send(json!({"t":"kvm.refuse", "route":id, "why":reason}));
@@ -716,10 +828,12 @@ impl Worker {
             .as_i64()
             .and_then(|n| i32::try_from(n).ok())
             .map_or(fallback.along, i32::saturating_neg);
-        if mouse && self.monitors.zones(layout).as_deref() == Some("none") {
+        if mouse && portal.is_none() && self.monitors.zones(layout).as_deref() == Some("none") {
             return self.send(json!({"t":"kvm.refuse", "route":id, "why":"not_allowed"}));
         }
         let mut route = Route::new(Mode::Driven, id, layout, keyboard);
+        route.bluetooth = m["bleV1"] == true;
+        route.portal = portal;
         route.mouse = mouse;
         self.route_features(&mut route);
         route.swap = self.settings.swap_ctrl_cmd && swap(m, self.peer);
@@ -733,6 +847,24 @@ impl Worker {
         self.native(json!({"cmd":"emergencyActive", "on":true}))?;
         self.native(json!({"cmd":"crossingFlags", "flags":if modifiers { bits(&m["crossingFlags"]) } else { 0 }}))?;
         if mouse {
+            if let Some(index) = portal {
+                let Some(mut placement) = self.monitors.portal(index, layout.side, 0) else {
+                    return self.home(true, None);
+                };
+                let request = format!("place:{}", uuid::Uuid::new_v4());
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis() as u64;
+                placement["cmd"] = json!("placePortal");
+                placement["id"] = json!(request);
+                placement["offset"] = json!(offset(m).unwrap_or(0.5));
+                placement["deadlineMs"] = json!(now + 650);
+                if let Some(route) = self.route.as_mut() {
+                    route.pending = true;
+                    route.placement = Some(request);
+                }
+                return self.native(placement);
+            }
             if m.get("side").is_none() && m.get("offset").is_none() {
                 self.native(json!({"cmd":"place", "center":true}))?;
             } else {
@@ -741,12 +873,7 @@ impl Worker {
             }
             self.arm_return()?;
         }
-        self.refresh_keyboard()?;
-        self.send(json!({
-            "t":"kvm.accept", "route":id, "keyboard":keyboard,
-            "crossingModifierV1":modifiers, "heartbeat":m["heartbeat"] == true
-        }))?;
-        self.drag_event(Event::Mode(Mode::Driven))?;
+        self.acknowledge_take()?;
         if mouse {
             self.expect_drag(m)?;
             if let Some(route) = &mut self.route {
@@ -756,10 +883,51 @@ impl Worker {
         Ok(())
     }
 
+    fn acknowledge_take(&self) -> Result<()> {
+        let Some(route) = &self.route else {
+            return Ok(());
+        };
+        self.refresh_keyboard()?;
+        self.send(json!({
+            "t":"kvm.accept", "route":route.id, "keyboard":route.keyboard,
+            "crossingModifierV1":route.modifiers, "heartbeat":route.heartbeat, "bleV1":route.bluetooth
+        }))?;
+        self.drag_event(Event::Mode(Mode::Driven))
+    }
+
+    pub(super) fn placement_reply(&mut self, message: &Value) -> Result<()> {
+        let Some(route) = self
+            .route
+            .as_mut()
+            .filter(|r| r.placement.is_some() && r.placement.as_deref() == message["id"].as_str())
+        else {
+            return Ok(());
+        };
+        if message["ok"] != true {
+            let id = route.id;
+            self.home(false, None)?;
+            return self.send(json!({"t":"kvm.refuse", "route":id, "why":"display"}));
+        }
+        route.pending = false;
+        route.placement = None;
+        route.last_rx = Instant::now();
+        self.arm_return()?;
+        self.acknowledge_take()
+    }
+
     pub(super) fn arm_return(&mut self) -> Result<()> {
         let Some(r) = &self.route else { return Ok(()) };
-        if r.mode != Mode::Driven || !r.mouse {
+        if r.mode != Mode::Driven || !r.mouse || r.pending {
             return Ok(());
+        }
+        if let Some(index) = r.portal {
+            let Some(portal) = self.monitors.portal(index, r.layout.side, 0) else {
+                return self.home(true, None);
+            };
+            return self.native(json!({
+                "cmd":"armReturn","on":true,"side":r.layout.side,"portal":portal,
+                "resistancePx":self.settings.resistance_px,"requireModifier":false
+            }));
         }
         let zones = self.monitors.zones(r.layout);
         if zones.as_deref() == Some("none") {
@@ -772,7 +940,11 @@ impl Worker {
     }
 
     fn inject(&mut self, m: &Value) -> Result<()> {
-        let Some(route) = self.route.as_mut().filter(|r| r.mode == Mode::Driven) else {
+        let Some(route) = self
+            .route
+            .as_mut()
+            .filter(|r| r.mode == Mode::Driven && !r.pending)
+        else {
             return Ok(());
         };
         if m["t"] == "k.mm" {
@@ -909,7 +1081,9 @@ impl Worker {
         let outgoing = (!paths.is_empty()).then(|| uuid::Uuid::new_v4().to_string());
         let mut capture = json!({"cmd":"capture", "on":false});
         let message = if r.mode == Mode::Driving {
-            if let Some(point) = point {
+            if let Some(point) = point
+                && r.portal.is_none()
+            {
                 capture["side"] = json!(r.layout.side);
                 capture["offset"] = json!(self.monitors.land(r.layout, point));
             }
@@ -919,7 +1093,9 @@ impl Worker {
             json!({"t":"kvm.release", "route":self.local_route})
         } else {
             let mut home = json!({"t":"kvm.home", "route":r.id});
-            if let Some(point) = point {
+            if let Some(point) = point
+                && r.portal.is_none()
+            {
                 home["offset"] = json!(self.monitors.to_peer(r.layout, point));
                 if let Some(id) = back {
                     home["drag"] = json!({"back":id});
@@ -951,6 +1127,10 @@ impl Worker {
         }
         if tell_peer {
             result = result.and(self.send(message));
+        }
+        #[cfg(windows)]
+        if self.gamepad.take().is_some() {
+            result = result.and(self.configure());
         }
         if result.is_ok()
             && let Some(tag) = outgoing

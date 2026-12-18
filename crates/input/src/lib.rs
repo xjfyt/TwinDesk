@@ -1,7 +1,11 @@
 //! One ordered input stream per authenticated desktop connection.
 //! Drop all command senders on disconnect, even if queued input remains.
+mod bluetooth;
+mod controls;
 mod drag;
 mod foreground;
+#[cfg(windows)]
+mod gamepad;
 mod geometry;
 mod gesture;
 mod keyboard;
@@ -13,6 +17,8 @@ mod route;
 pub mod touch_id;
 
 use anyhow::{Context, Result, bail};
+pub use bluetooth::Bluetooth;
+pub use controls::{Controls, InputAction};
 use flume::{Receiver, Sender};
 use geometry::{Layout, Monitors};
 use native::Helper;
@@ -75,6 +81,7 @@ pub enum Command {
     #[cfg(windows)]
     Biometric(professional::Biometric),
     Settings(Settings),
+    Local(InputAction),
     Wire(Value),
     Home,
     DragPolicy(bool),
@@ -89,6 +96,7 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Event {
     Mode(Mode),
+    Controls(Controls),
     Status(String),
     #[cfg(windows)]
     Service(bool),
@@ -121,6 +129,7 @@ struct Peer {
     mouse: bool,
     keyboard: bool,
     swap: bool,
+    portals: bool,
 }
 
 impl Default for Peer {
@@ -132,6 +141,7 @@ impl Default for Peer {
             mouse: true,
             keyboard: true,
             swap: true,
+            portals: false,
         }
     }
 }
@@ -146,6 +156,11 @@ struct Worker {
     helper: Option<Helper>,
     peer: Peer,
     monitors: Monitors,
+    controls: Controls,
+    portal_capable: bool,
+    ble: bluetooth::Lane,
+    #[cfg(windows)]
+    gamepad: Option<gamepad::Pad>,
     next_display_check: Instant,
     next_app_check: Instant,
     app_excluded: bool,
@@ -240,6 +255,11 @@ impl Worker {
             helper: None,
             peer: Peer::default(),
             monitors: Monitors::default(),
+            controls: Controls::default(),
+            portal_capable: false,
+            ble: bluetooth::Lane::default(),
+            #[cfg(windows)]
+            gamepad: None,
             next_display_check: Instant::now(),
             next_app_check: Instant::now(),
             app_excluded: false,
@@ -271,6 +291,10 @@ impl Worker {
                 .map_or(Duration::from_millis(250), Route::wait);
             if let Some(until) = self.incoming_drag.as_ref().and_then(|d| d.waiting) {
                 timeout = timeout.min(until.saturating_duration_since(Instant::now()));
+            }
+            #[cfg(windows)]
+            if let Some(pad) = &self.gamepad {
+                timeout = timeout.min(pad.wait());
             }
             let wake = if let Some(helper) = &self.helper {
                 flume::Selector::new()
@@ -310,6 +334,7 @@ impl Worker {
                     }
                     Command::Settings(next) => self.apply(next),
                     Command::Home => self.bring_home(),
+                    Command::Local(action) => self.local_action(action),
                     Command::Wire(m) if m["t"] == "bye" => break,
                     Command::Wire(m) => self.wire(m),
                     Command::DragPolicy(on) => {
@@ -392,11 +417,13 @@ impl Worker {
     }
 
     fn policy(&self) -> Result<()> {
+        self.publish_controls();
         // Unlike kvm.link in the JS app, this is advisory. It never switches
         // on the other machine's helper or modifies its persisted preferences.
         self.send(json!({
-            "t":"kvm.policy", "os":OS, "drive":self.ready() && self.settings.drive,
-            "driven":self.ready() && self.settings.driven, "keyboard":self.settings.keyboard,
+            "t":"kvm.policy", "os":OS, "drive":self.ready() && self.settings.drive && !self.controls.locked,
+            "driven":self.ready() && self.settings.driven && !self.controls.locked, "keyboard":self.settings.keyboard,
+            "displayRoutesV1":self.portal_capable,
             "mouse":self.settings.enabled,
         }))
     }
@@ -469,6 +496,9 @@ impl Worker {
                 self.status("正在连接 Windows 登录与 UAC 服务…");
             }
             self.next_display_check = Instant::now();
+            if self.path.is_some() && self.ordinary_desktop() && !cfg!(target_os = "linux") {
+                self.native(json!({"cmd":"portalCapabilities","id":"portals"}))?;
+            }
         }
         if starting || changed_layout {
             self.send(
@@ -492,6 +522,9 @@ impl Worker {
     }
 
     fn configure(&mut self) -> Result<()> {
+        let portals = self.portal_rules();
+        let custom = self.custom_layout();
+        let pad = self.using_gamepad();
         let keyboard = self.settings.keyboard && self.peer.keyboard;
         let gestures = self.settings.gestures && keyboard && self.ordinary_desktop();
         let Some(helper) = &mut self.helper else {
@@ -499,27 +532,35 @@ impl Worker {
         };
         let layout = self.settings.layout();
         let drive = self.settings.enabled
+            && !pad
             && self.settings.drive
             && !self.app_excluded
             && self.peer.linked
             && self.peer.driven
             && self.peer.mouse
             && !self.secure_desktop
-            && !self.emergency;
+            && !self.emergency
+            && !self.controls.locked;
         helper.configure(json!({
-            "cmd":"kvmConfig", "side":layout.side, "zones":self.monitors.outbound(layout, self.settings.corner_percent),
+            "cmd":"kvmConfig", "side":layout.side,
+            "zones":if custom { Some("none".to_string()) } else { self.monitors.outbound(layout, self.settings.corner_percent) },
+            "portals": portals,
             "driveOther":drive, "keyboard":keyboard,
             "hotkey":self.settings.hotkey, "emergencyKeys":self.settings.emergency_keys,
             "resistancePx":self.settings.resistance_px, "deadmanMs":1500, "doubleTapMs":400,
             "cooldownMs":self.settings.cooldown_ms, "dwellMs":self.settings.dwell_ms,
             "takeBack":self.settings.take_back, "gestures":gestures, "shake":self.settings.shake_level,
             "stayFullscreen":self.settings.stay_fullscreen,
-            "crossingModifier":self.settings.crossing_modifier, "dragFiles":self.drag_files && self.settings.enabled,
+            "crossingModifier":self.settings.crossing_modifier,
+            "dragFiles":self.drag_files && self.settings.enabled && !self.controls.locked && !custom && !pad,
         }))
     }
 
     fn display_change(&mut self, displays: Value) -> Result<()> {
-        if let Some(message) = self.monitors.update_local(displays) {
+        if let Some(mut message) = self.monitors.update_local(displays) {
+            self.controls.local_epoch += 1;
+            message["displayEpoch"] = json!(self.controls.local_epoch);
+            self.reset_layout()?;
             self.send(message)?;
             self.configure()?;
             self.arm_return()?;
@@ -528,6 +569,9 @@ impl Worker {
     }
 
     fn tick(&mut self, commands: &Receiver<Command>) -> Result<()> {
+        if self.ble.expired() {
+            self.end_bluetooth(true)?;
+        }
         if self.helper.is_none()
             && self.path.is_some()
             && self.settings.active()
@@ -566,6 +610,8 @@ impl Worker {
 
     fn native_message(&mut self, message: Value) -> Result<()> {
         match message["event"].as_str() {
+            Some(name) if name.starts_with("ble.") => self.ble_event(&message),
+            None if message["id"] == "bleStart" => self.ble_event(&message),
             Some(name) if name.starts_with("drag") => self.native_drag_event(message),
             Some("emergency") => {
                 self.emergency = true;
@@ -589,6 +635,17 @@ impl Worker {
                 self.policy()
             }
             Some(name) => self.helper_event(name, &message),
+            None if message["id"] == "portals" => {
+                self.portal_capable =
+                    message["ok"] == true && message["version"].as_u64().is_some_and(|v| v >= 3);
+                self.policy()
+            }
+            None if message["id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("place:")) =>
+            {
+                self.placement_reply(&message)
+            }
             #[cfg(windows)]
             None if self.professional
                 && self.path.is_some()
@@ -640,6 +697,13 @@ impl Worker {
     }
 
     fn stop(&mut self) {
+        if self.controls.bluetooth != Bluetooth::Off {
+            let _ = self.end_bluetooth(false);
+        }
+        #[cfg(windows)]
+        {
+            self.gamepad = None;
+        }
         #[cfg(windows)]
         if self.professional {
             self.notify(Event::Service(false));
@@ -653,6 +717,8 @@ impl Worker {
         self.helper = None; // Drop closes stdin, waits for cleanup, then reaps.
         self.secure_desktop = false;
         self.monitors.clear_local();
+        self.portal_capable = false;
+        let _ = self.reset_layout();
     }
 
     fn schedule_restart(&mut self) {
