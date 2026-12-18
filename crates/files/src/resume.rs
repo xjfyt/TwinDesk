@@ -20,13 +20,15 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-#[cfg(windows)]
-pub(super) mod protected;
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(windows, target_os = "macos"))]
+mod protected;
+#[cfg(any(windows, target_os = "macos"))]
 use protected::{EXTRA, OVERHEAD};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const EXTRA: u64 = 0;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const OVERHEAD: u64 = 0;
 
 const CACHE: &str = ".transfer-v1";
@@ -49,8 +51,64 @@ struct LiveHeader {
     partial: Option<Interrupted>,
 }
 
+#[derive(Default)]
+struct HeaderBytes(Vec<u8>);
+
+impl Write for HeaderBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > MAX_HEADER as usize - self.0.len() {
+            return Err(std::io::Error::other("断点元数据过大"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// Preserve the current transfer and receive prefix when optional queued
+// selections would exceed the existing restart metadata budget.
+fn encode<T: serde::Serialize>(
+    header: &mut T,
+    retry: fn(&mut T) -> Option<&mut Retry>,
+) -> Result<Vec<u8>> {
+    let mut bytes = HeaderBytes::default();
+    loop {
+        match serde_json::to_writer(&mut bytes, &*header) {
+            Ok(()) => return Ok(bytes.0),
+            Err(_) if retry(header).is_some_and(Retry::drop_last) => bytes.0.clear(),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+pub(super) struct CachedFile {
+    file: fs::File,
+    #[cfg(any(windows, target_os = "macos"))]
+    key: Option<protected::Key>,
+}
+
+impl CachedFile {
+    pub(super) fn prefix(
+        self,
+        bytes: u64,
+        digest: String,
+    ) -> std::io::Result<twindesk_core::transfer::Prefix> {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(key) = self.key {
+            return protected::prefix(self.file, bytes, digest, key);
+        }
+        twindesk_core::transfer::Prefix::from_cache(self.file, bytes, digest)
+    }
+}
+
 pub(super) const TTL: Duration = Duration::from_secs(30 * 60);
+// Keep the clean shutdown copy bounded even on a fast link. Only the
+// existing staging handle (live journal or reconnect) gets the larger limit.
 pub(super) const MAX_PREFIX: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_LIVE_PREFIX: u64 = 2 * 1024 * 1024 * 1024;
 
 struct Entry {
     peer: String,
@@ -62,6 +120,8 @@ struct Entry {
 #[derive(Default)]
 struct State {
     profile: Option<PathBuf>,
+    #[cfg(any(windows, target_os = "macos"))]
+    key: Option<protected::Key>,
     generation: u64,
     revision: u64,
     entry: Option<Entry>,
@@ -76,6 +136,22 @@ pub struct ResumeStore(Arc<Mutex<State>>);
 pub struct ResumeEpoch(u64);
 
 impl ResumeStore {
+    // Called by the journal writer and the supervisor, never the UI or
+    // transfer event loop. Keep keychain I/O out of the revocation lock.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn writer_key(&self, root: &Path) -> Result<protected::Key> {
+        {
+            let state = self.0.lock().unwrap();
+            ensure!(state.profile.as_deref().is_none_or(|path| path == root));
+            if let Some(key) = &state.key {
+                return Ok(key.clone());
+            }
+        }
+        let key = protected::Key::writer(root)?;
+        self.0.lock().unwrap().key = Some(key.clone());
+        Ok(key)
+    }
+
     /// Atomically consume the restart cache. No retained path can be reused
     /// by a later worker or override a local cancellation.
     pub fn load(profile: &Path) -> Result<Self> {
@@ -90,8 +166,8 @@ impl ResumeStore {
                 ensure!(meta.len() <= MAX_HEADER + EXTRA);
                 let mut data = Vec::new();
                 file?.take(meta.len()).read_to_end(&mut data)?;
-                #[cfg(windows)]
-                let data = twindesk_core::dpapi::unprotect(&data, protected::LIVE)?;
+                #[cfg(any(windows, target_os = "macos"))]
+                let (data, _) = protected::Key::header(&root, data, protected::LIVE)?;
                 ensure!(data.len() as u64 <= MAX_HEADER);
                 let header: LiveHeader = serde_json::from_slice(&data)?;
                 let age = header.at.elapsed()?;
@@ -127,8 +203,13 @@ impl ResumeStore {
         ensure!(size <= MAX_HEADER + EXTRA && meta.len() <= size + 8 + MAX_PREFIX + OVERHEAD);
         let mut header = vec![0; size as usize];
         file.read_exact(&mut header)?;
-        #[cfg(windows)]
-        let header = twindesk_core::dpapi::unprotect(&header, protected::HEADER)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let (header, key) = protected::Key::header(&root, header, protected::HEADER)?;
+        let file = CachedFile {
+            file,
+            #[cfg(any(windows, target_os = "macos"))]
+            key,
+        };
         ensure!(header.len() as u64 <= MAX_HEADER);
         let header: Header = serde_json::from_slice(&header)?;
         let age = header.at.elapsed()?;
@@ -169,22 +250,26 @@ impl ResumeStore {
             }
             None => (None, None),
         };
-        let header = serde_json::to_vec(&Header {
-            peer: entry.peer,
-            at: SystemTime::now() - entry.at.elapsed(),
-            retry: entry.retry,
-            partial,
-        })?;
-        ensure!(header.len() as u64 <= MAX_HEADER);
-        #[cfg(windows)]
-        let header = twindesk_core::dpapi::protect(&header, protected::HEADER)?;
+        let header = encode(
+            &mut Header {
+                peer: entry.peer,
+                at: SystemTime::now() - entry.at.elapsed(),
+                retry: entry.retry,
+                partial,
+            },
+            |h| h.retry.as_mut(),
+        )?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let key = self.writer_key(&root)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let header = key.protect(&header, protected::HEADER)?;
         ensure!(header.len() as u64 <= MAX_HEADER + EXTRA);
         tmp.write_all(&(header.len() as u64).to_le_bytes())?;
         tmp.write_all(&header)?;
         if let Some(prefix) = prefix {
-            #[cfg(windows)]
-            protected::write(prefix, tmp.as_file_mut())?;
-            #[cfg(not(windows))]
+            #[cfg(any(windows, target_os = "macos"))]
+            protected::write(prefix, tmp.as_file_mut(), &key)?;
+            #[cfg(not(any(windows, target_os = "macos")))]
             prefix.write_to(tmp.as_file_mut())?;
         }
         tmp.as_file().sync_all()?;
@@ -210,7 +295,12 @@ impl ResumeStore {
         let mut state = self.0.lock().unwrap();
         let entry = state.entry.take_if(|e| e.peer == peer);
         match entry.filter(|e| e.at.elapsed() < TTL) {
-            Some(e) => (ResumeEpoch(state.generation), e.retry, e.partial),
+            Some(mut e) => {
+                if let Some(retry) = &mut e.retry {
+                    retry.at = Some(e.at);
+                }
+                (ResumeEpoch(state.generation), e.retry, e.partial)
+            }
             None => (ResumeEpoch(state.generation), None, None),
         }
     }
@@ -227,6 +317,10 @@ impl ResumeStore {
         }
         // Repeated empty reconnects must not extend an untouched prefix.
         let at = partial.as_ref().map_or_else(Instant::now, |p| p.at);
+        let at = retry
+            .as_ref()
+            .and_then(|r| r.at)
+            .map_or(at, |saved| at.min(saved));
         self.remember(
             generation,
             Entry {
@@ -288,15 +382,14 @@ impl Snapshot {
         self.generation == state.generation && self.revision == state.revision
     }
 
-    fn persist(self, store: &ResumeStore, root: &Path) -> Result<()> {
+    fn persist(mut self, store: &ResumeStore, root: &Path) -> Result<()> {
         if !self.current(&store.0.lock().unwrap()) {
             return Ok(());
         }
         paths::check_root(root)?;
-        let data = serde_json::to_vec(&self.header)?;
-        ensure!(data.len() as u64 <= MAX_HEADER);
-        #[cfg(windows)]
-        let data = twindesk_core::dpapi::protect(&data, protected::LIVE)?;
+        let data = encode(&mut self.header, |h| h.retry.as_mut())?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let data = store.writer_key(root)?.protect(&data, protected::LIVE)?;
         ensure!(data.len() as u64 <= MAX_HEADER + EXTRA);
         let mut temp = tempfile::NamedTempFile::new_in(root)?;
         temp.write_all(&data)?;
@@ -360,6 +453,7 @@ pub(super) struct Journal {
     sender: Option<String>,
     receiver: Option<String>,
     bytes: (u64, u64),
+    queued: usize,
     last: Instant,
     refreshed: Instant,
 }
@@ -373,6 +467,7 @@ impl Journal {
             sender: None,
             receiver: None,
             bytes: (0, 0),
+            queued: 0,
             last: Instant::now(),
             refreshed: Instant::now(),
         }
@@ -428,11 +523,18 @@ impl Journal {
         }
         // Sender offsets aren't serialized. Refresh a continuing sender's
         // TTL once per minute, not every time a new frame was consumed.
-        // Avoid cloning the entire directory map for a paused receiver.
-        if self.sender.as_deref() == source.map(|s| s.0)
+        // A capped receive still advances on disk. Refresh it at the same
+        // slower cadence once the last reusable offset has been recorded.
+        let queued = sending.planned_count();
+        if queued == self.queued
+            && self.sender.as_deref() == source.map(|s| s.0)
             && self.receiver.as_deref().map_or_else(
                 || !receiving.active(),
-                |id| receiving.live_progress(id) == Some(self.bytes.1),
+                |id| {
+                    receiving
+                        .live_progress(id)
+                        .is_some_and(|offset| offset <= self.bytes.1)
+                },
             )
             && self.refreshed.elapsed() < Duration::from_secs(60)
         {
@@ -446,7 +548,10 @@ impl Journal {
             partial.as_ref().map_or(0, |p| p.1),
         );
         if sender.is_none() && receiver.is_none()
-            || self.sender == sender && self.receiver == receiver && self.bytes == bytes
+            || queued == self.queued
+                && self.sender == sender
+                && self.receiver == receiver
+                && self.bytes == bytes
         {
             return Ok(());
         }
@@ -457,10 +562,18 @@ impl Journal {
             }
             state.revision
         };
+        let retry = sending.live_retry();
+        let age = retry
+            .as_ref()
+            .and_then(|r| r.at)
+            .into_iter()
+            .chain(receiver.as_deref().and_then(|id| receiving.restored_at(id)))
+            .min()
+            .map_or(Duration::ZERO, |at| at.elapsed());
         let header = LiveHeader {
             peer: peer.to_owned(),
-            at: SystemTime::now(),
-            retry: sending.live_retry(),
+            at: SystemTime::now() - age,
+            retry,
             partial: partial.map(|(_, _, p)| p),
         };
         if self.writer.is_none() {
@@ -483,6 +596,7 @@ impl Journal {
         self.sender = sender;
         self.receiver = receiver;
         self.bytes = bytes;
+        self.queued = queued;
         Ok(())
     }
 }
@@ -502,6 +616,32 @@ mod tests {
                 partial: None,
             },
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_cache_is_consumed_and_cannot_replace_sealed_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CACHE);
+        let header = serde_json::to_vec(&Header {
+            peer: "legacy".into(),
+            at: SystemTime::now(),
+            retry: None,
+            partial: None,
+        })
+        .unwrap();
+        let mut old = (header.len() as u64).to_le_bytes().to_vec();
+        old.extend(header);
+        fs::write(&path, &old).unwrap();
+        let store = ResumeStore::load(dir.path()).unwrap();
+        assert!(!path.exists());
+        store.shutdown(dir.path()).unwrap();
+        let sealed = fs::read(&path).unwrap();
+        assert!(!sealed.windows(6).any(|part| part == b"legacy"));
+        ResumeStore::load(dir.path()).unwrap();
+        fs::write(&path, old).unwrap();
+        assert!(ResumeStore::load(dir.path()).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

@@ -85,13 +85,23 @@ pub fn portable(path: &Path, used: &mut HashSet<String>) -> Option<String> {
 }
 
 pub fn open_source(path: &Path, size: u64) -> io::Result<File> {
+    open_checked(path, size, false)
+}
+
+// Only for a verified live-journal staging file. Never truncate at open:
+// identity and link count are checked by the caller before unlinking.
+pub fn open_staging(path: &Path, size: u64) -> io::Result<File> {
+    open_checked(path, size, true)
+}
+
+fn open_checked(path: &Path, size: u64, writable: bool) -> io::Result<File> {
     // The walk stored the canonical path. Check it again after file.accept;
     // a directory could have been replaced by a link while waiting.
     if linked(&path.symlink_metadata()?) || path.canonicalize()? != path {
         return Err(io::Error::other("源路径已更改"));
     }
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(true).write(writable);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

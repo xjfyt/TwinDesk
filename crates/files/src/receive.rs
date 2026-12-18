@@ -1,6 +1,6 @@
 use crate::{
     Event, IDLE, MAX_FILES, MAX_SIZE, Output, Settings, identifier, paste, paths,
-    resume::{MAX_PREFIX, TTL},
+    resume::{MAX_LIVE_PREFIX, MAX_PREFIX, TTL},
 };
 use flume::Receiver;
 use serde_json::{Value, json};
@@ -24,13 +24,20 @@ struct Writing {
     target: PathBuf,
     sink: Incoming,
     touched: Instant,
+    verifying: bool,
 }
 
 struct File {
     batch: Option<String>,
     root: Arc<PathBuf>,
     resume_id: Option<Uuid>,
+    limit: u64,
+    restart: Option<Mark>,
+    capped: Option<Mark>,
     can_hold: bool,
+    can_stall: bool,
+    restored_at: Option<Instant>,
+    notified: bool,
     held: bool,
     rel: PathBuf,
     size: u64,
@@ -53,11 +60,87 @@ struct Batch {
     tree: paths::Tree,
 }
 
+// Snapshot the running hash immediately before a chunk crosses a limit.
+// No additional reads or hashing of the payload on the transfer hot path.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Mark {
+    bytes: u64,
+    digest: String,
+}
+
+impl Mark {
+    fn limit(self, prefix: Prefix) -> Option<Prefix> {
+        if self.bytes == 0 || self.bytes > prefix.bytes() || self.bytes > MAX_LIVE_PREFIX {
+            return None;
+        }
+        Prefix::from_reader(prefix.into_reader(), self.bytes, self.digest).ok()
+    }
+}
+
+impl File {
+    fn before_chunk(&mut self, sink: &Incoming, len: u64) {
+        if self.resume_id.is_none() || self.bytes == 0 {
+            return;
+        }
+        let crosses = |limit| self.bytes <= limit && self.bytes + len > limit;
+        if crosses(MAX_PREFIX) || crosses(self.limit) {
+            let mark = Mark {
+                bytes: self.bytes,
+                digest: sink.interrupted().2,
+            };
+            if crosses(MAX_PREFIX) {
+                self.restart = Some(mark.clone());
+            }
+            if crosses(self.limit) {
+                self.capped = Some(mark);
+            }
+        }
+    }
+
+    fn checkpoint(&mut self) -> Option<Partial> {
+        let token = self.resume_id?;
+        let sink = self.writing.take()?.sink;
+        let prefix = if self.bytes > self.limit {
+            let mark = self.capped.take()?;
+            let handle = sink.interrupted().1.try_clone().ok()?;
+            identity(&handle)?;
+            // checkpoint unlinks and rewinds before we discard the tail.
+            let prefix = mark.limit(sink.checkpoint().ok()?)?;
+            trim_staging(&handle, prefix.bytes())?;
+            prefix
+        } else {
+            let prefix = sink.checkpoint().ok()?;
+            if prefix.bytes() != self.bytes || self.bytes == 0 {
+                return None;
+            }
+            prefix
+        };
+        Some(Partial {
+            token,
+            rel: self.rel.clone(),
+            size: self.size,
+            prefix,
+            restart: self.restart.take(),
+        })
+    }
+}
+
 struct Partial {
     token: Uuid,
     rel: PathBuf,
     size: u64,
     prefix: Prefix,
+    restart: Option<Mark>,
+}
+
+impl Partial {
+    fn bounded(mut self, limit: u64) -> Option<Self> {
+        if self.prefix.bytes() > limit {
+            let restart = self.restart.take().filter(|p| p.bytes <= limit)?;
+            self.prefix = restart.limit(self.prefix)?;
+        }
+        Some(self)
+    }
 }
 
 pub(super) struct Parked {
@@ -88,6 +171,8 @@ struct CachedPrefix {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Interrupted {
     cached: Cached,
+    #[serde(default)]
+    restart: Option<Mark>,
     temp: PathBuf,
     identity: (u64, u64),
 }
@@ -101,6 +186,11 @@ fn identity(file: &std::fs::File) -> Option<(u64, u64)> {
 
 #[cfg(windows)]
 fn identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    windows_identity(file, false)
+}
+
+#[cfg(windows)]
+fn windows_identity(file: &std::fs::File, removed: bool) -> Option<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -108,12 +198,28 @@ fn identity(file: &std::fs::File) -> Option<(u64, u64)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the borrowed file holds the handle open and info is writable.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-        || info.nNumberOfLinks != 1
+        || !(info.nNumberOfLinks == 1 || removed && info.nNumberOfLinks == 0)
     {
         return None;
     }
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+fn trim_staging(mut handle: &std::fs::File, bytes: u64) -> Option<()> {
+    // Don't truncate a still-named inode if the staging path was exchanged
+    // between identity verification and removal. Windows deletes on close.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if handle.metadata().ok()?.nlink() != 0 {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    windows_identity(handle, true)?;
+    handle.set_len(bytes).ok()?;
+    std::io::Seek::rewind(&mut handle).ok()
 }
 
 impl Interrupted {
@@ -136,7 +242,7 @@ impl Interrupted {
             || !tree.valid_cache(&root)
             || identifier(&json!(first)).is_none()
             || p.bytes == 0
-            || p.bytes > MAX_PREFIX
+            || p.bytes > MAX_LIVE_PREFIX
             || p.bytes > p.size
             || p.size > MAX_SIZE
         {
@@ -147,12 +253,20 @@ impl Interrupted {
         if size > p.size {
             return None;
         }
-        let file = paths::open_source(&self.temp, size).ok()?;
+        let file = if size > MAX_LIVE_PREFIX {
+            paths::open_staging(&self.temp, size)
+        } else {
+            paths::open_source(&self.temp, size)
+        }
+        .ok()?;
         if identity(&file)? != self.identity {
             return None;
         }
-        let prefix = Prefix::interrupted(file, p.bytes, p.digest).ok()?;
         std::fs::remove_file(&self.temp).ok()?;
+        if size > MAX_LIVE_PREFIX {
+            trim_staging(&file, p.bytes)?;
+        }
+        let prefix = Prefix::interrupted(file, p.bytes, p.digest).ok()?;
         Some(Parked {
             first,
             root,
@@ -163,6 +277,7 @@ impl Interrupted {
                 rel: p.rel,
                 size: p.size,
                 prefix,
+                restart: self.restart,
             }),
         })
     }
@@ -171,7 +286,7 @@ impl Interrupted {
 impl Parked {
     pub(super) fn into_cache(self) -> (Cached, Option<Prefix>) {
         let mut prefix = None;
-        let partial = self.partial.map(|p| {
+        let partial = self.partial.and_then(|p| p.bounded(MAX_PREFIX)).map(|p| {
             let bytes = p.prefix.bytes();
             let digest = p.prefix.digest().to_owned();
             prefix = Some(p.prefix);
@@ -196,7 +311,7 @@ impl Parked {
 }
 
 impl Cached {
-    pub(super) fn restore(self, file: std::fs::File, at: Instant) -> Option<Parked> {
+    pub(super) fn restore(self, file: crate::resume::CachedFile, at: Instant) -> Option<Parked> {
         if !self.root.is_absolute()
             || !self.tree.valid_cache(&self.root)
             || identifier(&json!(self.first)).is_none()
@@ -211,10 +326,8 @@ impl Cached {
                 token: p.token,
                 rel: p.rel,
                 size: p.size,
-                #[cfg(windows)]
-                prefix: crate::resume::protected::prefix(file, p.bytes, p.digest).ok()?,
-                #[cfg(not(windows))]
-                prefix: Prefix::from_cache(file, p.bytes, p.digest).ok()?,
+                restart: None,
+                prefix: file.prefix(p.bytes, p.digest).ok()?,
             })
         } else {
             None
@@ -293,19 +406,28 @@ impl Drop for Queue {
 }
 
 impl Queue {
+    pub fn restored_at(&self, id: &str) -> Option<Instant> {
+        self.files.get(id)?.restored_at
+    }
+
     pub fn live_progress(&self, id: &str) -> Option<u64> {
         let file = self.files.get(id)?;
         file.writing.as_ref()?;
-        Some(file.bytes)
+        Some(file.capped.as_ref().map_or(file.bytes, |mark| mark.bytes))
     }
 
     pub fn interrupted(&self) -> Option<(String, u64, Interrupted)> {
-        let (id, file) = self.files.iter().find(|(_, f)| {
-            f.resume_id.is_some() && f.writing.is_some() && (1..=MAX_PREFIX).contains(&f.bytes)
-        })?;
+        let (id, file) = self
+            .files
+            .iter()
+            .find(|(_, f)| f.resume_id.is_some() && f.writing.is_some() && f.bytes > 0)?;
         let key = file.batch.as_ref()?;
         let batch = self.batches.get(key)?;
         let (temp, handle, digest) = file.writing.as_ref()?.sink.interrupted();
+        let mark = file.capped.clone().unwrap_or(Mark {
+            bytes: file.bytes,
+            digest,
+        });
         Some((
             id.clone(),
             file.bytes,
@@ -318,10 +440,11 @@ impl Queue {
                         token: file.resume_id?,
                         rel: file.rel.clone(),
                         size: file.size,
-                        bytes: file.bytes,
-                        digest,
+                        bytes: mark.bytes,
+                        digest: mark.digest,
                     }),
                 },
+                restart: file.restart.clone(),
                 temp: temp.to_owned(),
                 identity: identity(handle)?,
             },
@@ -332,9 +455,32 @@ impl Queue {
         !self.files.is_empty()
     }
 
+    // A verified rebuild may already be ready at the instant the link
+    // drops. Retain it without an accept, progress event or publication.
+    pub fn park_restored(&mut self, result: Restored) {
+        let Some(r) = self.restoring.take() else {
+            return;
+        };
+        if let Ok((sink, _)) = result
+            && let Some(file) = self.files.get_mut(&r.id)
+        {
+            file.writing = Some(Writing {
+                target: r.target,
+                sink,
+                touched: Instant::now(),
+                verifying: true,
+            });
+        }
+    }
+
     // Our ordinary sender has one unacknowledged file at a time. Keep at
     // most one anonymous prefix plus the nonempty folders of that batch.
     pub fn checkpoint(&mut self) -> Option<Parked> {
+        if let Some(r) = &self.restoring
+            && let Ok(result) = r.result.try_recv()
+        {
+            self.park_restored(result);
+        }
         if let Some(r) = self.restoring.take() {
             r.cancel();
         }
@@ -342,23 +488,12 @@ impl Queue {
             .files
             .values_mut()
             .find(|f| f.resume_id.is_some() && f.writing.is_some());
+        let at = active
+            .as_ref()
+            .and_then(|f| f.restored_at)
+            .unwrap_or_else(Instant::now);
         let (key, partial) = if let Some(f) = active {
-            let partial = if (1..=MAX_PREFIX).contains(&f.bytes) {
-                let writing = f.writing.take()?;
-                writing
-                    .sink
-                    .checkpoint()
-                    .ok()
-                    .filter(|p| p.bytes() == f.bytes)
-                    .map(|prefix| Partial {
-                        token: f.resume_id.unwrap(),
-                        rel: f.rel.clone(),
-                        size: f.size,
-                        prefix,
-                    })
-            } else {
-                None
-            };
+            let partial = f.checkpoint();
             (f.batch.clone()?, partial)
         } else if let Some((key, _)) = self
             .batches
@@ -381,28 +516,32 @@ impl Queue {
             root: b.root,
             tree: b.tree,
             partial,
-            at: Instant::now(),
+            at,
         })
     }
 
-    fn resume_prefix(&mut self, m: &Value, file: &File) -> Option<Prefix> {
+    fn resume_prefix(&mut self, m: &Value, file: &mut File) -> Option<Prefix> {
         let token = file.resume_id?;
         let batch = self.batches.get_mut(file.batch.as_ref()?)?;
         let first = identifier(&m["cont"])?;
         if batch.indices.len() != 1 {
             return None;
         }
-        let parked = self.parked.take_if(|p| p.first == first)?;
-        if parked.root != file.root || parked.at.elapsed() >= TTL {
-            return None;
-        }
-        if let Some(p) = &parked.partial
-            && (p.token != token || p.rel != file.rel || p.size != file.size)
-        {
-            return None;
-        }
+        // A late request for another file in this batch must not
+        // consume the matching file's checkpoint.
+        let parked = self.parked.take_if(|p| {
+            p.first == first
+                && p.root == file.root
+                && p.at.elapsed() < TTL
+                && p.partial
+                    .as_ref()
+                    .is_none_or(|f| f.token == token && f.rel == file.rel && f.size == file.size)
+        })?;
         batch.tree = parked.tree;
-        parked.partial.map(|p| p.prefix)
+        let partial = parked.partial?.bounded(file.limit)?;
+        file.restored_at = Some(parked.at);
+        file.restart = partial.restart;
+        Some(partial.prefix)
     }
 
     pub fn restoring(&self) -> Option<&Receiver<Restored>> {
@@ -438,12 +577,16 @@ impl Queue {
             return;
         };
         let file = self.files.get_mut(&id).unwrap();
+        file.notified = false;
+        file.progress = Instant::now();
         let Ok(Ok((sink, digest))) = result else {
             self.reserved.remove(&target);
             // Drop the entire corrupt prefix. A fresh accept with no
             // offset lets the sender revalidate and stream from byte zero.
             // A sender with an ambiguous final ACK still refuses this.
             file.bytes = 0;
+            file.restored_at = None;
+            file.restart = None;
             self.activity = Some(Instant::now());
             let mut accept = json!({"t":"file.accept","id":id});
             if file.can_hold {
@@ -457,6 +600,7 @@ impl Queue {
             target,
             sink,
             touched: now,
+            verifying: true,
         });
         self.activity = Some(now);
         let mut accept = json!({
@@ -499,7 +643,7 @@ impl Queue {
         };
         match result {
             Ok(mut file) => {
-                if let Some(prefix) = self.resume_prefix(m, &file) {
+                if let Some(prefix) = self.resume_prefix(m, &mut file) {
                     if self.restore(id, &mut file, prefix).is_err() {
                         output.push(json!({"t":"file.refuse","id":id,"why":"busy"}));
                         self.step(id, batch, false, output);
@@ -655,7 +799,21 @@ impl Queue {
             batch: batch.map(str::to_owned),
             root,
             resume_id,
+            // An older sender explicitly rejects offsets beyond 512 MiB.
+            limit: if m["resumeLimit"]
+                .as_u64()
+                .is_some_and(|n| n >= MAX_LIVE_PREFIX)
+            {
+                MAX_LIVE_PREFIX
+            } else {
+                MAX_PREFIX
+            },
+            restart: None,
+            capped: None,
             can_hold: m["drop"] == "send" && m["hold"] == 1,
+            can_stall: resume_id.is_some() && m["stall"] == 1,
+            restored_at: None,
+            notified: false,
             held: false,
             rel,
             size,
@@ -677,6 +835,8 @@ impl Queue {
         }
         file.held = on;
         let now = Instant::now();
+        file.progress = now;
+        file.notified = false;
         self.activity = Some(now);
         if let Some(w) = &mut file.writing {
             w.touched = now;
@@ -704,6 +864,7 @@ impl Queue {
             target,
             sink,
             touched: Instant::now(),
+            verifying: false,
         })
     }
 
@@ -746,7 +907,10 @@ impl Queue {
             .ok()
             .and_then(|frame| {
                 match &frame {
-                    Frame::Chunk { data, .. } => bytes = crate::decoded_len(data),
+                    Frame::Chunk { data, .. } => {
+                        bytes = crate::decoded_len(data);
+                        file.before_chunk(&sink, bytes);
+                    }
                     Frame::End { .. } => paths::check_parent(&file.root, &target).ok()?,
                 }
                 sink.receive(frame).ok()
@@ -755,6 +919,8 @@ impl Queue {
         self.activity = Some(now);
         match result {
             Some(Some(sink)) => {
+                file.notified = false;
+                file.restored_at = None;
                 file.bytes += bytes;
                 if file.progress.elapsed() >= Duration::from_millis(100) || file.bytes == file.size
                 {
@@ -765,6 +931,7 @@ impl Queue {
                     target,
                     sink,
                     touched: now,
+                    verifying: false,
                 });
                 self.files.insert(id, file);
             }
@@ -779,7 +946,9 @@ impl Queue {
                     .and_then(|b| b.grant.as_mut())
                     .is_some_and(|grant| grant.committed(&target));
                 if !staged {
-                    output.completed.push_back(Event::Done(target));
+                    output
+                        .completed
+                        .push_back(Event::Done(target, file.batch.clone()));
                 }
                 self.step(&id, file.batch.as_deref(), true, output);
             }
@@ -895,6 +1064,57 @@ impl Queue {
         }
     }
 
+    // Keep just this stalled ordinary file. Other receives, clipboard
+    // grants and an unrelated existing checkpoint must remain untouched.
+    fn stall(&mut self, id: &str, remote: Option<&Value>, output: &mut Output) -> bool {
+        let Some(file) = self.files.get_mut(id).filter(|f| f.can_stall) else {
+            return false;
+        };
+        let (Some(token), Some(key)) = (file.resume_id, file.batch.clone()) else {
+            return false;
+        };
+        if self.parked.is_some()
+            || self
+                .batches
+                .get(&key)
+                .is_none_or(|b| b.grant.is_some() || b.indices.len() != b.finished + 1)
+            || remote.is_some_and(|m| m["batch"] != key || m["resumeId"] != token.to_string())
+        {
+            return false;
+        }
+        if let Some(w) = &file.writing {
+            self.reserved.remove(&w.target);
+        }
+        let at = file.restored_at.unwrap_or_else(Instant::now);
+        let partial = file.checkpoint();
+        self.remove(id);
+        output
+            .wire
+            .retain(|m| m["t"] != "file.accept" || m["id"] != id);
+        let mut batch = self.batches.remove(&key).unwrap();
+        self.remember_stop(&key);
+        if remote.is_none() {
+            output.push(json!({"t":"file.cancel", "id":id, "batch":key,
+                "stalled":true, "resumeId":token.to_string()}));
+        }
+        batch.tree.suspend(&batch.root);
+        output.status(if partial.is_some() {
+            "文件接收停滞，已保留断点，等待对方继续发送"
+        } else {
+            "文件接收停滞，等待对方重新发起"
+        });
+        if partial.is_some() || batch.tree.dir_count() > 0 {
+            self.parked = Some(Parked {
+                first: batch.cont.unwrap_or(key),
+                root: batch.root,
+                tree: batch.tree,
+                partial,
+                at,
+            });
+        }
+        true
+    }
+
     pub fn abort(&mut self, m: &Value, output: &mut Output) {
         let Some(id) = identifier(&m["id"]) else {
             return;
@@ -911,6 +1131,9 @@ impl Queue {
             return;
         }
         if !self.files.contains_key(id) {
+            return;
+        }
+        if m["pause"] == true && m["stalled"] == true && self.stall(id, Some(m), output) {
             return;
         }
         output
@@ -970,19 +1193,54 @@ impl Queue {
                 batches.insert(key.clone());
             }
         }
-        let expired: Vec<_> = self
-            .files
+        let waiting: HashSet<_> = output
+            .wire
             .iter()
-            .filter(|(_, f)| {
-                !f.held
-                    && (idle
-                        || f.writing
-                            .as_ref()
-                            .is_some_and(|w| w.touched.elapsed() >= IDLE))
-            })
-            .map(|(id, _)| id.clone())
+            .filter(|m| m["t"] == "file.accept")
+            .filter_map(|m| m["id"].as_str())
             .collect();
+        let mut expired = Vec::new();
+        for (id, file) in &mut self.files {
+            if file.held {
+                continue;
+            }
+            if waiting.contains(id.as_str()) {
+                file.progress = Instant::now();
+                if let Some(w) = &mut file.writing {
+                    w.touched = file.progress;
+                }
+                self.activity = Some(file.progress);
+                continue;
+            }
+            let restoring = self.restoring.as_ref().is_some_and(|r| r.id == *id);
+            let verifying = restoring || file.writing.as_ref().is_some_and(|w| w.verifying);
+            let elapsed = file
+                .writing
+                .as_ref()
+                .map_or(file.progress, |w| w.touched)
+                .elapsed();
+            let timed_out = if verifying {
+                elapsed >= crate::VERIFY_IDLE
+            } else if file.writing.is_some() || file.can_stall {
+                elapsed >= IDLE
+            } else {
+                idle
+            };
+            if timed_out {
+                expired.push(id.clone());
+            } else if file.can_stall && elapsed >= crate::NOTICE && !file.notified {
+                file.notified = true;
+                output.status(if verifying {
+                    "正在核验文件断点，请稍候"
+                } else {
+                    "文件接收暂无新数据，正在等待对方"
+                });
+            }
+        }
         for id in expired {
+            if self.stall(&id, None, output) {
+                continue;
+            }
             if let Some(key) = &self.files[&id].batch {
                 batches.insert(key.clone());
             } else {
@@ -995,5 +1253,172 @@ impl Queue {
             self.stop_batch(&key, Stop::Local, output);
             output.status("文件接收超时");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_receive_resumes_from_verified_bytes_only_after_a_new_offer() {
+        for remote in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = Settings {
+                directory: dir.path().to_owned(),
+                receive: true,
+                send: false,
+                copy: false,
+                paste: false,
+                auto_copy: false,
+                auto_paste: false,
+            };
+            let mut q = Queue::default();
+            let mut output = Output::new(flume::bounded(32).0);
+            let mut clip = paste::Clipboard::default();
+            let mut offer = json!({"t":"file.offer", "id":"first", "batch":"batch",
+                "name":"item", "size":6, "drop":"send", "count":1, "hold":1, "stall":1,
+                "resumeId":Uuid::new_v4().to_string()});
+            q.offer(&offer, &settings, &mut clip, &mut output);
+            q.files.get_mut("first").unwrap().progress = Instant::now() - IDLE;
+            q.expire(&mut output);
+            assert_eq!(output.wire.pop_front().unwrap()["t"], "file.accept");
+            q.data(
+                json!({"t":"file.chunk","id":"first","seq":0,"data":"YWJj"}),
+                &mut output,
+            );
+            q.hold(&json!({"id":"first","on":true}), &output);
+            q.files
+                .get_mut("first")
+                .unwrap()
+                .writing
+                .as_mut()
+                .unwrap()
+                .touched = Instant::now() - IDLE;
+            q.expire(&mut output);
+            assert!(q.active());
+            q.hold(&json!({"id":"first","on":false}), &output);
+            if remote {
+                q.abort(
+                    &json!({"t":"file.cancel","id":"first","batch":"batch","stalled":true,
+                    "pause":true,"resumeId":offer["resumeId"]}),
+                    &mut output,
+                );
+            } else {
+                q.files
+                    .get_mut("first")
+                    .unwrap()
+                    .writing
+                    .as_mut()
+                    .unwrap()
+                    .touched = Instant::now() - IDLE;
+                q.expire(&mut output);
+                let stop = output.wire.pop_front().unwrap();
+                assert_eq!(stop["stalled"], true);
+                assert_eq!(stop["resumeId"], offer["resumeId"]);
+            }
+            assert!(!q.active());
+            assert!(q.parked.is_some());
+            assert!(output.wire.is_empty());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            offer["id"] = json!("second");
+            offer["cont"] = json!("batch");
+            offer["batch"] = json!("again");
+            let mut stale = offer.clone();
+            stale["resumeId"] = json!(Uuid::new_v4().to_string());
+            let mut file = q
+                .prepare(&stale, &settings, true, Some("stale"), None)
+                .unwrap();
+            assert!(q.resume_prefix(&stale, &mut file).is_none());
+            let at = q.parked.as_ref().unwrap().at;
+            q.offer(&offer, &settings, &mut clip, &mut output);
+            let result = q.restoring().unwrap().recv().unwrap();
+            if remote {
+                q.park_restored(result);
+                assert!(output.wire.is_empty());
+            } else {
+                q.restored(Ok(result), &mut output);
+                assert_eq!(output.wire.pop_front().unwrap()["offset"], 3);
+            }
+            let saved = q.checkpoint().unwrap();
+            assert_eq!(saved.at, at);
+            assert_eq!(saved.partial.unwrap().prefix.bytes(), 3);
+            q.cancel(&mut output);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn over_limit_retains_only_the_last_complete_chunk_for_live_and_reconnect() {
+        for live in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut q = Queue::default();
+            let mut output = Output::new(flume::bounded(4).0);
+            let settings = Settings {
+                directory: dir.path().to_owned(),
+                receive: true,
+                send: false,
+                copy: false,
+                paste: false,
+                auto_copy: false,
+                auto_paste: false,
+            };
+            let mut offer = json!({"t":"file.offer", "id":"first", "batch":"batch",
+                "name":"item", "size":9, "drop":"send", "count":1,
+                "resumeId":Uuid::new_v4().to_string()});
+            let mut clipboard = paste::Clipboard::default();
+            q.offer(&offer, &settings, &mut clipboard, &mut output);
+            let file = q.files.get_mut("first").unwrap();
+            assert_eq!(file.limit, MAX_PREFIX);
+            // Exercise the real rollback path without writing GiB in unit tests.
+            file.limit = 4;
+            for (seq, data) in ["YWJj", "ZGVm"].iter().enumerate() {
+                q.data(
+                    json!({"t":"file.chunk","id":"first","seq":seq,"data":data}),
+                    &mut output,
+                );
+            }
+            assert_eq!(q.live_progress("first"), Some(3));
+            let parked = if live {
+                let (_, bytes, snapshot) = q.interrupted().unwrap();
+                assert_eq!(bytes, 6);
+                snapshot.restore(Instant::now()).unwrap()
+            } else {
+                q.checkpoint().unwrap()
+            };
+            drop(q);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            let mut next = Queue::default();
+            next.parked.replace(parked);
+            offer["resumeLimit"] = json!(MAX_LIVE_PREFIX);
+            offer["id"] = json!("again");
+            offer["batch"] = json!("new");
+            offer["cont"] = json!("batch");
+            next.offer(&offer, &settings, &mut clipboard, &mut output);
+            assert_eq!(next.files["again"].limit, MAX_LIVE_PREFIX);
+            let result = next.restoring().unwrap().recv().unwrap();
+            next.restored(Ok(result), &mut output);
+            assert_eq!(output.wire.back().unwrap()["offset"], 3);
+            next.cancel(&mut output);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn orderly_shutdown_downgrades_large_offsets_without_rereading_the_file() {
+        let partial = Partial {
+            token: Uuid::new_v4(),
+            rel: "item".into(),
+            size: MAX_LIVE_PREFIX,
+            prefix: Prefix::from_reader(std::io::repeat(1), MAX_PREFIX + 1, "a".repeat(64))
+                .unwrap(),
+            restart: Some(Mark {
+                bytes: MAX_PREFIX,
+                digest: "b".repeat(64),
+            }),
+        };
+        let p = partial.bounded(MAX_PREFIX).unwrap();
+        assert_eq!(p.prefix.bytes(), MAX_PREFIX);
+        assert_eq!(p.prefix.digest(), "b".repeat(64));
     }
 }
