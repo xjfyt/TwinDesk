@@ -329,6 +329,12 @@ impl Desktop {
             (DirectPad::Waiting, true) => {
                 "Waiting for peer approval. This request expires in 25 seconds."
             }
+            (DirectPad::Incoming, false) if controls.feedback_requested => {
+                "如需回传振动，请先允许，再选择模拟设备。授权仅在本次直通有效。"
+            }
+            (DirectPad::Incoming, true) if controls.feedback_requested => {
+                "To send rumble back, allow it before choosing a device. Permission applies once."
+            }
             (DirectPad::Incoming, false) => {
                 "对方申请使用本机虚拟手柄。选择模拟的设备，仅允许本次连接。"
             }
@@ -348,8 +354,38 @@ impl Desktop {
         };
         let mut item = line().child(details(dark, title, help));
         let token = controls.pad_token;
+        if controls.feedback_enabled && controls.direct != DirectPad::Incoming {
+            item = item.child(hint(
+                dark,
+                if english {
+                    "Rumble on"
+                } else {
+                    "振动已开启"
+                },
+            ));
+        }
         if controls.direct == DirectPad::Idle {
             if cfg!(windows) {
+                if controls.pad_feedback {
+                    item = item.child(
+                        button(
+                            "pad-rumble",
+                            if english {
+                                "Send with rumble"
+                            } else {
+                                "发送并允许振动"
+                            },
+                        )
+                        .disabled(
+                            !controls.pad_peer
+                                || !controls.can_take
+                                || self.state.mode != Mode::Home,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.action(Action::Input(InputAction::SendPadWithFeedback), cx)
+                        })),
+                    );
+                }
                 item = item.child(
                     button(
                         "pad-forward",
@@ -370,6 +406,28 @@ impl Desktop {
             return item;
         }
         if controls.direct == DirectPad::Incoming {
+            if controls.feedback_requested {
+                let enabled = controls.feedback_enabled;
+                let label = match (enabled, english) {
+                    (false, false) => "允许振动回传",
+                    (true, false) => "取消振动回传",
+                    (false, true) => "Allow rumble",
+                    (true, true) => "Disable rumble",
+                };
+                item = item.child(
+                    button("pad-allow-rumble", label)
+                        .disabled(self.state.mode != Mode::Home)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.action(
+                                Action::Input(InputAction::PadFeedback {
+                                    token,
+                                    enabled: !enabled,
+                                }),
+                                cx,
+                            )
+                        })),
+                );
+            }
             for (id, label, ds4) in [("pad-xbox", "Xbox 360", false), ("pad-ds4", "DS4", true)] {
                 item = item.child(
                     button(id, label)

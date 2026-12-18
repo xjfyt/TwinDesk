@@ -147,6 +147,7 @@ struct Peer {
     swap: bool,
     portals: bool,
     direct_pad: bool,
+    pad_feedback: bool,
     ble_v2: bool,
     ble_available: bool,
 }
@@ -162,6 +163,7 @@ impl Default for Peer {
             swap: true,
             portals: false,
             direct_pad: false,
+            pad_feedback: false,
             ble_v2: false,
             ble_available: true,
         }
@@ -541,6 +543,7 @@ impl Worker {
             "driven":self.ready() && self.settings.driven && !self.controls.locked, "keyboard":self.settings.keyboard,
             "displayRoutesV1":self.portal_capable,
             "padV1":self.pad_available(),
+            "padRumbleV1":cfg!(windows) && self.ordinary_desktop() && self.path.is_some(),
             "bleInputV2":self.can_bluetooth(),
             "mouse":self.settings.enabled,
         }))

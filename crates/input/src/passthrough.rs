@@ -9,6 +9,10 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +22,118 @@ const INVITE: Duration = Duration::from_secs(25);
 const SAMPLE: Duration = Duration::from_millis(8);
 const HEARTBEAT: Duration = Duration::from_millis(250);
 const SILENCE: Duration = Duration::from_millis(1200);
+const FEEDBACK: Duration = Duration::from_millis(32);
+#[cfg(any(windows, test))]
+const MOTOR_GUARD: Duration = Duration::from_millis(350);
+
+// A separate deadline keeps a stalled input thread from leaving motors on.
+struct Motors {
+    tx: Option<Sender<[u8; 2]>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Motors {
+    #[cfg(any(windows, test))]
+    fn start(mut apply: impl FnMut([u8; 2]) + Send + 'static) -> Result<Self> {
+        let (tx, rx) = flume::bounded(1);
+        let worker = thread::Builder::new()
+            .name("gamepad-rumble".into())
+            .spawn(move || {
+                let mut running = false;
+                loop {
+                    let level = if running {
+                        match rx.recv_timeout(MOTOR_GUARD) {
+                            Ok(v) => v,
+                            Err(flume::RecvTimeoutError::Timeout) => [0, 0],
+                            Err(flume::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else if let Ok(v) = rx.recv() {
+                        v
+                    } else {
+                        break;
+                    };
+                    if rx.is_disconnected() {
+                        break;
+                    }
+                    apply(level);
+                    running = level != [0, 0];
+                }
+                if running {
+                    apply([0, 0]);
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            thread: Some(worker),
+        })
+    }
+}
+
+impl Drop for Motors {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Feedback {
+    levels: [u8; 2],
+    last_sent: [u8; 2],
+    last_sample: Option<Instant>,
+    last_write: Option<Instant>,
+    seq: u64,
+}
+
+impl Feedback {
+    fn sample(&mut self, raw: u32, now: Instant) -> Option<[u8; 2]> {
+        if raw != 0 {
+            self.levels = [raw as u8, (raw >> 8) as u8];
+            self.last_sample = Some(now);
+        } else if self
+            .last_sample
+            .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(1))
+        {
+            self.levels = [0, 0];
+        }
+        if self.levels == self.last_sent
+            && (self.levels == [0, 0]
+                || self
+                    .last_write
+                    .is_some_and(|at| now.duration_since(at) < Duration::from_millis(120)))
+        {
+            return None;
+        }
+        self.last_sent = self.levels;
+        self.last_write = Some(now);
+        self.seq += 1;
+        Some(self.levels)
+    }
+
+    fn read(&mut self, m: &Value, now: Instant) -> Option<[u8; 2]> {
+        let seq = m["seq"].as_u64().filter(|n| *n > self.seq)?;
+        let levels = [
+            u8::try_from(m["left"].as_u64()?).ok()?,
+            u8::try_from(m["right"].as_u64()?).ok()?,
+        ];
+        self.seq = seq;
+        if levels != [0, 0]
+            && self
+                .last_write
+                .is_some_and(|at| now.duration_since(at) < FEEDBACK)
+        {
+            return None;
+        }
+        if levels == [0, 0] && self.levels == levels {
+            return None;
+        }
+        self.last_write = Some(now);
+        self.levels = levels;
+        Some(levels)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirectPad {
@@ -52,6 +168,8 @@ pub(super) struct Channel {
     deadline: Instant,
     beat: Instant,
     sink: Option<Sink>,
+    motors: Option<Motors>,
+    feedback: Feedback,
 }
 
 impl Channel {
@@ -66,6 +184,8 @@ impl Channel {
             deadline: now + INVITE,
             beat: now,
             sink: None,
+            motors: None,
+            feedback: Feedback::default(),
         }
     }
 
@@ -80,17 +200,20 @@ struct Sink {
     child: Child,
     ready: Receiver<()>,
     tx: Option<Sender<[u8; 12]>>,
+    feedback: Arc<AtomicU32>,
 }
 
 impl Sink {
-    fn open(path: &Path, ds4: bool) -> Result<Self> {
+    fn open(path: &Path, ds4: bool, feedback: bool) -> Result<Self> {
         let mut cmd = Command::new(path);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000).arg("feed");
         }
-        if ds4 {
+        if feedback {
+            cmd.arg(if ds4 { "ds4" } else { "xbox" }).arg("rumble");
+        } else if ds4 {
             cmd.arg("ds4");
         }
         let child = cmd
@@ -100,10 +223,12 @@ impl Sink {
             .spawn()?;
         let (tx, rx) = flume::bounded::<[u8; 12]>(8);
         let (started, ready) = flume::bounded(1);
+        let latest = Arc::new(AtomicU32::new(0));
         let mut sink = Self {
             child,
             ready,
             tx: Some(tx),
+            feedback: latest.clone(),
         };
         let mut out = sink.child.stdout.take().context("无法获取手柄就绪状态")?;
         let mut input = sink.child.stdin.take().context("无法写入手柄状态")?;
@@ -116,6 +241,20 @@ impl Sink {
                     || started.send(()).is_err()
                 {
                     return;
+                }
+                if feedback {
+                    let _ = thread::Builder::new()
+                        .name("gamepad-output".into())
+                        .spawn(move || {
+                            let mut bytes = [0; 2];
+                            while out.read_exact(&mut bytes).is_ok() {
+                                latest.store(
+                                    0x10000 | u32::from(u16::from_le_bytes(bytes)),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            latest.store(0x10000, Ordering::Relaxed);
+                        });
                 }
                 // Independently neutralize the pad if the input worker stalls.
                 while let Ok(frame) = rx.recv_timeout(SILENCE) {
@@ -195,18 +334,23 @@ impl Worker {
     }
 
     fn pad_state(&mut self, stage: DirectPad) {
+        if stage == DirectPad::Idle {
+            self.controls.feedback_requested = false;
+            self.controls.feedback_enabled = false;
+        }
         self.controls.direct = stage;
         self.controls.pad_token = self.direct.as_ref().map_or(0, |c| c.id.as_u128());
         self.publish_controls();
     }
 
-    pub(super) fn request_direct(&mut self) -> Result<()> {
+    pub(super) fn request_direct(&mut self, feedback: bool) -> Result<()> {
         if self.direct.is_some()
             || !self.can_drive()
             || !self.peer.direct_pad
             || !self.ordinary_desktop()
             || !self.settings.enabled
             || !self.peer.mouse
+            || (feedback && (!cfg!(windows) || !self.peer.pad_feedback))
         {
             return Ok(());
         }
@@ -218,9 +362,10 @@ impl Worker {
         };
         let id = Uuid::new_v4();
         self.direct = Some(Channel::new(id, index));
+        self.controls.feedback_requested = feedback;
         self.pad_state(DirectPad::Waiting);
         self.configure()?;
-        self.send(json!({"t":"kvm.pad","op":"offer","id":id.to_string()}))
+        self.send(json!({"t":"kvm.pad","op":"offer","id":id.to_string(),"rumble":feedback}))
     }
 
     pub(super) fn approve_direct(&mut self, token: u128, ds4: bool) -> Result<()> {
@@ -236,7 +381,10 @@ impl Worker {
         if Instant::now() >= link.deadline || !self.pad_available() {
             return self.close_direct(true);
         }
-        let Some(sink) = self.pad_path().and_then(|p| Sink::open(&p, ds4).ok()) else {
+        let Some(sink) = self
+            .pad_path()
+            .and_then(|p| Sink::open(&p, ds4, self.controls.feedback_enabled).ok())
+        else {
             self.status("无法启动本机虚拟手柄助手");
             return self.close_direct(true);
         };
@@ -286,6 +434,8 @@ impl Worker {
                 && self.pad_available()
             {
                 self.direct = Some(Channel::new(id, 0));
+                self.controls.feedback_requested =
+                    cfg!(windows) && self.peer.pad_feedback && m["rumble"] == true;
                 self.pad_state(DirectPad::Incoming);
             } else if self.direct.as_ref().is_none_or(|link| link.id != id) {
                 self.send(json!({"t":"kvm.pad","op":"close","id":id.to_string()}))?;
@@ -310,12 +460,30 @@ impl Worker {
                 self.close_direct(false)?;
             }
             ("accept", DirectPad::Waiting) => {
+                #[cfg(windows)]
+                if self.controls.feedback_requested && self.peer.pad_feedback && m["rumble"] == true
+                {
+                    let index = link.index;
+                    link.motors =
+                        Motors::start(move |levels| crate::gamepad::vibrate(index, levels)).ok();
+                    self.controls.feedback_enabled = link.motors.is_some();
+                }
                 link.next = now;
                 link.deadline = now + SILENCE;
                 self.pad_state(DirectPad::Sending);
                 self.native(json!({"cmd":"emergencyActive","on":true}))?;
             }
             ("alive", DirectPad::Sending) => link.deadline = now + SILENCE,
+            ("rumble", DirectPad::Sending) if self.controls.feedback_enabled => {
+                if let Some(tx) = link.motors.as_ref().and_then(|m| m.tx.as_ref())
+                    && let Some(levels) = link.feedback.read(m, now)
+                    && tx.try_send(levels).is_err()
+                {
+                    link.motors.take();
+                    self.controls.feedback_enabled = false;
+                    self.publish_controls();
+                }
+            }
             ("state", DirectPad::Receiving) => {
                 let Some(frame) = parse_frame(&m["data"]) else {
                     return self.close_direct(true);
@@ -374,12 +542,33 @@ impl Worker {
                     link.deadline = now + SILENCE;
                     self.pad_state(DirectPad::Receiving);
                     self.native(json!({"cmd":"emergencyActive","on":true}))?;
-                    self.send(json!({"t":"kvm.pad","op":"accept","id":id.to_string()}))?;
+                    self.send(json!({"t":"kvm.pad","op":"accept","id":id.to_string(),"rumble":self.controls.feedback_enabled}))?;
                 }
             }
             DirectPad::Receiving => {
-                link.next = now + HEARTBEAT;
-                self.send(json!({"t":"kvm.pad","op":"alive","id":id.to_string()}))?;
+                link.next = now
+                    + if self.controls.feedback_enabled {
+                        FEEDBACK
+                    } else {
+                        HEARTBEAT
+                    };
+                let alive = now >= link.beat;
+                if alive {
+                    link.beat = now + HEARTBEAT;
+                }
+                if self.controls.feedback_enabled
+                    && self.outgoing.len() < 8
+                    && let Some(sink) = &link.sink
+                    && let Some([left, right]) = link
+                        .feedback
+                        .sample(sink.feedback.swap(0, Ordering::Relaxed), now)
+                {
+                    let seq = link.feedback.seq;
+                    self.send(json!({"t":"kvm.pad","op":"rumble","id":id.to_string(),"seq":seq,"left":left,"right":right}))?;
+                }
+                if alive {
+                    self.send(json!({"t":"kvm.pad","op":"alive","id":id.to_string()}))?;
+                }
             }
             DirectPad::Sending => {
                 link.next = now + SAMPLE;
@@ -410,4 +599,36 @@ fn reports_are_fixed_size_and_reserved_buttons_are_rejected() {
     assert_eq!(parse_frame(&json!(B64.encode(neutral))), Some(neutral));
     assert_eq!(parse_frame(&json!(B64.encode([0; 11]))), None);
     assert_eq!(parse_frame(&json!(B64.encode([255; 12]))), None);
+}
+
+#[test]
+fn feedback_rejects_duplicates_caps_rate_and_allows_an_immediate_stop() {
+    let mut feedback = Feedback::default();
+    let now = Instant::now();
+    let frame = |seq, left| json!({"seq":seq,"left":left,"right":0});
+    assert_eq!(feedback.read(&frame(1, 255), now), Some([255, 0]));
+    assert_eq!(feedback.read(&frame(2, 100), now), None);
+    assert_eq!(feedback.read(&frame(3, 0), now), Some([0, 0]));
+    assert_eq!(feedback.read(&frame(1, 255), now + FEEDBACK), None);
+    assert_eq!(feedback.read(&frame(4, 256), now + FEEDBACK), None);
+    let mut receiver = Feedback::default();
+    assert_eq!(receiver.sample(0x10203, now), Some([3, 2]));
+    assert_eq!(
+        receiver.sample(0, now + Duration::from_secs(1)),
+        Some([0, 0])
+    );
+}
+
+#[test]
+fn stalled_or_closed_motor_channel_neutralizes_without_hardware() {
+    let (tx, rx) = flume::bounded(8);
+    let motors = Motors::start(move |m| tx.send(m).unwrap()).unwrap();
+    let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    motors.tx.as_ref().unwrap().send([10, 20]).unwrap();
+    assert_eq!(next(), [10, 20]);
+    assert_eq!(next(), [0, 0]);
+    motors.tx.as_ref().unwrap().send([1, 2]).unwrap();
+    assert_eq!(next(), [1, 2]);
+    drop(motors);
+    assert_eq!(next(), [0, 0]);
 }

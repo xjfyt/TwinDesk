@@ -25,6 +25,19 @@ pub(super) fn snapshot(index: u32) -> Option<[u8; 12]> {
     read(index).map(report)
 }
 
+pub(super) fn vibrate(index: u32, levels: [u8; 2]) {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_VIBRATION, XInputSetState};
+    // Cap physical force at half-scale even if the game requests maximum.
+    let motors = XINPUT_VIBRATION {
+        wLeftMotorSpeed: u16::from(levels[0]) * 128,
+        wRightMotorSpeed: u16::from(levels[1]) * 128,
+    };
+    // Only the locally selected XInput slot can be addressed.
+    unsafe {
+        XInputSetState(index, &motors);
+    }
+}
+
 // The pinned clients use a sequential button mask and positive Y down.
 fn report(pad: XINPUT_GAMEPAD) -> [u8; 12] {
     use windows_sys::Win32::UI::Input::XboxController::*;

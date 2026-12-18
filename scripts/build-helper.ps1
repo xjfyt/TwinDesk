@@ -128,13 +128,42 @@ try {
     $source = [IO.File]::ReadAllText($padCpp)
     $marker = 'HANDLE in = GetStdHandle(STD_INPUT_HANDLE);'
     if (!$source.Contains($marker)) { throw 'Unexpected gamepad client source.' }
-    [IO.File]::WriteAllText($padCpp, $source.Replace($marker, 'puts("ready"); fflush(stdout); ' + $marker))
+    # Only send the two motor intensities. Never forward raw reports or LEDs.
+    $feedback = @'
+  fwrite("ready", 1, 5, stdout); fflush(stdout);
+  std::atomic<bool> closing{false};
+  std::thread feedback;
+  if (argc == 4 && strcmp(argv[3], "rumble") == 0) {
+    feedback = std::thread([&]() {
+      while (!closing.load()) {
+        unsigned char motors[2];
+        if (ds4) {
+          DS4_OUTPUT_DATA output = {};
+          if (!VIGEM_SUCCESS(vigem_target_ds4_get_output(client, pad, &output))) break;
+          motors[0] = output.LargeMotor; motors[1] = output.SmallMotor;
+        } else {
+          XUSB_OUTPUT_DATA output = {};
+          if (!VIGEM_SUCCESS(vigem_target_x360_get_output(client, pad, &output))) break;
+          motors[0] = output.LargeMotor; motors[1] = output.SmallMotor;
+        }
+        DWORD written = 0;
+        if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), motors, 2, &written, nullptr) || written != 2) break;
+      }
+    });
+  }
+'@
+    $remove = 'vigem_target_remove(client, pad);'
+    if (!$source.Contains($remove)) { throw 'Unexpected gamepad removal code.' }
+    $source = $source.Replace($marker, $feedback + [Environment]::NewLine + $marker)
+    $source = $source.Replace($remove, 'closing.store(true); ' + $remove + ' if (feedback.joinable()) feedback.join();')
+    [IO.File]::WriteAllText($padCpp, "#include <atomic>`n#include <thread>`n" + $source)
     $env:TD_VCVARS = $tools.VcVars
     $env:TD_PLATFORM = $tools.Platform
     $env:TD_SDK = $tools.SdkVersion
     Push-Location $padSrc
     try {
-        & cmd.exe /d /c 'call "%TD_VCVARS%" %TD_PLATFORM% %TD_SDK% && cl /nologo /O2 /EHsc /MT /W3 /std:c++17 /DUNICODE /D_UNICODE /Ivigem\include pad.cpp vigem\src\ViGEmClient.cpp /link /OUT:twindesk-pad.exe setupapi.lib'
+        # The pinned ViGEm headers contain Windows-1252 comments.
+        & cmd.exe /d /c 'call "%TD_VCVARS%" %TD_PLATFORM% %TD_SDK% && cl /nologo /O2 /EHsc /MT /W3 /source-charset:.1252 /std:c++17 /DUNICODE /D_UNICODE /Ivigem\include pad.cpp vigem\src\ViGEmClient.cpp /link /OUT:twindesk-pad.exe setupapi.lib'
         if ($LASTEXITCODE -ne 0) { throw "Cannot build the $($tools.Arch) gamepad client." }
         Assert-NativeMachine (Resolve-Path 'twindesk-pad.exe').ProviderPath $tools.Arch
         Move-Item -LiteralPath 'twindesk-pad.exe' -Destination (Join-Path $work $pad)

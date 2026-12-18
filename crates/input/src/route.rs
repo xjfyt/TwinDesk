@@ -517,6 +517,7 @@ impl Worker {
             peer.swap = swap(m, peer);
             peer.portals = m["displayRoutesV1"] == true;
             peer.direct_pad = m["padV1"] == true;
+            peer.pad_feedback = m["padRumbleV1"] == true;
             peer.ble_v2 = m["bleInputV2"] == true;
             peer.ble_available = m["bleInputV2"] != false
                 && (m["os"] == "win" || (m["os"] == "mac" && cfg!(windows)));

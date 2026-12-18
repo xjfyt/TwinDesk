@@ -10,6 +10,9 @@ pub struct Controls {
     pub direct: super::DirectPad,
     pub pad_token: u128,
     pub pad_peer: bool,
+    pub pad_feedback: bool,
+    pub feedback_requested: bool,
+    pub feedback_enabled: bool,
     pub bluetooth: super::Bluetooth,
     pub bluetooth_available: bool,
     pub locked: bool,
@@ -27,6 +30,11 @@ pub struct Controls {
 #[derive(Clone, Copy, Debug)]
 pub enum InputAction {
     SendPad,
+    SendPadWithFeedback,
+    PadFeedback {
+        token: u128,
+        enabled: bool,
+    },
     ApprovePad {
         token: u128,
         ds4: bool,
@@ -65,6 +73,7 @@ impl Worker {
             view.bluetooth_available =
                 self.can_bluetooth() && self.peer.ble_available && self.peer.linked;
             view.pad_peer = self.peer.direct_pad && self.ordinary_desktop();
+            view.pad_feedback = cfg!(windows) && self.peer.pad_feedback;
             view.can_take = self.ready()
                 && !view.direct.exclusive()
                 && !view.locked
@@ -127,7 +136,19 @@ impl Worker {
             return Ok(());
         }
         match action {
-            InputAction::SendPad => self.request_direct(),
+            InputAction::SendPad => self.request_direct(false),
+            InputAction::SendPadWithFeedback => self.request_direct(true),
+            InputAction::PadFeedback { token, enabled } => {
+                if self.controls.direct == super::DirectPad::Incoming
+                    && self.controls.pad_token == token
+                    && self.controls.feedback_requested
+                    && self.pad_authorized()
+                {
+                    self.controls.feedback_enabled = enabled;
+                    self.publish_controls();
+                }
+                Ok(())
+            }
             InputAction::ApprovePad { token, ds4 } => self.approve_direct(token, ds4),
             InputAction::StopPad(token) if token == self.controls.pad_token => {
                 self.close_direct(true)
