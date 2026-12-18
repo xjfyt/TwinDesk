@@ -1,3 +1,6 @@
+mod handoff;
+mod permissions;
+
 use super::*;
 use twindesk_runtime::device::{self, Action as Quick, Status};
 
@@ -32,8 +35,18 @@ impl Desktop {
         field: Flag,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.capability_toggle(label, field, |v| v.ready, cx)
+    }
+
+    pub(super) fn capability_toggle(
+        &self,
+        label: &'static str,
+        field: Flag,
+        supported: fn(&device::View) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let epoch = self.state.session;
-        let on = *field(&mut self.state.settings.clone());
+        let on = (field.get)(&self.state.settings);
         row(label).child(
             Switch::new(label)
                 .accessibility_label(tr(label))
@@ -43,106 +56,28 @@ impl Desktop {
                     self.saving
                         || self.state.port == 0
                         || self.state.mode != Mode::Home
-                        || (!on && !self.state.device.ready),
+                        || (!on && !supported(&self.state.device)),
                 )
                 .on_click(cx.listener(move |app, enabled: &bool, _, cx| {
+                    let current = app.runtime.snapshot();
                     if epoch == app.state.session
-                        && app.state.mode == Mode::Home
-                        && (!*enabled || app.state.device.ready)
+                        && current.session == epoch
+                        && current.mode == Mode::Home
+                        && (!*enabled || supported(&current.device))
                     {
-                        app.save(|p| *field(p) = *enabled, cx);
+                        app.save(|p| (field.set)(p, *enabled), cx);
                     }
                 })),
         )
-    }
-
-    fn handoff(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        use gpui_kit::component::input::{Input, InputState};
-        let state = &self.state;
-        let epoch = state.session;
-        let draft = window.use_keyed_state(("handoff", epoch as usize), cx, |window, cx| {
-            InputState::new(window, cx).placeholder(tr("粘贴网页、在线文档或带进度的视频链接"))
-        });
-        let mut pane = card(dark)
-            .child(self.device_toggle("允许接收链接", |p| &mut p.device.receive_links, cx))
-            .child(
-                line()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&draft).small().cleanable(true)),
-                    )
-                    .child(
-                        button("send-link", "发送链接")
-                            .disabled(!state.device.peer_links || state.mode != Mode::Home)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                let current = app.runtime.snapshot();
-                                if current.session != epoch
-                                    || current.mode != Mode::Home
-                                    || !current.device.peer_links
-                                {
-                                    return;
-                                }
-                                let Some(url) = device::web_link(&draft.read(cx).value()) else {
-                                    app.message = "请使用有效的 HTTP 或 HTTPS 链接".into();
-                                    cx.notify();
-                                    return;
-                                };
-                                app.action(Action::Handoff(Some(url)), cx);
-                                draft.update(cx, |input, cx| input.set_value("", window, cx));
-                            })),
-                    ),
-            );
-        if !state.device.peer_links {
-            pane = pane.child(hint(dark, "请让对方开启「允许接收链接」。"));
-        } else if !state.device.link_status.is_empty() {
-            pane = pane.child(hint(dark, state.device.link_status));
-        }
-        if let Some(url) = state.device.link.clone() {
-            let host = url.split('/').nth(2).unwrap_or_default().to_owned();
-            pane = pane
-                .child(divider(dark))
-                .child(literal_hint(dark, url.clone()))
-                .child(
-                    line()
-                        .child(div().flex_1().min_w_0().truncate().child(host))
-                        .child(button("drop-link", "忽略").on_click(cx.listener(
-                            move |app, _, _, cx| {
-                                if app.state.session == epoch {
-                                    app.action(Action::Handoff(None), cx);
-                                }
-                            },
-                        )))
-                        .child(
-                            button("open-link", "在浏览器打开")
-                                .disabled(state.mode != Mode::Home)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    let current = app.runtime.snapshot();
-                                    if current.mode == Mode::Home
-                                        && current.session == epoch
-                                        && current.device.link.as_ref() == Some(&url)
-                                        && current.settings.device.receive_links
-                                        && current.peer.is_some()
-                                    {
-                                        cx.open_url(&url);
-                                        app.action(Action::Handoff(None), cx);
-                                    }
-                                })),
-                        ),
-                );
-        }
-        pane
     }
 
     pub(super) fn overview(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let v = &state.device;
         let p = &state.settings.device;
-        if !device::SUPPORTED {
-            return stack().child(note("设备功能仅支持 macOS 和 Windows 桌面版。", true));
-        }
-        let local = if v.ready && p.needs_helper() {
+        let local = if !device::SUPPORTED {
+            String::from("Linux")
+        } else if v.ready && p.needs_helper() {
             facts(v.local)
         } else {
             let snapshot = window.use_keyed_state("local-device", cx, |_, cx| {
@@ -189,8 +124,12 @@ impl Desktop {
             tr("已连接 · 暂时无法读取对方状态").into()
         } else if v.ready {
             tr("已连接 · 正在读取对方状态…").into()
+        } else if v.rezume {
+            tr("已连接 · ReZume 网页接续").into()
+        } else if v.notification_ready() {
+            tr("已连接 · 通知同步").into()
         } else if state.peer.is_some() {
-            tr("等待桌面响应 · 登录节点和旧版不支持").into()
+            tr("已连接 · 等待对方声明可用功能").into()
         } else if peer_name.is_some() {
             tr("未连接").into()
         } else {
@@ -231,36 +170,33 @@ impl Desktop {
             .child(divider(dark))
             .child(peer);
         if state.peer.is_some() {
-            let mut link = i18n::transport(&state.transport);
-            if let Some(ms) = state.stats.rtt_ms {
-                link.push_str(&format!(" · {ms} ms"));
-            }
-            computers = computers.child(hint(dark, link).pb(px(10.)));
+            computers = computers
+                .child(hint(dark, i18n::transport(&state.transport)).pb(px(10.)))
+                .child(divider(dark))
+                .child(diagnostics::network_status(dark, &state.stats).child(
+                    button("overview-network", "连接诊断").on_click(cx.listener(
+                        |app, _, _, cx| {
+                            app.navigate(Page::Diagnostics, cx);
+                        },
+                    )),
+                ));
         }
         let mut body = stack()
             .child(computers)
+            .child(self.sharing_review(dark, window, cx))
             .child(titled("任务接续", self.handoff(dark, window, cx)));
+        if !device::SUPPORTED || v.rezume || v.original_notifications || v.notification_only {
+            return body;
+        }
         if v.ready {
             body = body.child(titled("操作对方电脑", self.quick_actions(dark, window, cx)));
         }
         let grants = rows(
             dark,
             [
-                self.device_toggle(
-                    "共享本机系统、电源和音量",
-                    |p| &mut p.device.share_status,
-                    cx,
-                ),
-                self.device_toggle(
-                    "允许对方调节本机音量和静音",
-                    |p| &mut p.device.allow_audio,
-                    cx,
-                ),
-                self.device_toggle(
-                    "允许对方锁屏、息屏和睡眠",
-                    |p| &mut p.device.allow_power,
-                    cx,
-                ),
+                self.device_toggle("共享本机系统、电源和音量", flag!(device.share_status), cx),
+                self.device_toggle("允许对方调节本机音量和静音", flag!(device.allow_audio), cx),
+                self.device_toggle("允许对方锁屏、息屏和睡眠", flag!(device.allow_power), cx),
             ],
         );
         body = body.child(titled("本机授权", grants));
@@ -272,11 +208,7 @@ impl Desktop {
         }
         let epoch = state.session;
         let mut wake = card(dark)
-            .child(self.device_toggle(
-                "共享本机网卡地址供对方唤醒",
-                |p| &mut p.device.share_wake,
-                cx,
-            ))
+            .child(self.device_toggle("共享本机网卡地址供对方唤醒", flag!(device.share_wake), cx))
             .child(divider(dark));
         let saved = !p.wake_addresses.is_empty();
         let mut target = row(if saved {

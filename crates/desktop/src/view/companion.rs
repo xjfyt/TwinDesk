@@ -1,9 +1,339 @@
 //! Independently paired file session with an optional outgoing input target.
 use super::*;
+use crate::delivery::Recipient;
 use gpui_kit::component::input::Input;
-use twindesk_runtime::Runtime;
+use twindesk_runtime::{Bluetooth, Runtime, View};
+
+fn opposite(side: Side) -> Side {
+    match side {
+        Side::Top => Side::Bottom,
+        Side::Bottom => Side::Top,
+        Side::Left => Side::Right,
+        Side::Right => Side::Left,
+    }
+}
+
+// Explain only the first unmet condition. Manual selection does not require
+// the extra desktop edge or permission to drive the primary peer.
+fn switch_blocker(state: &View) -> Option<&'static str> {
+    if state.peer.is_none() {
+        Some("请先连接主设备。")
+    } else if state.mode != Mode::Home {
+        Some("请先返回本机再切换目标。")
+    } else if state.professional.busy {
+        Some("请等待服务操作完成。")
+    } else if !state.settings.mouse || !state.settings.drive {
+        Some("在「鼠标」中开启共享鼠标和使用本机控制对方。")
+    } else if state.controls.locked {
+        Some("请先在「鼠标」中解除锁定。")
+    } else if state.controls.direct.exclusive() {
+        Some("请先停止手柄直通。")
+    } else {
+        None
+    }
+}
+
+fn edge_blocker(state: &View) -> Option<&'static str> {
+    if state.settings.side == state.settings.companion_side {
+        Some("两台电脑方位相同，分开后可设置触边。")
+    } else if state.via_service {
+        Some("额外触边需要普通桌面助手。")
+    } else if state.controls.bluetooth != Bluetooth::Off {
+        Some("请先关闭蓝牙键鼠。")
+    } else if state.controls.edges.iter().any(Option::is_some) {
+        Some("请先清除逐屏映射。")
+    } else if !state.controls.can_take {
+        Some("请确认主设备已允许控制，且双方的键鼠助手已就绪。")
+    } else if !state.controls.extra_available {
+        Some("请检查屏幕连接和助手状态，并停止手柄控制。")
+    } else {
+        None
+    }
+}
+
+const THROUGH_HELP: &str = "松开按键，朝本机快速推过远端屏幕边缘的中间三分之一，直达另一台电脑。慢推或从边缘其他位置返回本机。";
+
+fn through_blocker(state: &View) -> Option<&'static str> {
+    if state.settings.companion_side != opposite(state.settings.side) {
+        Some("请将两台远端分别放在本机的左右或上下两侧。")
+    } else if state.settings.crossing_modifier != 0 {
+        Some("请在「触边切换」中将「按住键跨屏」设为「无」。")
+    } else if !state.edge_enabled || !state.peer_shortcut || !state.settings.keyboard {
+        Some("请先启用互切，再按需开启快速穿屏。")
+    } else {
+        None
+    }
+}
+
+// A drag can outlive a connection. A stale click to turn off one permission
+// must not re-arm a weaker permission after the user has revoked everything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Layout {
+    session: u64,
+    connected: bool,
+    revision: u64,
+    extra: Option<(u64, Option<[u8; 32]>)>,
+    grants: (bool, bool, bool),
+}
+
+impl Layout {
+    pub(super) fn read(primary: &View, extra: Option<&View>) -> Self {
+        Self {
+            session: primary.session,
+            connected: primary.peer.is_some(),
+            revision: primary.save_revision,
+            extra: extra.filter(|view| view.peer.is_some()).map(|view| {
+                (
+                    view.session,
+                    view.paired.as_ref().map(|paired| paired.binding),
+                )
+            }),
+            grants: (
+                primary.edge_enabled,
+                primary.peer_shortcut,
+                primary.peer_through,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Selection {
+    Manual,
+    Edge,
+    Shortcut,
+    Through,
+}
 
 impl Desktop {
+    fn layout_current(&mut self, expected: Layout, cx: &mut Context<Self>) -> bool {
+        let primary = self.runtime.snapshot();
+        let extra = self.file_peer.as_ref().map(Runtime::snapshot);
+        let current = !self.saving
+            && primary.mode == Mode::Home
+            && !primary.alternate_input
+            && !primary.professional.busy
+            && primary.port != 0
+            && extra
+                .as_ref()
+                .is_none_or(|v| !v.alternate_input && v.mode == Mode::Home)
+            && expected == Layout::read(&primary, extra.as_ref())
+            && expected == Layout::read(&self.state, extra.as_ref());
+        if !current {
+            self.message = "布局或连接已改变，请重新操作。".into();
+            cx.notify();
+        }
+        current
+    }
+
+    pub(super) fn edit_layout(
+        &mut self,
+        layout: Layout,
+        change: impl FnOnce(&mut Preferences),
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout_current(layout, cx) {
+            self.save(change, cx);
+        }
+    }
+
+    fn select_companion(&mut self, layout: Layout, action: Selection, cx: &mut Context<Self>) {
+        if !self.layout_current(layout, cx) {
+            return;
+        }
+        let (Some(slot), Some((epoch, _))) = (&self.file_peer, layout.extra) else {
+            return;
+        };
+        let target = (slot, epoch, self.state.settings.companion_side);
+        let result = match action {
+            Selection::Manual => self
+                .runtime
+                .select_input_target(layout.session, Some(target)),
+            Selection::Edge => self.runtime.arm_input_edge(layout.session, Some(target)),
+            Selection::Shortcut => self.runtime.arm_peer_shortcut(layout.session, target),
+            Selection::Through => self.runtime.arm_peer_through(layout.session, target),
+        };
+        self.message = result.err().map(|e| e.to_string()).unwrap_or_default();
+        cx.notify();
+    }
+
+    fn companion_position(&self, dark: bool, layout: Layout, cx: &mut Context<Self>) -> Div {
+        let p = &self.state.settings;
+        let mut directions = segments(dark);
+        for (label, side) in [
+            ("左侧", Side::Left),
+            ("右侧", Side::Right),
+            ("上方", Side::Top),
+            ("下方", Side::Bottom),
+        ] {
+            directions = directions.child(
+                segment(
+                    ("layout-extra", side as usize),
+                    label,
+                    p.companion_side == side,
+                    dark,
+                )
+                .disabled(self.saving)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.edit_layout(layout, |p| p.companion_side = side, cx)
+                })),
+            );
+        }
+        let same = p.side == p.companion_side;
+        let actions = row(if same {
+            "两台电脑方位相同"
+        } else {
+            "两台电脑的相对位置"
+        })
+        .when(!same, |row| {
+            row.child(
+                button("layout-swap", "交换方位")
+                    .disabled(self.saving)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.edit_layout(
+                            layout,
+                            |p| std::mem::swap(&mut p.side, &mut p.companion_side),
+                            cx,
+                        )
+                    })),
+            )
+        })
+        .when(opposite(p.side) != p.companion_side, |row| {
+            row.child(
+                button("layout-separate", "移到对面")
+                    .disabled(self.saving)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.edit_layout(layout, |p| p.companion_side = opposite(p.side), cx)
+                    })),
+            )
+        });
+        div()
+            .v_flex()
+            .child(row("第三台方位").child(directions))
+            .child(actions)
+    }
+
+    fn companion_edges(
+        &self,
+        dark: bool,
+        layout: Layout,
+        can_switch: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let state = &self.state;
+        let reason = edge_blocker(state);
+        let available = can_switch && reason.is_none();
+        let mut body = div().v_flex().w_full();
+        let permission = |label, on| {
+            line()
+                .gap(px(8.))
+                .child(dot(if on { good(dark) } else { muted(dark) }, 7.))
+                .child(div().flex_1().min_w_0().child(tr(label)))
+        };
+        let select = |id: &'static str, label: &'static str, action: Selection, enabled: bool| {
+            button(id, label).disabled(!enabled).on_click(
+                cx.listener(move |app, _, _, cx| app.select_companion(layout, action, cx)),
+            )
+        };
+        let off = !state.edge_enabled;
+        let edge_button = if off {
+            select("alternate-edge", "启用触边", Selection::Edge, available)
+        } else {
+            // Revocation never depends on display topology, input mode or companion availability.
+            button("alternate-revoke", "撤销触边和互切").on_click(cx.listener(
+                move |app, _, _, cx| {
+                    app.message = app
+                        .runtime
+                        .arm_input_edge(layout.session, None)
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default();
+                    cx.notify();
+                },
+            ))
+        };
+        body = body.child(permission("本次连接允许从另一侧触边", !off).child(edge_button));
+
+        if state.alternate_input || state.mode != Mode::Home {
+            if state.peer_through {
+                body = body.child(hint(dark, THROUGH_HELP));
+            }
+            return body;
+        }
+        if (off || reason.is_some()) && switch_blocker(state).is_none() {
+            body = body.child(hint(dark, reason.unwrap_or(
+                "从指定方向的最外侧屏幕边缘进入额外电脑，屏幕接缝不会触发。回到本机后可从原方向进入主设备。",
+            )));
+        }
+        let shortcut = state.peer_shortcut;
+        let shortcut_help = if !state.settings.keyboard {
+            "要使用互切和快速穿屏，请在三台电脑上开启键盘共享。"
+        } else if off {
+            "请先启用触边，再按需开启互切和快速穿屏。"
+        } else {
+            "三台电脑均需开启键盘共享。控制任一远端时，按 Ctrl+Shift+F12 或 Ctrl+Shift+鼠标中键，全部松开后切换。拖放或按住其他键时不可用。"
+        };
+        let shortcut_button = if shortcut {
+            select(
+                "alternate-shortcut-off",
+                "关闭互切",
+                Selection::Edge,
+                can_switch,
+            )
+        } else {
+            select(
+                "alternate-shortcut-on",
+                "启用互切",
+                Selection::Shortcut,
+                !off && available && state.settings.keyboard,
+            )
+        };
+        body = body
+            .child(permission("互切两台远端", shortcut).child(shortcut_button))
+            .child(hint(dark, shortcut_help));
+
+        let through = state.peer_through;
+        let blocker = through_blocker(state);
+        let through_button = if through {
+            select(
+                "alternate-through-off",
+                "关闭快速穿屏",
+                Selection::Shortcut,
+                can_switch,
+            )
+        } else {
+            select(
+                "alternate-through-on",
+                "开启快速穿屏",
+                Selection::Through,
+                available && blocker.is_none(),
+            )
+        };
+        body = body.child(permission("鼠标快速穿屏", through).child(through_button));
+        if !through && let Some(reason) = blocker {
+            if !off {
+                body = body.child(hint(dark, reason));
+            }
+        } else {
+            body = body.child(hint(dark, THROUGH_HELP)).child(hint(
+                dark,
+                "关闭快速穿屏会保留快捷键互切。关闭互切也会关闭快速穿屏。",
+            ));
+        }
+        body
+    }
+
+    fn control_transfer(&mut self, recipient: &Recipient, action: Action, cx: &mut Context<Self>) {
+        if let Some(peer) = &self.file_peer
+            && let Some(epoch) = recipient.extra_session(&peer.updates)
+        {
+            self.file_command(Command::Act(epoch, action), cx);
+        } else {
+            self.message = "连接已改变，请重新操作".into();
+            cx.notify();
+        }
+    }
+
     fn file_command(&mut self, command: Command, cx: &mut Context<Self>) {
         let primary = self.runtime.snapshot();
         if primary.mode != Mode::Home || primary.port == 0 || primary.professional.busy {
@@ -43,7 +373,10 @@ impl Desktop {
                 if this
                     .update(cx, |app, cx| {
                         if app.state.alternate_input
-                            || matches!(app.page, Page::Connection | Page::Files)
+                            || matches!(
+                                app.page,
+                                Page::Overview | Page::Connection | Page::Files | Page::Mouse
+                            )
                         {
                             cx.notify();
                         }
@@ -56,6 +389,85 @@ impl Desktop {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn companion_controls(
+        &self,
+        dark: bool,
+        peer: &View,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let epoch = peer.session;
+        let mut body = div().v_flex().pb(px(8.));
+        let layout = Layout::read(&self.state, Some(peer));
+        let idle = !self.state.alternate_input && peer.mode == Mode::Home && !peer.alternate_input;
+        let can_edit = idle
+            && self.state.mode == Mode::Home
+            && !self.state.professional.busy
+            && self.state.port != 0
+            && peer.port != 0;
+        let blocker = switch_blocker(&self.state);
+        let can_switch = can_edit && !self.saving && blocker.is_none();
+
+        if can_edit {
+            body = body.child(self.companion_position(dark, layout, cx));
+            if self.state.edge_enabled {
+                body = body.child(hint(dark, "调整布局或手动切换目标会关闭本次触边和互切。"));
+            }
+        }
+        if !cfg!(target_os = "linux") && (can_edit || self.state.edge_enabled) {
+            body = body.child(self.companion_edges(dark, layout, can_switch, cx));
+        }
+        if idle {
+            body = body.child(
+                line()
+                    .child(details(
+                        dark,
+                        "仅允许从本机控制额外电脑",
+                        blocker.unwrap_or("切换目标后，再点按「立即接管」或从对应边缘进入。"),
+                    ))
+                    .child(
+                        button("alternate-input", "切换键鼠目标")
+                            .disabled(!can_switch)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.select_companion(layout, Selection::Manual, cx)
+                            })),
+                    ),
+            );
+        } else if self.state.alternate_input && peer.alternate_input {
+            if self.state.peer_shortcut {
+                body = body.child(hint(
+                    dark,
+                    "按下并松开 Ctrl+Shift+F12 或 Ctrl+Shift+鼠标中键可直接控制主设备。",
+                ));
+            }
+            body = body.child(
+                row(if peer.mode == Mode::Driving {
+                    "正在控制第三台电脑"
+                } else {
+                    "第三台电脑已选中，键鼠在本机"
+                })
+                .child(
+                    button("alternate-take", "立即接管")
+                        .disabled(!peer.controls.can_take || peer.mode != Mode::Home)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.file_command(
+                                Command::Act(
+                                    epoch,
+                                    Action::Input(twindesk_runtime::InputAction::Take),
+                                ),
+                                cx,
+                            )
+                        })),
+                ),
+            );
+            if !peer.input.is_empty() {
+                body = body.child(hint(dark, peer.input.clone()));
+            }
+        } else {
+            body = body.child(hint(dark, "正在交接键鼠…"));
+        }
+        body
     }
 
     pub(super) fn companion(&self, dark: bool, cx: &mut Context<Self>) -> Div {
@@ -120,147 +532,14 @@ impl Desktop {
                         cx.listener(|app, _, _, cx| app.file_command(Command::Cancel, cx)),
                     )),
             );
-        } else if let Some(name) = peer.peer {
+        } else if let Some(name) = &peer.peer {
             let paused = peer.paused;
-            let session = self.state.session;
-            if !self.state.alternate_input {
-                let side = self.state.settings.companion_side;
-                let can_switch = !disabled
-                    && self.state.peer.is_some()
-                    && self.state.settings.mouse
-                    && self.state.settings.drive
-                    && !self.state.controls.locked
-                    && !self.state.controls.direct.exclusive()
-                    && !self.saving;
-                body = body
-                    .child(self.choices(
-                        dark,
-                        "额外电脑的位置",
-                        side,
-                        [
-                            ("左侧", Side::Left),
-                            ("右侧", Side::Right),
-                            ("上方", Side::Top),
-                            ("下方", Side::Bottom),
-                        ],
-                        |p, s| p.companion_side = s,
-                        cx,
-                    ))
-                    .child(
-                        row("仅允许从本机控制额外电脑").child(
-                            button("alternate-input", "切换键鼠目标")
-                                .disabled(!can_switch)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(slot) = app.file_peer.as_ref() {
-                                        app.message = app
-                                            .runtime
-                                            .select_input_target(session, Some((slot, epoch, side)))
-                                            .err()
-                                            .map(|e| e.to_string())
-                                            .unwrap_or_default();
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                    );
-                if !cfg!(target_os = "linux") {
-                    let on = self.state.edge_enabled;
-                    let available = can_switch
-                        && side != self.state.settings.side
-                        && self.state.controls.extra_available
-                        && self.state.controls.can_take
-                        && self.state.controls.bluetooth == twindesk_runtime::Bluetooth::Off;
-                    body = body.child(
-                        row("本次连接允许从另一侧触边").child(
-                            button("alternate-edge", if on { "关闭触边" } else { "启用触边" })
-                                .disabled(disabled || (!on && !available))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(slot) = app.file_peer.as_ref() {
-                                        app.message = app
-                                            .runtime
-                                            .arm_input_edge(
-                                                session,
-                                                (!on).then_some((slot, epoch, side)),
-                                            )
-                                            .err()
-                                            .map(|e| e.to_string())
-                                            .unwrap_or_default();
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                    );
-                    let tip = if available {
-                        "从指定方向的最外侧屏幕边缘进入额外电脑，屏幕接缝不会触发。回到本机后可从原方向进入主设备。"
-                    } else {
-                        "触边需要普通模式、两个不同方位和主设备的控制权限。请关闭蓝牙、手柄和逐屏映射，也可手动切换键鼠目标。"
-                    };
-                    body = body.child(hint(dark, tip));
-                    let shortcut = self.state.peer_shortcut;
-                    let label = if shortcut {
-                        "关闭互切"
-                    } else if on {
-                        "启用互切"
-                    } else {
-                        "启用触边和互切"
-                    };
-                    let enable_shortcut = available && self.state.settings.keyboard;
-                    body = body.child(
-                        row("Ctrl+Shift+F12 互切两台远端").child(
-                            button("alternate-shortcut", label)
-                                .disabled(disabled || (!shortcut && !enable_shortcut))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(slot) = app.file_peer.as_ref() {
-                                        let target = (slot, epoch, side);
-                                        let result = if shortcut {
-                                            app.runtime.arm_input_edge(session, Some(target))
-                                        } else {
-                                            app.runtime.arm_peer_shortcut(session, target)
-                                        };
-                                        app.message =
-                                            result.err().map(|e| e.to_string()).unwrap_or_default();
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                    );
-                    body = body.child(hint(
-                        dark,
-                        "三台电脑都要开启键盘共享。控制任一远端时，按下并松开组合键即可切到另一台。拖放期间不可用。",
-                    ));
-                }
-                if !can_switch {
-                    body = body.child(hint(
-                        dark,
-                        "请连接主设备，开启鼠标和控制对方，停止手柄直通、解除锁定后再切换。",
-                    ));
-                }
-            } else if peer.alternate_input {
-                if self.state.peer_shortcut {
-                    body = body.child(hint(dark, "按下并松开 Ctrl+Shift+F12 可直接控制主设备。"));
-                }
-                body = body.child(
-                    row("当前键鼠目标").child(
-                        button("alternate-take", "立即接管")
-                            .disabled(!peer.controls.can_take || peer.mode != Mode::Home)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.file_command(
-                                    Command::Act(
-                                        epoch,
-                                        Action::Input(twindesk_runtime::InputAction::Take),
-                                    ),
-                                    cx,
-                                )
-                            })),
-                    ),
-                );
-                if !peer.input.is_empty() {
-                    body = body.child(literal_hint(dark, peer.input));
-                }
-            }
+            let to = Recipient::Extra(epoch, runtime.updates.clone());
+            let send_to = to.clone();
+            // Keep the peer name in sight before any transfer or input grant.
             body = body.child(
                 line()
-                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .child(
                         button("peer-send", "发送暂存架")
                             .disabled(
@@ -271,10 +550,7 @@ impl Desktop {
                                     || !peer.settings.send_files,
                             )
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.file_command(
-                                    Command::Act(epoch, Action::Send(app.shelf.clone())),
-                                    cx,
-                                )
+                                app.send_to(&send_to, app.shelf.clone(), cx)
                             })),
                     )
                     .child(
@@ -286,31 +562,35 @@ impl Desktop {
                     ),
             );
             if let Some((progress, _)) = &peer.progress[0] {
-                body = body.child(literal_hint(dark, sharing::progress_text(progress, false)));
+                body = body.child(literal_hint(
+                    dark,
+                    sharing::progress_text(progress, false, paused),
+                ));
             }
             if peer.sending {
+                let pause_to = to.clone();
                 body = body.child(
                     line()
                         .child(
                             button("peer-pause", if paused { "继续" } else { "暂停" })
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.file_command(
-                                        Command::Act(epoch, Action::PauseFiles(!paused)),
-                                        cx,
-                                    )
+                                    app.control_transfer(&pause_to, Action::PauseFiles(!paused), cx)
                                 })),
                         )
                         .child(button("peer-stop", "取消传输").disabled(disabled).on_click(
                             cx.listener(move |app, _, _, cx| {
-                                app.file_command(Command::Act(epoch, Action::CancelFiles), cx)
+                                app.control_transfer(&to, Action::CancelFiles, cx)
                             }),
                         )),
                 );
             }
             if !peer.files.is_empty() {
-                body = body.child(literal_hint(dark, peer.files));
+                body = body.child(literal_hint(dark, peer.files.clone()));
             }
+            body = body
+                .child(divider(dark))
+                .child(self.companion_controls(dark, &peer, cx));
         } else {
             body = body.child(
                 line()
@@ -360,5 +640,69 @@ impl Desktop {
             body = body.child(note(peer.warning, true));
         }
         body
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::{Layout, Side, View, edge_blocker, opposite, switch_blocker, through_blocker};
+
+    #[test]
+    fn quick_crossing_requires_shortcut_opposite_sides_and_no_modifier() {
+        let mut v = View::default();
+        std::sync::Arc::make_mut(&mut v.settings).side = Side::Left;
+        std::sync::Arc::make_mut(&mut v.settings).companion_side = Side::Right;
+        v.edge_enabled = true;
+        assert!(through_blocker(&v).is_some());
+        v.peer_shortcut = true;
+        for (main, extra) in [(Side::Left, Side::Right), (Side::Bottom, Side::Top)] {
+            let settings = std::sync::Arc::make_mut(&mut v.settings);
+            (settings.side, settings.companion_side) = (main, extra);
+            assert!(through_blocker(&v).is_none());
+        }
+        std::sync::Arc::make_mut(&mut v.settings).crossing_modifier = 1;
+        assert!(through_blocker(&v).is_some());
+        std::sync::Arc::make_mut(&mut v.settings).crossing_modifier = 0;
+        std::sync::Arc::make_mut(&mut v.settings).companion_side = Side::Left;
+        assert!(through_blocker(&v).is_some());
+    }
+
+    #[test]
+    fn old_layout_expires_on_disconnect_reconnect_or_revocation() {
+        let mut v = View {
+            edge_enabled: true,
+            ..Default::default()
+        };
+        let mut extra = View {
+            peer: Some("peer".into()),
+            ..Default::default()
+        };
+        let before = Layout::read(&v, Some(&extra));
+        extra.peer = None;
+        assert!(before != Layout::read(&v, Some(&extra)));
+        extra.peer = Some("peer".into());
+        extra.session += 1;
+        let reconnected = Layout::read(&v, Some(&extra));
+        assert!(before != reconnected);
+        v.edge_enabled = false;
+        assert!(reconnected != Layout::read(&v, Some(&extra)));
+    }
+
+    #[test]
+    fn same_side_blocks_edge_but_not_manual_selection() {
+        let mut state = View {
+            peer: Some("workstation".into()),
+            ..Default::default()
+        };
+        std::sync::Arc::make_mut(&mut state.settings).companion_side = state.settings.side;
+        state.controls.can_take = true;
+        state.controls.extra_available = true;
+        assert!(switch_blocker(&state).is_none());
+        assert!(edge_blocker(&state).is_some());
+        std::sync::Arc::make_mut(&mut state.settings).companion_side =
+            opposite(state.settings.side);
+        assert!(edge_blocker(&state).is_none());
+        state.controls.locked = true;
+        assert!(switch_blocker(&state).is_some());
     }
 }

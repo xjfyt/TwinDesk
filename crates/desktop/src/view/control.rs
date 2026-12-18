@@ -1,3 +1,4 @@
+use super::companion::Layout;
 use super::*;
 use crate::shortcuts::Shortcut;
 use gpui_kit::component::{
@@ -6,8 +7,69 @@ use gpui_kit::component::{
 };
 use twindesk_runtime::{Bluetooth, DirectPad, InputAction};
 
-#[derive(Clone)]
-struct PeerScreen;
+#[derive(Clone, Copy)]
+struct DraggedPeer {
+    screen: PeerScreen,
+    layout: Layout,
+}
+
+#[derive(Clone, Copy)]
+enum PeerScreen {
+    Main,
+    Extra,
+}
+
+impl PeerScreen {
+    fn place(self, settings: &mut Preferences, side: Side, paired: bool) {
+        let (source, other) = match self {
+            Self::Main => (&mut settings.side, &mut settings.companion_side),
+            Self::Extra => (&mut settings.companion_side, &mut settings.side),
+        };
+        // Two independent settings writes would transiently overlap both targets.
+        if paired && *other == side {
+            *other = *source;
+        }
+        *source = side;
+    }
+
+    fn tile(self, name: Option<&str>, paired: bool) -> Div {
+        let (label, color) = match self {
+            Self::Main if paired => ("主设备", 0x456281),
+            Self::Main => ("对方", 0x737379),
+            Self::Extra => ("第三台", 0x287668),
+        };
+        screen_tile()
+            .v_flex()
+            .items_center()
+            .bg(rgb(color))
+            .text_color(rgb(0xffffff))
+            .child(tr(label))
+            .when_some(name.filter(|_| paired), |tile, name| {
+                tile.child(
+                    div()
+                        .w_full()
+                        .px(px(5.))
+                        .text_center()
+                        .truncate()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::NORMAL)
+                        .child(name.to_owned()),
+                )
+            })
+    }
+}
+
+// Highlight only the middle third of the edge facing this computer.
+fn return_strip(side: Side) -> Div {
+    let mark = div().absolute().rounded_full().bg(rgb(0xffd76a));
+    let third = relative(1.0 / 3.0);
+    match side {
+        Side::Left => mark.right(px(1.)).top(third).w(px(4.)).h(third),
+        Side::Right => mark.left(px(1.)).top(third).w(px(4.)).h(third),
+        Side::Top => mark.bottom(px(1.)).left(third).h(px(4.)).w(third),
+        Side::Bottom => mark.top(px(1.)).left(third).h(px(4.)).w(third),
+    }
+}
 
 fn screen_tile() -> Div {
     div()
@@ -21,16 +83,9 @@ fn screen_tile() -> Div {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-fn peer_tile() -> Div {
-    screen_tile()
-        .bg(rgb(0x8e8e93))
-        .text_color(rgb(0xffffff))
-        .child(tr("对方"))
-}
-
 impl Render for PeerScreen {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        peer_tile()
+        self.tile(None, true)
     }
 }
 
@@ -152,38 +207,95 @@ impl Desktop {
     }
 
     fn arrangement(&self, dark: bool, cx: &mut Context<Self>) -> Div {
-        let enabled = !self.saving && self.state.port != 0;
+        let extra = self
+            .file_peer
+            .as_ref()
+            .map(|runtime| runtime.snapshot())
+            .filter(|view| view.peer.is_some());
+        let layout = Layout::read(&self.state, extra.as_ref());
+        let paired = extra.is_some();
+        let through = paired && self.state.peer_through;
+        let enabled = !self.saving
+            && self.state.port != 0
+            && self.state.mode == Mode::Home
+            && !self.state.professional.busy
+            && !self.state.alternate_input;
         let p = &self.state.settings;
+        let controlling_extra = self.state.alternate_input
+            && extra
+                .as_ref()
+                .is_some_and(|peer| peer.mode == Mode::Driving);
         let slot = |side: Side, label: &'static str| {
-            if side == p.side {
-                peer_tile().id(label).when(enabled, |tile| {
-                    tile.cursor_move()
-                        .hover(|s| s.bg(rgb(0x7c7c82)))
-                        .on_drag(PeerScreen, |_, _, _, cx| cx.new(|_| PeerScreen))
-                })
-            } else {
-                screen_tile()
-                    .id(label)
-                    .border_dashed()
-                    .border_color(rgba(0x80808060))
-                    .text_color(muted(dark))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::NORMAL)
-                    .child(tr(label))
+            let primary = p.side == side;
+            let secondary = paired && p.companion_side == side;
+            let tile = |screen: PeerScreen, name: Option<&str>| {
+                let active = match screen {
+                    PeerScreen::Main => self.state.mode == Mode::Driving,
+                    PeerScreen::Extra => controlling_extra,
+                };
+                screen
+                    .tile(name, paired)
+                    .when(through, |tile| tile.relative().child(return_strip(side)))
+                    .when(active, |tile| tile.border_2().border_color(rgb(ACCENT)))
+                    .id(("layout-tile", screen as usize))
                     .when(enabled, |tile| {
-                        tile.cursor_pointer()
-                            .hover(|style| style.bg(rgba(0x0a84ff22)))
-                            .drag_over::<PeerScreen>(|style, _, _, _| {
-                                style.bg(rgba(0x0a84ff44)).border_color(rgb(ACCENT))
+                        tile.cursor_move()
+                            .hover(|s| s.opacity(0.85))
+                            .on_drag(DraggedPeer { screen, layout }, |drag, _, _, cx| {
+                                cx.new(|_| drag.screen)
                             })
-                            .on_click(
-                                cx.listener(move |app, _, _, cx| app.save(|p| p.side = side, cx)),
-                            )
-                            .on_drop(cx.listener(move |app, _: &PeerScreen, _, cx| {
-                                app.save(|p| p.side = side, cx)
-                            }))
                     })
-            }
+            };
+            div()
+                .v_flex()
+                .gap(px(4.))
+                .rounded(px(6.))
+                .id(label)
+                .when(primary, |el| {
+                    el.child(tile(
+                        PeerScreen::Main,
+                        Some(self.state.peer.as_deref().unwrap_or_else(|| tr("未连接"))),
+                    ))
+                })
+                .when(secondary, |el| {
+                    el.child(tile(
+                        PeerScreen::Extra,
+                        extra.as_ref().and_then(|peer| peer.peer.as_deref()),
+                    ))
+                })
+                .when(!primary && !secondary, |el| {
+                    el.child(
+                        screen_tile()
+                            .id(("layout-empty", side as usize))
+                            .border_dashed()
+                            .border_color(rgba(0x80808060))
+                            .text_color(muted(dark))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::NORMAL)
+                            .child(tr(label))
+                            .when(enabled, |tile| {
+                                tile.cursor_pointer()
+                                    .hover(|style| style.bg(rgba(0x0a84ff22)))
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.edit_layout(
+                                            layout,
+                                            |p| PeerScreen::Main.place(p, side, paired),
+                                            cx,
+                                        )
+                                    }))
+                            }),
+                    )
+                })
+                .when(enabled, |el| {
+                    el.drag_over::<DraggedPeer>(|style, _, _, _| {
+                        style.bg(rgba(0x0a84ff44)).opacity(0.75)
+                    })
+                    .on_drop(cx.listener(
+                        move |app, drag: &DraggedPeer, _, cx| {
+                            app.edit_layout(drag.layout, |p| drag.screen.place(p, side, paired), cx)
+                        },
+                    ))
+                })
         };
         let axis = match p.side {
             Side::Left | Side::Right => "垂直偏移（向下为正）",
@@ -199,7 +311,9 @@ impl Desktop {
             offset = offset.child(
                 button(label, label)
                     .disabled(!enabled || next == p.along)
-                    .on_click(cx.listener(move |app, _, _, cx| app.save(|p| p.along = next, cx))),
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.edit_layout(layout, |p| p.along = next, cx)
+                    })),
             );
         }
         let map = div()
@@ -212,19 +326,38 @@ impl Desktop {
             .child(
                 div()
                     .h_flex()
+                    .items_center()
                     .gap(px(5.))
                     .child(slot(Side::Left, "左侧"))
                     .child(
                         screen_tile()
-                            .bg(rgb(ACCENT))
+                            .bg(if controlling_extra || self.state.mode == Mode::Driving {
+                                rgb(0x737379)
+                            } else {
+                                rgb(ACCENT)
+                            })
                             .text_color(rgb(0xffffff))
                             .child(tr("本机")),
                     )
                     .child(slot(Side::Right, "右侧")),
             )
             .child(slot(Side::Bottom, "下方"))
-            .child(hint(dark, "拖动灰色屏幕或点按方位，设置对方电脑的位置。").mt(px(5.)));
-        rows(dark, [map, offset])
+            .when(through, |el| el.child(hint(dark, "黄色短线标出快速穿屏区域。").mt(px(5.))))
+            .child(hint(dark, if self.state.alternate_input || self.state.mode != Mode::Home {
+                "请先返回本机再调整布局。"
+            } else if paired {
+                "拖动任一设备调整方位，拖到另一台上可交换位置。点按空位移动主设备。偏移只影响主设备。"
+            } else {
+                "拖动灰色屏幕或点按方位，设置对方电脑的位置。"
+            }).mt(px(5.)));
+        rows(dark, [map, offset]).when_some(extra, |panel, peer| {
+            panel
+                .child(divider(dark))
+                .child(self.companion_controls(dark, &peer, cx))
+                .when(!peer.warning.is_empty(), |panel| {
+                    panel.child(note(peer.warning, true))
+                })
+        })
     }
 
     pub(crate) fn choices<T: Copy + Eq + 'static>(
@@ -454,7 +587,8 @@ impl Desktop {
     fn display_routes(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let controls = &self.state.controls;
         let english = self.state.settings.language == 1;
-        let can_take = controls.can_take && self.state.mode == Mode::Home;
+        let can_take =
+            controls.can_take && self.state.mode == Mode::Home && !self.state.alternate_input;
         let generation = controls.generation;
         let mut items = vec![
             row(if english {
@@ -710,15 +844,11 @@ impl Desktop {
 
     fn exclusions(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         if cfg!(target_os = "linux") {
-            return card(dark).child(self.toggle(
-                "全屏时停留在本机",
-                |p| &mut p.stay_fullscreen,
-                cx,
-            ));
+            return card(dark).child(self.toggle("全屏时停留在本机", flag!(stay_fullscreen), cx));
         }
         let disabled = self.saving || self.state.port == 0;
         let mut items = vec![
-            self.toggle("全屏时停留在本机", |p| &mut p.stay_fullscreen, cx),
+            self.toggle("全屏时停留在本机", flag!(stay_fullscreen), cx),
             line()
                 .child(details(
                     dark,
@@ -758,8 +888,8 @@ impl Desktop {
         let directions = rows(
             dark,
             [
-                self.toggle("使用本机控制对方", |p| &mut p.drive, cx),
-                self.toggle("允许对方控制本机", |p| &mut p.driven, cx),
+                self.toggle("使用本机控制对方", flag!(drive), cx),
+                self.toggle("允许对方控制本机", flag!(driven), cx),
             ],
         );
         let edge = rows(
@@ -814,7 +944,7 @@ impl Desktop {
             [
                 self.scale(dark, Scale::Pointer, window, cx),
                 self.scale(dark, Scale::Wheel, window, cx),
-                self.toggle("反转垂直滚动", |p| &mut p.reverse_scroll, cx),
+                self.toggle("反转垂直滚动", flag!(reverse_scroll), cx),
                 self.choices(
                     dark,
                     "水平滚动",
@@ -827,12 +957,12 @@ impl Desktop {
                     |p, v| p.reverse_horizontal = v,
                     cx,
                 ),
-                self.toggle("共享触控板手势", |p| &mut p.gestures, cx),
+                self.toggle("共享触控板手势", flag!(gestures), cx),
             ],
         );
         let mut recovery = vec![
-            self.toggle("操作本机鼠标时收回控制权", |p| &mut p.take_back, cx),
-            self.toggle("左右摇动鼠标或触控板返回本机", |p| &mut p.shake_home, cx),
+            self.toggle("操作本机鼠标时收回控制权", flag!(take_back), cx),
+            self.toggle("左右摇动鼠标或触控板返回本机", flag!(shake_home), cx),
         ];
         if cfg!(windows) && p.shake_home {
             recovery.push(self.choices(
@@ -857,7 +987,7 @@ impl Desktop {
                     .child(directions)
                     .child(titled("当前状态", self.input_status(dark, cx))),
             ),
-            ("屏幕", stack().child(titled("对方电脑的位置", self.arrangement(dark, cx)))
+            ("屏幕", stack().child(titled("电脑布局", self.arrangement(dark, cx)))
                 .child(titled(if p.language == 1 { "Display routing" } else { "指定显示器" }, self.display_routes(dark, cx)))),
             (
                 "触边切换",
@@ -943,7 +1073,7 @@ impl Desktop {
                     "跨系统时交换 Ctrl 与 Command",
                     "接收对方键盘输入时生效。单独指定的键优先于交换规则。",
                 ))
-                .child(self.switch("交换 Ctrl 与 Command", |p| &mut p.swap_ctrl_cmd, cx)),
+                .child(self.switch("交换 Ctrl 与 Command", flag!(swap_ctrl_cmd), cx)),
             row("对方的修饰键")
                 .child(hint(dark, "左键映射").w(px(115.)).text_center())
                 .child(hint(dark, "右键映射").w(px(115.)).text_center()),
@@ -1019,7 +1149,7 @@ impl Desktop {
                 .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Mouse, cx))),
         );
         let files = rows(dark, [
-            self.toggle("使用自定义文件快捷键", |p| &mut p.file_shortcuts, cx),
+            self.toggle("使用自定义文件快捷键", flag!(file_shortcuts), cx),
             self.shortcut_row(Shortcut::Copy, cx),
             self.shortcut_row(Shortcut::Paste, cx),
             if !p.clipboard {
@@ -1055,11 +1185,29 @@ impl Desktop {
         );
         stack()
             .child(self.input_status(dark, cx))
-            .child(rows(dark, [mouse, self.toggle("输入法跟随键盘", |p| &mut p.input_source, cx)]))
+            .child(rows(dark, [mouse, self.toggle("输入法跟随键盘", flag!(input_source), cx)]))
             .child(titled("键盘切换", hotkey))
             .when(!cfg!(target_os = "linux"), |el| el.child(titled("文件快捷键", files)))
             .child(hint(dark, "点按组合键后，按住至少两个修饰键并按字母、数字、F1–F12、空格或 Esc。单按 Esc 取消。"))
             .child(card(dark).child(reset))
             .child(titled("修饰键", self.modifier_rows(dark, cx)))
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::{PeerScreen, Preferences, Side};
+
+    #[test]
+    fn dropping_on_the_other_peer_swaps_without_changing_offset() {
+        let mut p = Preferences::default();
+        (p.side, p.companion_side, p.along) = (Side::Top, Side::Left, 40);
+        PeerScreen::Extra.place(&mut p, Side::Top, true);
+        assert_eq!((p.side, p.companion_side), (Side::Left, Side::Top));
+        PeerScreen::Main.place(&mut p, Side::Bottom, true);
+        assert_eq!((p.side, p.companion_side), (Side::Bottom, Side::Top));
+        PeerScreen::Main.place(&mut p, Side::Top, false);
+        assert_eq!(p.companion_side, Side::Top);
+        assert_eq!(p.along, 40);
     }
 }
