@@ -232,6 +232,10 @@ impl Desktop {
                         "屏幕不可用或布局有变化，已停止共享。请检查扩展模式，刷新列表后重新邀请。",
                         "Display unavailable or layout changed. Check extended mode, refresh and invite again.",
                     ),
+                    Notice::TemporaryDisplay => lang.text(
+                        "临时屏不可用或已断开。需空闲的 SudoVDA 0.2.1，且全局看门狗已关闭。可改选已启用的扩展屏。",
+                        "Temporary screen unavailable. Requires idle SudoVDA 0.2.1 with watchdog already off. Try an active display.",
+                    ),
                     Notice::MoveFailed => lang.text(
                         "无法移动窗口。请退出最大化，确认窗口和显示器仍可用，再刷新列表。",
                         "Could not move the window. Restore it, check the display and refresh the list.",
@@ -288,7 +292,10 @@ impl Desktop {
                 (false, true) => lang.text("正在接收", "Receiving"),
                 (false, false) => lang.text("对方邀请", "Invitation"),
             };
-            let mut title = if s.name.is_empty() {
+            let mut title = if s.creates_display {
+                lang.text("临时扩展屏 · 整屏共享", "Temporary display · Entire screen")
+                    .to_owned()
+            } else if s.name.is_empty() {
                 lang.kind(s.kind).to_owned()
             } else {
                 format!("{} · {}", lang.kind(s.kind), s.name)
@@ -340,7 +347,9 @@ impl Desktop {
                     )),
                 );
             }
-            let stop = if s.live {
+            let stop = if s.live && s.creates_display {
+                lang.text("停止并移除", "Stop & remove")
+            } else if s.live {
                 lang.text("停止", "Stop")
             } else if s.sending {
                 lang.text("取消", "Cancel")
@@ -357,10 +366,7 @@ impl Desktop {
                 let displays = media
                     .sources
                     .iter()
-                    .filter(|display| {
-                        matches!(display.kind, Kind::Screen | Kind::Extend)
-                            && display.key != "default"
-                    })
+                    .filter(|display| display.move_target())
                     .collect::<Vec<_>>();
                 if let Some(display) = &s.temporary_display {
                     streams.push(
@@ -563,7 +569,10 @@ impl Desktop {
         let mut local = vec![];
         for (i, source) in media.sources.iter().enumerate() {
             let kind = source.kind;
-            let title = if source.name.is_empty() {
+            let title = if source.requests_display() {
+                lang.text("临时扩展屏 · 实验功能", "Temporary display · Experimental")
+                    .to_owned()
+            } else if source.name.is_empty() {
                 lang.kind(kind).to_owned()
             } else {
                 source.name.clone()
@@ -572,6 +581,10 @@ impl Desktop {
                 Kind::Screen if source.name.is_empty() => lang.text(
                     "主显示器上的全部内容，包括通知。",
                     "Everything on the primary monitor, including notifications.",
+                ),
+                Kind::Extend if source.requests_display() => lang.text(
+                    "需空闲的 SudoVDA 0.2.1，且全局看门狗已关闭。对方接受后创建并共享整屏，停止时移除。助手崩溃可能需要手动清理。",
+                    "Requires idle SudoVDA 0.2.1 with watchdog off. Creates and shares a full display on acceptance. Removed on stop. A crash may require manual cleanup.",
                 ),
                 Kind::Extend if cfg!(windows) => lang.text(
                     "已启用的虚拟扩展屏。共享整个屏幕，结束后保留显示设置。",
@@ -634,7 +647,11 @@ impl Desktop {
                 item.child(
                     self.media_button(
                         ("media-source", i),
-                        lang.text("邀请", "Invite"),
+                        if source.requests_display() {
+                            lang.text("邀请创建临时屏", "Invite to create")
+                        } else {
+                            lang.text("邀请", "Invite")
+                        },
                         Media::Offer(source.clone()),
                         cx,
                     )
@@ -646,8 +663,8 @@ impl Desktop {
         }
         if cfg!(windows) {
             body = body.child(literal_hint(dark,lang.text(
-                "刷新可查找 Windows 已启用的虚拟扩展屏。复制模式的屏幕不单独列出。",
-                "Refresh to find active Windows virtual displays. Mirrored targets are not listed separately.")));
+                "刷新可查找已启用的虚拟扩展屏。复制模式的屏幕不单独列出。临时屏实验功能仅在检测到空闲的 SudoVDA 时显示。",
+                "Refresh to find active Windows virtual displays. Mirrored screens are excluded. The experimental temporary display requires an idle SudoVDA adapter.")));
         }
         body.child(line().child(literal_details(dark,lang.text("共享本机内容","Share from this computer"),
             lang.text("可同时发送一路画面和一路声音。刷新可选择单个窗口或其他显示器。","Send one video and one audio source at a time. Refresh to select a window or another display.")))

@@ -13,6 +13,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 using Windows.Graphics.Imaging;
 using Windows.Media.Capture;
 using Windows.Media.Capture.Frames;
@@ -55,6 +56,8 @@ namespace MacShare
                 // This worker owns only a local window position. Parent EOF
                 // requests restoration, rather than abrupt capture teardown.
                 if (args[0] == "move-temp") { TemporaryMove(args[1], args[2]); return 0; }
+                if (args[0] == "extend" && args[1] == TemporaryScreen.Key)
+                    return TemporaryScreen.Run();
                 // Stop even if the camera stalls or the audio source goes silent.
                 new Thread(delegate() {
                     while (true) { Thread.Sleep(500); RequireUserDesktop(); }
@@ -159,6 +162,7 @@ namespace MacShare
         sealed class Display
         {
             public IntPtr Handle;
+            public Endpoint Target;
             public string Key, Label;
             public bool Virtual, Primary;
             public Rectangle Bounds, Work;
@@ -190,7 +194,7 @@ namespace MacShare
                 return new ActivePath[0];
             }
 
-            public static List<Display> Current(bool allowPrimaryClone = false)
+            public static List<Display> Current(bool allowPrimaryClone = false, bool requireAll = false)
             {
                 // Screen.AllScreens caches topology until a message pump sees
                 // WM_DISPLAYCHANGE. This console helper uses fresh snapshots.
@@ -206,7 +210,8 @@ namespace MacShare
                     return true;
                 }, IntPtr.Zero);
                 var result = new List<Display>();
-                foreach (var group in Paths().GroupBy(p => p.Source))
+                var paths = Paths().ToArray();
+                foreach (var group in paths.GroupBy(p => p.Source))
                 {
                     // Only the explicit "primary screen" choice may capture a
                     // clone group. It cannot be offered as a private extension.
@@ -232,32 +237,195 @@ namespace MacShare
                     display.Virtual = !cloned && (path.Technology == 17 || dst.Technology == 17 ||
                         dst.Device.IndexOf("#MTT1337#", StringComparison.OrdinalIgnoreCase) >= 0);
                     display.Key = String.Join(".", identities);
+                    display.Target = path.Target;
                     display.Label = src.Name.Replace(@"\\.\", "") + (String.IsNullOrWhiteSpace(dst.Name) ? "" : " · " + dst.Name)
                         + " · " + display.Bounds.Width + " × " + display.Bounds.Height;
                     result.Add(display);
                 }
+                if (requireAll && (result.Count != paths.Length || result.Count != monitors.Count))
+                    result.Clear();
                 return result;
             }
 
             public bool Unchanged()
             {
                 return Current(Primary).Any(d => d.Handle == Handle && d.Key == Key &&
-                    d.Virtual == Virtual && d.Bounds == Bounds);
+                    d.Primary == Primary && d.Virtual == Virtual && d.Bounds == Bounds);
             }
         }
 
-        static void RequireUserDesktop()
+        static bool UserDesktop()
         {
             IntPtr desktop = OpenInputDesktop(0, false, 1);
-            if (desktop == IntPtr.Zero) Environment.Exit(1);
+            if (desktop == IntPtr.Zero) return false;
             try
             {
                 var name = new StringBuilder(128);
                 int needed;
-                if (!GetUserObjectInformation(desktop, 2, name, name.Capacity * 2, out needed) ||
-                    !String.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase)) Environment.Exit(1);
+                return GetUserObjectInformation(desktop, 2, name, name.Capacity * 2, out needed) &&
+                    String.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase);
             }
             finally { CloseDesktop(desktop); }
+        }
+
+        static void RequireUserDesktop()
+        {
+            if (!UserDesktop()) Environment.Exit(1);
+        }
+
+        // SudoVDA 0.2.1, Common/Include/sudovda-ioctl.h. No global reset,
+        // ping, mode switch or persistent settings. One helper owns one GUID.
+        static class TemporaryScreen
+        {
+            public const string Key = "sudovda-temporary";
+            static readonly Guid Interface = new Guid("e5bcc234-1e0c-418a-a0d4-ef8b7501414d");
+            [StructLayout(LayoutKind.Sequential)]
+            struct Property { public Guid Format; public uint Id; }
+            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+            static extern uint CM_Get_Device_Interface_ListW(ref Guid cls, string id, [Out] char[] list, uint count, uint flags);
+            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+            static extern uint CM_Get_Device_Interface_PropertyW(string path, ref Property key, out uint type,
+                [Out] byte[] data, ref uint count, uint flags);
+            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+            static extern uint CM_Locate_DevNodeW(out uint node, string id, uint flags);
+            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+            static extern uint CM_Get_DevNode_Registry_PropertyW(uint node, uint property, out uint type,
+                [Out] byte[] data, ref uint count, uint flags);
+            [DllImport("cfgmgr32.dll")] static extern uint CM_Get_Child(out uint child, uint node, uint flags);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+            static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
+                uint creation, uint flags, IntPtr template);
+            [DllImport("kernel32.dll")]
+            static extern bool DeviceIoControl(SafeFileHandle handle, uint code, byte[] input, int size,
+                [Out] byte[] output, int capacity, out int returned, IntPtr overlapped);
+
+            // Refresh is passive. Refuse ambiguous providers and adapters with
+            // an existing monitor child. Recheck after exclusive open.
+            public static string Find()
+            {
+                var cls = Interface;
+                var list = new char[4096];
+                if (CM_Get_Device_Interface_ListW(ref cls, null, list, (uint)list.Length, 0) != 0) return null;
+                var paths = new string(list).Split(new[] {'\0'}, StringSplitOptions.RemoveEmptyEntries);
+                if (paths.Length != 1) return null;
+                var key = new Property { Format = new Guid("78c34fc8-104a-4aca-9ea4-524d52996e57"), Id = 256 };
+                var data = new byte[2048];
+                uint size = (uint)data.Length, type, node, child;
+                if (CM_Get_Device_Interface_PropertyW(paths[0], ref key, out type, data, ref size, 0) != 0 ||
+                    type != 18 || size < 4 || size > data.Length) return null;
+                string id = Encoding.Unicode.GetString(data, 0, (int)size).TrimEnd('\0');
+                size = (uint)data.Length;
+                if (CM_Locate_DevNodeW(out node, id, 0) != 0 ||
+                    CM_Get_DevNode_Registry_PropertyW(node, 2, out type, data, ref size, 0) != 0 ||
+                    type != 7 || size > data.Length ||
+                    !Encoding.Unicode.GetString(data, 0, (int)size).Split('\0').Contains(
+                        @"root\sudomaker\sudovda", StringComparer.OrdinalIgnoreCase) ||
+                    CM_Get_Child(out child, node, 0) != 0x0D) return null; // CR_NO_SUCH_DEVNODE
+                return paths[0];
+            }
+
+            static bool Call(SafeFileHandle device, uint function, byte[] request, byte[] response)
+            {
+                int returned;
+                int capacity = response == null ? 0 : response.Length;
+                return DeviceIoControl(device, 0x220000u | (function << 2),
+                    request, request == null ? 0 : request.Length, response, capacity, out returned, IntPtr.Zero)
+                    && returned == capacity;
+            }
+
+            static byte[] Request(Guid id)
+            {
+                var data = new byte[56];
+                BitConverter.GetBytes(1280).CopyTo(data, 0);
+                BitConverter.GetBytes(720).CopyTo(data, 4);
+                BitConverter.GetBytes(60).CopyTo(data, 8);
+                id.ToByteArray().CopyTo(data, 12);
+                Encoding.ASCII.GetBytes("TwinDesk").CopyTo(data, 28);
+                Encoding.ASCII.GetBytes(id.ToString("N").Substring(0, 12)).CopyTo(data, 42);
+                return data;
+            }
+
+            static Display NewTarget(List<Display> before, List<Display> now, Endpoint target)
+            {
+                if (before.Count == 0 || now.Count != before.Count + 1 ||
+                    before.Any(d => d.Target.Equals(target) || !now.Any(n =>
+                        n.Key == d.Key && n.Bounds == d.Bounds && n.Primary == d.Primary))) return null;
+                return now.SingleOrDefault(n => n.Target.Equals(target) && !n.Primary &&
+                    !before.Any(d => d.Bounds.IntersectsWith(n.Bounds)));
+            }
+
+            public static int Run()
+            {
+                var stop = new ManualResetEvent(false);
+                // Parent EOF cancels capture. The owning thread removes the
+                // monitor even when the capture thread is blocked on a write.
+                new Thread(delegate() {
+                    try {
+                        var input = Console.OpenStandardInput();
+                        int value;
+                        while ((value = input.ReadByte()) >= 0 && value <= 2) tier = value;
+                    }
+                    catch (IOException) { }
+                    finally
+                    {
+                        stop.Set();
+                        // Do not terminate a pending add immediately: the owner
+                        // needs time to issue the paired remove first.
+                        Thread.Sleep(5000);
+                        Environment.Exit(1);
+                    }
+                }) { IsBackground = true }.Start();
+                using (var deadline = new System.Threading.Timer(delegate { Environment.Exit(1); }, null, 12000, -1))
+                {
+                    string path = Find();
+                    if (path == null) return 1;
+                    using (var device = CreateFileW(path, 0xc0000000, 0, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                    {
+                        var watchdog = new byte[8];
+                        var version = new byte[4];
+                        // Every other request resets the provider-wide timer.
+                        // Query it FIRST and never participate in that timer.
+                        if (device.IsInvalid || Find() != path ||
+                            !Call(device, 0x803, null, watchdog) || watchdog.Any(b => b != 0) ||
+                            !Call(device, 0x8FF, null, version) || version[0] != 0 ||
+                            version[1] != 2 || version[2] != 1 || version[3] > 1) return 1;
+                        var before = Display.Current(false, true);
+                        if (!before.Any(d => d.Primary) || !UserDesktop() || stop.WaitOne(0)) return 1;
+                        var id = Guid.NewGuid();
+                        var reply = new byte[12];
+                        try
+                        {
+                            if (!Call(device, 0x800, Request(id), reply)) return 1;
+                            var endpoint = new Endpoint { Low = BitConverter.ToUInt32(reply, 0),
+                                High = BitConverter.ToUInt32(reply, 4), Id = BitConverter.ToUInt32(reply, 8) };
+                            var timer = Stopwatch.StartNew();
+                            while (timer.ElapsedMilliseconds < 6000 && !stop.WaitOne(100) && UserDesktop())
+                            {
+                                var display = NewTarget(before, Display.Current(false, true), endpoint);
+                                if (display == null) continue;
+                                deadline.Change(-1, -1);
+                                new Thread(delegate() {
+                                    try { Desktop("screen", display.Key, stop, display); }
+                                    catch (Exception) { }
+                                    finally { stop.Set(); }
+                                }) { IsBackground = true }.Start();
+                                while (!stop.WaitOne(250) && UserDesktop()) { }
+                                return 0;
+                            }
+                            return 1;
+                        }
+                        finally
+                        {
+                            stop.Set();
+                            deadline.Change(2000, -1);
+                            // An incomplete reply may still mean a successful add.
+                            // Remove only the random GUID generated by this process.
+                            if (!Call(device, 0x801, id.ToByteArray(), null))
+                                Call(device, 0x801, id.ToByteArray(), null);
+                        }
+                    }
+                }
+            }
         }
 
         static bool MoveWindowToDisplay(string key, string monitor)
@@ -337,6 +505,8 @@ namespace MacShare
         static void ListSources()
         {
             var rows = new List<object>();
+            if (TemporaryScreen.Find() != null)
+                rows.Add(new { kind = "extend", key = TemporaryScreen.Key, name = "SudoVDA" });
             foreach (var screen in Display.Current().OrderByDescending(d => d.Virtual))
                 rows.Add(new { kind = screen.Virtual ? "extend" : "screen", key = screen.Key, name = screen.Label });
             EnumWindows(delegate(IntPtr hwnd, IntPtr arg) {
@@ -354,7 +524,7 @@ namespace MacShare
         }
 
         // Never fall back to screen coordinates for a window. Another app may cover it.
-        static void Desktop(string kind, string key)
+        static void Desktop(string kind, string key, WaitHandle stopped = null, Display pinned = null)
         {
             bool window = kind == "window";
             Display selected = null;
@@ -368,7 +538,7 @@ namespace MacShare
             }
             else
             {
-                selected = Display.Current(key == "default").FirstOrDefault(d => key == "default" ? d.Primary : d.Key == key);
+                selected = pinned ?? Display.Current(key == "default").FirstOrDefault(d => key == "default" ? d.Primary : d.Key == key);
                 if (selected == null || (kind == "extend" && !selected.Virtual)) return;
             }
             Bitmap bitmap = null;
@@ -430,12 +600,14 @@ namespace MacShare
                             finally { g.ReleaseHdc(dc); ReleaseDC(IntPtr.Zero, src); }
                         }
                     }
-                    RequireUserDesktop();
+                    if (!UserDesktop() || (stopped != null && stopped.WaitOne(0))) return;
                     // A target may have been unplugged, replaced, cloned or
                     // reconfigured during the blit. Discard that frame.
                     if (selected != null && !selected.Unchanged()) return;
                     Send(bitmap, profile);
-                    Thread.Sleep(Math.Max(1, Delay[profile] - (int)timer.ElapsedMilliseconds));
+                    int delay = Math.Max(1, Delay[profile] - (int)timer.ElapsedMilliseconds);
+                    if (stopped == null) Thread.Sleep(delay);
+                    else if (stopped.WaitOne(delay)) return;
                 }
             }
             finally { if (bitmap != null) bitmap.Dispose(); }

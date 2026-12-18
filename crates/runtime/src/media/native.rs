@@ -19,6 +19,13 @@ pub(super) struct Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         if self.restore_on_close {
+            if self.profile.take().is_some() {
+                // The Windows temporary display helper owns a driver handle.
+                // EOF starts its bounded cleanup even during PnP arrival. A
+                // hard kill here could strand the display. Windows reaps the
+                // process after both the handle and the helper have exited.
+                return;
+            }
             self.request_restore();
         }
         if self.video.take().is_some() || self.restore_on_close {
@@ -274,6 +281,7 @@ impl Worker {
         };
         let pcm = source.kind.audio();
         let mut worker = start(&[kind, &source.key, &std::process::id().to_string()])?;
+        worker.restore_on_close = source.requests_display();
         if !pcm {
             let mut pipe = worker.child.stdin.take().unwrap();
             let (profile, changes) = flume::bounded::<u8>(2);

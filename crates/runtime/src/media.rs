@@ -49,6 +49,18 @@ pub struct Source {
     pub name: String,
 }
 
+impl Source {
+    pub fn requests_display(&self) -> bool {
+        cfg!(windows) && self.kind == Kind::Extend && self.key == "sudovda-temporary"
+    }
+
+    pub fn move_target(&self) -> bool {
+        matches!(self.kind, Kind::Screen | Kind::Extend)
+            && self.key != "default"
+            && !self.requests_display()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Action {
     Quality(Quality),
@@ -84,6 +96,7 @@ pub struct Stream {
     pub video: Option<VideoStats>,
     pub moving: bool,
     pub temporary_display: Option<String>,
+    pub creates_display: bool,
     /// Local selection only. No window titles or process IDs in invitations.
     pub name: String,
 }
@@ -97,6 +110,7 @@ pub enum Notice {
     Busy,
     Output,
     DisplayChanged,
+    TemporaryDisplay,
     MoveFailed,
     MoveSkipped,
 }
@@ -105,6 +119,8 @@ impl Stream {
     fn helper_error(&self) -> Notice {
         if self.for_app && !self.sending {
             Notice::Output
+        } else if self.creates_display {
+            Notice::TemporaryDisplay
         } else if cfg!(windows) && self.sending && matches!(self.kind, Kind::Screen | Kind::Extend)
         {
             Notice::DisplayChanged
@@ -185,6 +201,7 @@ impl Channel {
                 video: None,
                 moving: false,
                 temporary_display: None,
+                creates_display: local.as_ref().is_some_and(Source::requests_display),
                 name: local.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
             },
             local,
@@ -348,7 +365,8 @@ impl Session {
                 .try_send(json!({"t":"media.stop", "id":c.stream.id}));
         }
         self.notice(why);
-        // Dropping the channel kills and reaps its local helper synchronously.
+        // Dropping the channel stops capture. A Windows temporary display
+        // helper owns asynchronous, bounded cleanup of its monitor.
     }
 
     fn act(&mut self, action: Action) {
@@ -382,8 +400,7 @@ impl Session {
                 temporary,
             } if cfg!(windows)
                 && self.list.is_none()
-                && matches!(target.kind, Kind::Screen | Kind::Extend)
-                && target.key != "default"
+                && target.move_target()
                 && self.view.sources.contains(&target) =>
             {
                 let Some(i) = self.position(&id) else { return };

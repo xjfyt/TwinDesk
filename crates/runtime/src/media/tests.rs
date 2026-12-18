@@ -52,6 +52,35 @@ fn stale_offer_cannot_reopen_capture_and_titles_stay_private() {
 
 #[cfg(windows)]
 #[test]
+fn creating_a_display_requires_an_explicit_current_local_offer() {
+    let (mut s, wire) = session();
+    let source = Source {
+        kind: Kind::Extend,
+        key: "sudovda-temporary".into(),
+        name: "SudoVDA".into(),
+    };
+    assert!(source.requests_display());
+    assert!(!source.move_target());
+    s.act(Action::Offer(source.clone()));
+    assert!(wire.is_empty());
+    s.sample(Sample::List(Some(vec![source.clone()])));
+    s.mode = Mode::Driven;
+    s.act(Action::Offer(source.clone()));
+    assert!(wire.is_empty());
+    s.mode = Mode::Home;
+    s.act(Action::Offer(source));
+    let offer = wire.try_recv().unwrap();
+    assert_eq!(offer["kind"], "extend");
+    assert!(!offer.to_string().to_lowercase().contains("sudovda"));
+    assert!(s.channels[0].stream.creates_display);
+    assert!(s.channels[0].worker.is_none());
+    s.act(Action::Stop(s.channels[0].stream.id.clone()));
+    s.wire(json!({"t":"media.accept","id":offer["id"]}));
+    assert!(s.channels.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
 fn existing_extension_requires_a_current_local_selection_and_keeps_device_data_private() {
     let (mut s, wire) = session();
     let monitor = Source {
