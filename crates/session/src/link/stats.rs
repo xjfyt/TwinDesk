@@ -15,6 +15,11 @@ use tokio::time::Instant;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub rtt_ms: Option<u64>,
+    /// Nearest-rank P95 of authenticated heartbeat replies in the last minute.
+    pub rtt_p95_ms: Option<u64>,
+    pub rtt_samples: usize,
+    /// Highest observed input queue occupancy before dequeue during this interval.
+    pub input_peak: usize,
     pub tx_bps: u64,
     pub rx_bps: u64,
     pub tx_bytes: u64,
@@ -63,6 +68,7 @@ impl Traffic {
 #[derive(Default)]
 pub(super) struct Heartbeat {
     pending: RefCell<VecDeque<(u64, Instant)>>,
+    history: RefCell<VecDeque<(Instant, u64)>>,
     latest: std::cell::Cell<Option<(Instant, u64)>>,
 }
 
@@ -82,9 +88,34 @@ impl Heartbeat {
             let elapsed = now - pending[i].1;
             pending.drain(..=i);
             if elapsed < SILENCE {
-                self.latest.set(Some((now, elapsed.as_millis() as u64)));
+                let ms = elapsed.as_millis() as u64;
+                self.latest.set(Some((now, ms)));
+                let mut history = self.history.borrow_mut();
+                if history.len() >= 60 {
+                    history.pop_front();
+                }
+                history.push_back((now, ms));
             }
         }
+    }
+
+    fn percentile(&self, now: Instant) -> (Option<u64>, usize) {
+        let history = self.history.borrow();
+        let mut samples = [0u64; 60];
+        let mut count = 0;
+        for &(at, ms) in history.iter().rev() {
+            if now.duration_since(at) >= Duration::from_secs(60) {
+                break;
+            }
+            samples[count] = ms;
+            count += 1;
+        }
+        if count == 0 {
+            return (None, 0);
+        }
+        let index = (count * 95usize).div_ceil(100) - 1;
+        let (_, value, _) = samples[..count].select_nth_unstable(index);
+        (Some(*value), count)
     }
 
     fn rtt(&self) -> Option<u64> {
@@ -99,6 +130,7 @@ pub(super) struct Sampler {
     last: Instant,
     tx: u64,
     rx: u64,
+    pub input_peak: usize,
 }
 
 impl Sampler {
@@ -107,6 +139,7 @@ impl Sampler {
             last: Instant::now(),
             tx: 0,
             rx: 0,
+            input_peak: 0,
         }
     }
 
@@ -141,7 +174,11 @@ impl Sampler {
                 FX2 => Some("fx2"),
                 _ => None,
             };
+            let (rtt_p95_ms, rtt_samples) = beat.percentile(now);
             let _ = events.try_send(Event::Stats(Stats {
+                rtt_p95_ms,
+                rtt_samples,
+                input_peak: std::mem::take(&mut self.input_peak),
                 rtt_ms: beat.rtt(),
                 tx_bps,
                 rx_bps,
@@ -162,6 +199,20 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percentile_uses_valid_fresh_samples_only() {
+        let beat = Heartbeat::default();
+        let now = Instant::now();
+        let mut history = beat.history.borrow_mut();
+        history.push_back((now - Duration::from_secs(60), 9999));
+        for ms in (1..=20).rev() {
+            history.push_back((now, ms));
+        }
+        drop(history);
+        assert_eq!(beat.percentile(now), (Some(19), 20));
+        assert_eq!(beat.percentile(now + Duration::from_secs(60)), (None, 0));
+    }
 
     #[test]
     fn stale_or_unsolicited_pongs_do_not_create_latency_samples() {

@@ -79,6 +79,8 @@ pub enum Event {
         binary: bool,
         input_lane: bool,
         fast_files: Option<&'static str>,
+        /// Reserved for ordered k.* / kvm.* messages. Bulk backpressure must never fill this queue.
+        input_outgoing: Sender<Value>,
         outgoing: Sender<Value>,
         incoming: Receiver<Value>,
     },
@@ -561,9 +563,10 @@ async fn relay(
             name: remote.name,
             id: remote.id,
             lan,
-            binary,
+            binary: binary != binary::Format::Text,
             input_lane: lane.is_some(),
             fast_files,
+            input_outgoing: key_tx.clone(),
             outgoing,
             incoming,
         },
@@ -614,6 +617,8 @@ async fn relay(
                 }
                 msg=keys.recv_async() => {
                     let mut msg=msg.context("键鼠通道已关闭")?;
+                    sampler.input_peak=sampler.input_peak.max((keys.len()+1).min(64));
+                    ensure!(kind(&msg).starts_with("k.") || kind(&msg).starts_with("kvm."),"键鼠通道收到非输入消息");
                     let send=if let Some(lane)=&mut lane {lane.outgoing(&mut msg)?} else {true};
                     if send {
                         timeout(SILENCE,urgent.send_async(msg)).await

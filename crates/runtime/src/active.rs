@@ -22,6 +22,7 @@ use twindesk_input::{self as input, FocusChange};
 
 pub(super) struct Session {
     pub companion: bool,
+    pub input_outgoing: Sender<Value>,
     pub profile: std::path::PathBuf,
     pub local_id: String,
     pub peer_id: String,
@@ -139,6 +140,13 @@ impl Router {
         }
         if t.starts_with("folder.") {
             self.folders.push(folders::Command::Wire(m))
+        } else if matches!(t, "media.frame" | "media.audio") {
+            // Late samples are expendable. Never make key release wait for a
+            // decoder or a slow audio endpoint. Control messages remain reliable.
+            match self.media.cmd.try_send(media::Command::Wire(m)) {
+                Ok(()) | Err(flume::TrySendError::Full(_)) => Ok(()),
+                Err(flume::TrySendError::Disconnected(_)) => anyhow::bail!("影音服务已关闭"),
+            }
         } else if t.starts_with("media.") {
             self.media.push(media::Command::Wire(m))
         } else if t.starts_with("device.") || t.starts_with("notify.") {
@@ -405,7 +413,7 @@ fn serve(
                 true,
                 cmd,
                 e,
-                outgoing.clone(),
+                session.input_outgoing,
             )
         });
         #[cfg(any(target_os = "macos", windows))]
@@ -752,7 +760,7 @@ fn serve_companion(
     // original desktop to resume until the secondary helper has exited.
     let mut grant: Option<super::InputGrant> = None;
     thread::scope(|scope| {
-        let input_wire = outgoing.clone();
+        let input_wire = session.input_outgoing;
         let mut idle = prefs.input();
         idle.driven = false;
         idle.drive = false;

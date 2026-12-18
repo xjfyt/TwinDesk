@@ -1,6 +1,7 @@
 //! v1 numeric comparison, followed by the same hello exchange as a reconnect.
 use super::{
     Control, Event, Phase,
+    binary::Format,
     fx::Endpoint,
     lane::{self, Lane},
     store::{Pin, Store, sha256},
@@ -29,7 +30,7 @@ pub(super) struct Remote {
     pub id: String,
     pub lane: Option<Lane>,
     pub files: Option<Endpoint>,
-    pub binary: bool,
+    pub binary: Format,
 }
 
 fn field<'a>(msg: &'a Value, key: &str) -> &'a str {
@@ -141,8 +142,11 @@ pub(super) async fn host(
     }
     let mut welcome =
         json!({"t":"welcome","v":1,"macId":store.id(),"macName":control.name,"os":OS});
-    let binary = hello["rustBin"] == 1;
-    if binary {
+    let binary = Format::negotiate(&hello, !store.is_machine());
+    if binary == Format::Bulk {
+        welcome["rustBulk"] = 1.into();
+    }
+    if binary != Format::Text {
         welcome["rustBin"] = 1.into();
     }
     let mut lane = None;
@@ -293,6 +297,7 @@ pub(super) async fn guest(
             "token": pin.token,"rustBin":1
     });
     if !store.is_machine() {
+        hello["rustBulk"] = 1.into();
         hello["fx"] = 1.into();
         hello["fx2"] = 1.into();
     }
@@ -335,7 +340,7 @@ pub(super) async fn guest(
     Ok(Remote {
         id: peer.id.clone(),
         name: display_name(field(&welcome, "macName"), &peer.name),
-        binary: welcome["rustBin"] == 1,
+        binary: Format::negotiate(&welcome, !store.is_machine()),
         lane,
         files,
     })

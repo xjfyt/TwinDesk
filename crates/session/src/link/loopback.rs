@@ -56,6 +56,7 @@ impl EndPoint {
         loop {
             match self.events.recv_timeout(WAIT).unwrap() {
                 Event::Connected {
+                    input_outgoing,
                     outgoing,
                     incoming,
                     binary,
@@ -64,7 +65,7 @@ impl EndPoint {
                 } => {
                     assert!(binary);
                     assert_eq!(fast_files, Some("fx2"));
-                    return Session(outgoing, incoming);
+                    return Session(outgoing, incoming, input_outgoing);
                 }
                 Event::Disconnected(s) => panic!("{s}"),
                 _ => {}
@@ -96,7 +97,7 @@ impl EndPoint {
     }
 }
 
-struct Session(Sender<Value>, Receiver<Value>);
+struct Session(Sender<Value>, Receiver<Value>, Sender<Value>);
 
 impl Session {
     fn send(&self, msg: Value) {
@@ -170,6 +171,22 @@ fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
     ] {
         a.send(msg.clone());
         assert_eq!(b.next(kind(&msg)), msg);
+    }
+    // Bulk frames must round-trip after authenticated desktop negotiation.
+    for t in [
+        "clip.image.part",
+        "folder.chunk",
+        "media.frame",
+        "media.audio",
+    ] {
+        let msg = json!({"t":t,"id":"test","seq":1,"data":STANDARD.encode([0x42;3840])});
+        a.send(msg.clone());
+        assert_eq!(b.next(t), msg);
+    }
+    for t in ["kvm.policy", "kvm.release"] {
+        let m = json!({"t":t,"route":1});
+        a.2.send_timeout(m.clone(), WAIT).unwrap();
+        assert_eq!(b.next(t), m);
     }
     transfer(&a, &b, "pull", 9 * 1024 * 1024 + 31);
     transfer(&b, &a, "put", binary::CHUNK + 9);

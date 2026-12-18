@@ -215,6 +215,25 @@ impl Desktop {
                     s.rtt_ms
                         .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms")),
                 ),
+                (
+                    if english {
+                        "RTT P95 · 60 s"
+                    } else {
+                        "近 60 秒往返延迟 P95"
+                    },
+                    s.rtt_p95_ms.map_or_else(
+                        || "—".to_string(),
+                        |ms| format!("{ms} ms · n={}", s.rtt_samples),
+                    ),
+                ),
+                (
+                    if english {
+                        "Input queue peak"
+                    } else {
+                        "键鼠队列采样峰值"
+                    },
+                    format!("{} / 64", s.input_peak),
+                ),
                 ("发送速率", format!("{}/s", transfer_size(s.tx_bps))),
                 ("接收速率", format!("{}/s", transfer_size(s.rx_bps))),
                 ("累计发送", transfer_size(s.tx_bytes)),
@@ -224,7 +243,7 @@ impl Desktop {
             }
         }
         let summary = format!(
-            "TwinDesk {} · {} {}\nTCP ready: {} · discovery error: {} · local address count: {}\nHelper: {} · connected: {} · service: {}\nRTT (ms): {} · UDP: {} · file: {} · tx/rx (B/s): {}/{}",
+            "TwinDesk {} · {} {}\nTCP ready: {} · discovery error: {} · local address count: {}\nHelper: {} · connected: {} · service: {}\nRTT (ms): {} · P95/60s: {} (n={}) · input queue peak: {}/64 · UDP: {} · file: {} · tx/rx (B/s): {}/{}",
             option_env!("TWINDESK_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -237,6 +256,11 @@ impl Desktop {
             v.stats
                 .rtt_ms
                 .map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
+            v.stats
+                .rtt_p95_ms
+                .map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
+            v.stats.rtt_samples,
+            v.stats.input_peak,
             v.stats.input_udp,
             v.stats.file_channel.unwrap_or("-"),
             v.stats.tx_bps,

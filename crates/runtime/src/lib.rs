@@ -843,6 +843,7 @@ fn supervise(
                     binary,
                     input_lane,
                     fast_files,
+                    input_outgoing,
                     outgoing,
                     incoming,
                 } => {
@@ -890,6 +891,7 @@ fn supervise(
                     active = Some(Active::start(
                         active::Session {
                             companion,
+                            input_outgoing,
                             profile: dir.clone(),
                             local_id: own_id.clone(),
                             peer_id: id,
@@ -968,6 +970,7 @@ mod tests {
         let (tx, outgoing) = flume::bounded(16);
         let active = Active::start(
             active::Session {
+                input_outgoing: tx.clone(),
                 companion: true,
                 profile: profile.path().to_owned(),
                 local_id: "local".into(),
@@ -1069,6 +1072,7 @@ mod tests {
         let (tx, outgoing) = flume::bounded(32);
         let active = Active::start(
             active::Session {
+                input_outgoing: tx.clone(),
                 companion: false,
                 profile: profile.path().to_owned(),
                 local_id: "one".into(),

@@ -7,7 +7,28 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 
-const TYPES: [&str; 9] = [
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Format {
+    Text,
+    Basic,
+    Bulk,
+}
+
+impl Format {
+    pub fn negotiate(offer: &Value, desktop: bool) -> Self {
+        if offer["rustBin"] != 1 {
+            Self::Text
+        } else if desktop && offer["rustBulk"] == 1 {
+            Self::Bulk
+        } else {
+            Self::Basic
+        }
+    }
+}
+
+// The first nine opcodes are stable for rustBin:1. Additional opcodes
+// require both authenticated desktops to negotiate rustBulk:1.
+const TYPES: [&str; 13] = [
     "file.chunk",
     "k.mm",
     "k.md",
@@ -17,33 +38,64 @@ const TYPES: [&str; 9] = [
     "k.ku",
     "k.ge",
     "k.mod",
+    "folder.chunk",
+    "clip.image.part",
+    "media.frame",
+    "media.audio",
 ];
 pub(super) const CHUNK: usize = 64 * 1024;
 const META: usize = 16 * 1024 - 128;
 
-pub(super) fn encode(msg: &Value) -> Option<Vec<u8>> {
-    let op = TYPES.iter().position(|t| *t == kind(msg))?;
-    let mut bytes = Vec::with_capacity(if op == 0 { CHUNK + 128 } else { 128 });
+fn payload_limit(op: usize) -> Option<usize> {
+    match op {
+        0 | 9 => Some(CHUNK),
+        10 => Some(256 * 1024),
+        11 => Some(360 * 1024),
+        12 => Some(3840),
+        _ => None,
+    }
+}
+
+pub(super) fn encode(msg: &Value, format: Format) -> Option<Vec<u8>> {
+    if format == Format::Text {
+        return None;
+    }
+    let t = kind(msg);
+    let op = TYPES.iter().position(|ty| *ty == t)?;
+    if op >= 9 && format != Format::Bulk {
+        return None;
+    }
+    let limit = payload_limit(op);
+    let mut bytes = Vec::with_capacity(
+        128 + limit.map_or(0, |max| {
+            msg["data"]
+                .as_str()
+                .map_or(0, |v| (v.len() / 4 * 3).min(max))
+        }),
+    );
     bytes.extend([b'R', b'B', 1, op as u8, 0, 0]);
-    let fields: std::collections::BTreeMap<_, _> = msg
-        .as_object()?
-        .iter()
-        .filter(|(k, _)| !matches!((op, k.as_str()), (_, "t") | (0, "data") | (1, "dx" | "dy")))
-        .collect();
-    serde_json::to_writer(&mut bytes, &fields).ok()?;
+    // Stream borrowed fields directly, with no intermediate map or payload clone.
+    let fields = msg.as_object()?.iter().filter(|(k, _)| match k.as_str() {
+        "t" => false,
+        "data" => limit.is_none(),
+        "dx" | "dy" => op != 1,
+        _ => true,
+    });
+    serde::Serializer::collect_map(&mut serde_json::Serializer::new(&mut bytes), fields).ok()?;
     let n = bytes.len() - 6;
     if n > META {
         return None;
     }
     bytes[4..6].copy_from_slice(&(n as u16).to_le_bytes());
     match op {
-        0 => {
+        _ if limit.is_some() => {
+            let max = limit?;
             let data = msg["data"].as_str()?;
-            if data.is_empty() || data.len() > CHUNK.div_ceil(3) * 4 {
+            if data.is_empty() || data.len() > max.div_ceil(3) * 4 {
                 return None;
             }
             STANDARD.decode_vec(data, &mut bytes).ok()?;
-            if bytes.len() - 6 - n > CHUNK {
+            if bytes.len() - 6 - n > max {
                 return None;
             }
         }
@@ -57,12 +109,16 @@ pub(super) fn encode(msg: &Value) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<Value> {
+pub(super) fn decode(bytes: &[u8], format: Format) -> Result<Value> {
     ensure!(
         bytes.len() >= 6 && bytes.starts_with(b"RB\x01"),
         "二进制消息头无效"
     );
     let op = bytes[3] as usize;
+    ensure!(
+        format != Format::Text && (op < 9 || format == Format::Bulk),
+        "未协商二进制消息类型"
+    );
     let t = TYPES.get(op).context("未知二进制消息类型")?;
     let n = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
     ensure!(n <= META && n <= bytes.len() - 6, "二进制消息元数据过大");
@@ -74,10 +130,11 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Value> {
     );
     msg["t"] = (*t).into();
     match op {
-        0 => {
+        0 | 9..=12 => {
+            let max = payload_limit(op).context("二进制分块类型无效")?;
             ensure!(
-                (1..=CHUNK).contains(&body.len()) && msg.get("data").is_none(),
-                "文件分块无效"
+                (1..=max).contains(&body.len()) && msg.get("data").is_none(),
+                "二进制分块无效"
             );
             msg["data"] = STANDARD.encode(body).into();
         }
@@ -99,18 +156,45 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn bulk_needs_explicit_desktop_agreement_and_rejects_oversize() {
+        assert_eq!(
+            Format::negotiate(&json!({"rustBulk":1}), true),
+            Format::Text
+        );
+        let hello = json!({"rustBulk":1,"rustBin":1});
+        assert_eq!(Format::negotiate(&hello, false), Format::Basic);
+        assert_eq!(Format::negotiate(&hello, true), Format::Bulk);
+        assert_eq!(
+            Format::negotiate(&json!({"rustBin":1}), true),
+            Format::Basic
+        );
+        for (op, t) in TYPES.iter().enumerate().skip(9) {
+            let n = payload_limit(op).unwrap();
+            let msg = json!({"t":t,"id":"123456789abcdef0123456789abcdef0","seq":42,"data":STANDARD.encode(vec![0x55;n])});
+            assert!(encode(&msg, Format::Basic).is_none());
+            let mut raw = encode(&msg, Format::Bulk).unwrap();
+            assert!(decode(&raw, Format::Basic).is_err());
+            assert_eq!(decode(&raw, Format::Bulk).unwrap(), msg);
+            let json_len = serde_json::to_vec(&msg).unwrap().len();
+            eprintln!("{t} JSON {json_len} B, binary {} B", raw.len());
+            assert!(raw.len() * 100 <= json_len * 76);
+            raw.push(0);
+            assert!(decode(&raw, Format::Bulk).is_err());
+        }
+    }
+    #[test]
     fn preserve_offsets_fences_and_extensions() {
         for msg in [
             json!({"t":"file.chunk","id":"id","offset":65536,"seq":3,"data":STANDARD.encode([5;CHUNK]),"future":{"v":2}}),
             json!({"t":"k.mm","route":8,"dx":1.5,"dy":-2.0,"mn":11,"mc":[11,22]}),
             json!({"t":"k.kd","route":8,"es":1,"code":"KeyA","flags":2}),
         ] {
-            let mut raw = encode(&msg).unwrap();
-            assert_eq!(decode(&raw).unwrap(), msg);
+            let mut raw = encode(&msg, Format::Basic).unwrap();
+            assert_eq!(decode(&raw, Format::Basic).unwrap(), msg);
             raw.push(0);
-            assert!(decode(&raw).is_err());
+            assert!(decode(&raw, Format::Basic).is_err());
         }
-        assert!(encode(&json!({"t":"file.end","sha256":"x"})).is_none());
-        assert!(decode(b"RB\x01\x05\x0b\x00{\"t\":\"bye\"}").is_err());
+        assert!(encode(&json!({"t":"file.end","sha256":"x"}), Format::Basic).is_none());
+        assert!(decode(b"RB\x01\x05\x0b\x00{\"t\":\"bye\"}", Format::Basic).is_err());
     }
 }

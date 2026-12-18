@@ -1,4 +1,5 @@
 //! WSS framing, TLS proof of key possession and bounded inbound handshakes.
+use super::binary::Format;
 use super::store::{Store, sha256};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -407,19 +408,19 @@ pub(super) async fn recv(
     socket: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
     online: bool,
 ) -> Result<Value> {
-    Ok(receive(socket, online, false).await?.0)
+    Ok(receive(socket, online, Format::Text).await?.0)
 }
 
 pub(super) async fn receive(
     socket: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
     online: bool,
-    binary: bool,
+    binary: Format,
 ) -> Result<(Value, usize)> {
     loop {
         let text = match socket.next().await {
             Some(Ok(Message::Text(text))) => text,
-            Some(Ok(Message::Binary(bytes))) if online && binary => {
-                return Ok((super::binary::decode(&bytes)?, bytes.len()));
+            Some(Ok(Message::Binary(bytes))) if online && binary != Format::Text => {
+                return Ok((super::binary::decode(&bytes, binary)?, bytes.len()));
             }
             // Tungstenite queues and flushes control-frame pongs on the next read.
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -472,16 +473,16 @@ pub(super) async fn send(
     socket: &mut (impl Sink<Message, Error = WsError> + Unpin),
     value: &Value,
 ) -> Result<()> {
-    transmit(socket, value, false).await.map(|_| ())
+    transmit(socket, value, Format::Text).await.map(|_| ())
 }
 
 pub(super) async fn transmit(
     socket: &mut (impl Sink<Message, Error = WsError> + Unpin),
     value: &Value,
-    binary: bool,
+    binary: Format,
 ) -> Result<usize> {
     ensure!(!kind(value).is_empty(), "消息缺少类型");
-    let frame = if binary && let Some(bytes) = super::binary::encode(value) {
+    let frame = if let Some(bytes) = super::binary::encode(value, binary) {
         Message::Binary(bytes.into())
     } else {
         let text = serde_json::to_string(value).map_err(|_| anyhow!("无法编码消息"))?;
@@ -536,17 +537,27 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn binary_requires_both_login_and_opt_in() {
         let msg = json!({"t":"k.kd","code":"KeyA","route":4});
-        let frame = Message::Binary(super::super::binary::encode(&msg).unwrap().into());
-        for (online, enabled) in [(false, false), (false, true), (true, false)] {
+        let frame = Message::Binary(
+            super::super::binary::encode(&msg, Format::Basic)
+                .unwrap()
+                .into(),
+        );
+        for (online, enabled) in [
+            (false, Format::Text),
+            (false, Format::Basic),
+            (true, Format::Text),
+        ] {
             let mut input = iter([Ok(frame.clone())]);
             assert!(receive(&mut input, online, enabled).await.is_err());
         }
         let mut input = iter([Ok(frame), Ok(Message::Text(msg.to_string().into()))]);
         for expected in [
-            super::super::binary::encode(&msg).unwrap().len(),
+            super::super::binary::encode(&msg, Format::Basic)
+                .unwrap()
+                .len(),
             msg.to_string().len(),
         ] {
-            let (value, n) = receive(&mut input, true, true).await.unwrap();
+            let (value, n) = receive(&mut input, true, Format::Basic).await.unwrap();
             assert_eq!(value, msg);
             assert_eq!(n, expected);
         }
