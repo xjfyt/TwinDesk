@@ -21,7 +21,7 @@
 
 默认目录为 macOS `~/Library/Application Support/TwinDesk-Rust`、Windows `%LOCALAPPDATA%\TwinDesk-Rust`、Linux `$XDG_DATA_HOME/TwinDesk-Rust`（通常是 `~/.local/share/TwinDesk-Rust`）。`desktop.lock` 防止重复打开同一配置。`settings.json` 通过同目录临时文件落盘后替换。配置损坏会提示错误，不自动打开权限。
 
-新配置默认开启双向鼠标控制、键盘跟随、文件收发、跨屏拖放、双向剪贴板与图片同步，以及系统剪贴板文件同步，仅在认证后启动共享。Windows 和 macOS 可通过系统快捷键或右键菜单复制粘贴文件。Linux 在 X11 下支持剪贴板和文件管理器复制，暂不提供跨屏拖放和自定义文件快捷键。文件接收位置默认在「下载」目录下的 `TwinDesk`，找不到下载目录时回退到用户主目录的 `TwinDesk`。两者都不可用时，先关闭文件接收，待用户选择绝对路径。
+新配置默认开启双向鼠标控制、键盘跟随、文件收发、跨屏拖放、双向剪贴板与图片同步，以及系统剪贴板文件同步，仅在认证后启动共享。Windows 和 macOS 可通过系统快捷键或右键菜单复制粘贴文件。Linux 支持原生 Wayland 或 X11 剪贴板和文件管理器复制。跨屏拖放仅限 X11，默认关闭，需单独开启。Linux 暂不提供自定义文件快捷键。文件接收位置默认在「下载」目录下的 `TwinDesk`，找不到下载目录时回退到用户主目录的 `TwinDesk`。两者都不可用时，先关闭文件接收，待用户选择绝对路径。
 
 新增 `historyShortcut`、`device.sendPreview`、`device.receivePreview`、`device.quiet`、`device.priorityOnly` 和 `device.receiveLinks`，缺省均关闭。`autoDownload` 默认关闭，仅在 `autoUpdate` 开启后自动下载新版。`companionSide` 保存额外电脑方位，默认右侧。额外连接使用 `file-peer/` 独立身份与配对记录，只在本机点击「添加电脑」时启动，不继承主连接的授权。暂存架只在内存保留本机路径，退出清空。
 
