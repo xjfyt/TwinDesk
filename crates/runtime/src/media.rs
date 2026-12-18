@@ -115,6 +115,8 @@ pub enum Command {
 
 #[derive(Clone)]
 pub struct Stream {
+    /// Local handle used by UI, helper callbacks and the pop-out viewer.
+    /// Never use a peer-supplied ID to address these objects.
     pub id: String,
     pub kind: Kind,
     pub sending: bool,
@@ -191,15 +193,16 @@ struct Movement {
 }
 
 enum Sample {
-    List(Option<SourceList>),
-    Outputs(Option<Vec<Source>>),
+    List(Uuid, Option<SourceList>),
+    Outputs(Uuid, Option<Vec<Source>>),
     Moved(Uuid, MoveEvent),
-    Data(String, Vec<u8>, Instant),
+    Data(Uuid, Vec<u8>, Instant),
     Decoded(Uuid, Option<Arc<Frame>>),
-    Failed(String),
+    Failed(Uuid),
 }
 
 struct Channel {
+    wire_id: String,
     stream: Stream,
     local: Option<Source>,
     worker: Option<native::Worker>,
@@ -218,10 +221,12 @@ struct Channel {
 }
 
 impl Channel {
-    fn new(id: String, kind: Kind, local: Option<Source>) -> Self {
+    fn new(wire_id: String, kind: Kind, local: Option<Source>) -> Self {
+        let generation = Uuid::new_v4();
         Self {
+            wire_id,
             stream: Stream {
-                id,
+                id: generation.simple().to_string(),
                 kind,
                 sending: local.is_some(),
                 live: false,
@@ -243,7 +248,7 @@ impl Channel {
             seq: 0,
             acknowledged: 0,
             decoder: None,
-            generation: Uuid::new_v4(),
+            generation,
             sent: None,
             rate: rate::Rate::new(),
         }
@@ -252,7 +257,7 @@ impl Channel {
     fn ack(&mut self, tx: &Sender<Value>) {
         let seq = if self.stream.sending { 0 } else { self.seq };
         if tx
-            .try_send(json!({"t":"media.ack","id":self.stream.id,"seq":seq}))
+            .try_send(json!({"t":"media.ack","id":self.wire_id,"seq":seq}))
             .is_ok()
         {
             self.heartbeat = Instant::now();
@@ -300,12 +305,20 @@ impl Channel {
     }
 }
 
+struct Listing {
+    token: Uuid,
+    started: Instant,
+    outputs: bool,
+    // Dropping cancels an unfinished enumeration. Linux may complete inline.
+    _worker: Option<native::Worker>,
+}
+
 struct Session {
     view: View,
     dirty: bool,
     channels: Vec<Channel>,
     mode: Mode,
-    list: Option<(native::Worker, Instant)>,
+    list: Option<Listing>,
     wire: Sender<Value>,
     samples: Sender<Sample>,
 }
@@ -367,6 +380,27 @@ impl Session {
         self.channels.iter().position(|c| c.stream.id == id)
     }
 
+    fn begin_listing(&mut self, token: Uuid, outputs: bool, worker: Option<native::Worker>) {
+        self.list = Some(Listing {
+            token,
+            started: Instant::now(),
+            outputs,
+            _worker: worker,
+        });
+        self.view.listing = true;
+        self.notice(None);
+    }
+
+    fn finish_listing(&mut self, token: Uuid) -> bool {
+        if self.list.as_ref().is_none_or(|list| list.token != token) {
+            return false;
+        }
+        self.list = None;
+        self.view.listing = false;
+        self.dirty = true;
+        true
+    }
+
     fn notice(&mut self, notice: Option<Notice>) {
         self.view.notice = notice;
         self.dirty = true;
@@ -384,13 +418,17 @@ impl Session {
                 .iter()
                 .any(|other| other.stream.for_app && !other.stream.sending && !other.stream.live)
         {
+            if self.list.as_ref().is_some_and(|list| list.outputs) {
+                self.list = None;
+                self.view.listing = false;
+            }
             self.view.outputs = Arc::default();
             self.view.checked_outputs = false;
         }
         if notify_peer {
             let _ = self
                 .wire
-                .try_send(json!({"t":"media.stop", "id":c.stream.id}));
+                .try_send(json!({"t":"media.stop", "id":c.wire_id}));
         }
         self.notice(why);
         // Dropping the channel stops capture. A Windows temporary display
@@ -475,23 +513,17 @@ impl Session {
             {
                 self.view.outputs = Arc::default();
                 self.view.checked_outputs = false;
-                match native::Worker::outputs(self.samples.clone()) {
-                    Ok(worker) => {
-                        self.list = worker.map(|w| (w, Instant::now()));
-                        self.view.listing = true;
-                        self.notice(None);
-                    }
+                let token = Uuid::new_v4();
+                match native::Worker::outputs(token, self.samples.clone()) {
+                    Ok(worker) => self.begin_listing(token, true, worker),
                     Err(_) => self.notice(Some(Notice::Output)),
                 }
             }
             Action::Refresh if self.view.local_helper && self.list.is_none() => {
                 self.view.display_status = None;
-                match native::Worker::list(self.samples.clone()) {
-                    Ok(worker) => {
-                        self.list = Some((worker, Instant::now()));
-                        self.view.listing = true;
-                        self.notice(None);
-                    }
+                let token = Uuid::new_v4();
+                match native::Worker::list(token, self.samples.clone()) {
+                    Ok(worker) => self.begin_listing(token, false, Some(worker)),
                     Err(_) => self.notice(Some(Notice::List)),
                 }
             }
@@ -550,7 +582,7 @@ impl Session {
                 }
                 if let Some(output) = output {
                     let Ok(worker) =
-                        native::Worker::route(id.clone(), &output, self.samples.clone())
+                        native::Worker::route(c.generation, &output, self.samples.clone())
                     else {
                         self.notice(Some(Notice::Output));
                         return;
@@ -558,7 +590,8 @@ impl Session {
                     c.stream.name = output.name;
                     c.worker = Some(worker);
                 } else if c.stream.kind.audio() {
-                    let Ok(worker) = native::Worker::play(id.clone(), self.samples.clone()) else {
+                    let Ok(worker) = native::Worker::play(c.generation, self.samples.clone())
+                    else {
                         self.stop(i, true, Some(Notice::Device));
                         return;
                     };
@@ -566,7 +599,7 @@ impl Session {
                 }
                 if self
                     .wire
-                    .try_send(json!({"t":"media.accept","id":id,"forApp":c.stream.for_app}))
+                    .try_send(json!({"t":"media.accept","id":c.wire_id,"forApp":c.stream.for_app}))
                     .is_err()
                 {
                     self.stop(i, true, Some(Notice::Busy));
@@ -603,7 +636,7 @@ impl Session {
             let Ok(kind) = serde_json::from_value::<Kind>(msg["kind"].clone()) else {
                 return;
             };
-            if self.position(id).is_some() {
+            if self.channels.iter().any(|c| c.wire_id == id) {
                 return;
             }
             let for_app = msg["forApp"] == true;
@@ -620,7 +653,9 @@ impl Session {
             self.dirty = true;
             return;
         }
-        let Some(i) = self.position(id) else { return };
+        let Some(i) = self.channels.iter().position(|c| c.wire_id == id) else {
+            return;
+        };
         let c = &mut self.channels[i];
         match t {
             "media.stop" => self.stop(i, false, None),
@@ -633,7 +668,8 @@ impl Session {
                     return;
                 }
                 let Some(source) = &c.local else { return };
-                let Ok(worker) = native::Worker::capture(id.into(), source, self.samples.clone())
+                let Ok(worker) =
+                    native::Worker::capture(c.generation, source, self.samples.clone())
                 else {
                     self.stop(i, true, Some(Notice::Device));
                     return;
@@ -748,9 +784,10 @@ impl Session {
                 self.dirty = true;
                 c.ack(&self.wire);
             }
-            Sample::Outputs(items) => {
-                self.list = None;
-                self.view.listing = false;
+            Sample::Outputs(token, items) => {
+                if !self.finish_listing(token) {
+                    return;
+                }
                 if !self
                     .channels
                     .iter()
@@ -780,9 +817,10 @@ impl Session {
                     None
                 });
             }
-            Sample::List(items) => {
-                self.list = None;
-                self.view.listing = false;
+            Sample::List(token, items) => {
+                if !self.finish_listing(token) {
+                    return;
+                }
                 self.view.display_status = None;
                 let mut sources = defaults();
                 if let Some(items) = items {
@@ -813,15 +851,17 @@ impl Session {
                 }
                 self.view.sources = Arc::new(sources);
             }
-            Sample::Failed(id) => {
-                if let Some(i) = self.position(&id) {
+            Sample::Failed(token) => {
+                if let Some(i) = self.channels.iter().position(|c| c.generation == token) {
                     let stream = &self.channels[i].stream;
                     let issue = stream.helper_error();
                     self.stop(i, true, Some(issue));
                 }
             }
-            Sample::Data(id, data, captured) => {
-                let Some(i) = self.position(&id) else { return };
+            Sample::Data(token, data, captured) => {
+                let Some(i) = self.channels.iter().position(|c| c.generation == token) else {
+                    return;
+                };
                 let c = &mut self.channels[i];
                 let audio = c.stream.kind.audio();
                 let control = self.mode != Mode::Home;
@@ -877,7 +917,7 @@ impl Session {
                 if self
                     .wire
                     .try_send(
-                        json!({"t":t,"id":id,"seq":seq,"data":STANDARD.encode_to_string(&data)}),
+                        json!({"t":t,"id":c.wire_id,"seq":seq,"data":STANDARD.encode_to_string(&data)}),
                     )
                     .is_ok()
                 {
@@ -899,14 +939,16 @@ impl Session {
     }
 
     fn tick(&mut self) {
-        if self
-            .list
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() > LIVE_TIMEOUT)
+        if let Some(list) = &self.list
+            && list.started.elapsed() > LIVE_TIMEOUT
         {
-            self.list = None;
-            self.view.listing = false;
-            self.notice(Some(Notice::List));
+            let issue = if list.outputs {
+                Notice::Output
+            } else {
+                Notice::List
+            };
+            self.finish_listing(list.token);
+            self.notice(Some(issue));
         }
         for i in (0..self.channels.len()).rev() {
             let c = &mut self.channels[i];

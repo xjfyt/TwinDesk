@@ -156,7 +156,7 @@ impl Worker {
         self.child.stdin.take();
     }
 
-    pub(super) fn outputs(tx: Sender<Sample>) -> std::io::Result<Option<Self>> {
+    pub(super) fn outputs(token: Uuid, tx: Sender<Sample>) -> std::io::Result<Option<Self>> {
         #[cfg(target_os = "linux")]
         {
             let mut devices = outputs::loopbacks();
@@ -164,7 +164,7 @@ impl Worker {
                 std::path::Path::new("/usr/bin/pactl"),
                 &["list", "short", "sinks"],
             ) else {
-                tx.try_send(Sample::Outputs(Some(devices)))
+                tx.try_send(Sample::Outputs(token, Some(devices)))
                     .map_err(|_| std::io::ErrorKind::WouldBlock)?;
                 return Ok(None);
             };
@@ -174,7 +174,7 @@ impl Worker {
                 if stdout.take(128 * 1024).read_to_end(&mut list).is_ok() {
                     devices.extend(outputs::pulse_targets(&list));
                 }
-                let _ = tx.send(Sample::Outputs(Some(devices)));
+                let _ = tx.send(Sample::Outputs(token, Some(devices)));
             });
             Ok(Some(worker))
         }
@@ -185,13 +185,13 @@ impl Worker {
             thread::spawn(move || {
                 let items = packet(&mut stdout, false)
                     .and_then(|bytes| serde_json::from_slice::<Vec<Source>>(&bytes).ok());
-                let _ = tx.send(Sample::Outputs(items));
+                let _ = tx.send(Sample::Outputs(token, items));
             });
             Ok(Some(worker))
         }
     }
 
-    pub(super) fn route(id: String, device: &Source, tx: Sender<Sample>) -> std::io::Result<Self> {
+    pub(super) fn route(id: Uuid, device: &Source, tx: Sender<Sample>) -> std::io::Result<Self> {
         #[cfg(target_os = "linux")]
         let mut worker = match device.kind {
             Kind::Camera if outputs::loopbacks().contains(device) => spawn(
@@ -275,22 +275,18 @@ impl Worker {
         }
     }
 
-    pub(super) fn list(tx: Sender<Sample>) -> std::io::Result<Self> {
+    pub(super) fn list(token: Uuid, tx: Sender<Sample>) -> std::io::Result<Self> {
         let mut worker = start(&["list"])?;
         let mut stdout = worker.child.stdout.take().unwrap();
         thread::spawn(move || {
             let items = packet(&mut stdout, false)
                 .and_then(|bytes| serde_json::from_slice::<SourceList>(&bytes).ok());
-            let _ = tx.send(Sample::List(items));
+            let _ = tx.send(Sample::List(token, items));
         });
         Ok(worker)
     }
 
-    pub(super) fn capture(
-        id: String,
-        source: &Source,
-        tx: Sender<Sample>,
-    ) -> std::io::Result<Self> {
+    pub(super) fn capture(id: Uuid, source: &Source, tx: Sender<Sample>) -> std::io::Result<Self> {
         // The source is selected from our own list, never deserialized from a peer.
         let kind = match source.kind {
             Kind::Screen => "screen",
@@ -321,7 +317,7 @@ impl Worker {
                 // Never let the pipe accumulate stale frames when the media
                 // worker is backlogged. Life-cycle events still use send.
                 if tx
-                    .try_send(Sample::Data(id.clone(), bytes, Instant::now()))
+                    .try_send(Sample::Data(id, bytes, Instant::now()))
                     .is_err()
                     && tx.is_disconnected()
                 {
@@ -333,11 +329,11 @@ impl Worker {
         Ok(worker)
     }
 
-    pub(super) fn play(id: String, tx: Sender<Sample>) -> std::io::Result<Self> {
+    pub(super) fn play(id: Uuid, tx: Sender<Sample>) -> std::io::Result<Self> {
         Ok(start(&["play"])?.audio_pipe(id, tx))
     }
 
-    fn audio_pipe(mut self, id: String, tx: Sender<Sample>) -> Self {
+    fn audio_pipe(mut self, id: Uuid, tx: Sender<Sample>) -> Self {
         let mut pipe = self.child.stdin.take().unwrap();
         let (output, input) = flume::bounded::<Vec<u8>>(4);
         self.playback = Some(output);

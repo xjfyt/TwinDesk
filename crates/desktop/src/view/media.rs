@@ -23,6 +23,13 @@ impl Language {
         }
     }
 
+    fn waiting_for_frame(self) -> &'static str {
+        self.text(
+            "等待首帧。若一直没有画面，请在发送端检查屏幕录制或摄像头权限。",
+            "Waiting for video. If no picture appears, check screen recording or camera permissions on the sender.",
+        )
+    }
+
     fn display_status(self, status: Option<DisplayStatus>) -> &'static str {
         match status {
             None => self.text("先检测本机驱动。已安装 VddSwitch 的设备可直接使用其虚拟屏。", "Check the local driver. An existing VddSwitch display can be used directly."),
@@ -58,10 +65,16 @@ fn can_install(state: &twindesk_runtime::View) -> bool {
 // page switches and close. Playing a long stream must not grow the atlas.
 struct Texture(std::sync::Weak<Frame>, Arc<RenderImage>);
 
-fn picture(view: &View, window: &mut Window, cx: &mut App) -> Div {
+fn picture(view: &View, lang: Language, window: &mut Window, cx: &mut App) -> Div {
     let panel = div().size_full().overflow_hidden().bg(rgb(0x101012));
     let Some(frame) = &view.frame else {
-        return panel;
+        return panel
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(18.))
+            .text_color(rgb(0xf0f1f3))
+            .child(lang.waiting_for_frame());
     };
     let texture = window.use_keyed_state("media-texture", cx, |_, cx| {
         cx.on_release(|state: &mut Option<Texture>, cx| {
@@ -173,6 +186,7 @@ impl Render for Viewer {
             controls = controls.child(lang.text("正在控制对方", "Controlling peer"));
         } else if app.state.mode == Mode::Home
             && app.state.controls.can_take
+            && media.frame.is_some()
             && media
                 .streams
                 .iter()
@@ -185,6 +199,7 @@ impl Render for Viewer {
                             if viewer.live(app)
                                 && app.state.mode == Mode::Home
                                 && app.state.controls.can_take
+                                && app.state.media.frame.is_some()
                             {
                                 app.action(Action::Input(InputAction::Take), cx);
                             }
@@ -204,11 +219,12 @@ impl Render for Viewer {
                 },
             )),
         );
-        div()
-            .v_flex()
-            .size_full()
-            .child(controls)
-            .child(div().flex_1().min_h_0().child(picture(&media, window, cx)))
+        div().v_flex().size_full().child(controls).child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(picture(&media, lang, window, cx)),
+        )
     }
 }
 
@@ -444,6 +460,9 @@ impl Desktop {
             let label = match (s.sending, s.live) {
                 (true, true) => lang.text("正在发送", "Sending"),
                 (true, false) => lang.text("等待接受", "Waiting"),
+                (false, true) if !s.kind.audio() && media.frame.is_none() => {
+                    lang.text("等待画面", "Waiting for video")
+                }
                 (false, true) => lang.text("正在接收", "Receiving"),
                 (false, false) => lang.text("对方邀请", "Invitation"),
             };
@@ -648,27 +667,37 @@ impl Desktop {
             }
             body = body.child(rows(dark, streams));
         }
+        if media.frame.is_none()
+            && media
+                .streams
+                .iter()
+                .any(|s| !s.sending && s.live && !s.kind.audio())
+        {
+            body = body.child(note(lang.waiting_for_frame(), false));
+        }
         if media.frame.is_some() {
             body = body.child(
                 div()
                     .w_full()
                     .h(px(280.))
                     .flex_none()
-                    .child(picture(media, window, cx)),
+                    .child(picture(media, lang, window, cx)),
             );
-            if media
+            if let Some(stream) = media
                 .streams
                 .iter()
-                .any(|s| !s.sending && s.live && !s.kind.audio() && s.kind != Kind::Camera)
+                .find(|s| !s.sending && s.live && !s.kind.audio() && s.kind != Kind::Camera)
             {
                 let session = state.session;
+                let handle = stream.id.clone();
                 body = body.child(card(dark).child(line().child(literal_details(dark,
                     lang.text("边看边控","Remote control"),
                     lang.text("使用已授权的整机键鼠共享，控制范围不限于画面中的窗口。","Uses existing keyboard and mouse permissions for the whole desktop, including other windows.")))
                     .child(button("media-control", lang.text("键鼠控制","Take control"))
                     .disabled(!state.controls.can_take || state.mode != Mode::Home)
                     .on_click(cx.listener(move |app,_,_,cx| {
-                        if session == app.state.session && app.state.mode == Mode::Home && app.state.controls.can_take && app.state.media.frame.is_some() {
+                        if session == app.state.session && app.state.mode == Mode::Home && app.state.controls.can_take &&
+                            app.state.media.frame.is_some() && app.state.media.streams.iter().any(|s| s.id == handle && s.live) {
                             app.action(Action::Input(InputAction::Take),cx);
                         }
                     })))));

@@ -8,8 +8,10 @@ fn session() -> (Session, Receiver<Value>) {
     (s, wire)
 }
 
-fn listed(items: Vec<Source>) -> Sample {
-    Sample::List(Some(SourceList::Legacy(items)))
+fn listed(s: &mut Session, items: SourceList) {
+    let token = Uuid::new_v4();
+    s.begin_listing(token, false, None);
+    s.sample(Sample::List(token, Some(items)));
 }
 
 #[test]
@@ -19,14 +21,50 @@ fn local_driver_status_is_separate_from_sources_and_never_sent_to_the_peer() {
         "mtt": "disabled", "sources": []
     }))
     .unwrap();
-    s.sample(Sample::List(Some(list)));
+    listed(&mut s, list);
     assert_eq!(s.view.display_status, Some(DisplayStatus::Disabled));
     assert_eq!(s.view.sources.len(), defaults().len());
     assert!(wire.is_empty());
     let old = serde_json::from_str("[]").unwrap();
-    s.sample(Sample::List(Some(old)));
+    listed(&mut s, old);
     assert_eq!(s.view.display_status, None);
     assert!(wire.is_empty());
+}
+
+#[test]
+fn delayed_listing_cannot_replace_a_new_request_after_timeout_or_cancel() {
+    let (mut s, wire) = session();
+    let stale = Uuid::new_v4();
+    s.begin_listing(stale, false, None);
+    s.list.as_mut().unwrap().started -= LIVE_TIMEOUT + Duration::from_millis(1);
+    s.tick();
+    assert!(!s.view.listing && matches!(s.view.notice, Some(Notice::List)));
+
+    let mut invite = Channel::new("test".into(), Kind::Camera, None);
+    invite.stream.for_app = true;
+    let id = invite.stream.id.clone();
+    s.channels.push(invite);
+    let outputs = Uuid::new_v4();
+    s.begin_listing(outputs, true, None);
+    s.sample(Sample::List(
+        stale,
+        Some(SourceList::Windows {
+            mtt: DisplayStatus::Missing,
+            sources: vec![],
+        }),
+    ));
+    assert!(s.view.listing && s.view.display_status.is_none());
+    assert_eq!(s.list.as_ref().unwrap().token, outputs);
+    s.act(Action::Stop(id));
+    assert!(!s.view.listing && s.list.is_none());
+    assert_eq!(wire.try_recv().unwrap()["id"], "test");
+
+    let current = Uuid::new_v4();
+    s.begin_listing(current, false, None);
+    s.sample(Sample::Outputs(outputs, Some(vec![])));
+    assert!(s.view.listing && !s.view.checked_outputs);
+    s.sample(Sample::List(current, Some(SourceList::Legacy(vec![]))));
+    assert!(!s.view.listing && s.list.is_none());
 }
 
 #[test]
@@ -36,16 +74,19 @@ fn remote_cannot_choose_capture_or_enable_it_by_itself() {
     s.wire(json!({"t":"media.offer","kind":"window","id":id,"key":"123-45"}));
     s.wire(json!({"t":"media.accept","id":id}));
     assert!(s.channels[0].local.is_none());
+    let handle = s.channels[0].stream.id.clone();
     assert!(!s.channels[0].stream.live);
     s.mode = Mode::Driven;
     s.act(Action::Offer(defaults()[0].clone()));
-    s.act(Action::Accept(id.into(), Kind::Window));
+    s.act(Action::Accept(handle.clone(), Kind::Window));
     assert!(!s.channels[0].stream.live && wire.is_empty());
     s.mode = Mode::Home;
-    s.act(Action::Accept(id.into(), Kind::Camera));
+    s.act(Action::Accept(handle.clone(), Kind::Camera));
     assert!(!s.channels[0].stream.live && wire.is_empty());
-    s.act(Action::Accept(id.into(), Kind::Window));
-    assert_eq!(wire.recv().unwrap()["t"], "media.accept");
+    s.act(Action::Accept(handle, Kind::Window));
+    let accept = wire.try_recv().unwrap();
+    assert_eq!(accept["t"], "media.accept");
+    assert_eq!(accept["id"], id);
     s.wire(json!({"t":"media.frame","id":id,"seq":1,"data":"!"}));
     assert!(s.view.frame.is_none() && s.channels.is_empty());
     assert_eq!(wire.recv().unwrap()["t"], "media.stop");
@@ -61,7 +102,7 @@ fn stale_offer_cannot_reopen_capture_and_titles_stay_private() {
     };
     s.act(Action::Offer(source.clone()));
     assert!(wire.is_empty());
-    s.sample(listed(vec![source.clone()]));
+    listed(&mut s, SourceList::Legacy(vec![source.clone()]));
     s.act(Action::Offer(source));
     let offer = wire.recv().unwrap();
     assert!(offer.get("key").is_none() && offer.get("name").is_none());
@@ -84,7 +125,7 @@ fn creating_a_display_requires_an_explicit_current_local_offer() {
     assert!(!source.move_target());
     s.act(Action::Offer(source.clone()));
     assert!(wire.is_empty());
-    s.sample(listed(vec![source.clone()]));
+    listed(&mut s, SourceList::Legacy(vec![source.clone()]));
     s.mode = Mode::Driven;
     s.act(Action::Offer(source.clone()));
     assert!(wire.is_empty());
@@ -111,12 +152,12 @@ fn existing_extension_requires_a_current_local_selection_and_keeps_device_data_p
     };
     s.act(Action::Offer(monitor.clone()));
     assert!(wire.is_empty());
-    s.sample(listed(vec![monitor.clone()]));
+    listed(&mut s, SourceList::Legacy(vec![monitor.clone()]));
     let replacement = Source {
         key: "replacement-identity".into(),
         ..monitor.clone()
     };
-    s.sample(listed(vec![replacement.clone()]));
+    listed(&mut s, SourceList::Legacy(vec![replacement.clone()]));
     s.act(Action::Offer(monitor));
     assert!(wire.is_empty());
     s.act(Action::Offer(replacement.clone()));
@@ -135,12 +176,12 @@ fn move_requests_cannot_use_a_remote_window_or_replay_old_completion() {
         key: "named-monitor".into(),
         name: "Monitor".into(),
     };
-    s.sample(listed(vec![display.clone()]));
+    listed(&mut s, SourceList::Legacy(vec![display.clone()]));
     let mut incoming = Channel::new(id.into(), Kind::Window, None);
     incoming.stream.live = true;
     s.channels.push(incoming);
     s.act(Action::MoveWindow {
-        id: id.into(),
+        id: s.channels[0].stream.id.clone(),
         target: display,
         temporary: true,
     });
@@ -188,9 +229,12 @@ fn app_invitation_requires_capability_and_local_device() {
     let mut incoming = Channel::new(id.into(), Kind::Camera, None);
     incoming.stream.for_app = true;
     s.channels.push(incoming);
-    s.act(Action::Accept(id.into(), Kind::Camera));
+    s.act(Action::Accept(
+        s.channels[1].stream.id.clone(),
+        Kind::Camera,
+    ));
     s.act(Action::Route(
-        id.into(),
+        s.channels[1].stream.id.clone(),
         Source {
             kind: Kind::Camera,
             key: "obs".into(),
@@ -223,7 +267,8 @@ fn control_reserves_queue_and_lost_credit_recovers_without_retransmission() {
     ch.stream.live = true;
     s.channels.push(ch);
     s.mode = Mode::Driven;
-    let sample = |n| Sample::Data("test".into(), vec![n], Instant::now());
+    let token = s.channels[0].generation;
+    let sample = |n| Sample::Data(token, vec![n], Instant::now());
     s.wire.try_send(json!({"t":"k.mm"})).unwrap();
     s.sample(sample(1));
     assert_eq!(wire.try_recv().unwrap()["t"], "k.mm");
@@ -237,22 +282,41 @@ fn control_reserves_queue_and_lost_credit_recovers_without_retransmission() {
     s.channels[0].sent = Some(Instant::now() - Duration::from_millis(751));
     s.sample(sample(21));
     let resumed = wire.try_recv().unwrap();
+    assert_eq!(resumed["id"], "test");
     assert_eq!(resumed["seq"], 2);
     assert_eq!(resumed["data"], STANDARD.encode_to_string([21]));
 }
 
 #[test]
-fn stale_decode_cannot_reappear_after_stop_or_reused_wire_id() {
+fn reused_wire_id_cannot_inherit_buttons_failures_or_pictures() {
     let (mut s, wire) = session();
     let id = "123456789abcdef0123456789abcdef0";
     let offer = json!({"t":"media.offer","kind":"screen","id":id});
     s.wire(offer.clone());
-    s.act(Action::Accept(id.into(), Kind::Screen));
+    let old = s.channels[0].stream.id.clone();
+    s.act(Action::Accept(old.clone(), Kind::Screen));
     let token = s.channels[0].generation;
-    s.act(Action::Stop(id.into()));
+    s.sample(Sample::Decoded(
+        token,
+        Some(Arc::new(Frame::new(image::RgbaImage::new(1, 1)))),
+    ));
+    assert!(s.view.frame.is_some());
+    s.act(Action::Stop(old.clone()));
+    assert!(s.view.frame.is_none());
+    for t in ["media.accept", "media.ack", "media.stop"] {
+        let msg = wire.try_recv().unwrap();
+        assert_eq!(msg["t"], t);
+        assert_eq!(msg["id"], id);
+    }
     s.wire(offer);
-    s.act(Action::Accept(id.into(), Kind::Screen));
+    let new = s.channels[0].stream.id.clone();
+    assert_ne!(old, new);
+    s.act(Action::Accept(old.clone(), Kind::Screen));
+    assert!(!s.channels[0].stream.live && wire.is_empty());
+    s.act(Action::Accept(new, Kind::Screen));
     let before = wire.len();
+    s.act(Action::Stop(old));
+    s.sample(Sample::Failed(token));
     s.sample(Sample::Decoded(
         token,
         Some(Arc::new(Frame::new(image::RgbaImage::new(1, 1)))),
