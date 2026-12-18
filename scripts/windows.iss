@@ -67,6 +67,9 @@ const
   LegacyLogin = 'xjfyt.TwinDesk';
   LegacyName = 'TwinDesk Rust';
   LastPayload = 14;
+  SHCNE_UPDATEITEM = $2000;
+  SHCNF_PATHW = $0005;
+  SHCNF_FLUSHNOWAIT = $3000;
 
 var
   OldPathList: array[0..14] of String;
@@ -230,10 +233,6 @@ procedure NotifyShell(Event, Flags: Integer; Path: String; Reserved: Integer);
   external 'SHChangeNotify@shell32.dll stdcall';
 
 procedure RefreshApplicationIcons();
-const
-  SHCNE_UPDATEITEM = $2000;
-  SHCNF_PATHW = $0005;
-  SHCNF_FLUSHNOWAIT = $3000;
 var
   Flags: Integer;
 begin
