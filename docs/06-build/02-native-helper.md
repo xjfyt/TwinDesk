@@ -3,9 +3,10 @@
 > **对应代码**
 > - `scripts/build-helper.sh` — 编译 macOS 单设备 Swift 助手或 Linux 单设备 C 助手
 > - `scripts/build-helper.ps1`、`scripts/windows-tools.ps1`、`scripts/Enrollment.cs` — Windows 工具链、单设备助手、登录服务、Agent 和凭据提供程序
+> - `crates/desktop/assets/TwinDesk.icns`、`crates/desktop/assets/TwinDesk.ico`、`crates/desktop/build.rs` — macOS 应用图标、Windows 安装器与桌面可执行文件图标（浅色彩色版）
 >
-> **维护提示** — 上游提交、编译参数、SDK 要求、产物路径或标准流协议变化时更新本文档
-> **最后验证** — 2026-12-17（TD-008：Linux ARM64 容器编译与 Xvfb 助手应答；各平台进展见台账）
+> **维护提示** — 上游提交、编译参数、SDK 要求、产物路径、图标来源或标准流协议变化时更新本文档
+> **最后验证** — 2026-12-18（图标改为本仓库 `crates/desktop/assets/` 浅色资源并新增 Windows 资源嵌入脚本；已核对图标字节、ICO 目录与 PNG 头，未重新构建安装包）
 
 在目标平台上运行对应脚本，生成供 Rust 宿主通过标准输入、标准输出调用的 JSONL 子进程。以下命令均从本仓库根目录执行。
 
@@ -16,7 +17,7 @@
 1. **在线构建**：安装 Git 2.37 或更新版本并确保可访问 GitHub。脚本每次在 `target/helper.*` 临时目录内浅拉取固定提交，稀疏检出本平台源码、所需头文件及 `LICENSE`，直接调用本机编译器。脚本退出时清理临时目录。
 2. **本地构建**：Mac 和 Linux 直接读取含 `mac-helper/` 或 `linux-helper/` 的工作目录，不校验提交，复现时请使用上述提交的干净副本。Windows 仍需 Git 2.37 或更新版本，`-SourceRoot` 必须指向含上述提交的本地 Git 仓库。脚本从该仓库提取固定提交到临时目录，不使用工作区改动。
 
-两种方式都不执行上游构建脚本。Mac 读取 `shared/icon/teindesk.icns`，Windows 读取 `windows/installer/icon.ico`，分别复制到 `target/helpers/TwinDesk.icns` 或 `target/helpers/TwinDesk.ico` 供打包使用。运行助手无需保留源码目录，也无需安装 Node.js 或 Electron。源码与编译参数固定后，编译器和 SDK 版本仍会影响二进制结果。
+两种方式都不执行上游构建脚本。图标不再取自上游检出：macOS 使用本仓库 `crates/desktop/assets/TwinDesk.icns`，Windows 使用本仓库 `crates/desktop/assets/TwinDesk.ico`（均为浅色彩色 TwinDesk 图标），构建时分别复制到 `target/helpers/TwinDesk.icns` 或 `target/helpers/TwinDesk.ico` 供打包使用。Windows 桌面可执行文件还由 `crates/desktop/build.rs` 在编译期通过 winresource 嵌入同一图标（资源 ID 为 `1`，GPUI 的 Windows 后端按此 ID 加载）和产品版本信息，因此资源管理器、标题栏、任务栏、快捷方式和安装器均显示浅色 TwinDesk 图标，不依赖 Internet 或上游图标文件。运行助手无需保留源码目录，也无需安装 Node.js 或 Electron。源码与编译参数固定后，编译器和 SDK 版本仍会影响二进制结果。
 
 ## 二、按平台构建
 

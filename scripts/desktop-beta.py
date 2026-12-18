@@ -108,6 +108,8 @@ def main(command):
 **macOS 13+**：Apple Silicon 选 arm64，Intel 选 x64。解压后将 TwinDesk.app 放入「应用程序」。若已有原版同名应用，请放入单独的子目录，避免覆盖。此包使用临时签名，未公证。
 **Linux（实验性，Ubuntu 24.04）**：x86_64 选 x64，aarch64 选 arm64。解压 tar.gz 后以普通用户运行 `./TwinDesk/TwinDesk`，保留 helpers 目录。键鼠共享建议使用 X11；剪贴板、跨屏拖放、通知和托盘暂未接入。
 
+Windows 和 macOS 新配置默认同步剪贴板中的文本、图片和文件。升级保留原有选择。要用系统复制粘贴文件，请在两端开启共享剪贴板和「文件共享 → 设置 → 同步系统剪贴板中的文件」，传输完成后再粘贴。
+
 首次使用请在同一局域网内连接并核对配对码。建议两端安装同一版本。双机、登录屏幕和 Touch ID 仍需实测。
 
 [更新日志]({repo}/blob/{sha}/docs/08-progress/01-changelog.md) · [连接说明]({repo}/blob/{sha}/docs/02-getting-started/01-first-connection.md) · [构建记录]({run})

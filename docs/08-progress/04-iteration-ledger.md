@@ -1,7 +1,7 @@
 # 迭代条目台账
 
 > **维护提示** — 立项、交付范围、验证证据和发布状态变化时同步
-> **最后验证** — 2026-12-17（研发状态核对）
+> **最后验证** — 2026-12-18（TD-010 源码、格式、文档、静态检查与全工作区测试核对）
 
 ## 一、事项
 
@@ -17,6 +17,8 @@
 | TD-006 | 断点撤销复查与双平台 Beta 自动发布 | 已发布并核验下载包 | [构建说明](../06-build/01-local-build.md) · [v0.1.0-beta.1](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.1) |
 | TD-007 | 桌面协作、设置还原与四架构 Beta | 已接入桌面，待四目标构建与双机验收 | [优先级与范围](../09-archive/plans/2026-12-17-desktop-next.md) · [研发摘要](01-changelog.md) · [验收矩阵](../05-maintenance/01-coding-standards.md) |
 | TD-008 | Linux 双架构构建 | 已接入 x64 与 ARM64 构建，待六目标 CI 和实机验收 | [本地打包](../06-build/01-local-build.md) · [原生助手](../06-build/02-native-helper.md) · [平台范围](../11-hosts/01-desktop/01-overview.md) |
+| TD-009 | 浅色图标、默认共享与 UAC 交互修复 | 已实现并通过本机 Windows 构建与测试，待安装包与双机验收 | [研发摘要](01-changelog.md) · [登录与 UAC](../04-modules/05-professional.md) · [设备](../04-modules/07-device.md) |
+| TD-010 | 安装体验、管理员窗口与系统剪贴板互通 | 已实现并通过本机格式、文档、静态检查与测试，待安装包和双机验收 | [研发摘要](01-changelog.md) · [剪贴板与传输](../04-modules/04-sharing.md) · [键鼠与跨屏拖放](../04-modules/03-input.md) · [本地构建](../06-build/01-local-build.md) |
 
 ## 二、当前证据与差距
 
@@ -45,6 +47,10 @@ TD-007 在 macOS ARM64 通过 `cargo check --locked --workspace`、格式、全�
 TD-008：工作流通过 actionlint 1.7.12。以模拟包验证六份 SHA-256、缺包和错误 ELF 架构拒绝。macOS ARM64 通过全目标 Clippy 和 85 项测试。对两个 Linux 目标做 Rust 交叉静态检查，跳过 AWS-LC 原生编译，不代表链接、运行通过。
 
 Linux ARM64（Debian 12 容器）原生编译桌面及固定版本的单设备助手，全目标 Clippy 和工作区 77 项测试通过，含 Linux 广播、键盘布局数字回执和未接入的消息不影响文件会话。调试版和解压后的 release 版均以普通用户在 Xvfb 中打开 1060 × 720 的 GPUI 窗口。另核实独立配置加锁，助手返回 `ready`、`ping`、禁用捕获的 `kvmConfig`、`info` 和 `keyLayout` 成功响应。已用 `0.1.0-beta.3` 作为本地验证版本打包 tar.gz，非可执行和带 setuid 权限的测试助手均被包校验拒绝。正式版本号以 GitHub 发布记录为准。
+
+TD-009、TD-010 于 2026-12-18 在 Windows x64 使用 Rust 1.100.1 复核。`cargo fmt --all --check`、`cargo clippy --workspace --locked -- -D warnings`、`cargo build --locked -p twindesk-desktop` 和 `git diff --check` 通过。`node scripts/check-docs.mjs` 检查 28 页，0 个错误。`cargo test --workspace --locked --quiet` 通过 99 项（剪贴板 12、核心 5、桌面 11、文件 17、输入 16、运行时 18、会话 20）。用例覆盖位图方向和透明度、宽字符路径、系统文件清单与目录层级、撤回和暂存清理、已关闭设置、状态握手、服务操作前置条件、管理员窗口事件与助手重启。
+
+Windows 调试版产品名为 TwinDesk。ICO、ICNS、托盘 PNG 与上游固定提交的浅色资源散列一致。未在本机运行安装器、跨设备测试或性能对比。需在两端核对新装与升级、管理员应用与 UAC、资源管理器和 Finder 文件粘贴、微信及钉钉复制图片。六个目标的打包结果以相应 Actions 记录为准。
 
 ## 三、待验证
 

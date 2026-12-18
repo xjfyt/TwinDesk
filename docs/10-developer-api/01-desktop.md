@@ -3,7 +3,7 @@
 > **对应代码** — `crates/runtime/src/lib.rs`、`crates/runtime/src/active.rs`、`crates/desktop/src/main.rs`
 >
 > **维护提示** — 命令、权限、取消语义或视图字段变化时更新
-> **最后验证** — 2026-12-17（接口核对）
+> **最后验证** — 2026-12-18（接口核对）
 
 ## 一、进程内命令
 
@@ -15,11 +15,13 @@
 | `Confirm`、`Cancel` | 确认当前展示的配对码、取消进行中的协商 |
 | `Disconnect`、`Forget` | 断开当前会话、移除本地保存的配对 |
 | `Save(session, Box<Preferences>)` | 校验会话代次和原授权身份，持久化后通知工作线程。目录和设备授权要求输入归属本机 |
-| `Professional(operation)` | Windows 本地窗口查询、启用已登录模式、授权登录屏幕或关闭服务；更改时需断开设备，`professional` 返回服务状态，`via_service` 表示实际输入通道 |
+| `Professional(operation)` | Windows 本地窗口查询、启用已登录模式、授权登录屏幕或关闭服务；更改需本机控制，运行时先断开连接或取消配对，超时撤销本次请求，`professional` 返回服务状态，`via_service` 表示实际输入通道 |
 | `Act(session, action)` | 仅接受当前会话的 `Send`、`Copy`、`CopyFiles`、`PasteFiles`、`PasteTo`、`PasteIntoApp`、`PauseFiles(bool)`、`CancelFiles`、`Home`、`Recent`、`Folders`、`Device` 和平台专用 `TouchId` / `DeclineTouchId` / `ManageTouchId` |
 | `ClearHistory` | 清空本机完成记录，保留用户文件 |
 
 ## 二、状态通知
+
+`device.status_received` 表示已收到首个设备状态帧。系统文件同步独立于显式 `paste` 令牌。运行时记录本机剪贴板序号，文件线程提交整批路径后，剪贴板线程核对序号和批次有效性再写入。暂存路径不进入 `last_received`。
 
 `updates` 只表示快照发生变化。读取 `snapshot()` 获得当前连接、已保存的设备、本机地址、发现列表、功能开关和最近状态。`paste` 只携带本地生成的一次性标识和文件数。断开使当前动作失效。`shutdown()` 关闭命令入口，返回供退出路径等待的线程句柄。业务队列与窗口刷新分离。
 

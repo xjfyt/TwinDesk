@@ -3,6 +3,7 @@
 .idea/
 .vscode/
 .dev-data/
+.workbuddy/
 .env
 .env.*
 *.pem
