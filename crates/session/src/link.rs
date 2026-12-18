@@ -6,6 +6,7 @@ mod binary;
 mod fx;
 mod lane;
 mod recovery;
+mod schedule;
 mod stats;
 mod store;
 #[cfg(windows)]
@@ -20,8 +21,8 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, OnceCell},
-    net::SocketAddrV4,
-    path::PathBuf,
+    net::{Ipv4Addr, SocketAddrV4},
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -43,6 +44,14 @@ pub struct Config {
     pub auto_reconnect: bool,
 }
 
+/// The user-selected discovery route narrows which phone may try to
+/// authenticate. It never replaces a comparison code or a saved token.
+#[derive(Clone)]
+pub struct PhoneTarget {
+    pub id: String,
+    pub ip: Ipv4Addr,
+}
+
 pub enum Command {
     Connect(SocketAddrV4),
     /// Full, untrusted discovery snapshot, including removals.
@@ -59,6 +68,8 @@ pub enum Command {
 
 #[derive(Clone)]
 pub struct Paired {
+    /// Local-only generation tag. Re-pairing with the same ID rotates it.
+    pub binding: [u8; 32],
     pub id: String,
     pub name: String,
     pub address: Option<SocketAddrV4>,
@@ -97,7 +108,45 @@ pub enum Event {
 /// listening and interrupts any dial, pairing, authentication or active session.
 pub fn run(config: Config, commands: Receiver<Command>, events: Sender<Event>) -> Result<()> {
     let store = Store::open(&config.dir)?;
-    run_with_store(config, commands, events, store)
+    run_with_store(config, commands, events, store, None)
+}
+
+/// Listen on a fresh port for the invited phone, using a separate identity.
+/// The caller must hold the dedicated phone profile lock until shutdown.
+pub fn run_phone(
+    mut config: Config,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    target: PhoneTarget,
+) -> Result<()> {
+    ensure!(
+        crate::discovery::phone_id(&target.id)
+            && (local_network(target.ip) || cfg!(test) && target.ip == Ipv4Addr::LOCALHOST),
+        "请选择局域网中的手机"
+    );
+    config.port = 0;
+    config.auto_reconnect = false;
+    let store = Store::open(&config.dir)?;
+    run_with_store(config, commands, events, store, Some(target))
+}
+
+/// Read or revoke a saved pairing while the caller exclusively owns the
+/// phone profile and its listener is stopped.
+pub fn phone_pair(dir: &Path, forget: bool) -> Result<Option<Paired>> {
+    let mut store = Store::open(dir)?;
+    if forget && store.peer().is_some() {
+        store.forget()?;
+    }
+    Ok(saved_pair(&store))
+}
+
+fn saved_pair(store: &Store) -> Option<Paired> {
+    store.peer().map(|peer| Paired {
+        binding: peer.binding(),
+        id: peer.id.clone(),
+        name: crate::display_name(&peer.name, "已配对设备"),
+        address: peer.pin.as_ref().and_then(|pin| pin.address),
+    })
 }
 
 #[cfg(windows)]
@@ -107,7 +156,7 @@ pub fn run_machine(
     events: Sender<Event>,
 ) -> Result<()> {
     let store = Store::machine(&config.dir)?;
-    run_with_store(config, commands, events, store)
+    run_with_store(config, commands, events, store, None)
 }
 
 fn run_with_store(
@@ -115,6 +164,7 @@ fn run_with_store(
     commands: Receiver<Command>,
     events: Sender<Event>,
     store: Store,
+    phone: Option<PhoneTarget>,
 ) -> Result<()> {
     let mut worker = Worker {
         name: crate::display_name(&config.name, "TwinDesk"),
@@ -124,6 +174,7 @@ fn run_with_store(
         commands,
         events,
         manual: None,
+        phone,
     };
     Builder::new_current_thread()
         .enable_all()
@@ -140,6 +191,7 @@ struct Worker {
     events: Sender<Event>,
     recovery: Recovery,
     manual: Option<SocketAddrV4>,
+    phone: Option<PhoneTarget>,
 }
 
 enum Start {
@@ -175,6 +227,7 @@ struct Control<'a> {
     confirm: Cell<Option<(String, oneshot::Sender<()>)>>,
     prompted: Cell<bool>,
     machine: bool,
+    phone: Option<&'a PhoneTarget>,
 }
 
 impl Control<'_> {
@@ -204,12 +257,7 @@ async fn emit(events: &Sender<Event>, event: Event) -> Result<()> {
 
 impl Worker {
     async fn report_pair(&self) -> Result<()> {
-        let saved = self.store.peer().map(|peer| Paired {
-            id: peer.id.clone(),
-            name: crate::display_name(&peer.name, "已配对设备"),
-            address: peer.pin.as_ref().and_then(|pin| pin.address),
-        });
-        emit(&self.events, Event::Paired(saved)).await
+        emit(&self.events, Event::Paired(saved_pair(&self.store))).await
     }
 
     async fn listen(&mut self, port: u16) -> Result<()> {
@@ -264,13 +312,13 @@ impl Worker {
                         continue;
                     }
                     Ok(Command::AutoReconnect(enabled)) => {
-                        self.recovery.enable(enabled);
+                        self.recovery.enable(enabled && self.phone.is_none());
                         if !enabled && pending.is_some() {
                             emit(&self.events, Event::Status("等待连接".into())).await?;
                         }
                         continue;
                     }
-                    Ok(Command::Connect(_)) if self.store.is_machine() || paused.is_some() => continue,
+                    Ok(Command::Connect(_)) if self.phone.is_some() || self.store.is_machine() || paused.is_some() => continue,
                     Ok(Command::Connect(address)) => {
                         self.manual = None;
                         self.recovery.stop();
@@ -347,6 +395,7 @@ impl Worker {
             confirm: Cell::new(None),
             prompted: Cell::new(false),
             machine: self.store.is_machine(),
+            phone: self.phone.as_ref(),
         };
         let mut socket = None;
         let mut online_since = None;
@@ -401,15 +450,7 @@ impl Worker {
                         }
                     })?;
                 }
-                emit(
-                    control.events,
-                    Event::Paired(Some(Paired {
-                        id: remote.id.clone(),
-                        name: remote.name.clone(),
-                        address: self.store.peer().and_then(|p| p.pin.as_ref()?.address),
-                    })),
-                )
-                .await?;
+                emit(control.events, Event::Paired(saved_pair(&self.store))).await?;
                 control.phase.set(Phase::Online);
                 online_since = Some(Instant::now());
                 relay(
@@ -435,7 +476,7 @@ impl Worker {
                             self.recovery.discovered(paired_id.get().map(String::as_str), devices);
                         }
                         Ok(Command::AutoReconnect(enabled)) => {
-                            self.recovery.enable(enabled);
+                            self.recovery.enable(enabled && self.phone.is_none());
                             if !enabled && automatic && control.phase.get() == Phase::Login {
                                 break End::Cancel;
                             }
@@ -568,21 +609,21 @@ async fn dispatch(
     keys: Sender<Value>,
     bulk: tokio::sync::mpsc::Sender<Value>,
 ) -> Result<()> {
-    let mut pending = std::collections::VecDeque::new();
+    let mut pending = schedule::Pending::default();
     loop {
         tokio::select! {
-            msg=outbox.recv_async(), if pending.len()<24 => {
+            msg=outbox.recv_async(), if pending.len()<12 => {
                 let msg=msg.context("发送消息通道已关闭")?;
                 let t=kind(&msg);
                 ensure!(business(t), "不能通过业务通道发送会话控制消息");
                 if t.starts_with("k.") || t.starts_with("kvm.") {
                     timeout(SILENCE,keys.send_async(msg)).await?.context("键鼠发送队列已关闭")?;
                 } else {
-                    pending.push_back(msg);
+                    pending.push(msg);
                 }
             }
-            slot=bulk.reserve(), if !pending.is_empty() => {
-                slot.context("文件发送队列已关闭")?.send(pending.pop_front().expect("nonempty"));
+            slot=bulk.reserve(), if pending.len() > 0 => {
+                slot.context("文件发送队列已关闭")?.send(pending.take());
             }
         }
     }
@@ -597,9 +638,9 @@ async fn relay(
     let (outgoing, outbox) = flume::bounded(64);
     let (inbox, incoming) = flume::bounded(16);
     let (key_tx, keys) = flume::bounded(64);
-    let (bulk_tx, bulk) = tokio::sync::mpsc::channel(4);
+    let (bulk_tx, bulk) = tokio::sync::mpsc::channel(2);
     let (urgent, priority) = flume::bounded(64);
-    let (normal, messages) = flume::bounded(8);
+    let (normal, messages) = flume::bounded(4);
     let fast_files = remote
         .files
         .as_ref()
@@ -633,6 +674,9 @@ async fn relay(
     // not leave both peers waiting for the other one's socket to drain.
     let (mut write, mut read) = socket.split();
     let heartbeat = stats::Heartbeat::default();
+    // A phone returns an entire folder in one message. Admit at most one
+    // reply for the last requested path, never a backlog of unsolicited lists.
+    let listing = std::cell::RefCell::new(None::<String>);
     let receive = async {
         let mut sampler = stats::Sampler::new();
         let mut downloads = fx::Downloads::default();
@@ -663,6 +707,23 @@ async fn relay(
                         "idle"=>{}
                         t if t.starts_with("file.") => {
                             if let Some(msg)=downloads.incoming(&bridge,msg)? {ready.push(msg);}
+                        }
+                        "fs.list" => {
+                            let mut expected = listing.borrow_mut();
+                            if expected.as_ref().is_some_and(|path| msg["path"] == *path) {
+                                *expected = None;
+                                ready.push(msg);
+                            }
+                        }
+                        // The mobile gallery is a narrow file import protocol.
+                        // Never route arbitrary media.*, hub.* or desktop actions.
+                        t if control.phone.is_some() && business(t) => {
+                            if t.starts_with("files.") || matches!(t,
+                                "hub.state"|"hub.set"|"media.list"|"media.thumb"
+                                |"media.albums"|"media.index"|"media.backup"
+                            ) {
+                                ready.push(msg);
+                            }
                         }
                         t if business(t) => {
                             if let Some(lane)=&mut lane {lane.incoming(msg,&mut ready)?;}
@@ -708,7 +769,8 @@ async fn relay(
     let transmit = async {
         let mut beat = interval(Duration::from_secs(1));
         beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut burst = 0;
+        let mut burst = 0u8;
+        let mut writer = schedule::Writer::default();
         loop {
             let msg = tokio::select! {
                 biased;
@@ -717,16 +779,25 @@ async fn relay(
                     heartbeat.ping(ts);
                     json!({"t": "ping", "ts": ts})
                 }
-                msg=priority.recv_async(), if burst<16 || messages.is_empty() => {
-                    burst+=1;
+                msg=priority.recv_async(), if burst<16 || !writer.ready(&messages, &bridge.traffic) => {
+                    burst=burst.saturating_add(1);
                     msg.context("键鼠通道已关闭")?
                 }
-                msg=messages.recv_async() => {
+                msg=writer.next(&messages, &bridge.traffic) => {
                     burst=0;
-                    msg.context("发送消息通道已关闭")?
+                    msg?
                 }
             };
+            if control.phone.is_some() {
+                match kind(&msg) {
+                    "fs.list" => *listing.borrow_mut() = msg["path"].as_str().map(str::to_owned),
+                    "hub.policy" => *listing.borrow_mut() = None,
+                    _ => {}
+                }
+            }
+            let started = Instant::now();
             let len = wire::transmit(&mut write, &msg, binary).await?;
+            writer.sent(&msg, len, started, bridge.traffic.pressure());
             bridge.traffic.wss(true, len, kind(&msg));
         }
     };

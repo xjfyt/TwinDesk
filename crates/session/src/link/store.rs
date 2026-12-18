@@ -39,6 +39,22 @@ pub(super) struct Peer {
     pub last_guest: Option<bool>,
 }
 
+impl Peer {
+    pub(super) fn binding(&self) -> [u8; 32] {
+        // Addresses, role and display name can change without a new pairing.
+        let mut data = b"TwinDesk.local-pair.v1".to_vec();
+        data.extend(self.token_hash.unwrap_or_default());
+        data.extend(
+            self.pin
+                .as_ref()
+                .map(|p| sha256(p.token.as_bytes()))
+                .unwrap_or_default(),
+        );
+        data.extend(self.id.as_bytes());
+        sha256(&data)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Profile {
     id: String,
@@ -361,4 +377,32 @@ fn machine_snapshot_never_arms_the_desktop_dialler() {
     let mut r = super::Recovery::new(&store, true);
     r.enable(true);
     assert!(r.deadline().is_none());
+}
+
+#[test]
+fn same_machine_new_pairing_does_not_inherit_the_outbox() {
+    let mut peer = Peer {
+        id: "test-peer".into(),
+        name: String::new(),
+        pin: None,
+        token_hash: Some([1; 32]),
+        last_guest: None,
+    };
+    let original = peer.binding();
+    peer.name = "renamed".into();
+    peer.last_guest = Some(true);
+    assert_eq!(peer.binding(), original);
+    peer.token_hash = Some([2; 32]);
+    assert_ne!(peer.binding(), original);
+    peer.pin = Some(Pin {
+        fp: [0; 32],
+        token: "ab".repeat(32),
+        address: None,
+    });
+    let guest = peer.binding();
+    let pin = peer.pin.as_mut().unwrap();
+    pin.address = Some("10.0.0.2:47800".parse().unwrap());
+    assert_eq!(peer.binding(), guest);
+    peer.pin.as_mut().unwrap().token = "cd".repeat(32);
+    assert_ne!(peer.binding(), guest);
 }

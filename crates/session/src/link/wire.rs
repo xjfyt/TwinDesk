@@ -1,4 +1,6 @@
 //! WSS framing, TLS proof of key possession and bounded inbound handshakes.
+mod lists;
+
 use super::binary::Format;
 use super::store::{Store, sha256};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -355,8 +357,8 @@ fn message_limit(t: &str) -> Option<usize> {
         "media.hello" | "media.offer" | "media.accept" | "media.stop" | "media.ack" => MAX_AUTH,
         "media.frame" | "media.audio" | "clip.image.part" => 512 * 1024,
         "clip" | "clip.text" | "drag.start" | "fclip.offer" => 2 * 1024 * 1024,
-        "clip.queue" => return None, // not negotiated by our clip.policy
-        "folder.page" => 2 * 1024 * 1024,
+        "clip.queue" => 6 * 1024 * 1024 + MAX_AUTH,
+        "folder.page" | "fs.list" => 2 * 1024 * 1024,
         t if t.starts_with("file.")
             || t.starts_with("files.")
             || t.starts_with("folder.")
@@ -393,6 +395,11 @@ fn route_large(text: &str) -> Result<bool> {
         // Don't flood the business queue or disconnect a working session.
         return Ok(false);
     };
+    // Optional list extensions may exceed the receiving platform's limits.
+    // Discard the list without ending the authenticated desktop session.
+    if matches!(header.t.as_ref(), "clip.queue" | "fs.list") {
+        return Ok(text.len() <= limit && lists::valid(&header.t, text));
+    }
     ensure!(text.len() <= limit, "消息超过该类型的大小限制");
     if header.t == "clip.image" {
         // Only a legacy, inline PNG can need this much space. Multipart

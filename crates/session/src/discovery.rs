@@ -39,6 +39,50 @@ impl Platform {
 pub enum Request {
     Refresh,
     InviteMobile(String, SocketAddrV4),
+    InvitePhone(String, SocketAddrV4, Endpoint, flume::Sender<bool>),
+}
+
+/// A local listener, supplied by the runtime. Only the primary endpoint is
+/// broadcast. The phone listener is disclosed in a directed invitation.
+#[derive(Clone)]
+pub struct Endpoint {
+    pub id: String,
+    pub name: String,
+    pub fp: String,
+    pub port: u16,
+}
+
+impl Endpoint {
+    fn packet(&self, kind: &str) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&serde_json::json!({
+            "t":kind, "role":"host", "v":1, "id":self.id,
+            "name":crate::display_name(&self.name, "TwinDesk"),
+            "fp":self.fp, "port":self.port, "os":crate::OS
+        }))?)
+    }
+
+    fn invitation<'a>(&'a self, request: &'a Request) -> Option<(&'a str, SocketAddrV4, &'a Self)> {
+        match request {
+            Request::InviteMobile(id, addr) => Some((id, *addr, self)),
+            Request::InvitePhone(id, addr, endpoint, result)
+                if !result.is_disconnected()
+                    && endpoint.id != self.id
+                    && endpoint.fp != self.fp
+                    && endpoint.port != self.port
+                    && endpoint.port != 0
+                    && crate::valid_id(&endpoint.id)
+                    && endpoint.fp.len() == 64
+                    && endpoint.fp.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                Some((id, *addr, endpoint))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn phone_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Untrusted discovery metadata; never use it to authorize a connection.
@@ -82,8 +126,7 @@ fn record(
     if platform.mobile()
         && (msg.t != "beacon"
             || msg.role.as_deref() != Some("guest")
-            || msg.id.len() != 32
-            || !msg.id.bytes().all(|c| c.is_ascii_hexdigit())
+            || !phone_id(&msg.id)
             || !(source.is_private() || source.is_link_local()))
     {
         return false;
@@ -175,6 +218,43 @@ fn interfaces() -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>) {
         }
     }
     (broadcasts, local)
+}
+
+#[test]
+fn phone_invite_advertises_only_the_independent_listener() {
+    let primary = Endpoint {
+        id: "desktop".into(),
+        name: "Desktop".into(),
+        fp: "ab".repeat(32),
+        port: SESSION_PORT,
+    };
+    let guest = "f1".repeat(16);
+    let addr = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 88), SESSION_PORT);
+    let (report, _rx) = flume::bounded(1);
+    let request = Request::InvitePhone(
+        guest.clone(),
+        addr,
+        Endpoint {
+            id: "independent".into(),
+            name: "Desktop · Phone".into(),
+            fp: "cd".repeat(32),
+            port: 55000,
+        },
+        report.clone(),
+    );
+    let (target, route, endpoint) = primary.invitation(&request).unwrap();
+    assert_eq!((target, route), (guest.as_str(), addr));
+    let message: serde_json::Value =
+        serde_json::from_slice(&endpoint.packet("invite").unwrap()).unwrap();
+    assert_eq!(message["id"], "independent");
+    assert_eq!(message["port"], 55000);
+    assert_eq!(message["fp"], "cd".repeat(32));
+    assert_eq!(message["role"], "host");
+    assert!(
+        primary
+            .invitation(&Request::InvitePhone(guest, addr, primary.clone(), report))
+            .is_none()
+    );
 }
 
 #[test]
@@ -273,13 +353,13 @@ pub fn watch(
     socket.set_broadcast(true)?;
     socket.set_read_timeout(Some(Duration::from_millis(300)))?;
     let probe = serde_json::to_vec(&serde_json::json!({"t":"probe","v":1,"id":id}))?;
-    let mut announcement_data = serde_json::json!({
-        "t":"beacon","role":"host","v":1,"id":id,"name":crate::display_name(&name, "TwinDesk"),"fp":fp,
-        "port":session_port,"os":crate::OS
-    });
-    let beacon = serde_json::to_vec(&announcement_data)?;
-    announcement_data["t"] = "invite".into();
-    let invite = serde_json::to_vec(&announcement_data)?;
+    let primary = Endpoint {
+        id,
+        name,
+        fp,
+        port: session_port,
+    };
+    let beacon = primary.packet("beacon")?;
     let mut seen = HashMap::<String, Sighting>::new();
     let mut previous = Vec::new();
     let mut addresses = BTreeSet::new();
@@ -327,12 +407,19 @@ pub fn watch(
             }
         }
         let mut dirty = requested || network_changed;
-        if let Some(Request::InviteMobile(id, addr)) = request {
-            // Phones initiate WSS. The invitation always goes to the fixed
-            // discovery port, never a guest-supplied service or phone port.
-            dirty |= invite_mobile(&mut seen, &id, addr, now, |ip| {
-                socket.send_to(&invite, (ip, port))
+        let sent = request
+            .as_ref()
+            .and_then(|r| primary.invitation(r))
+            .is_some_and(|(id, addr, endpoint)| {
+                // Phones initiate WSS. The invitation always goes to the fixed
+                // discovery port, never a guest-supplied service or phone port.
+                invite_mobile(&mut seen, id, addr, now, |ip| {
+                    socket.send_to(&endpoint.packet("invite")?, (ip, port))
+                })
             });
+        dirty |= sent;
+        if let Some(Request::InvitePhone(_, _, _, result)) = request {
+            let _ = result.try_send(sent);
         }
         let packet = socket.recv_from(&mut buf);
         let now = Instant::now();
@@ -345,7 +432,7 @@ pub fn watch(
                     && let Ok(msg) = serde_json::from_slice::<Beacon>(&buf[..n])
                     && msg.v == 1
                     && crate::valid_id(&msg.id)
-                    && msg.id != id
+                    && msg.id != primary.id
                 {
                     if msg.t == "probe" && replies < 64 {
                         let _ = socket.send_to(&beacon, source);

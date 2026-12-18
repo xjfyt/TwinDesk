@@ -107,6 +107,21 @@ pub(super) async fn host(
     first: Value,
 ) -> Result<Remote> {
     check_version(socket, &first).await?;
+    // Both pair.start and a returning phone's hello must use the selected
+    // route. Never show a code for an unrelated inbound connection.
+    let phone_os = if let Some(phone) = control.phone {
+        let os = match field(&first, "os") {
+            "android" => "android",
+            "ios" => "ios",
+            _ => return Err(refuse(socket, "pair_refused", "仅接受已邀请的手机").await),
+        };
+        if phone.ip != ip || field(&first, "id") != phone.id {
+            return Err(refuse(socket, "pair_refused", "仅接受已邀请的手机").await);
+        }
+        Some(os)
+    } else {
+        None
+    };
     let hello = if kind(&first) == "pair.start" {
         if store.is_machine() {
             return Err(refuse(socket, "pair_refused", "机器节点仅接受已配对设备").await);
@@ -132,6 +147,11 @@ pub(super) async fn host(
     }
     check_version(socket, &hello).await?;
     let id = field(&hello, "id");
+    if control.phone.is_some_and(|phone| id != phone.id)
+        || phone_os.is_some_and(|os| field(&hello, "os") != os)
+    {
+        return Err(refuse(socket, "bad_message", "手机身份与配对请求不一致").await);
+    }
     let token = field(&hello, "token");
     let peer = store.peer().filter(|peer| peer.id == id);
     let authenticated = peer.and_then(|peer| peer.token_hash).is_some_and(|hash| {
@@ -142,7 +162,11 @@ pub(super) async fn host(
     }
     let mut welcome =
         json!({"t":"welcome","v":1,"macId":store.id(),"macName":control.name,"os":OS});
-    let binary = Format::negotiate(&hello, !store.is_machine());
+    let binary = if control.phone.is_some() {
+        Format::Text
+    } else {
+        Format::negotiate(&hello, !store.is_machine())
+    };
     if binary == Format::Bulk {
         welcome["rustBulk"] = 1.into();
     }
@@ -150,7 +174,8 @@ pub(super) async fn host(
         welcome["rustBin"] = 1.into();
     }
     let mut lane = None;
-    if let Some(target) = lane::port(&hello["il"])
+    if control.phone.is_none()
+        && let Some(target) = lane::port(&hello["il"])
         && let Some((udp, port)) = lane::bind().await
         && let Ok(key) = random::<32>()
         && let Some(active) = Lane::new(udp, ip, target, &key, true)

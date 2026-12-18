@@ -15,21 +15,25 @@ struct EndPoint {
 
 impl EndPoint {
     fn start(name: &str) -> Self {
+        Self::listen(name, None)
+    }
+
+    fn listen(name: &str, phone: Option<PhoneTarget>) -> Self {
         let name = name.to_owned();
         let (cmd, rx) = flume::bounded(8);
         let (tx, events) = flume::bounded(16);
         let worker = thread::spawn(move || {
             let dir = tempfile::tempdir()?;
-            run(
-                Config {
-                    dir: dir.path().into(),
-                    name,
-                    port: 0,
-                    auto_reconnect: true,
-                },
-                rx,
-                tx,
-            )
+            let config = Config {
+                dir: dir.path().into(),
+                name,
+                port: 0,
+                auto_reconnect: true,
+            };
+            match phone {
+                Some(target) => run_phone(config, rx, tx, target),
+                None => run(config, rx, tx),
+            }
         });
         let Event::Ready { port, .. } = events.recv_timeout(WAIT).unwrap() else {
             panic!("expected listener")
@@ -126,7 +130,8 @@ fn transfer(from: &Session, to: &Session, id: &str, n: usize) {
     assert_eq!(from.next("file.accept")["id"], id);
     thread::scope(|scope| {
         scope.spawn(|| {
-            for (seq, b) in bytes.chunks(binary::CHUNK).enumerate() {
+            // Offset the producer chunks so a chunk crosses each fx2 range boundary.
+            for (seq, b) in bytes.chunks(binary::CHUNK - 1).enumerate() {
                 from.send(json!({"t":"file.chunk","id":id,"seq":seq,"data":STANDARD.encode(b)}));
             }
             from.send(json!({"t":"file.end","id":id,"sha256":digest}));
@@ -202,6 +207,57 @@ fn service_maintenance_recovers_either_role_and_shutdown_asks_for_retry() {
 }
 
 #[test]
+fn input_and_fresh_clipboard_survive_a_full_folder_stream() {
+    let (host, guest) = paired_endpoints();
+    let (a, b) = (host.session(), guest.session());
+    let data = STANDARD.encode([0x51; 4096]);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for seq in 0..96 {
+                a.send(json!({"t":"folder.chunk","id":"sync","seq":seq,"data":data}));
+                if seq == 12 {
+                    a.send(json!({"t":"clip","text":"one"}));
+                    a.2.send_timeout(json!({"t":"kvm.policy","route":1}), WAIT)
+                        .unwrap();
+                } else if seq == 50 {
+                    a.send(json!({"t":"clip","text":"two"}));
+                    a.2.send_timeout(json!({"t":"kvm.release","route":1}), WAIT)
+                        .unwrap();
+                }
+            }
+            a.send(json!({"t":"folder.end","id":"sync"}));
+        });
+        let deadline = std::time::Instant::now() + WAIT;
+        let mut chunks = 0;
+        let mut texts = vec![];
+        let mut input = vec![];
+        let mut ended = false;
+        while !ended || input.len() < 2 {
+            let msg = b.1.recv_deadline(deadline).unwrap();
+            match kind(&msg) {
+                "ping" | "pong" => {}
+                "folder.chunk" => {
+                    assert_eq!(msg["seq"], chunks);
+                    assert_eq!(msg["data"], data);
+                    chunks += 1;
+                }
+                "clip" => texts.push(msg["text"].as_str().unwrap().to_owned()),
+                "kvm.policy" | "kvm.release" => input.push(kind(&msg).to_owned()),
+                "folder.end" => {
+                    assert_eq!(chunks, 96);
+                    assert_eq!(texts, ["one", "two"]);
+                    ended = true;
+                }
+                t => panic!("unexpected frame: {t}"),
+            }
+        }
+        assert_eq!(input, ["kvm.policy", "kvm.release"]);
+    });
+    host.stop();
+    guest.stop();
+}
+
+#[test]
 fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
     let (host, guest) = paired_endpoints();
     let (a, b) = (host.session(), guest.session());
@@ -245,11 +301,22 @@ fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
 // Rust dialer add its own binary and input capabilities to the handshake.
 #[tokio::test(flavor = "current_thread")]
 async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
-    for os in ["android", "ios"] {
-        let host = EndPoint::start("Desktop");
+    for (os, dedicated) in [
+        ("android", false),
+        ("ios", false),
+        ("android", true),
+        ("ios", true),
+    ] {
+        let id = "a2".repeat(16);
+        let host = EndPoint::listen(
+            "Desktop",
+            dedicated.then(|| PhoneTarget {
+                id: id.clone(),
+                ip: Ipv4Addr::LOCALHOST,
+            }),
+        );
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port);
         let (mut socket, fp) = wire::dial(address, None).await.unwrap();
-        let id = "a2".repeat(16);
         let nw = [7u8; 16];
         wire::send(
             &mut socket,
@@ -291,11 +358,17 @@ async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
         if os == "android" {
             hello["fxPlain"] = 1.into();
         }
+        if dedicated {
+            hello["il"] = json!({"v":1,"port":12345});
+            hello["rustBin"] = 1.into();
+            hello["rustBulk"] = 1.into();
+        }
         wire::send(&mut socket, &hello).await.unwrap();
         let welcome = wire::recv(&mut socket, false).await.unwrap();
         assert_eq!(welcome["t"], "welcome");
         assert_eq!(welcome["macId"], ok["macId"]);
         assert!(welcome.get("fxPlain").is_none() && welcome.get("rustBin").is_none());
+        assert!(welcome.get("il").is_none());
         let session = loop {
             match host.events.recv_timeout(WAIT).unwrap() {
                 Event::Connected {
@@ -321,18 +394,65 @@ async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
             json!({"t":"file.offer","id":"abc","name":"item","size":3,"drop":"send","batch":"batch","rel":"item","index":0,"count":1,"bytes":3}),
         ] {
             wire::send(&mut socket, &message).await.unwrap();
-            assert_eq!(session.next(kind(&message)), message);
+            if !dedicated || kind(&message) == "file.offer" {
+                assert_eq!(session.next(kind(&message)), message);
+            }
         }
-        session.send(json!({"t":"clip","text":"桌面文本"}));
+        let sent = if dedicated {
+            json!({"t":"file.refuse","id":"abc","why":"not_allowed"})
+        } else {
+            json!({"t":"clip","text":"桌面文本"})
+        };
+        session.send(sent.clone());
         loop {
             let response = wire::recv(&mut socket, true).await.unwrap();
             if response["t"] != "ping" {
-                assert_eq!(response["text"], "桌面文本");
+                assert_eq!(response, sent);
                 break;
             }
         }
         host.stop();
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn phone_listener_rejects_wrong_route_or_platform_before_pairing() {
+    let id = "a2".repeat(16);
+    for (ip, claimed, os) in [
+        (Ipv4Addr::LOCALHOST, "b3".repeat(16), "android"),
+        (Ipv4Addr::LOCALHOST, id.clone(), "mac"),
+        (Ipv4Addr::new(192, 168, 1, 12), id.clone(), "ios"),
+    ] {
+        let host = EndPoint::listen("Desktop", Some(PhoneTarget { id: id.clone(), ip }));
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port);
+        let (mut socket, _) = wire::dial(address, None).await.unwrap();
+        wire::send(
+            &mut socket,
+            &json!({"t":"pair.start","v":1,"id":claimed,"os":os,"commit":"ac".repeat(32)}),
+        )
+        .await
+        .unwrap();
+        let error = wire::recv(&mut socket, false).await.unwrap_err();
+        assert_eq!(error.to_string(), "对方拒绝了配对");
+        host.stop();
+    }
+}
+
+#[test]
+fn saved_phone_is_reported_until_explicitly_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "a2".repeat(16);
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .remember(&id, |p| p.token_hash = Some([7; 32]))
+        .unwrap();
+    let local = store.id().to_owned();
+    drop(store);
+    assert_eq!(phone_pair(dir.path(), false).unwrap().unwrap().id, id);
+    assert!(phone_pair(dir.path(), true).unwrap().is_none());
+    let store = Store::open(dir.path()).unwrap();
+    assert!(store.peer().is_none());
+    assert_eq!(store.id(), local);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -358,6 +478,7 @@ async fn candidate_must_prove_both_certificate_and_welcome_before_address_change
         let (events, rx) = flume::bounded(16);
         let mut worker = Worker {
             name: "guest".into(),
+            phone: None,
             recovery: Recovery::new(&store, true),
             store,
             attempts: Attempts::default(),

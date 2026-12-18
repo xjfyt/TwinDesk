@@ -15,11 +15,21 @@ use tokio::time::Instant;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub rtt_ms: Option<u64>,
-    /// Nearest-rank P95 of authenticated heartbeat replies in the last minute.
+    /// Smoothed absolute differences between successive authenticated RTT samples.
+    pub jitter_ms: Option<u64>,
+    /// Age of the oldest unanswered heartbeat. This is not a loss percentage.
+    pub pending_ms: Option<u64>,
+    /// Session-local congestion state: 0 unrestricted, 1 constrained, 2 congested.
+    pub pressure: u8,
+    pub pressure_secs: u64,
+    /// Nearest-rank quantiles of authenticated heartbeat replies in the last minute.
+    pub rtt_p50_ms: Option<u64>,
     pub rtt_p95_ms: Option<u64>,
     pub rtt_samples: usize,
     /// Highest observed input queue occupancy before dequeue during this interval.
     pub input_peak: usize,
+    /// Includes intervals when the view was too busy to receive a sample.
+    pub input_peak_60s: usize,
     pub tx_bps: u64,
     pub rx_bps: u64,
     pub tx_bytes: u64,
@@ -42,9 +52,14 @@ pub(super) struct Traffic {
     tx: AtomicU64,
     rx: AtomicU64,
     file: AtomicU8,
+    pressure: AtomicU8,
 }
 
 impl Traffic {
+    pub fn pressure(&self) -> u8 {
+        self.pressure.load(Relaxed)
+    }
+
     pub fn wss(&self, sending: bool, len: usize, kind: &str) {
         self.record(sending, len);
         match kind {
@@ -70,6 +85,7 @@ pub(super) struct Heartbeat {
     pending: RefCell<VecDeque<(u64, Instant)>>,
     history: RefCell<VecDeque<(Instant, u64)>>,
     latest: std::cell::Cell<Option<(Instant, u64)>>,
+    jitter: std::cell::Cell<Option<u64>>,
 }
 
 impl Heartbeat {
@@ -89,6 +105,14 @@ impl Heartbeat {
             pending.drain(..=i);
             if elapsed < SILENCE {
                 let ms = elapsed.as_millis() as u64;
+                if let Some(previous) = self.rtt() {
+                    let delta = previous.abs_diff(ms);
+                    self.jitter.set(Some(
+                        self.jitter.get().map_or(delta, |j| (3 * j + delta + 2) / 4),
+                    ));
+                } else {
+                    self.jitter.set(None);
+                }
                 self.latest.set(Some((now, ms)));
                 let mut history = self.history.borrow_mut();
                 if history.len() >= 60 {
@@ -99,7 +123,7 @@ impl Heartbeat {
         }
     }
 
-    fn percentile(&self, now: Instant) -> (Option<u64>, usize) {
+    fn percentiles(&self, now: Instant) -> (Option<u64>, Option<u64>, usize) {
         let history = self.history.borrow();
         let mut samples = [0u64; 60];
         let mut count = 0;
@@ -111,11 +135,11 @@ impl Heartbeat {
             count += 1;
         }
         if count == 0 {
-            return (None, 0);
+            return (None, None, 0);
         }
-        let index = (count * 95usize).div_ceil(100) - 1;
-        let (_, value, _) = samples[..count].select_nth_unstable(index);
-        (Some(*value), count)
+        samples[..count].sort_unstable();
+        let rank = |p: usize| Some(samples[(count * p).div_ceil(100) - 1]);
+        (rank(50), rank(95), count)
     }
 
     fn rtt(&self) -> Option<u64> {
@@ -126,20 +150,77 @@ impl Heartbeat {
     }
 }
 
+// A single strong signal can slow bulk traffic. Recover one step only after
+// three fresh replies, never on a timer with no evidence of recovery.
+#[derive(Default)]
+struct Pressure {
+    level: u8,
+    healthy: u8,
+    last_reply: Option<Instant>,
+    limited: Duration,
+}
+
+impl Pressure {
+    fn sample(&mut self, beat: &Heartbeat, pending: u64, peak: usize, interval: Duration) {
+        if self.level != 0 {
+            self.limited += interval;
+        }
+        let reply = beat.latest.get().map(|(at, _)| at);
+        let fresh = reply != self.last_reply;
+        self.last_reply = reply;
+        let rtt = beat.rtt().unwrap_or_default();
+        let jitter = beat.rtt().and(beat.jitter.get()).unwrap_or_default();
+        // Keep a stable long-distance link usable. Use short-term queueing
+        // above the recent floor, not the rolling P95, for rapid recovery.
+        let floor = beat
+            .history
+            .borrow()
+            .iter()
+            .rev()
+            .take(20)
+            .map(|(_, ms)| *ms)
+            .min()
+            .unwrap_or(rtt);
+        let excess = rtt.saturating_sub(floor);
+        let level = if peak >= 32 || pending >= 1800 || rtt >= 500 || excess >= 220 || jitter >= 130
+        {
+            2
+        } else if peak >= 12 || pending >= 1100 || rtt >= 250 || excess >= 65 || jitter >= 35 {
+            1
+        } else {
+            0
+        };
+        if level >= self.level {
+            self.level = level;
+            self.healthy = 0;
+        } else if fresh && pending < 1000 {
+            self.healthy += 1;
+            if self.healthy == 3 {
+                self.level -= 1;
+                self.healthy = 0;
+            }
+        }
+    }
+}
+
 pub(super) struct Sampler {
+    pressure: Pressure,
     last: Instant,
     tx: u64,
     rx: u64,
     pub input_peak: usize,
+    peaks: VecDeque<(Instant, usize)>,
 }
 
 impl Sampler {
     pub fn new() -> Self {
         Self {
+            pressure: Pressure::default(),
             last: Instant::now(),
             tx: 0,
             rx: 0,
             input_peak: 0,
+            peaks: VecDeque::new(),
         }
     }
 
@@ -156,7 +237,20 @@ impl Sampler {
         fast_files: Option<&str>,
     ) {
         let now = Instant::now();
-        let secs = (now - self.last).as_secs_f64();
+        let interval = now - self.last;
+        let pending_ms = beat
+            .pending
+            .borrow()
+            .front()
+            .map(|(_, at)| (now - *at).as_millis() as u64);
+        self.pressure.sample(
+            beat,
+            pending_ms.unwrap_or_default(),
+            self.input_peak,
+            interval,
+        );
+        traffic.pressure.store(self.pressure.level, Relaxed);
+        let secs = interval.as_secs_f64();
         self.last = now;
         let (udp_tx, udp_rx, input_udp) = lane.map(Lane::stats).unwrap_or_default();
         let tx_bytes = traffic.tx.load(Relaxed) + udp_tx;
@@ -165,6 +259,25 @@ impl Sampler {
         let rx_bps = ((rx_bytes - self.rx) as f64 / secs).round() as u64;
         self.tx = tx_bytes;
         self.rx = rx_bytes;
+        let input_peak = std::mem::take(&mut self.input_peak);
+        // Only keep non-zero peaks that can still become the rolling maximum.
+        while self
+            .peaks
+            .front()
+            .is_some_and(|(at, _)| now - *at >= Duration::from_secs(60))
+        {
+            self.peaks.pop_front();
+        }
+        if input_peak != 0 {
+            while self
+                .peaks
+                .back()
+                .is_some_and(|(_, peak)| *peak <= input_peak)
+            {
+                self.peaks.pop_back();
+            }
+            self.peaks.push_back((now, input_peak));
+        }
         // Never accumulate obsolete samples behind connection or pairing events.
         if events.is_empty() {
             let path = traffic.file.load(Relaxed);
@@ -174,12 +287,18 @@ impl Sampler {
                 FX2 => Some("fx2"),
                 _ => None,
             };
-            let (rtt_p95_ms, rtt_samples) = beat.percentile(now);
+            let (rtt_p50_ms, rtt_p95_ms, rtt_samples) = beat.percentiles(now);
             let _ = events.try_send(Event::Stats(Stats {
+                rtt_p50_ms,
                 rtt_p95_ms,
                 rtt_samples,
-                input_peak: std::mem::take(&mut self.input_peak),
+                input_peak,
+                input_peak_60s: self.peaks.front().map_or(0, |&(_, peak)| peak),
                 rtt_ms: beat.rtt(),
+                jitter_ms: beat.rtt().and(beat.jitter.get()),
+                pending_ms,
+                pressure: self.pressure.level,
+                pressure_secs: self.pressure.limited.as_secs(),
                 tx_bps,
                 rx_bps,
                 tx_bytes,
@@ -200,6 +319,91 @@ impl Sampler {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn congested_writer_survives_interruption_and_preserves_file_order() {
+        use super::super::schedule::Writer;
+        use serde_json::json;
+        let (tx, rx) = flume::bounded(4);
+        let traffic = Traffic::default();
+        traffic.pressure.store(2, Relaxed);
+        let mut writer = Writer::default();
+        let part = |seq| json!({"t":"folder.chunk","seq":seq});
+        // Put the slot well in the future so this assertion does not
+        // depend on CI scheduling latency. Recovery below cancels it.
+        writer.sent(&part(0), 65536, Instant::now() + Duration::from_secs(10), 2);
+        tx.send(part(1)).unwrap();
+        // Poll the bulk arm, then let a key release interrupt its wait.
+        tokio::select! {
+            biased;
+            _ = writer.next(&rx, &traffic) => panic!("bulk bypassed pacing"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(rx.is_empty());
+        assert!(!writer.ready(&rx, &traffic));
+        tx.send(part(2)).unwrap();
+        let text = json!({"t":"clip","text":"hello"});
+        tx.send(text.clone()).unwrap();
+        assert_eq!(writer.next(&rx, &traffic).await.unwrap(), text);
+        traffic.pressure.store(0, Relaxed);
+        assert_eq!(writer.next(&rx, &traffic).await.unwrap(), part(1));
+        assert_eq!(writer.next(&rx, &traffic).await.unwrap(), part(2));
+    }
+
+    #[test]
+    fn pressure_tracks_fresh_replies_not_repeated_samples_or_old_peaks() {
+        let mut pressure = Pressure::default();
+        let beat = Heartbeat::default();
+        let sample = Duration::from_secs(1);
+        let mut instant = Instant::now();
+        let mut reply = |ms| {
+            instant += Duration::from_millis(10);
+            beat.latest.set(Some((instant, ms)));
+            beat.history.borrow_mut().push_back((instant, ms));
+        };
+        reply(8);
+        pressure.sample(&beat, 0, 0, sample);
+        assert_eq!(pressure.level, 0);
+        reply(85);
+        pressure.sample(&beat, 0, 0, sample);
+        assert_eq!(pressure.level, 1);
+        pressure.sample(&beat, 1900, 0, sample);
+        assert_eq!(pressure.level, 2);
+        for _ in 0..4 {
+            pressure.sample(&beat, 0, 0, sample);
+        }
+        assert_eq!(pressure.level, 2);
+        for expected in [2, 2, 1, 1, 1, 0] {
+            reply(8);
+            pressure.sample(&beat, 0, 0, sample);
+            assert_eq!(pressure.level, expected);
+        }
+        assert_eq!(pressure.limited.as_secs(), 11);
+        pressure.sample(&beat, 0, 36, sample);
+        assert_eq!(pressure.level, 2);
+    }
+
+    #[test]
+    fn invalid_heartbeat_cannot_change_pressure_and_busy_ui_cannot_block_it() {
+        let mut sampler = Sampler::new();
+        let (events, _rx) = flume::bounded(1);
+        events.try_send(Event::Status("busy".into())).unwrap();
+        let traffic = Traffic::default();
+        let beat = Heartbeat::default();
+        let now = Instant::now();
+        beat.pending
+            .borrow_mut()
+            .push_back((12, now - Duration::from_secs(2)));
+        beat.pong(99);
+        assert_eq!(beat.rtt(), None);
+        sampler.publish(&events, &traffic, &beat, None, None);
+        assert_eq!(traffic.pressure(), 2);
+        beat.pong(12);
+        beat.ping(13);
+        beat.pong(13);
+        assert!(beat.jitter.get().unwrap() >= 1900);
+        assert!(beat.pending.borrow().is_empty());
+    }
+
     #[test]
     fn percentile_uses_valid_fresh_samples_only() {
         let beat = Heartbeat::default();
@@ -210,8 +414,41 @@ mod tests {
             history.push_back((now, ms));
         }
         drop(history);
-        assert_eq!(beat.percentile(now), (Some(19), 20));
-        assert_eq!(beat.percentile(now + Duration::from_secs(60)), (None, 0));
+        assert_eq!(beat.percentiles(now), (Some(10), Some(19), 20));
+        assert_eq!(
+            beat.percentiles(now + Duration::from_secs(60)),
+            (None, None, 0)
+        );
+    }
+
+    #[test]
+    fn queue_peak_survives_skipped_updates_and_expires() {
+        let mut sampler = Sampler::new();
+        let (events, rx) = flume::bounded(1);
+        let sample = |sampler: &mut Sampler, peak| {
+            sampler.input_peak = peak;
+            sampler.publish(
+                &events,
+                &Traffic::default(),
+                &Heartbeat::default(),
+                None,
+                None,
+            );
+        };
+        events.try_send(Event::Status("busy".into())).unwrap();
+        sample(&mut sampler, 61);
+        assert!(matches!(rx.try_recv(), Ok(Event::Status(_))));
+        sample(&mut sampler, 3);
+        let Event::Stats(s) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((s.input_peak, s.input_peak_60s), (3, 61));
+        sampler.peaks.front_mut().unwrap().0 -= Duration::from_secs(60);
+        sample(&mut sampler, 0);
+        let Event::Stats(s) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((s.input_peak, s.input_peak_60s), (0, 3));
     }
 
     #[test]
