@@ -5,6 +5,7 @@ pub mod device;
 mod history;
 #[cfg(windows)]
 mod machine;
+pub mod media;
 mod settings;
 #[cfg(target_os = "macos")]
 mod unlock;
@@ -18,6 +19,8 @@ pub use history::{History, Progress, Transfer, size as transfer_size};
 #[cfg(windows)]
 pub use machine::run_machine;
 pub use settings::{Preferences, RETURN_KEYS};
+#[cfg(any(target_os = "macos", windows))]
+pub use twindesk_clipboard::publish_files;
 pub use twindesk_clipboard::recent;
 pub use twindesk_files::folders;
 
@@ -30,6 +33,7 @@ use std::{
 use twindesk_core::Mode;
 use twindesk_input::professional;
 pub use twindesk_input::professional::{Operation as ProOperation, Status as ProStatus};
+pub use twindesk_input::{Bluetooth, Controls, InputAction};
 use twindesk_session::{
     discovery::{self, Nearby},
     link,
@@ -44,6 +48,7 @@ pub struct View {
     pub pairing_loaded: bool,
     pub stats: link::Stats,
     pub device: device::View,
+    pub media: media::View,
     pub folders: folders::View,
     pub recent: recent::View,
     pub already_running: bool,
@@ -61,6 +66,7 @@ pub struct View {
     pub peer: Option<String>,
     pub session: u64,
     pub mode: Mode,
+    pub controls: Controls,
     pub input: String,
     pub clipboard: String,
     pub files: String,
@@ -84,12 +90,14 @@ pub struct View {
 impl View {
     fn reset_session(&mut self) {
         self.stats = Default::default();
+        self.media = Default::default();
         self.device = Default::default();
         self.folders = Default::default();
         self.recent = Default::default();
         self.peer = None;
         self.code = None;
         self.mode = Mode::Home;
+        self.controls = Controls::default();
         self.via_service = false;
         self.can_drag_to_peer = false;
         self.last_received = None;
@@ -116,9 +124,14 @@ pub struct Unlock {
 }
 
 pub enum Action {
+    Input(InputAction),
+    Handoff(Option<String>),
     Device(device::Action),
+    Media(media::Action),
     Folders(folders::Action),
     Recent(recent::Action),
+    #[cfg(windows)]
+    Recall(u64, u64, Sender<Result<u64, &'static str>>),
     #[cfg(target_os = "macos")]
     TouchId(Option<String>),
     #[cfg(target_os = "macos")]
@@ -277,6 +290,16 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn start() -> Self {
+        Self::start_worker(false)
+    }
+
+    /// Independently paired file channel. No system input, clipboard,
+    /// device actions, login service, discovery or media workers.
+    pub fn start_file_peer() -> Self {
+        Self::start_worker(true)
+    }
+
+    fn start_worker(companion: bool) -> Self {
         let (commands, rx) = flume::bounded(32);
         let (changed, updates) = flume::bounded(1);
         let (history_dirty, dirty) = flume::bounded(1);
@@ -290,7 +313,7 @@ impl Runtime {
             history_dirty,
         };
         let worker = thread::spawn(move || {
-            if let Err(e) = supervise(rx, dirty, &bus) {
+            if let Err(e) = supervise(rx, dirty, &bus, companion) {
                 bus.edit(|v| {
                     v.already_running = matches!(
                         e.downcast_ref::<std::fs::TryLockError>(),
@@ -355,9 +378,21 @@ fn clear_grants(dir: &std::path::Path, prefs: &mut Preferences, state: &State) -
     true
 }
 
-fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) -> Result<()> {
-    let (dir, _lock) = settings::profile()?;
+fn supervise(
+    commands: Receiver<Command>,
+    dirty: Receiver<()>,
+    state: &State,
+    companion: bool,
+) -> Result<()> {
+    let (dir, _lock) = settings::profile(companion)?;
     let mut prefs = Preferences::load(&dir)?;
+    if companion {
+        prefs.clipboard = false;
+        prefs.file_clipboard = false;
+        prefs.receive_files = false;
+        prefs.save_history = false;
+        prefs.auto_reconnect = false;
+    }
     let clear_recent = || {
         if recent::remove_saved(&dir).is_err() {
             state.warn("无法删除加密剪贴板记录，请检查配置目录权限");
@@ -379,7 +414,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
             state.warn("无法更新本机传输记录，请检查配置目录权限");
         }
     };
-    if cfg!(windows) {
+    if cfg!(windows) && !companion {
         let status = professional::run(ProOperation::Refresh);
         state.edit(|v| v.professional = status);
     }
@@ -388,10 +423,19 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
         .or_else(|| hostname::get().ok()?.into_string().ok())
         .unwrap_or_default();
     let name = twindesk_session::display_name(&device_name, "TwinDesk");
-    let port = std::env::var("TWINDESK_PORT")
-        .unwrap_or_else(|_| "47800".into())
-        .parse()
-        .context("无效的 TWINDESK_PORT")?;
+    let name = if companion {
+        twindesk_session::display_name(&format!("{name} · Files"), "TwinDesk Files")
+    } else {
+        name
+    };
+    let port = if companion {
+        0
+    } else {
+        std::env::var("TWINDESK_PORT")
+            .unwrap_or_else(|_| "47800".into())
+            .parse()
+            .context("无效的 TWINDESK_PORT")?
+    };
     let helper_installed = settings::helper().is_file();
     state.edit(|v| {
         v.settings = prefs.clone();
@@ -416,7 +460,10 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
     let mut generation = 0;
     let mut pending_service = None::<(ProOperation, std::time::Instant)>;
     let mut code = None;
-    let resume = twindesk_files::ResumeStore::default();
+    let resume = twindesk_files::ResumeStore::load(&dir).unwrap_or_else(|_| {
+        state.warn("无法载入上次文件传输，请检查配置目录");
+        Default::default()
+    });
     let mut flush = None;
     enum Next {
         Ui(Command),
@@ -468,6 +515,9 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                 });
             }
             Next::Ui(cmd) => match cmd {
+                Command::Professional(_) | Command::Save(..) if companion => {
+                    state.warn("文件连接仅允许传输操作");
+                }
                 Command::Professional(op) => {
                     let connected = {
                         let v = state.view.lock().unwrap();
@@ -699,7 +749,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                         v.identity = id.clone();
                         v.connection = "等待连接".into()
                     });
-                    if listener.is_none() {
+                    if !companion && listener.is_none() {
                         let (name, watch, bus) = (name.clone(), watch.clone(), state.clone());
                         let reconnect = control.clone();
                         listener = Some(thread::spawn(move || {
@@ -789,6 +839,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                     });
                     active = Some(Active::start(
                         active::Session {
+                            companion,
                             profile: dir.clone(),
                             local_id: own_id.clone(),
                             peer_id: id,
@@ -829,7 +880,9 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
     if !prefs.recent.save {
         clear_recent();
     }
-    resume.clear();
+    if resume.shutdown(&dir).is_err() {
+        state.warn("无法保存文件传输断点，请检查配置目录空间");
+    }
     if flush.is_some() || !dirty.is_empty() {
         save_history();
     }
@@ -844,6 +897,62 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_ignores_desktop_messages_and_refuses_incoming_files() {
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+        let profile = tempfile::tempdir().unwrap();
+        let prefs = Preferences {
+            directory: profile.path().to_owned(),
+            receive_files: true,
+            clipboard: true,
+            ..Default::default()
+        };
+        let state = State {
+            view: Arc::new(Mutex::new(View::default())),
+            changed: flume::bounded(1).0,
+            history_dirty: flume::bounded(1).0,
+        };
+        let (incoming, rx) = flume::bounded(8);
+        let (tx, outgoing) = flume::bounded(16);
+        let active = Active::start(
+            active::Session {
+                companion: true,
+                profile: profile.path().to_owned(),
+                local_id: "local".into(),
+                peer_id: "peer".into(),
+                resume: Default::default(),
+                #[cfg(any(target_os = "macos", windows))]
+                lan: true,
+            },
+            prefs,
+            state,
+            tx,
+            rx,
+        );
+        for message in [
+            json!({"t":"device.hello","desktop":1}),
+            json!({"t":"media.hello","desktop":1}),
+            json!({"t":"clip","text":"ignored"}),
+            json!({"t":"file.offer","id":"probe","name":"item","size":3}),
+        ] {
+            incoming.send(message).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let msg = outgoing.recv_deadline(deadline).unwrap();
+            let kind = msg["t"].as_str().unwrap();
+            assert!(kind.starts_with("file.") || kind.starts_with("files."));
+            if kind == "file.refuse" {
+                assert_eq!(msg["id"], "probe");
+                break;
+            }
+        }
+        drop(active);
+        assert!(outgoing.is_disconnected());
+        assert_eq!(std::fs::read_dir(profile.path()).unwrap().count(), 0);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -871,6 +980,7 @@ mod tests {
         let (tx, outgoing) = flume::bounded(32);
         let active = Active::start(
             active::Session {
+                companion: false,
                 profile: profile.path().to_owned(),
                 local_id: "one".into(),
                 peer_id: "two".into(),

@@ -72,6 +72,7 @@ pub struct Preferences {
     pub send_files: bool,
     pub receive_files: bool,
     pub edge_drag: bool,
+    pub history_shortcut: bool,
     pub file_shortcuts: bool,
     // Existing profiles never opted in to sending ordinary file copies.
     #[serde(default)]
@@ -141,6 +142,7 @@ impl Default for Preferences {
             send_files: true,
             receive_files: directory.is_absolute(),
             edge_drag: !cfg!(target_os = "linux"),
+            history_shortcut: false,
             file_shortcuts: false,
             file_clipboard: true,
             directory,
@@ -321,8 +323,11 @@ pub(crate) fn profile_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub(crate) fn profile() -> Result<(PathBuf, File)> {
-    let dir = profile_dir()?;
+pub(crate) fn profile(companion: bool) -> Result<(PathBuf, File)> {
+    let mut dir = profile_dir()?;
+    if companion {
+        dir.push("file-peer");
+    }
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -343,6 +348,39 @@ pub(crate) fn profile() -> Result<(PathBuf, File)> {
     lock.try_lock()
         .context("此配置目录正在被另一个 TwinDesk 实例使用")?;
     Ok((dir, lock))
+}
+
+pub(crate) fn helper() -> PathBuf {
+    if let Some(path) = env::var_os("TWINDESK_HELPER")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return path;
+    }
+    let name = if cfg!(windows) {
+        "macshare-winhelper.exe"
+    } else if cfg!(target_os = "linux") {
+        "macshare-linuxhelper"
+    } else {
+        "macshare-helper"
+    };
+    let Ok(exe) = env::current_exe() else {
+        return PathBuf::new();
+    };
+    let Some(bin) = exe.parent() else {
+        return PathBuf::new();
+    };
+    let bundled = bin.join("helpers").join(name);
+    if !bundled.exists()
+        && matches!(
+            bin.file_name().and_then(|n| n.to_str()),
+            Some("debug" | "release")
+        )
+        && let Some(target) = bin.parent()
+    {
+        return target.join("helpers").join(name);
+    }
+    bundled
 }
 
 #[cfg(test)]
@@ -406,37 +444,4 @@ mod tests {
             "{not json"
         );
     }
-}
-
-pub(crate) fn helper() -> PathBuf {
-    if let Some(path) = env::var_os("TWINDESK_HELPER")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        return path;
-    }
-    let name = if cfg!(windows) {
-        "macshare-winhelper.exe"
-    } else if cfg!(target_os = "linux") {
-        "macshare-linuxhelper"
-    } else {
-        "macshare-helper"
-    };
-    let Ok(exe) = env::current_exe() else {
-        return PathBuf::new();
-    };
-    let Some(bin) = exe.parent() else {
-        return PathBuf::new();
-    };
-    let bundled = bin.join("helpers").join(name);
-    if !bundled.exists()
-        && matches!(
-            bin.file_name().and_then(|n| n.to_str()),
-            Some("debug" | "release")
-        )
-        && let Some(target) = bin.parent()
-    {
-        return target.join("helpers").join(name);
-    }
-    bundled
 }

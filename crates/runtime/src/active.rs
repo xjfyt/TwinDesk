@@ -5,7 +5,7 @@
 use super::unlock;
 #[cfg(windows)]
 use super::unlock_host as unlock;
-use super::{Action, Preferences, State, device, folders, history::Meter, settings};
+use super::{Action, Preferences, State, device, folders, history::Meter, media, settings};
 use anyhow::{Result, ensure};
 use flume::{Receiver, Sender};
 use serde_json::Value;
@@ -21,6 +21,7 @@ use twindesk_files as files;
 use twindesk_input as input;
 
 pub(super) struct Session {
+    pub companion: bool,
     pub profile: std::path::PathBuf,
     pub local_id: String,
     pub peer_id: String,
@@ -113,6 +114,7 @@ struct Router {
     input: Port<input::Command, input::Event>,
     clip: Port<clip::Command, clip::Event>,
     folders: Port<folders::Command, folders::View>,
+    media: Port<media::Command, media::View>,
     device: Port<device::Command, device::View>,
     files: Port<files::Command, files::Event>,
     drag: Port<drag::Command, drag::Event>,
@@ -137,6 +139,8 @@ impl Router {
         }
         if t.starts_with("folder.") {
             self.folders.push(folders::Command::Wire(m))
+        } else if t.starts_with("media.") {
+            self.media.push(media::Command::Wire(m))
         } else if t.starts_with("device.") || t.starts_with("notify.") {
             self.device.push(device::Command::Wire(m))
         } else if t.starts_with("k.") || t.starts_with("kvm.") || matches!(t, "ping" | "pong") {
@@ -246,10 +250,12 @@ impl Router {
                     }
                     self.mode = mode;
                     self.drag.push(drag::Command::Mode(mode))?;
+                    self.media.push(media::Command::Mode(mode))?;
                     state.edit(|v| v.mode = mode);
                 }
             }
             input::Event::Status(text) => state.edit(|v| v.input = text),
+            input::Event::Controls(controls) => state.edit(|v| v.controls = controls),
             #[cfg(windows)]
             input::Event::Service(on) => {
                 state.edit(|v| v.via_service = on);
@@ -277,6 +283,7 @@ impl Router {
 enum Next {
     Folders(folders::View),
     Device(device::View),
+    Media(media::View),
     Stop,
     Failed,
     Request(Request),
@@ -295,6 +302,9 @@ fn serve(
     incoming: Receiver<Value>,
     requests: Receiver<Request>,
 ) -> Result<()> {
+    if session.companion {
+        return serve_files(session, prefs, state, outgoing, incoming, requests);
+    }
     thread::scope(|scope| {
         let input = worker(scope, 256, |cmd, e| {
             #[cfg(windows)]
@@ -349,6 +359,7 @@ fn serve(
             #[cfg(any(target_os = "macos", windows))]
             unlock,
             input,
+            media: worker(scope, 8, |cmd, e| media::run(cmd, e, outgoing.clone())),
             device: worker(scope, 16, |cmd, e| {
                 device::run(prefs.device.clone(), device_peer, cmd, e, outgoing.clone())
             }),
@@ -408,6 +419,9 @@ fn serve(
                 .recv(&router.folders.events, |v| {
                     v.map(Next::Folders).unwrap_or(Next::Failed)
                 })
+                .recv(&router.media.events, |v| {
+                    v.map(Next::Media).unwrap_or(Next::Failed)
+                })
                 .recv(&router.device.events, |v| {
                     v.map(Next::Device).unwrap_or(Next::Failed)
                 })
@@ -424,10 +438,31 @@ fn serve(
                 }
                 Next::Request(Request::Act(action, reset)) => match action {
                     Action::Folders(action) => {
-                        router.folders.push(folders::Command::Act(action))?
+                        if router.mode == Mode::Home
+                            || !matches!(action, folders::Action::Mount(true))
+                        {
+                            router.folders.push(folders::Command::Act(action))?
+                        }
+                    }
+                    Action::Media(action) => router.media.push(media::Command::Act(action))?,
+                    Action::Handoff(url) => {
+                        if router.mode == Mode::Home {
+                            router.device.push(device::Command::Handoff(url))?;
+                        }
                     }
                     Action::Device(action) => router.device.push(device::Command::Act(action))?,
                     Action::Recent(action) => router.clip.push(clip::Command::Recent(action))?,
+                    #[cfg(windows)]
+                    Action::Recall(id, sequence, reply) => {
+                        if router.mode == Mode::Home
+                            && router.settings.history_shortcut
+                            && router.settings.clipboard
+                        {
+                            router
+                                .clip
+                                .push(clip::Command::Recall(id, sequence, reply))?;
+                        }
+                    }
                     #[cfg(target_os = "macos")]
                     Action::DeclineTouchId(rid) => {
                         if let Some(port) = &router.unlock
@@ -456,6 +491,7 @@ fn serve(
                         }
                     }
                     Action::Home => router.input.push(input::Command::Home)?,
+                    Action::Input(action) => router.input.push(input::Command::Local(action))?,
                     Action::PauseFiles(paused) => {
                         router.files.push(files::Command::Pause(paused))?
                     }
@@ -484,6 +520,7 @@ fn serve(
                 },
                 Next::Input(e) => router.handle_input(e, state)?,
                 Next::Folders(view) => state.edit(|v| v.folders = view),
+                Next::Media(view) => state.edit(|v| v.media = view),
                 Next::Device(view) => state.edit(|v| v.device = view),
                 Next::Clipboard(clip::Event::Files(paths)) => {
                     router.files.push(files::Command::AutoCopy(paths))?;
@@ -520,67 +557,138 @@ fn serve(
                             .push(clip::Command::SetFiles(paths, sequence, live))?;
                     }
                 }
-                Next::Files(e) => state.edit(|v| {
-                    v.files = match e {
-                        files::Event::SendState { active, paused } => {
-                            if v.paused != paused || !active {
-                                meters[0] = Meter::default();
-                            }
-                            v.sending = active;
-                            v.paused = paused;
-                            return;
-                        }
-                        files::Event::TransferState { sending, receiving } => {
-                            for (i, active) in [sending, receiving].into_iter().enumerate() {
-                                if !active {
-                                    v.progress[i] = None;
-                                    meters[i] = Meter::default();
-                                }
-                            }
-                            return;
-                        }
-                        files::Event::Paste(grant) => {
-                            v.paste = grant;
-                            return;
-                        }
-                        files::Event::Status(text) => text,
-                        files::Event::Progress {
-                            name,
-                            received,
-                            bytes,
-                            total,
-                        } => {
-                            let i = usize::from(received);
-                            let progress = meters[i].progress(name, bytes, total);
-                            let fraction = if total == 0 {
-                                1.
-                            } else {
-                                bytes.min(total) as f32 / total as f32
-                            };
-                            v.progress[i] = Some((progress, fraction));
-                            String::new()
-                        }
-                        files::Event::Completed {
-                            name,
-                            received,
-                            bytes,
-                        } => {
-                            meters[usize::from(received)] = Meter::default();
-                            v.progress[usize::from(received)] = None;
-                            v.completed(&name, received, bytes);
-                            if v.settings.save_history {
-                                let _ = state.history_dirty.try_send(());
-                            }
-                            return;
-                        }
-                        files::Event::Done(path) => {
-                            let message = format!("已接收：{}", path.display());
-                            v.last_received = Some(path);
-                            message
-                        }
-                        files::Event::ClipboardFiles(..) => return,
+                Next::Files(e) => file_event(state, &mut meters, e),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn file_event(state: &State, meters: &mut [Meter; 2], e: files::Event) {
+    state.edit(|v| {
+        v.files = match e {
+            files::Event::SendState { active, paused } => {
+                if v.paused != paused || !active {
+                    meters[0] = Meter::default();
+                }
+                v.sending = active;
+                v.paused = paused;
+                return;
+            }
+            files::Event::TransferState { sending, receiving } => {
+                for (i, active) in [sending, receiving].into_iter().enumerate() {
+                    if !active {
+                        v.progress[i] = None;
+                        meters[i] = Meter::default();
                     }
+                }
+                return;
+            }
+            files::Event::Paste(grant) => {
+                v.paste = grant;
+                return;
+            }
+            files::Event::Status(text) => text,
+            files::Event::Progress {
+                name,
+                received,
+                bytes,
+                total,
+            } => {
+                let i = usize::from(received);
+                let progress = meters[i].progress(name, bytes, total);
+                let fraction = if total == 0 {
+                    1.
+                } else {
+                    bytes.min(total) as f32 / total as f32
+                };
+                v.progress[i] = Some((progress, fraction));
+                String::new()
+            }
+            files::Event::Completed {
+                name,
+                received,
+                bytes,
+            } => {
+                meters[usize::from(received)] = Meter::default();
+                v.progress[usize::from(received)] = None;
+                v.completed(&name, received, bytes);
+                if v.settings.save_history {
+                    let _ = state.history_dirty.try_send(());
+                }
+                return;
+            }
+            files::Event::Done(path) => {
+                let message = format!("已接收：{}", path.display());
+                v.last_received = Some(path);
+                message
+            }
+            files::Event::ClipboardFiles(..) => return,
+        }
+    });
+}
+
+fn serve_files(
+    session: Session,
+    prefs: Preferences,
+    state: &State,
+    outgoing: Sender<Value>,
+    incoming: Receiver<Value>,
+    requests: Receiver<Request>,
+) -> Result<()> {
+    thread::scope(|scope| {
+        // Enforce the role here as well as at profile load. A future caller
+        // passing ordinary desktop preferences cannot grant receive access.
+        let settings = files::Settings {
+            receive: false,
+            copy: false,
+            paste: false,
+            auto_copy: false,
+            auto_paste: false,
+            ..prefs.files()
+        };
+        let files = worker(scope, 32, move |cmd, e| {
+            files::run_with_resume(settings, cmd, e, outgoing, session.resume, session.peer_id)
+        });
+        let mut meters = [Meter::default(), Meter::default()];
+        while !requests.is_disconnected() && !incoming.is_disconnected() {
+            let next = flume::Selector::new()
+                .recv(&requests, |v| v.map(Next::Request).unwrap_or(Next::Stop))
+                .recv(&incoming, |v| v.map(Next::Wire).unwrap_or(Next::Stop))
+                .recv(&files.events, |v| {
+                    v.map(Next::Files).unwrap_or(Next::Failed)
+                })
+                .wait();
+            match next {
+                Next::Stop => break,
+                Next::Failed => anyhow::bail!("文件连接已停止"),
+                Next::Wire(m) => {
+                    let t = m["t"].as_str().unwrap_or_default();
+                    if t.starts_with("files.") || t.starts_with("file.") {
+                        files.push(files::Command::Wire(m))?;
+                    }
+                }
+                Next::Files(files::Event::Completed { name, bytes, .. }) => state.edit(|v| {
+                    v.files = format!("已发送 {} · {}", name, crate::transfer_size(bytes));
+                    v.progress[0] = None;
+                    meters[0] = Meter::default();
                 }),
+                Next::Files(e) => file_event(state, &mut meters, e),
+                Next::Request(Request::Act(Action::Send(paths), _))
+                    if !paths.is_empty() && paths.len() <= 10000 =>
+                {
+                    files.push(files::Command::Send(paths))?
+                }
+                Next::Request(Request::Act(Action::PauseFiles(p), _)) => {
+                    files.push(files::Command::Pause(p))?
+                }
+                Next::Request(Request::Act(Action::CancelFiles, reset)) => {
+                    files.push(files::Command::Cancel)?;
+                    if let Some(epoch) = reset {
+                        files.push(files::Command::Rearm(epoch))?;
+                    }
+                }
+                _ => state.warn("此连接只支持发送文件"),
             }
         }
         Ok(())
