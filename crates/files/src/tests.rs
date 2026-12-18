@@ -68,6 +68,98 @@ impl Worker {
 }
 
 #[test]
+fn early_write_failure_skips_read_ahead_and_preserves_batch_and_queue() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), vec![0x41; 2 * 1024 * 1024]).unwrap();
+    fs::write(source.join("b"), "declined").unwrap();
+    fs::write(source.join("c"), "abc").unwrap();
+    fs::write(root.path().join("queued"), "next").unwrap();
+    let worker = Worker::start(root.path(), &ResumeStore::default(), "peer");
+    worker.command(Command::Send(vec![source.clone()]));
+    let first = worker.next("file.offer");
+    assert_eq!(first["count"], 3);
+    fs::write(source.join("new"), "never selected").unwrap();
+    worker.command(Command::Send(vec![root.path().join("queued")]));
+    worker.deliver(json!({"t":"file.accept", "id":first["id"]}));
+    assert_eq!(worker.next("file.chunk")["id"], first["id"]);
+    worker.deliver(json!({"t":"file.done","id":first["id"],"ok":false,"error":"write"}));
+    worker.wait_for(|e| matches!(e, Event::Status(s) if s.contains("对方保存文件失败")));
+    // Already dispatched frames cannot be recalled, but the source is
+    // retired before reaching its end and must not be read as the next file.
+    let second = loop {
+        let msg = worker.wire.recv_timeout(WAIT).unwrap();
+        if msg["t"] == "file.offer" {
+            break msg;
+        }
+        assert_eq!(msg["t"], "file.chunk");
+        assert_eq!(msg["id"], first["id"]);
+    };
+    assert_eq!(second["batch"], first["batch"]);
+    assert_eq!(second["index"], 1);
+    worker.deliver(json!({"t":"file.refuse","id":second["id"],"why":"busy"}));
+    let third = worker.next("file.offer");
+    assert_eq!(third["batch"], first["batch"]);
+    assert_eq!(third["rel"], "source/c");
+    assert_eq!(third["index"], 2);
+    worker.deliver(json!({"t":"file.done","id":first["id"],"ok":false}));
+    worker.deliver(json!({"t":"file.accept","id":third["id"]}));
+    let chunk = worker.next("file.chunk");
+    assert_eq!(chunk["id"], third["id"]);
+    assert_eq!(chunk["data"], "YWJj");
+    assert_eq!(worker.next("file.end")["id"], third["id"]);
+    worker.deliver(json!({"t":"file.done","id":third["id"],"ok":true}));
+    worker.wait_for(|e| matches!(e,Event::Status(s) if s.contains("2 个发送失败")));
+    let queued = worker.next("file.offer");
+    assert_ne!(queued["batch"], first["batch"]);
+    assert_eq!(queued["name"], "queued");
+    worker.stop();
+}
+
+#[test]
+fn refused_clipboard_batch_releases_queued_ordinary_send() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    fs::write(&source, "content").unwrap();
+    let worker = Worker::start(root.path(), &ResumeStore::default(), "peer");
+    worker.command(Command::Copy(vec![source.clone(), source.clone()]));
+    let manifest = worker.next("fclip.offer");
+    worker.deliver(json!({"t":"fclip.paste","id":manifest["id"]}));
+    let first = worker.next("file.offer");
+    worker.command(Command::Send(vec![source]));
+    worker.deliver(json!({"t":"file.refuse","id":first["id"],"why":"busy"}));
+    assert_eq!(worker.next("file.cancel")["stop"], true);
+    assert_eq!(worker.next("fclip.gone")["id"], manifest["id"]);
+    assert_eq!(worker.next("file.offer")["drop"], "send");
+    worker.stop();
+}
+
+#[test]
+fn full_ui_queue_preserves_the_latest_summary_without_stale_status_replay() {
+    let (events, rx) = flume::bounded(1);
+    let (wire, _out) = flume::bounded(1);
+    let mut output = Output::new(events);
+    output.status("first");
+    output.status("old");
+    output.status("summary");
+    output.flush(&wire, (false, false), (false, false)).unwrap();
+    rx.recv().unwrap();
+    output.flush(&wire, (false, false), (false, false)).unwrap();
+    assert!(matches!(rx.recv_timeout(WAIT).unwrap(), Event::Status(s) if s == "summary"));
+    output.status("first");
+    output.status("stale");
+    rx.recv().unwrap();
+    output.progress("new", false, 1, 2);
+    assert!(matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        Event::Progress { .. }
+    ));
+    output.flush(&wire, (false, false), (false, false)).unwrap();
+    assert!(rx.is_empty());
+}
+
+#[test]
 fn interrupted_batch_resumes_only_missing_bytes_with_fresh_ids_and_confirmed_history() {
     interrupted_batch(false, false);
 }

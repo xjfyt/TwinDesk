@@ -14,6 +14,7 @@ use flume::{Receiver, Sender, TrySendError};
 pub use resume::{ResumeEpoch, ResumeStore};
 use serde_json::Value;
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     path::PathBuf,
     time::{Duration, Instant},
@@ -119,6 +120,7 @@ fn identifier(v: &Value) -> Option<&str> {
 
 struct Output {
     events: Sender<Event>,
+    pending_status: RefCell<Option<Event>>,
     sent_state: (bool, bool),
     transferring: (bool, bool),
     paste: Option<Event>,
@@ -132,6 +134,7 @@ impl Output {
     fn new(events: Sender<Event>) -> Self {
         Self {
             events,
+            pending_status: RefCell::new(None),
             sent_state: (false, false),
             transferring: (false, false),
             paste: None,
@@ -143,16 +146,27 @@ impl Output {
     }
 
     fn status(&self, text: impl Into<String>) {
-        let _ = self.events.try_send(Event::Status(text.into()));
+        // A burst of small files can fill the UI channel just before the
+        // failure summary. Keep only the latest status, never block the link.
+        *self.pending_status.borrow_mut() = match self.events.try_send(Event::Status(text.into())) {
+            Err(TrySendError::Full(event)) => Some(event),
+            _ => None,
+        };
     }
 
     fn progress(&self, name: &str, received: bool, bytes: u64, total: u64) {
-        let _ = self.events.try_send(Event::Progress {
-            name: name.to_owned(),
-            received,
-            bytes,
-            total,
-        });
+        if self
+            .events
+            .try_send(Event::Progress {
+                name: name.to_owned(),
+                received,
+                bytes,
+                total,
+            })
+            .is_ok()
+        {
+            self.pending_status.take();
+        }
     }
 
     fn complete(&mut self, name: String, received: bool, bytes: u64) {
@@ -220,6 +234,11 @@ impl Output {
                 self.completed.push_front(event);
                 break;
             }
+        }
+        if let Some(event) = self.pending_status.take()
+            && let Err(TrySendError::Full(event)) = self.events.try_send(event)
+        {
+            *self.pending_status.get_mut() = Some(event);
         }
         if self.wire.len() > 3 * MAX_FILES {
             bail!("文件传输响应队列已满");
@@ -363,6 +382,7 @@ pub fn run_with_resume(
                 select = select.recv(source, Input::Source);
             }
             if output.completed.is_empty()
+                && output.pending_status.get_mut().is_none()
                 && output.paste.is_none()
                 && output.clipboard.is_none()
                 && output.sent_state == state

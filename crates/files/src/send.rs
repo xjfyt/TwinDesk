@@ -5,7 +5,10 @@ use std::{
     collections::{HashSet, VecDeque},
     fs, io,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -307,7 +310,12 @@ enum Answer {
     Send(Option<(u64, String)>),
 }
 
-fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<Answer>) {
+fn produce(
+    work: Work,
+    updates: Sender<Update>,
+    accepted: Receiver<Answer>,
+    skip_before: Arc<AtomicUsize>,
+) {
     let retrying = matches!(work, Work::Resume(_));
     let (plan, start) = match work {
         Work::Paths(paths) => match Plan::build(paths, &updates) {
@@ -340,6 +348,13 @@ fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<Answer>) {
             Ok(Answer::Skip) => continue,
             _ => return,
         };
+        // The receiver may fail to create/write this file while its first
+        // frames are still in flight. Stop reading without restarting the
+        // batch, re-enumerating its directory, or consuming the next accept.
+        let active = || !updates.is_disconnected() && index >= skip_before.load(Ordering::Relaxed);
+        if !active() {
+            continue;
+        }
         let result = paths::open_source(&source.path, source.size).and_then(|file| {
             if retrying && source.modified.is_none() {
                 return Err(io::Error::other("无法验证源文件版本"));
@@ -352,8 +367,11 @@ fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<Answer>) {
                 prefix
                     .as_ref()
                     .map(|(bytes, digest)| (*bytes, digest.as_str())),
-                || !updates.is_disconnected(),
+                active,
                 |frame| {
+                    if !active() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
                     // A same-size edit during a long hold could otherwise yield
                     // a valid hash of a mixture of two versions.
                     if matches!(frame, Frame::End { .. }) {
@@ -366,6 +384,7 @@ fn produce(work: Work, updates: Sender<Update>, accepted: Receiver<Answer>) {
             )
         });
         if result.is_err()
+            && active()
             && updates
                 .send(Update::Error("读取失败或源文件已更改"))
                 .is_err()
@@ -390,6 +409,7 @@ struct Batch {
     kind: &'static str,
     updates: Receiver<Update>,
     accepted: Sender<Answer>,
+    skip_before: Arc<AtomicUsize>,
     retry: Option<Retry>,
     phase: Phase,
     file: Option<Offer>,
@@ -414,15 +434,18 @@ impl Batch {
         };
         let (tx, updates) = flume::bounded(2);
         let (accepted, rx) = flume::bounded(1);
+        let skip_before = Arc::new(AtomicUsize::new(0));
+        let reader_skip = skip_before.clone();
         thread::Builder::new()
             .name("twindesk-files-read".into())
-            .spawn(move || produce(work, tx, rx))?;
+            .spawn(move || produce(work, tx, rx, reader_skip))?;
         Ok(Self {
             id,
             cont,
             kind,
             updates,
             accepted,
+            skip_before,
             retry,
             phase: Phase::Next,
             file: None,
@@ -663,14 +686,27 @@ impl Queue {
     }
 
     pub fn owns(&self, message: &Value) -> bool {
-        self.current
-            .as_ref()
-            .and_then(|b| b.file.as_ref())
-            .is_some_and(|f| message["id"] == f.id)
+        self.current.as_ref().is_some_and(|b| {
+            b.file.as_ref().is_some_and(|f| message["id"] == f.id)
+                // A batch stop can cross the last acknowledgement before
+                // the peer has seen our next offer. Never treat a late
+                // single-file cancellation as a stop for its successor.
+                || (message["t"] == "file.cancel" && message["stop"] == true
+                    && message["batch"] == b.id
+                    && b.last_id.as_ref().is_some_and(|id| message["id"] == *id))
+        })
     }
 
     pub fn update(&mut self, result: Result<Update, flume::RecvError>, output: &mut Output) {
         let Some(b) = &mut self.current else { return };
+        // A single producer emits in order. After an early negative ACK
+        // only its bounded read-ahead can precede the next offer.
+        if b.phase == Phase::Next
+            && b.last_id.is_some()
+            && matches!(result, Ok(Update::Data(_) | Update::Error(_)))
+        {
+            return;
+        }
         b.touched = Instant::now();
         match result {
             Ok(Update::Offer(f)) => {
@@ -721,7 +757,11 @@ impl Queue {
                 output.push(json!(frame));
             }
             Ok(Update::Error(reason)) => {
-                if let Some(f) = &b.file {
+                if b.kind == "paste" {
+                    b.discard(output, true);
+                    output.status(reason);
+                    self.current = None;
+                } else if let Some(f) = &b.file {
                     output.push(json!({"t":"file.cancel","id":f.id}));
                     self.advance(false, reason, output);
                 } else {
@@ -763,7 +803,24 @@ impl Queue {
         if !owns {
             return;
         }
+        if message["t"] == "file.cancel" {
+            b.discard(output, false);
+            output.status("对方已取消接收");
+            self.current = None;
+            return;
+        }
         let Some(f) = b.file.as_ref() else { return };
+        if b.kind == "paste"
+            && ((message["t"] == "file.refuse" && b.phase == Phase::Offered)
+                || (message["t"] == "file.done" && !ok))
+        {
+            // A partial clipboard manifest cannot produce a valid paste
+            // receipt. Revoke this grant and let independent sends run.
+            b.discard(output, true);
+            output.status("对方未能接收全部剪贴板文件，请重新复制");
+            self.current = None;
+            return;
+        }
         match message["t"].as_str() {
             Some("file.accept") if b.phase == Phase::Offered => {
                 let prefix = message["offset"]
@@ -838,14 +895,21 @@ impl Queue {
                     self.advance(ok, "对方保存文件失败", output);
                 }
             }
+            Some("file.done")
+                if message["ok"] == false
+                    && matches!(b.phase, Phase::Offered | Phase::Streaming) =>
+            {
+                if b.phase == Phase::Offered {
+                    let _ = b.accepted.try_send(Answer::Skip);
+                } else {
+                    b.skip_before.store(f.index + 1, Ordering::Relaxed);
+                    b.discard(output, false);
+                }
+                self.advance(false, "对方保存文件失败", output);
+            }
             Some("file.done") if !ok && matches!(b.phase, Phase::Offered | Phase::Streaming) => {
                 b.discard(output, true);
                 output.status("对方接收失败，已停止发送此批文件");
-                self.current = None;
-            }
-            Some("file.cancel") => {
-                b.discard(output, false);
-                output.status("对方已取消接收");
                 self.current = None;
             }
             _ => {}
@@ -963,11 +1027,44 @@ mod tests {
     }
 
     #[test]
+    fn batch_stop_crossing_an_ack_is_scoped_to_the_previous_id_and_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        fs::write(&file, "hello").unwrap();
+        let mut queue = Queue::default();
+        let mut output = Output::new(flume::bounded(16).0);
+        queue.enqueue(vec![file.clone(), file.clone()], &output);
+        queue.enqueue(vec![file], &output);
+        let first = read_one(&mut queue, &mut output);
+        queue.answer(&json!({"t":"file.accept","id":first["id"]}), &mut output);
+        assert_eq!(read_one(&mut queue, &mut output)["t"], "file.chunk");
+        assert_eq!(read_one(&mut queue, &mut output)["t"], "file.end");
+        queue.answer(
+            &json!({"t":"file.done","id":first["id"],"ok":true}),
+            &mut output,
+        );
+        let mut cancel = json!({"t":"file.cancel","id":first["id"],"batch":first["batch"]});
+        assert!(!queue.owns(&cancel));
+        cancel["stop"] = true.into();
+        cancel["batch"] = "different".into();
+        assert!(!queue.owns(&cancel));
+        cancel["batch"] = first["batch"].clone();
+        assert!(queue.owns(&cancel));
+        queue.answer(&cancel, &mut output);
+        let next = read_one(&mut queue, &mut output);
+        assert_ne!(next["batch"], first["batch"]);
+        assert_eq!(next["count"], 1);
+        assert!(!queue.owns(&cancel));
+    }
+
+    #[test]
     fn pause_during_accept_holds_or_reoffers_without_reading_a_new_selection() {
         for hold in [true, false] {
             let mut queue = Queue::default();
             let mut output = Output::new(flume::bounded(16).0);
-            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            let root = tempfile::tempdir().unwrap();
+            let manifest = root.path().join("item");
+            fs::write(&manifest, "pause test").unwrap();
             queue.enqueue(vec![manifest], &output);
             let offer = read_one(&mut queue, &mut output);
             queue.pause(true, &mut output);
