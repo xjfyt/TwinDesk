@@ -144,6 +144,13 @@ impl Download {
         Ok(())
     }
 
+    pub fn into_verified_file(self) -> Result<File> {
+        ensure!(self.finished && !self.sync && self.check.is_none());
+        let (file, path) = self.temp.into_parts();
+        path.close()?;
+        Ok(file)
+    }
+
     pub fn checking(&self) -> bool {
         self.check.is_some()
     }

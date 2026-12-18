@@ -167,6 +167,42 @@ fn offline_edits_conflict_and_delete_recovery() {
 }
 
 #[test]
+fn follow_removals_requires_both_grants_and_preserves_old_names_and_edits() {
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (l, r) = (left.path(), right.path());
+    let (mut a, mut b) = (grant("right", l, true), grant("left", r, true));
+    a.follow_removals = true;
+    for dir in [l, r] {
+        for name in ["old", "gone", "edited"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+    }
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|l, r| {
+        !r.follow_removals && l.sync_status.contains("完成") && r.sync_status.contains("完成")
+    });
+    pair.stop();
+    fs::rename(l.join("old"), l.join("new")).unwrap();
+    fs::remove_file(l.join("gone")).unwrap();
+    fs::remove_file(l.join("edited")).unwrap();
+    fs::write(r.join("edited"), "survives").unwrap();
+    b.follow_removals = true;
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|_, _| {
+        !r.join("old").exists() && !r.join("gone").exists() && l.join("edited").exists()
+    });
+    pair.stop();
+    assert_eq!(contents(l), ["old", "survives"]);
+    assert_eq!(contents(r), contents(l));
+    let mut restored = Vec::new();
+    for item in fs::read_dir(r.join(".twindesk-recovery")).unwrap() {
+        restored.extend(contents(&item.unwrap().path()));
+    }
+    restored.sort();
+    assert_eq!(restored, ["gone", "old"]);
+}
+
+#[test]
 fn peer_gate_limits_and_no_unsolicited_writes() {
     let dir = tempdir().unwrap();
     let mut session = Session {
@@ -235,6 +271,7 @@ fn invalid_digest_cancel_and_late_destination_never_clobber() {
         dir: false,
         hash: String::new(),
         changed: false,
+        removed: false,
     };
     let mut down = Download::new(root.clone(), entry.clone(), None, false).unwrap();
     down.write(0, "eA==".into()).unwrap();
@@ -253,6 +290,7 @@ fn invalid_digest_cancel_and_late_destination_never_clobber() {
         dir: false,
         hash: hash.clone(),
         changed: true,
+        removed: false,
     };
     let mut down = Download::new(root.clone(), entry, None, true).unwrap();
     down.write(0, "eA==".into()).unwrap();
@@ -287,6 +325,7 @@ fn links_neither_advertised_nor_followed_at_publication() {
         dir: false,
         hash: hash.clone(),
         changed: true,
+        removed: false,
     };
     let mut down = Download::new(root, entry, None, true).unwrap();
     down.finish(hash).unwrap();

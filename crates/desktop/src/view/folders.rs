@@ -121,7 +121,42 @@ impl Desktop {
                 self.folder_grant(dark, false, cx),
                 self.folder_grant(dark, true, cx),
             ])))
-            .child(hint(dark, "只读共享允许对方浏览和下载。双方都选择同步目录后，目录内的文件会自动互传；同名冲突保留两份，单端删除会从另一端恢复。"));
+            .child(hint(dark, "只读共享允许对方浏览和下载。双方都选择同步目录后，文件会自动互传，同名冲突保留两份。默认从另一端恢复单端删除的文件。"));
+        if let Some(sync) = p.folders.directory(true) {
+            let recovery = sync.join(".twindesk-recovery");
+            let row = row("跟随重命名和删除")
+                .child(
+                    button("folder-recovery", "查看恢复目录")
+                        .disabled(self.state.mode != Mode::Home)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if recovery.is_dir() {
+                                cx.reveal_path(&recovery);
+                            } else {
+                                app.message = tr("还没有归档文件").into();
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    self.switch("跟随重命名和删除", |p| &mut p.folders.follow_removals, cx)
+                        .disabled(
+                            self.saving || self.state.port == 0 || self.state.mode != Mode::Home,
+                        ),
+                );
+            group = group.child(
+                card(dark).child(row).child(
+                    hint(
+                        dark,
+                        if v.follow_removals {
+                            "两端已开启。旧名和已删除文件会移入恢复目录，本地修改优先保留。"
+                        } else {
+                            "两端都开启才生效。旧文件移入恢复目录，可手动移回来。"
+                        },
+                    )
+                    .pb(px(10.)),
+                ),
+            );
+        }
         if self.state.mode != Mode::Home {
             group = group.child(note(tr("将键鼠切回本机后才能更改授权。"), false));
         }
@@ -173,6 +208,37 @@ impl Desktop {
         let Some(share) = &v.share else {
             return group.child(hint(dark, "对方尚未共享目录。"));
         };
+        group = group.child(
+            card(dark).child(
+                line()
+                    .child(literal_details(
+                        dark,
+                        tr("系统只读访问"),
+                        tr("需要系统支持 WebDAV，刷新或断开后停止。"),
+                    ))
+                    .when(v.mounted, |r| {
+                        r.child(button("folder-unmount", "停止访问").on_click(cx.listener(
+                            |app, _, _, cx| {
+                                app.action(Action::Folders(FolderAction::Mount(false)), cx)
+                            },
+                        )))
+                    })
+                    .child(
+                        button(
+                            "folder-mount",
+                            if v.mounted {
+                                "重新打开"
+                            } else {
+                                "在系统中打开"
+                            },
+                        )
+                        .disabled(v.entries.is_empty() || self.state.mode != Mode::Home)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.action(Action::Folders(FolderAction::Mount(true)), cx)
+                        })),
+                    ),
+            ),
+        );
 
         const PAGE: usize = 16;
         let browser = window.use_keyed_state(

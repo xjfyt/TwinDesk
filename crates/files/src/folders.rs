@@ -2,6 +2,7 @@
 //! The two roots are separate grants. Neither a wire path nor a peer name
 //! can create a grant, choose a destination, or request an unlisted source.
 mod disk;
+mod mount;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -43,6 +44,7 @@ pub struct Settings {
     share: Option<PathBuf>,
     sync: Option<PathBuf>,
     sync_id: String,
+    pub follow_removals: bool,
     #[serde(skip)]
     receive: bool,
 }
@@ -90,6 +92,7 @@ impl Settings {
         if sync {
             self.sync = Some(root);
             self.sync_id = token();
+            self.follow_removals = false;
         } else {
             self.share = Some(root);
         }
@@ -100,6 +103,7 @@ impl Settings {
         if sync {
             self.sync = None;
             self.sync_id.clear();
+            self.follow_removals = false;
         } else {
             self.share = None;
         }
@@ -115,6 +119,8 @@ pub struct Entry {
     hash: String,
     #[serde(default)]
     changed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    removed: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -127,12 +133,15 @@ pub struct View {
     pub paused: bool,
     pub notice: String,
     pub sync_status: String,
+    pub follow_removals: bool,
+    pub mounted: bool,
 }
 
 #[derive(Clone, Debug)]
 pub enum Action {
     Refresh,
     Download { path: String, directory: PathBuf },
+    Mount(bool),
     Pause(bool),
 }
 
@@ -153,6 +162,8 @@ enum Message {
         epoch: String,
         share: Option<String>,
         sync: Option<String>,
+        #[serde(default)]
+        removals: bool,
     },
     #[serde(rename = "folder.list")]
     List { epoch: String },
@@ -195,6 +206,7 @@ enum Message {
 struct Listing {
     scan: Option<Scan>,
     published: Arc<Catalog>,
+    removed: BTreeMap<String, Entry>,
     next_page: Option<usize>,
     partial: BTreeMap<String, Entry>,
     requested: bool,
@@ -208,6 +220,7 @@ struct Session {
     epoch: String,
     remote: String,
     remote_sync: Option<String>,
+    remote_removals: bool,
     share: Listing,
     sync: Listing,
     index: Option<Index>,
@@ -215,6 +228,9 @@ struct Session {
     last_full: Option<Instant>,
     snapshot: Option<BTreeMap<String, Entry>>,
     queue: VecDeque<Entry>,
+    archive: VecDeque<disk::Item>,
+    mount: Option<mount::Bridge>,
+    read: Option<Sender<std::fs::File>>,
     up: Option<Upload>,
     down: Option<Download>,
     wire: VecDeque<Message>,
@@ -239,6 +255,9 @@ impl Session {
     }
 
     fn reset(&mut self) {
+        self.read = None;
+        self.mount = None;
+        self.view.mounted = false;
         self.share = Listing::default();
         self.sync = Listing::default();
         self.index = None;
@@ -246,6 +265,7 @@ impl Session {
         self.snapshot = None;
         self.next_scan = None;
         self.queue.clear();
+        self.archive.clear();
         self.up = None;
         self.down = None;
         self.view.entries = Arc::default();
@@ -270,12 +290,17 @@ impl Session {
             v: 1,
             epoch: self.epoch.clone(),
             share,
+            removals: sync.is_some() && self.settings.follow_removals,
             sync,
         });
     }
 
     fn start(&mut self) {
         self.reset();
+        self.view.follow_removals = self.root(true).is_some()
+            && self.remote_sync.is_some()
+            && self.settings.follow_removals
+            && self.remote_removals;
         self.status("");
         if self.view.paused {
             self.notify("本次连接已暂停共享、下载和同步");
@@ -304,6 +329,29 @@ impl Session {
 
     fn action(&mut self, action: Action) -> Result<()> {
         match action {
+            Action::Mount(false) => {
+                self.unmount();
+                self.notify("已停止本机只读访问");
+            }
+            Action::Mount(true) => {
+                ensure!(
+                    self.settings.receive
+                        && !self.view.paused
+                        && self.view.share.is_some()
+                        && !self.share.requested
+                        && !self.view.entries.is_empty(),
+                    "请先刷新共享目录"
+                );
+                if let Some(bridge) = &self.mount {
+                    bridge.show()?;
+                } else {
+                    let bridge = mount::Bridge::start(self.view.entries.clone())?;
+                    bridge.show()?;
+                    self.mount = Some(bridge);
+                    self.view.mounted = true;
+                }
+                self.notify("已启动本机只读访问，正在请求系统打开共享目录");
+            }
             Action::Pause(paused) => {
                 self.view.paused = paused;
                 self.advertise();
@@ -311,6 +359,7 @@ impl Session {
             }
             Action::Refresh if !self.view.paused => {
                 if self.settings.receive && self.view.share.is_some() {
+                    self.unmount();
                     self.request_list();
                 }
                 if self.root(true).is_some() && self.remote_sync.is_some() {
@@ -337,6 +386,18 @@ impl Session {
         Ok(())
     }
 
+    fn unmount(&mut self) {
+        if self.read.take().is_some()
+            && let Some(down) = self.down.take()
+        {
+            self.wire.push_back(Message::Stop { id: down.id });
+            self.view.busy = false;
+        }
+        self.mount = None;
+        self.view.mounted = false;
+        self.dirty = true;
+    }
+
     fn pull(&mut self, entry: Entry, root: PathBuf, sync: bool) -> Result<()> {
         let local = sync.then(|| self.sync.published.get(&entry.path)).flatten();
         let down = Download::new(root, entry, local, sync)?;
@@ -359,6 +420,7 @@ impl Session {
                 epoch,
                 share,
                 sync,
+                removals,
             } if valid_id(&epoch)
                 && epoch != self.remote
                 && sync.as_deref().is_none_or(valid_id)
@@ -369,6 +431,7 @@ impl Session {
                 self.wire.retain(|m| matches!(m, Message::Hello { .. }));
                 self.remote = epoch;
                 self.remote_sync = sync;
+                self.remote_removals = removals;
                 self.view.supported = true;
                 self.view.share = share;
                 self.start();
@@ -418,6 +481,8 @@ impl Session {
                 for entry in entries {
                     ensure!(
                         disk::valid_entry(&entry, sync)
+                            && (!entry.removed
+                                || sync && self.view.follow_removals && entry.size == 0)
                             && listing.partial.insert(entry.path.clone(), entry).is_none(),
                         "目录清单无效"
                     );
@@ -522,12 +587,14 @@ impl Session {
         let entries: Vec<_> = listing
             .published
             .values()
+            .map(|f| &f.entry)
+            .chain(listing.removed.values())
             .skip(offset)
             .take(PAGE)
-            .map(|f| f.entry.clone())
+            .cloned()
             .collect();
         let end = offset + entries.len();
-        let last = end == listing.published.len();
+        let last = end == listing.published.len() + listing.removed.len();
         listing.next_page = (!last).then_some(end);
         self.wire.push_back(Message::Page {
             epoch: self.epoch.clone(),
@@ -568,6 +635,9 @@ impl Session {
             for file in items.values_mut() {
                 file.entry.changed = !index.matches(&file.entry);
             }
+            if self.view.follow_removals {
+                listing.removed = index.removals(&items);
+            }
         }
         listing.published = Arc::new(items);
         if sync {
@@ -587,7 +657,35 @@ impl Session {
             .sum::<u64>();
         let mut count = self.sync.published.len();
         self.skipped = 0;
+        for path in self.sync.removed.keys() {
+            if remote.get(path).is_none_or(|e| e.removed) {
+                index.forget(path);
+            }
+        }
         for e in remote.into_values() {
+            if e.removed {
+                // A removal is just a proposal. Only archive an unchanged
+                // local file whose content BOTH indexes had acknowledged.
+                if self.view.follow_removals
+                    && let Some(item) = self.sync.published.get(&e.path)
+                    && !item.entry.changed
+                    && item.entry.hash == e.hash
+                    && index.matches(&item.entry)
+                {
+                    self.archive.push_back(item.clone());
+                }
+                continue;
+            }
+            if !e.changed
+                && self
+                    .sync
+                    .removed
+                    .get(&e.path)
+                    .is_some_and(|old| old.hash == e.hash)
+            {
+                continue;
+            }
+            let previous = (bytes, count);
             if let Some(item) = self.sync.published.get(&e.path) {
                 let local = &item.entry;
                 if local.hash == e.hash {
@@ -610,6 +708,7 @@ impl Session {
             bytes += e.size;
             if bytes > MAX_TREE || count > MAX_ENTRIES {
                 self.skipped += 1;
+                (bytes, count) = previous;
             } else {
                 self.queue.push_back(e);
             }
@@ -620,6 +719,8 @@ impl Session {
     fn report(&mut self) {
         self.status(if !self.queue.is_empty() {
             format!("正在同步 · 待接收 {} 个文件", self.queue.len())
+        } else if !self.archive.is_empty() {
+            format!("正在同步 · 待移入恢复目录 {} 个文件", self.archive.len())
         } else if self.skipped > 0 {
             format!(
                 "{} 个文件未同步，请检查名称、容量或权限，稍后自动重试",
@@ -631,6 +732,7 @@ impl Session {
     }
 
     fn failed(&mut self) {
+        self.read = None;
         let down = self.down.take().unwrap();
         self.wire.push_back(Message::Stop { id: down.id });
         self.view.busy = false;
@@ -643,6 +745,9 @@ impl Session {
     }
 
     fn step(&mut self) -> Result<()> {
+        if self.read.as_ref().is_some_and(Sender::is_disconnected) {
+            self.failed();
+        }
         if let Some(up) = &self.up
             && up.at.elapsed() > TIMEOUT
         {
@@ -658,28 +763,34 @@ impl Session {
                 let id = down.id.clone();
                 let entry = down.entry.clone();
                 let sync = down.sync;
-                match down.publish() {
-                    Ok((target, conflict)) => {
-                        self.wire.push_back(Message::Done { id });
-                        if sync {
-                            let index = self.index.as_mut().unwrap();
-                            index.record(&entry);
-                            index.flush()?;
-                            if conflict {
-                                self.notify(format!("已为 {} 保留冲突副本", entry.path));
+                if let Some(reply) = self.read.take() {
+                    self.wire.push_back(Message::Done { id });
+                    let _ = reply.try_send(down.into_verified_file()?);
+                    self.notify("已向系统提供只读文件");
+                } else {
+                    match down.publish() {
+                        Ok((target, conflict)) => {
+                            self.wire.push_back(Message::Done { id });
+                            if sync {
+                                let index = self.index.as_mut().unwrap();
+                                index.record(&entry);
+                                index.flush()?;
+                                if conflict {
+                                    self.notify(format!("已为 {} 保留冲突副本", entry.path));
+                                }
+                                self.report();
+                            } else {
+                                self.notify(format!("已保存到 {}", target.display()));
                             }
-                            self.report();
-                        } else {
-                            self.notify(format!("已保存到 {}", target.display()));
                         }
-                    }
-                    Err(e) => {
-                        self.wire.push_back(Message::Stop { id });
-                        if sync {
-                            self.skipped += 1;
-                            self.report();
+                        Err(e) => {
+                            self.wire.push_back(Message::Stop { id });
+                            if sync {
+                                self.skipped += 1;
+                                self.report();
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
                     }
                 }
             }
@@ -690,12 +801,31 @@ impl Session {
         self.poll_scan(false)?;
         self.poll_scan(true)?;
         if self.down.is_none() {
-            if let Some(entry) = self.queue.pop_front() {
+            if let Some((entry, reply)) = self.mount.as_ref().and_then(mount::Bridge::request) {
+                let temp = paths::paste_root(&std::env::temp_dir())?;
+                self.pull(entry, temp, false)?;
+                self.read = Some(reply);
+                self.notify("正在校验系统请求的共享文件…");
+            } else if let Some(entry) = self.queue.pop_front() {
                 if let Err(e) = self.pull(entry, self.root(true).unwrap().to_owned(), true) {
                     self.skipped += 1;
                     self.report();
                     return Err(e);
                 }
+            } else if let Some(old) = self.archive.pop_front() {
+                // Finish all additions (including a renamed file's new
+                // name) before retiring any old names.
+                if self.skipped != 0 {
+                    self.archive.clear();
+                } else if let Err(e) = old.archive(self.root(true).unwrap()) {
+                    self.skipped += 1;
+                    self.report();
+                    return Err(e);
+                } else {
+                    self.index.as_mut().unwrap().forget(&old.entry.path);
+                    self.notify(format!("已移入恢复目录：{}", old.entry.path));
+                }
+                self.report();
             } else if self.sync.requested
                 && let Some(remote) = self.snapshot.take()
             {

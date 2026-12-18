@@ -83,6 +83,31 @@ pub(super) struct Item {
 }
 
 impl Item {
+    /// Never unlink a peer-named file. Move a verified local entry under an
+    /// exclusively created recovery directory on the same filesystem.
+    pub fn archive(&self, root: &Path) -> Result<()> {
+        self.open(root)?;
+        let recovery = root.join(".twindesk-recovery");
+        match fs::create_dir(&recovery) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        paths::check_root(&recovery)?;
+        let mut dest = recovery.join(token());
+        fs::create_dir(&dest)?;
+        let rel = paths::relative(&self.entry.path).ok_or_else(|| anyhow!("无效文件名"))?;
+        for part in rel.parent().unwrap() {
+            dest.push(part);
+            paths::check_parent(root, &dest)?;
+            fs::create_dir(&dest)?;
+        }
+        dest.push(rel.file_name().unwrap());
+        paths::check_parent(root, &dest)?;
+        ensure!(matches!(dest.symlink_metadata(), Err(e) if e.kind()==ErrorKind::NotFound));
+        self.open(root)?;
+        fs::rename(root.join(&self.entry.path), dest).context("无法将原文件移入恢复目录")
+    }
+
     pub fn open(&self, root: &Path) -> Result<File> {
         let path = root.join(&self.entry.path);
         paths::check_parent(root, &path)?;
@@ -189,6 +214,7 @@ fn walk(
                     size,
                     hash: String::new(),
                     changed: false,
+                    removed: false,
                 },
                 stamp: Stamp::of(&meta)?,
             };
@@ -244,6 +270,45 @@ pub(super) struct Index {
 }
 
 impl Index {
+    /// A skipped link, inaccessible path, or partially scanned directory
+    /// must never be interpreted as a deletion.
+    pub fn removals(&self, items: &Catalog) -> BTreeMap<String, Entry> {
+        let root = self.path.parent().unwrap();
+        self.hashes
+            .iter()
+            .filter_map(|(path, hash)| {
+                if items.contains_key(path) || !valid(path) {
+                    return None;
+                }
+                let mut current = root.to_owned();
+                for component in &paths::relative(path)? {
+                    current.push(component);
+                    match current.symlink_metadata() {
+                        Ok(m) if !paths::linked(&m) && m.is_dir() => continue,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            let entry = Entry {
+                                path: path.clone(),
+                                hash: hash.clone(),
+                                size: 0,
+                                dir: false,
+                                changed: false,
+                                removed: true,
+                            };
+                            return valid_entry(&entry, true).then(|| (path.clone(), entry));
+                        }
+                        _ => return None,
+                    }
+                }
+                None
+            })
+            .take(MAX_ENTRIES.saturating_sub(items.len()))
+            .collect()
+    }
+
+    pub fn forget(&mut self, path: &str) {
+        self.dirty |= self.hashes.remove(path).is_some();
+    }
+
     pub fn open(root: &Path, local: &str, remote: &str) -> Result<Self> {
         ensure!(valid_id(local) && valid_id(remote), "请重新选择同步目录");
         paths::check_root(root)?;
@@ -286,7 +351,6 @@ impl Index {
 
     pub fn flush(&mut self) -> Result<()> {
         if self.dirty {
-            self.dirty = false;
             let root = self.path.parent().unwrap();
             paths::check_root(root)?;
             let tmp = NamedTempFile::new_in(root)?;
@@ -294,6 +358,7 @@ impl Index {
             tmp.as_file().sync_all()?;
             paths::check_root(root)?;
             tmp.persist(&self.path).context("无法保存同步索引")?;
+            self.dirty = false;
         }
         Ok(())
     }
