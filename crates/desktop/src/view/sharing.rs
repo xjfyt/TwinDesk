@@ -323,9 +323,31 @@ impl Desktop {
         let state = &self.state;
         let p = &state.settings;
         if cfg!(target_os = "linux") {
-            return stack().child(titled("文件剪贴板", card(dark)
-                .child(self.toggle("同步系统剪贴板中的文件", |p| &mut p.file_clipboard, cx))
-                .child(hint(dark, "X11 下支持 GNOME 或 KDE 文件管理器的复制操作。剪切的文件不会自动发送。").pb(px(10.)))));
+            let drag = if !p.edge_drag_supported() {
+                card(dark).child(hint(
+                    dark,
+                    "跨屏拖放仅支持 X11。Wayland 下请使用文件发送或剪贴板。",
+                ))
+            } else {
+                card(dark)
+                    .child(self.toggle("在电脑间拖动文件", |p| &mut p.edge_drag, cx))
+                    .child(hint(dark, "开启共享鼠标和发送文件后，可从 X11 文件管理器拖到对方，也可由对方拖回。").pb(px(10.)))
+                    .child(hint(dark, "接收需允许对方控制、开启接收文件并设置目录。对方拖入后松开鼠标，文件保存在接收目录的新子目录中。暂不支持从远端拖回本机。").pb(px(10.)))
+            };
+            return stack()
+                .child(titled(
+                    "文件剪贴板",
+                    card(dark)
+                        .child(self.toggle("同步系统剪贴板中的文件", |p| &mut p.file_clipboard, cx))
+                        .child(
+                            hint(
+                                dark,
+                                "支持 GNOME 或 KDE 文件管理器的复制操作。剪切的文件不会自动发送。",
+                            )
+                            .pb(px(10.)),
+                        ),
+                ))
+                .child(titled("传输", drag));
         }
         let instructions = crate::shortcuts::file_hint(p);
         let shortcuts = card(dark)

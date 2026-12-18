@@ -180,7 +180,9 @@ impl Preferences {
         self.driven = true;
         self.send_files = true;
         self.receive_files = self.directory.is_absolute();
-        self.edge_drag = !cfg!(target_os = "linux");
+        if !cfg!(target_os = "linux") {
+            self.edge_drag = true;
+        }
     }
 
     pub(crate) fn input(&self) -> twindesk_input::Settings {
@@ -266,16 +268,28 @@ impl Preferences {
             directory: self.directory.clone(),
         }
     }
+    pub fn edge_drag_supported(&self) -> bool {
+        !cfg!(target_os = "linux")
+            || (std::env::var_os("DISPLAY").is_some_and(|s| !s.is_empty())
+                && !std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
+                && !std::env::var("XDG_SESSION_TYPE")
+                    .is_ok_and(|s| s.eq_ignore_ascii_case("wayland")))
+    }
+
     pub(crate) fn drag(&self) -> twindesk_drag::Settings {
         // A one-way mouse route can carry files in both directions: the
         // driver can pick up files on the driven desktop on the way home.
-        let enabled = !cfg!(target_os = "linux")
+        let enabled = self.edge_drag_supported()
             && self.edge_drag
             && self.mouse
             && (self.drive || self.driven);
         twindesk_drag::Settings {
             send: enabled && self.send_files,
-            receive: enabled && self.receive_files,
+            receive: enabled
+                && self.receive_files
+                && (!cfg!(target_os = "linux") || (self.driven && self.directory.is_absolute())),
+            #[cfg(target_os = "linux")]
+            directory: self.directory.clone(),
         }
     }
     pub(crate) fn load(dir: &Path) -> Result<Self> {

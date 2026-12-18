@@ -76,6 +76,8 @@
 
 安装[构建依赖](01-local-build.md)，在本机架构运行 `sh scripts/build-helper.sh`，或指定 `--source-root ../TwinDesk`。用 `cc` 编译 `linux-helper/src/*.c`，链接 X11、Xi、Xtst、Xext、Xrandr 和 Xfixes。输出 `target/helpers/macshare-linuxhelper`；压缩包中为 `TwinDesk/helpers/macshare-linuxhelper`。上游键鼠助手不启用蓝牙、原生快速通道或多设备模式，不安装系统服务。
 
+构建脚本用 Python 3 在临时副本中应用 [X11 拖放适配](../../scripts/linux-xdnd.py)，保留原始文件 URI 供 Rust 校验。若上游源码片段不匹配，构建会停止。旧助手提供的已解码路径不会用于拖放发送。
+
 助手按桌面会话选择后端。建议先在 X11 上验证。Wayland 后端依赖输入设备访问权限，打包脚本不修改用户组或设备权限。CI 在虚拟 X11 显示中发送 `ping` 并检查桌面窗口。Linux 的 `keyLayout` 回复只回显数字 ID，宿主按本机序号匹配当前路由的布局请求；不向该助手请求 `displays` 或 `caps`。
 
 ## 三、接入与限制

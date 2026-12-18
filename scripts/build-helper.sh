@@ -62,7 +62,9 @@ fi
 
 if [ "$(uname -s)" = Linux ]; then
     # Only the ordinary user-session helper. Rust handles the network lane.
-    "${CC:-cc}" -O2 -Wall -Wextra -std=gnu11 "$source_root"/linux-helper/src/*.c \
+    cp -R "$source_root/linux-helper/src" "$work/linux"
+    python3 "$root/scripts/linux-xdnd.py" "$work/linux"
+    "${CC:-cc}" -O2 -Wall -Wextra -std=gnu11 "$work"/linux/*.c \
         -o "$work/macshare-linuxhelper" -lX11 -lXi -lXtst -lXext -lXrandr -lXfixes -lm -pthread
     # Signal readiness after UI_DEV_CREATE succeeds. No device permissions change.
     sed '/^  uint8_t b\[12\];/i\  puts("ready"); fflush(stdout);' "$source_root/linux-helper/pad/pad.c" > "$work/pad.c"

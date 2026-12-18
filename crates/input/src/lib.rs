@@ -425,6 +425,9 @@ impl Worker {
                             continue;
                         }
                         self.drag_files = on;
+                        if !on && self.route.as_ref().is_some_and(Route::sending_drag) {
+                            self.home(true, None)?;
+                        }
                         self.configure()
                     }
                     Command::ArmDrag { wire_id, command } => self.arm_drag(wire_id, command),
@@ -718,7 +721,8 @@ impl Worker {
             "takeBack":self.settings.take_back, "gestures":gestures, "shake":self.settings.shake_level,
             "stayFullscreen":self.settings.stay_fullscreen,
             "crossingModifier":self.settings.crossing_modifier,
-            "dragFiles":self.drag_files && self.settings.enabled && !self.controls.locked && !custom && !pad,
+            "dragFiles":self.drag_files && self.settings.enabled && !self.controls.locked
+                && !self.visiting && !custom && !pad,
         }))
     }
 

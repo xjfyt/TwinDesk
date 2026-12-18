@@ -100,6 +100,10 @@ pub(super) struct Route {
 }
 
 impl Route {
+    pub(super) fn sending_drag(&self) -> bool {
+        self.held_drag.is_some()
+    }
+
     fn new(mode: Mode, id: u64, layout: Layout, keyboard: bool) -> Self {
         let now = Instant::now();
         Self {
@@ -275,7 +279,7 @@ impl Worker {
         Ok(())
     }
 
-    fn mode(&self) -> Mode {
+    pub(super) fn mode(&self) -> Mode {
         self.route.as_ref().map_or(Mode::Home, |r| r.mode)
     }
 
@@ -499,6 +503,10 @@ impl Worker {
                     .filter(|(id, _)| self.drag_files && m["drag"]["back"] == *id);
                 self.home(false, offset(m))?;
                 if let Some((tag, paths)) = back {
+                    // XDND still owns the original local drag until button-up.
+                    if cfg!(target_os = "linux") {
+                        return Ok(());
+                    }
                     self.native(json!({"cmd":"dragLocal", "drag":tag, "paths":paths}))?;
                 } else if returning {
                     self.expect_drag(m)?;
@@ -644,6 +652,9 @@ impl Worker {
                         r.drag_escape = escape;
                         if escape && r.held_drag.take().is_some() {
                             self.drag_event(Event::DragCancel)?;
+                            if cfg!(target_os = "linux") {
+                                return self.home(true, None);
+                            }
                         }
                         return Ok(());
                     }
@@ -663,8 +674,12 @@ impl Worker {
                 let paths = if self.drag_files
                     && offset(m).is_some()
                     && self.incoming_drag.is_none()
-                    && self.route.as_ref().is_some_and(|r| r.portal.is_none())
-                {
+                    && self.route.as_ref().is_some_and(|r| {
+                        r.portal.is_none()
+                            && r.mouse
+                            && !r.pending
+                            && (!cfg!(target_os = "linux") || r.left_down)
+                    }) {
                     local_paths(m)
                 } else {
                     Vec::new()
@@ -788,6 +803,14 @@ impl Worker {
         edge: Option<&Value>,
         destination: Option<(twindesk_core::crossing::Side, usize)>,
     ) -> Result<()> {
+        let paths = edge.map(local_paths).unwrap_or_default();
+        if edge.is_some_and(|m| m.get("drag").is_some())
+            && (paths.is_empty() || destination.is_some() || !self.drag_files || self.visiting)
+        {
+            // The native edge took the pointer before reporting its files.
+            // An invalid selection must never turn into a plain KVM take.
+            return self.native(json!({"cmd":"capture","on":false}));
+        }
         let mut layout = self.settings.layout();
         if self.direct.is_some() {
             self.close_direct(true)?;
@@ -820,7 +843,6 @@ impl Worker {
                 take["crossingFlags"] = json!(bits(&m["crossingFlags"]));
             }
         }
-        let paths = edge.map(local_paths).unwrap_or_default();
         let mut route = Route::new(Mode::Driving, id, layout, keyboard);
         route.bluetooth = self.controls.bluetooth == super::Bluetooth::Ready;
         if route.bluetooth {
@@ -1174,6 +1196,11 @@ impl Worker {
             return Ok(());
         }
         let dropped = event["t"] == "k.mu" && event["b"] == 0;
+        if dropped {
+            route.left_down = false;
+        } else if event["t"] == "k.md" && event["b"] == 0 {
+            route.left_down = true;
+        }
         self.native(json!({"cmd":"inject", "ev":event}))?;
         if dropped && self.incoming_drag.take().is_some() {
             self.drag_event(Event::DragDrop)?;

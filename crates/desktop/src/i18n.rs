@@ -132,6 +132,18 @@ fn english(text: &str) -> Option<&'static str> {
         "本次连接允许从另一侧触边" => "Use a second edge for this session",
         "启用触边" => "Enable edge",
         "关闭触边" => "Disable edge",
+        "已保存拖放文件，见接收目录中的 TwinDesk-Drag 文件夹" => {
+            "Dropped files saved in a new TwinDesk-Drag subfolder of your receiving folder."
+        }
+        "跨屏拖放仅支持 X11。Wayland 下请使用文件发送或剪贴板。" => {
+            "Cross-screen drag and drop requires X11. On Wayland, use file transfer or the clipboard."
+        }
+        "开启共享鼠标和发送文件后，可从 X11 文件管理器拖到对方，也可由对方拖回。" => {
+            "Enable mouse sharing and file sending to drag files from an X11 file manager to your peer. The peer can also drag them back while controlling this computer."
+        }
+        "接收需允许对方控制、开启接收文件并设置目录。对方拖入后松开鼠标，文件保存在接收目录的新子目录中。暂不支持从远端拖回本机。" => {
+            "Allow peer control, enable file receiving and choose a folder. Files dropped here by the peer are saved in a new subfolder. Dragging files back while controlling the peer is unavailable."
+        }
         "Ctrl+Shift+F12 互切两台远端" => "Ctrl+Shift+F12 to switch between peers",
         "关闭互切" => "Disable shortcut",
         "启用互切" => "Enable shortcut",
@@ -183,17 +195,22 @@ fn english(text: &str) -> Option<&'static str> {
         "CPU（单核为 100%）" => "CPU (100% per core)",
         "当前工作集" => "Working set",
         "峰值工作集" => "Peak working set",
-        "使用 X11 剪贴板。Wayland 需要桌面提供 XWayland 剪贴板桥接。" => {
-            "Uses the X11 clipboard. On Wayland, the desktop must bridge the XWayland clipboard."
+        "优先使用原生 Wayland 剪贴板，不支持时尝试 X11。" => {
+            "Uses native Wayland clipboard when available, with X11 fallback."
         }
-        "X11 下支持 GNOME 或 KDE 文件管理器的复制操作。剪切的文件不会自动发送。" => {
-            "Copy files in a GNOME or KDE file manager on X11. Cut files are never sent automatically."
+        "支持 GNOME 或 KDE 文件管理器的复制操作。剪切的文件不会自动发送。" => {
+            "Copy files in a GNOME or KDE file manager. Cut files are never sent automatically."
         }
-        "按 X11 窗口类名排除。设置后，无法识别来源的内容也不发送。" => {
-            "Exclude X11 window classes. With exclusions set, unknown sources are also skipped."
+        "按 X11 窗口类名排除。原生 Wayland 无法识别来源，有排除项时只接收不发送。" => {
+            "Exclude X11 window classes. Native Wayland cannot identify the source and only receives when exclusions are set."
         }
-        "未连接 X11 剪贴板，其他共享功能仍可使用" => {
-            "X11 clipboard unavailable. Other sharing features are still available."
+        "未连接系统剪贴板，其他共享功能仍可使用" => {
+            "System clipboard unavailable. Other sharing features are still available."
+        }
+        "已连接原生 Wayland 剪贴板" => "Native Wayland clipboard connected",
+        "已连接 X11 剪贴板" => "X11 clipboard connected",
+        "系统剪贴板已断开，请重新连接设备" => {
+            "Clipboard disconnected. Reconnect the device."
         }
         "Ctrl+Alt+H 打开最近记录" => "Open recent items with Ctrl+Alt+H",
         "粘贴回原窗口" => "Paste back",

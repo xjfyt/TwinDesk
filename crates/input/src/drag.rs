@@ -17,18 +17,101 @@ pub(super) struct Incoming {
 
 // Only call with an edge/return from the local native helper.
 pub(super) fn local_paths(m: &Value) -> Vec<PathBuf> {
-    m["drag"]["paths"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .collect()
+    #[cfg(target_os = "linux")]
+    let (items, parse) = (&m["drag"]["uris"], local_uri);
+    #[cfg(not(target_os = "linux"))]
+    let (items, parse) = (&m["drag"]["paths"], |s: &str| {
+        let path = PathBuf::from(s);
+        (path.is_absolute()
+            && path.file_name().is_some()
+            && !s.contains('\0')
+            && !path
+                .components()
+                .any(|p| p == std::path::Component::ParentDir))
+        .then_some(path)
+    });
+    let Some(items) = items.as_array().filter(|a| (1..=10_000).contains(&a.len())) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|v| parse(v.as_str()?))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+// Validate before any filesystem access. Older Linux helpers stripped hosts
+// and invalid escapes, so their decoded "paths" field is not accepted.
+#[cfg(any(target_os = "linux", test))]
+fn local_uri(uri: &str) -> Option<PathBuf> {
+    let (host, path) = uri.strip_prefix("file://")?.split_once('/')?;
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost"))
+        || path.contains(['?', '#'])
+        || path.len() > 12288
+    {
+        return None;
+    }
+    let mut bytes = path.bytes();
+    let mut out = vec![b'/'];
+    while let Some(next) = bytes.next() {
+        let byte = if next == b'%' {
+            let mut hex = || char::from(bytes.next()?).to_digit(16);
+            let decoded = (hex()? * 16 + hex()?) as u8;
+            if decoded == b'/' {
+                return None;
+            }
+            decoded
+        } else {
+            next
+        };
+        if byte.is_ascii_control() || byte == b'\\' {
+            return None;
+        }
+        out.push(byte);
+    }
+    let path = String::from_utf8(out).ok()?;
+    let path = path.strip_suffix('/').unwrap_or(&path);
+    if path.len() >= 4096
+        || path.is_empty()
+        || path[1..].split('/').any(|p| matches!(p, "" | "." | ".."))
+    {
+        return None;
+    }
+    Some(path.into())
+}
+
+#[test]
+fn xdnd_retains_local_names_and_rejects_ambiguous_uris() {
+    assert_eq!(
+        local_uri("file:///tmp/%E5%9B%BE%20%23.png"),
+        Some(PathBuf::from("/tmp/图 #.png"))
+    );
+    assert_eq!(
+        local_uri("file://localhost/tmp/folder/"),
+        Some(PathBuf::from("/tmp/folder"))
+    );
+    for uri in [
+        "file://host/tmp/file",
+        "file:////server/share",
+        "file:///",
+        "file:///tmp/%00x",
+        "file:///tmp/%2e%2e/x",
+        "file:///tmp/%2Fx",
+        "file:///tmp/ab%",
+        "file:///tmp/%FF",
+        "file:///tmp/a?x",
+        "https://example.org/x",
+    ] {
+        assert!(local_uri(uri).is_none(), "{uri}");
+    }
 }
 
 impl Worker {
     pub(super) fn expect_drag(&mut self, m: &Value) -> Result<()> {
+        // The Linux inbox only accepts a drop from the active remote driver.
+        if cfg!(target_os = "linux") && self.mode() != Mode::Driven {
+            return Ok(());
+        }
         let Some(count) = m["drag"]["count"]
             .as_u64()
             .filter(|n| (1..=10_000).contains(n))
@@ -67,8 +150,10 @@ impl Worker {
         // swallow list. On macOS wait for the panel to own the drag first.
         command["home"] = json!(self.route.is_none());
         drag.waiting = cfg!(target_os = "macos").then(|| Instant::now() + Duration::from_secs(2));
-        self.native(command)?;
-        if cfg!(windows) {
+        if !cfg!(target_os = "linux") {
+            self.native(command)?;
+        }
+        if cfg!(any(windows, target_os = "linux")) {
             self.flush_drag()?;
         }
         Ok(())
@@ -152,6 +237,7 @@ impl Worker {
     pub(super) fn clear_drag(&mut self) -> Result<()> {
         if let Some(drag) = self.forget_drag()
             && drag.wire_id.is_some()
+            && !cfg!(target_os = "linux")
         {
             self.native(json!({"cmd":"dragCancel", "drag":drag.tag}))?;
         }

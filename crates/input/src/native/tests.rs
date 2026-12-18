@@ -150,6 +150,96 @@ fn driving_pair() -> (Desktop, Desktop) {
     (driver, peer)
 }
 
+fn local_drag() -> Value {
+    if cfg!(target_os = "linux") {
+        json!({"uris":["file:///tmp/Test%20file"]})
+    } else if cfg!(windows) {
+        json!({"paths":[r"C:\temp\Test file"]})
+    } else {
+        json!({"paths":["/tmp/Test file"]})
+    }
+}
+
+#[test]
+fn only_native_drag_edges_can_supply_paths_and_invalid_edges_release() {
+    let mut desktop = desktop(true);
+    let edge = json!({"event":"edge","offset":0.5,"drag":local_drag()});
+    desktop.worker.native_message(edge.clone()).unwrap();
+    assert_eq!(desktop.native.try_recv().unwrap()["on"], false);
+    desktop.worker.drag_files = true;
+    let mut invalid = edge.clone();
+    let field = if cfg!(target_os = "linux") {
+        "uris"
+    } else {
+        "paths"
+    };
+    invalid["drag"][field]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("relative"));
+    desktop.worker.native_message(invalid).unwrap();
+    assert_eq!(desktop.native.try_recv().unwrap()["on"], false);
+    assert!(desktop.worker.route.is_none());
+    assert!(desktop.wire.is_empty());
+    desktop.worker.native_message(edge).unwrap();
+    let take = desktop.wire.try_recv().unwrap();
+    assert_eq!(take["drag"]["count"], 1);
+    assert!(!take.to_string().contains("Test"));
+    let Event::DragStart(_, paths) = desktop.events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(paths[0].file_name().unwrap(), "Test file");
+    assert!(matches!(
+        desktop.events.try_recv(),
+        Ok(Event::Mode(crate::Mode::Driving))
+    ));
+    desktop
+        .worker
+        .wire(json!({"t":"kvm.accept","route":take["route"]}))
+        .unwrap();
+    desktop
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.mu","b":0}}))
+        .unwrap();
+    assert!(matches!(desktop.events.try_recv(), Ok(Event::DragDrop)));
+    desktop
+        .worker
+        .wire(json!({"t":"kvm.home","route":take["route"],"offset":0.5,"drag":local_drag()}))
+        .unwrap();
+    assert!(desktop.worker.route.is_none());
+    assert!(
+        !desktop
+            .events
+            .drain()
+            .any(|v| matches!(v, Event::DragStart(..)))
+    );
+    assert!(!desktop.native.drain().any(|v| v["cmd"] == "dragLocal"));
+}
+
+#[test]
+fn driven_local_file_return_sends_only_a_count_and_id() {
+    let (mut driver, mut driven) = driving_pair();
+    driven.worker.drag_files = true;
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.md","b":0}}))
+        .unwrap();
+    driven.worker.wire(driver.wire.try_recv().unwrap()).unwrap();
+    driven
+        .worker
+        .native_message(json!({"event":"return","offset":0.5,"drag":local_drag()}))
+        .unwrap();
+    let home = driven.wire.drain().find(|v| v["t"] == "kvm.home").unwrap();
+    assert_eq!(home["drag"]["count"], 1);
+    assert!(!home.to_string().contains("Test"));
+    assert!(driven.native.drain().any(|v| v["cmd"] == "releaseAll"));
+    let Event::DragStart(tag, paths) = driven.events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(home["drag"]["id"], tag);
+    assert_eq!(paths[0].file_name().unwrap(), "Test file");
+}
+
 fn switch_keys(worker: &mut Worker) {
     for (kind, code) in [
         ("k.kd", "ControlLeft"),

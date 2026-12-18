@@ -1,8 +1,11 @@
 //! One authenticated connection, one cross-edge drag at a time. Only local
-//! input can supply source paths, and only the native helper can name a drop
-//! destination. No peer-supplied command is forwarded to the helper.
+//! input can supply source paths, and only local settings or the native helper can
+//! name a drop destination. No peer-supplied command is forwarded to the helper.
 mod manifest;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod native;
+#[cfg(all(unix, not(target_os = "linux")))]
 #[path = "promises.rs"]
 mod native;
 #[cfg(windows)]
@@ -22,10 +25,12 @@ use std::{
 };
 use twindesk_core::Mode;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     pub send: bool,
     pub receive: bool,
+    #[cfg(target_os = "linux")]
+    pub directory: PathBuf,
 }
 
 #[derive(Debug)]
@@ -83,6 +88,7 @@ struct Worker {
     ports: Ports,
     settings: Settings,
     peer_accepts: bool,
+    peer_accepts_return: bool,
     mode: Mode,
     expected: Option<Expected>,
     tx: Option<Sending>,
@@ -113,6 +119,7 @@ pub fn run(
         ports: Ports { events, outgoing },
         settings,
         peer_accepts: false,
+        peer_accepts_return: true,
         mode: Mode::Home,
         expected: None,
         tx: None,
@@ -145,6 +152,12 @@ impl Worker {
         if self.rx.as_ref().is_some_and(Receiving::busy) {
             return commands.try_recv().ok().map(|c| Wake::Command(Ok(c)));
         }
+        if self.tx.is_none() && self.rx.is_none() && self.expected.is_none() {
+            return match commands.recv_timeout(Duration::from_secs(2)) {
+                Ok(c) => Some(Wake::Command(Ok(c))),
+                Err(_) => None,
+            };
+        }
         let mut selector = flume::Selector::new().recv(commands, Wake::Command);
         let mut timeout = Duration::from_millis(50);
         if let Some(rx) = self.tx.as_ref().and_then(|tx| tx.output.as_ref()) {
@@ -159,12 +172,17 @@ impl Worker {
         selector.wait_timeout(timeout).ok()
     }
 
+    fn can_send(&self) -> bool {
+        self.settings.send
+            && self.peer_accepts
+            && (self.mode != Mode::Driven || self.peer_accepts_return)
+    }
+
     fn policy(&self, advertise: bool) -> Result<()> {
-        self.ports
-            .event(Event::Policy(self.settings.send && self.peer_accepts))?;
+        self.ports.event(Event::Policy(self.can_send()))?;
         if advertise {
             self.ports
-                .wire(json!({"t":"drag.policy", "accept":self.settings.receive}))?;
+                .wire(json!({"t":"drag.policy", "accept":self.settings.receive, "acceptReturn":!cfg!(target_os="linux")}))?;
         }
         Ok(())
     }
@@ -172,7 +190,12 @@ impl Worker {
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Settings(settings) => {
-                self.settings = settings;
+                #[cfg(target_os = "linux")]
+                if settings.directory != self.settings.directory
+                    && (self.rx.is_some() || self.expected.is_some())
+                {
+                    self.cancel();
+                }
                 if !settings.receive {
                     self.clear_expected();
                 }
@@ -180,6 +203,7 @@ impl Worker {
                 {
                     self.cancel();
                 }
+                self.settings = settings;
                 self.policy(true)?;
             }
             Command::Mode(mode) => {
@@ -193,7 +217,11 @@ impl Worker {
                     (Mode::Home, Mode::Driven) | (Mode::Driving, Mode::Home)
                 );
                 self.clear_expected();
+                let previous = self.can_send();
                 self.mode = mode;
+                if self.can_send() != previous {
+                    self.policy(false)?;
+                }
                 if self
                     .rx
                     .as_ref()
@@ -206,7 +234,7 @@ impl Worker {
                 }
             }
             Command::Start(tag, paths) => {
-                if !self.settings.send || !self.peer_accepts {
+                if !self.can_send() {
                     self.ports.status("对方或本机未启用跨屏文件拖放");
                 } else if self.tx.is_some() || self.rx.is_some() {
                     self.ports.status("上一次文件拖放尚未完成");
@@ -232,6 +260,7 @@ impl Worker {
                 // Only the local input worker emits this, never Command::Wire.
                 if self.settings.receive
                     && self.mode != Mode::Driving
+                    && (!cfg!(target_os = "linux") || self.mode == Mode::Driven)
                     && self.tx.is_none()
                     && !self.rx.as_ref().is_some_and(Receiving::armed)
                 {
@@ -264,6 +293,8 @@ impl Worker {
         match msg["t"].as_str() {
             Some("drag.policy") => {
                 self.peer_accepts = msg["accept"] == true;
+                // Older peers only advertised native bidirectional drops.
+                self.peer_accepts_return = msg.get("acceptReturn").is_none_or(|v| v == true);
                 if !self.peer_accepts && self.tx.is_some() {
                     self.cancel();
                 }
@@ -348,7 +379,12 @@ impl Worker {
                 .wire(json!({"t":"drag.end", "drag":id, "result":"cancelled"}))?;
             return Ok(());
         }
-        let rx = match Receiving::new(id.to_owned(), msg) {
+        let rx = match Receiving::new(
+            id.to_owned(),
+            msg,
+            #[cfg(target_os = "linux")]
+            &self.settings.directory,
+        ) {
             Ok(rx) => rx,
             Err(e) => {
                 self.ports
@@ -399,7 +435,11 @@ impl Worker {
             && let Some(rx) = self.rx.take()
         {
             rx.finish("dropped", &self.ports);
-            self.ports.status("已接收拖放文件");
+            self.ports.status(if cfg!(target_os = "linux") {
+                "已保存拖放文件，见接收目录中的 TwinDesk-Drag 文件夹"
+            } else {
+                "已接收拖放文件"
+            });
         }
         Ok(())
     }
@@ -435,4 +475,35 @@ impl Worker {
             rx.finish(result, &self.ports);
         }
     }
+}
+
+#[test]
+fn inbox_only_peer_disables_picking_up_new_files_on_return() -> Result<()> {
+    let (outgoing, _wire) = flume::bounded(4);
+    let (events, replies) = flume::bounded(8);
+    let mut worker = Worker {
+        ports: Ports { events, outgoing },
+        settings: Settings {
+            send: true,
+            receive: false,
+            #[cfg(target_os = "linux")]
+            directory: PathBuf::new(),
+        },
+        peer_accepts: false,
+        peer_accepts_return: true,
+        mode: Mode::Home,
+        expected: None,
+        tx: None,
+        rx: None,
+    };
+    worker.wire(json!({"t":"drag.policy","accept":true,"acceptReturn":false}))?;
+    assert!(matches!(replies.try_recv(), Ok(Event::Policy(true))));
+    worker.command(Command::Mode(Mode::Driven))?;
+    assert!(matches!(replies.try_recv(), Ok(Event::Policy(false))));
+    worker.command(Command::Mode(Mode::Home))?;
+    assert!(matches!(replies.try_recv(), Ok(Event::Policy(true))));
+    worker.wire(json!({"t":"drag.policy","accept":true}))?;
+    worker.command(Command::Mode(Mode::Driven))?;
+    assert!(worker.can_send());
+    Ok(())
 }

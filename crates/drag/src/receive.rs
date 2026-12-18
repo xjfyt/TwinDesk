@@ -1,7 +1,7 @@
 use crate::{
     Ports,
     manifest::Manifest,
-    native::{Native, Writer, private_dir},
+    native::{Native, Writer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -9,8 +9,9 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
 use twindesk_core::transfer::Frame;
+#[cfg(not(target_os = "linux"))]
+use {crate::native::private_dir, tempfile::TempDir};
 
 pub struct Receiving {
     pub drag: String,
@@ -25,6 +26,7 @@ pub struct Receiving {
     active: HashMap<usize, Writer>,
     verified: HashSet<usize>,
     native: Native,
+    #[cfg(not(target_os = "linux"))]
     root: TempDir,
     armed_at: Option<Instant>,
     last: Instant,
@@ -32,12 +34,16 @@ pub struct Receiving {
     dropped: bool,
     #[cfg(windows)]
     nudged: bool,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     started: bool,
 }
 
 impl Receiving {
-    pub fn new(drag: String, msg: Value) -> Result<Self> {
+    pub fn new(
+        drag: String,
+        msg: Value,
+        #[cfg(target_os = "linux")] directory: &std::path::Path,
+    ) -> Result<Self> {
         let mut manifest: Manifest = serde_json::from_value(msg).context("拖放清单格式无效")?;
         manifest.validate()?;
         let unoffered = manifest
@@ -46,8 +52,14 @@ impl Receiving {
             .enumerate()
             .map(|(i, file)| (file.rel.clone(), i))
             .collect();
-        let root = private_dir(&std::env::temp_dir())?;
-        let native = Native::new(root.path(), &manifest)?;
+        #[cfg(not(target_os = "linux"))]
+        let (root, native) = {
+            let root = private_dir(&std::env::temp_dir())?;
+            let native = Native::new(root.path(), &manifest)?;
+            (root, native)
+        };
+        #[cfg(target_os = "linux")]
+        let native = Native::new(directory);
         Ok(Self {
             drag,
             tag: String::new(),
@@ -58,6 +70,7 @@ impl Receiving {
             accepted: HashSet::new(),
             active: HashMap::new(),
             verified: HashSet::new(),
+            #[cfg(not(target_os = "linux"))]
             root,
             native,
             armed_at: None,
@@ -66,7 +79,7 @@ impl Receiving {
             dropped: false,
             #[cfg(windows)]
             nudged: false,
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "linux")))]
             started: false,
         })
     }
@@ -83,9 +96,12 @@ impl Receiving {
         self.tag = tag;
         ports.event(crate::Event::Arm {
             wire_id: self.drag.clone(),
-            command: self
-                .native
-                .start(&self.tag, &self.manifest, self.root.path())?,
+            command: self.native.start(
+                &self.tag,
+                &self.manifest,
+                #[cfg(not(target_os = "linux"))]
+                self.root.path(),
+            )?,
         })?;
         self.last = Instant::now();
         self.armed_at = Some(self.last);
@@ -144,6 +160,9 @@ impl Receiving {
         ensure!(msg["t"] != "file.cancel", "对方取消了文件传输");
         let writer = match self.active.remove(&i) {
             Some(writer) => writer,
+            #[cfg(target_os = "linux")]
+            None => self.native.writer(&self.manifest, i, id.to_owned())?,
+            #[cfg(not(target_os = "linux"))]
             None => Native::writer(self.root.path(), &self.manifest, i, id.to_owned())?,
         };
         let frame: Frame = serde_json::from_value(msg).context("拖放文件分块格式无效")?;
@@ -152,6 +171,7 @@ impl Receiving {
         } else {
             self.accepted.remove(&i);
             self.verified.insert(i);
+            #[cfg(not(target_os = "linux"))]
             self.native.verified(i, &self.tag, ports)?;
             self.accept(ports)?;
         }
@@ -172,9 +192,9 @@ impl Receiving {
     pub fn event(&mut self, msg: &Value, ports: &Ports) -> Result<bool> {
         ensure!(self.armed_at.is_some(), "拖放会话尚未启动");
         match msg["event"].as_str() {
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "linux")))]
             Some("dragStarted") => self.started = true,
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "linux")))]
             Some("dragWrite") => {
                 if let Err(e) = self.native.request(msg) {
                     reject_write(msg, ports);
@@ -195,18 +215,18 @@ impl Receiving {
             },
             _ => return Ok(false),
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let _ = ports;
         self.last = Instant::now();
         Ok(false)
     }
 
     pub fn busy(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             self.native.busy()
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             false
         }
@@ -228,6 +248,15 @@ impl Receiving {
                 && (self.released() || armed_at.elapsed() < Duration::from_secs(120)),
             "文件拖放超时"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let _ = ports;
+            if self.release.is_none() || self.verified.len() != self.manifest.list.len() {
+                return Ok(false);
+            }
+            self.native.publish()?;
+            Ok(true)
+        }
         #[cfg(windows)]
         {
             if !self.dropped
@@ -241,7 +270,7 @@ impl Receiving {
             }
             Ok(self.native.done && self.verified.len() == self.manifest.list.len())
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             if !self.started && !self.dropped {
                 ensure!(
@@ -269,6 +298,7 @@ impl Receiving {
         let success = result == "dropped";
         if self.armed_at.is_some() && !success {
             let _ = ports.helper(json!({"cmd":"dragCancel", "drag":self.tag}));
+            #[cfg(not(target_os = "linux"))]
             self.native.abort(&self.tag, ports);
         }
         if ports
