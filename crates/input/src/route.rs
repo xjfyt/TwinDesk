@@ -58,10 +58,10 @@ impl SwitchChord {
     }
 }
 
-// The Linux C helper echoes numeric IDs only. Use a local sequence, never
-// a peer-supplied route ID. Reserve a range away from config and ping IDs.
-#[cfg(target_os = "linux")]
-fn next_layout_id() -> u64 {
+// Two paired workers may reuse one helper with overlapping route numbers.
+// Never bind a delayed reply to a peer-supplied route ID. Linux echoes only
+// numeric IDs, so reserve a range away from config and ping IDs.
+fn next_keyboard_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -77,6 +77,9 @@ pub(super) struct Route {
     mouse: bool,
     keyboard: bool,
     keys: Keys,
+    layout_watch: keyboard::LayoutWatch,
+    lock_feedback: keyboard::LockFeedback,
+    keyboard_id: u64,
     refresh_at: Option<Instant>,
     layout_generation: u64,
     gestures: Option<Gestures>,
@@ -106,6 +109,7 @@ impl Route {
 
     fn new(mode: Mode, id: u64, layout: Layout, keyboard: bool) -> Self {
         let now = Instant::now();
+        let keyboard_id = next_keyboard_id();
         Self {
             mode,
             id,
@@ -116,11 +120,11 @@ impl Route {
             mouse: true,
             keyboard,
             keys: Keys::default(),
+            layout_watch: keyboard::LayoutWatch::default(),
+            lock_feedback: keyboard::LockFeedback::default(),
+            keyboard_id,
             refresh_at: None,
-            #[cfg(target_os = "linux")]
-            layout_generation: next_layout_id(),
-            #[cfg(not(target_os = "linux"))]
-            layout_generation: 0,
+            layout_generation: keyboard_id,
             gestures: None,
             swap: false,
             locks_until: keyboard.then_some(now + Duration::from_secs(3)),
@@ -170,10 +174,7 @@ impl Route {
 
     #[cfg(not(target_os = "linux"))]
     fn layout_request(&self) -> String {
-        format!(
-            "layout:{:?}:{}:{}",
-            self.mode, self.id, self.layout_generation
-        )
+        format!("layout:{}", self.layout_generation)
     }
 
     fn enqueue(&mut self, event: Value) -> Result<()> {
@@ -204,6 +205,7 @@ impl Worker {
         route.keys.modifier_map = self.settings.modifier_map;
         if route.keyboard && self.ordinary_desktop() {
             route.keys.input_source = self.settings.input_source;
+            route.lock_feedback.enabled = !cfg!(target_os = "linux") && !route.bluetooth;
             // A semantic gesture can become a key combination at the peer.
             if route.mouse && self.settings.gestures {
                 route.gestures = Some(Gestures::default());
@@ -216,7 +218,7 @@ impl Worker {
             && route.keyboard
         {
             if route.mode == Mode::Driving && !cfg!(target_os = "linux") {
-                self.native(json!({"cmd":"caps", "id":format!("caps:{}", route.id)}))?;
+                self.native(json!({"cmd":"caps", "id":format!("caps:{}", route.keyboard_id)}))?;
             }
             self.native(json!({"cmd":"keyLayout", "id":route.layout_request()}))?;
         }
@@ -233,8 +235,14 @@ impl Worker {
         };
         if message["id"] == route.layout_request() {
             route.keys.set_layout(message);
+        } else if route.mode == Mode::Driven
+            && route.lock_feedback.enabled
+            && message["id"] == route.lock_feedback.request_id(route.keyboard_id)
+            && let Some(snapshot) = route.lock_feedback.snapshot(message, route.id)
+        {
+            self.send(snapshot)?;
         } else if route.mode == Mode::Driving
-            && message["id"] == format!("caps:{}", route.id)
+            && message["id"] == format!("caps:{}", route.keyboard_id)
             && route
                 .locks_until
                 .take()
@@ -356,14 +364,7 @@ impl Worker {
             && route.refresh_at.is_some_and(|t| now >= t)
         {
             route.refresh_at = None;
-            #[cfg(target_os = "linux")]
-            {
-                route.layout_generation = next_layout_id();
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                route.layout_generation += 1;
-            }
+            route.layout_generation = next_keyboard_id();
             let id = route.layout_request();
             self.native(json!({"cmd":"keyLayout", "id":id}))?;
         }
@@ -466,7 +467,16 @@ impl Worker {
                 }
             }
             "kvm.policy" | "kvm.link" => self.peer_policy(m)?,
-            "kvm.caps" if (current || legacy) && self.mode() == Mode::Driven => {
+            "kvm.caps" if current && self.mode() == Mode::Driving => {
+                if let Some(r) = &mut self.route {
+                    r.lock_feedback.confirm(m);
+                }
+            }
+            "kvm.caps"
+                if (current || legacy)
+                    && self.mode() == Mode::Driven
+                    && m.get("lockRevision").is_none() =>
+            {
                 self.flush_motion()?;
                 self.locks(m)?;
             }
@@ -852,6 +862,9 @@ impl Worker {
         route.mouse = mouse;
         route.modifiers = modifiers;
         self.route_features(&mut route);
+        if route.lock_feedback.enabled {
+            take["lockEchoV1"] = json!(true);
+        }
         let drag = (!paths.is_empty()).then(|| uuid::Uuid::new_v4().to_string());
         if let Some(tag) = &drag {
             take["drag"] = json!({"count":paths.len(), "id":tag});
@@ -898,6 +911,7 @@ impl Worker {
         r.last_rx = Instant::now();
         r.heartbeat = m["heartbeat"] == true;
         r.modifiers &= m["crossingModifierV1"] == true;
+        r.lock_feedback.enabled &= m["lockEchoV1"] == true;
         r.queue_motion()?;
         let queued = std::mem::take(&mut r.queued);
         let id = r.id;
@@ -975,6 +989,7 @@ impl Worker {
         route.portal = portal;
         route.mouse = mouse;
         self.route_features(&mut route);
+        route.lock_feedback.enabled &= m["lockEchoV1"] == true;
         route.swap = self.settings.swap_ctrl_cmd && swap(m, self.peer);
         route.heartbeat = m["heartbeat"] == true;
         // Full KVM's service allowlist does not relay crossingWatch/Flags.
@@ -1028,7 +1043,7 @@ impl Worker {
         };
         self.refresh_keyboard()?;
         self.send(json!({
-            "t":"kvm.accept", "route":route.id, "keyboard":route.keyboard,
+            "t":"kvm.accept", "route":route.id, "keyboard":route.keyboard, "lockEchoV1":route.lock_feedback.enabled,
             "crossingModifierV1":route.modifiers, "heartbeat":route.heartbeat, "bleV1":route.bluetooth
         }))?;
         self.drag_event(Event::Mode(Mode::Driven))
@@ -1182,8 +1197,19 @@ impl Worker {
             return self.native(json!({"cmd":"crossingFlags", "flags":event["flags"]}));
         }
         if event["t"] == "k.kd" || event["t"] == "k.ku" {
-            for command in route.keys.receive(&event, route.swap)? {
+            let commands = route.keys.receive(&event, route.swap)?;
+            let read_locks = route
+                .lock_feedback
+                .observe(
+                    event["code"].as_str().unwrap_or_default(),
+                    event["t"] == "k.kd",
+                )
+                .then(|| route.lock_feedback.request_id(route.keyboard_id));
+            for command in commands {
                 self.native(command)?;
+            }
+            if let Some(id) = read_locks {
+                self.native(json!({"cmd":"caps","id":id}))?;
             }
             return Ok(());
         }
@@ -1266,6 +1292,19 @@ impl Worker {
         ] {
             result = result.and(self.native(command));
         }
+        // Capture must be off before applying a confirmed state. Never
+        // change the local keyboard on a timeout or secure desktop.
+        if result.is_ok()
+            && r.mode == Mode::Driving
+            && !r.pending
+            && r.last_rx.elapsed() < SILENCE
+            && self.ordinary_desktop()
+            && self.ready()
+            && !self.controls.locked
+            && let Some(command) = r.lock_feedback.restore
+        {
+            result = self.native(command);
+        }
         if let Some(command) = r.keys.restore() {
             result = result.and(self.native(command));
         }
@@ -1326,7 +1365,11 @@ fn checked_event(m: &Value, route: &mut Route) -> Option<Value> {
             // A late lock snapshot must never undo a real key press.
             route.locks_until = None;
             let event = route.keys.checked(m, route.mode == Mode::Driving)?;
-            if kind == "k.ku" && keyboard::switch_key(event["code"].as_str()?) {
+            let code = event["code"].as_str()?;
+            if route.mode == Mode::Driving {
+                route.lock_feedback.observe(code, kind == "k.kd");
+            }
+            if route.layout_watch.observe(code, kind == "k.kd") {
                 route.refresh_at = Some(Instant::now() + REFRESH_LAYOUT);
             }
             event

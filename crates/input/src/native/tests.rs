@@ -150,6 +150,74 @@ fn driving_pair() -> (Desktop, Desktop) {
     (driver, peer)
 }
 
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn a_confirmed_lock_key_change_is_applied_only_after_capture_stops() {
+    let (mut driver, mut peer) = driving_pair();
+    for kind in ["k.kd", "k.ku"] {
+        driver
+            .worker
+            .helper_event("ev", &json!({"ev":{"t":kind,"code":"CapsLock"}}))
+            .unwrap();
+        peer.worker.wire(driver.wire.try_recv().unwrap()).unwrap();
+    }
+    let commands: Vec<_> = peer.native.drain().collect();
+    assert_eq!(commands[0]["ev"]["t"], "k.kd");
+    assert_eq!(commands[1]["ev"]["t"], "k.ku");
+    assert_eq!(commands[2]["cmd"], "caps");
+    peer.worker
+        .native_message(json!({"id":commands[2]["id"],"ok":true,"on":true,"num":false}))
+        .unwrap();
+    let echo = peer.wire.try_recv().unwrap();
+    assert_eq!(echo["lockRevision"], 1);
+    assert!(echo.get("num").is_none());
+    driver.worker.wire(echo.clone()).unwrap();
+    assert!(driver.native.is_empty());
+    peer.worker
+        .helper_event("return", &json!({"offset":0.5}))
+        .unwrap();
+    driver.worker.wire(peer.wire.try_recv().unwrap()).unwrap();
+    let commands: Vec<_> = driver.native.drain().collect();
+    let released = commands
+        .iter()
+        .position(|m| m["cmd"] == "releaseAll")
+        .unwrap();
+    let restored = commands.iter().position(|m| m["cmd"] == "caps").unwrap();
+    assert!(restored > released);
+    assert_eq!(commands[restored], json!({"cmd":"caps","set":true}));
+    driver.worker.wire(echo).unwrap();
+    assert!(
+        driver.native.is_empty(),
+        "late replies must not change idle lock states"
+    );
+}
+
+#[test]
+fn layout_replies_do_not_cross_workers_with_the_same_route_number() {
+    let mut a = desktop(true);
+    let mut b = desktop(true);
+    let start = |d: &mut Desktop| {
+        d.worker.helper_event("hotkey", &Value::Null).unwrap();
+        let take = d.wire.try_recv().unwrap();
+        d.worker
+            .wire(json!({"t":"kvm.accept","route":take["route"],"keyboard":true}))
+            .unwrap();
+        d.native.drain().find(|m| m["cmd"] == "keyLayout").unwrap()["id"].clone()
+    };
+    let a_id = start(&mut a);
+    let b_id = start(&mut b);
+    assert_ne!(a_id, b_id);
+    for (id, ch) in [(b_id, "z"), (a_id, "y")] {
+        b.worker
+            .native_message(json!({"ok":true,"id":id,"layout":{"KeyY":ch}}))
+            .unwrap();
+    }
+    b.worker
+        .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"KeyY"}}))
+        .unwrap();
+    assert_eq!(b.wire.try_recv().unwrap()["ch"], "z");
+}
+
 fn local_drag() -> Value {
     if cfg!(target_os = "linux") {
         json!({"uris":["file:///tmp/Test%20file"]})

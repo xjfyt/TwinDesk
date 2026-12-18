@@ -1,6 +1,90 @@
 use serde_json::{Value, json};
 use twindesk_core::crossing::{Crossing, Display, Side};
 
+// Wayland's helper cannot query the compositor. Keep a single local copy
+// across worker handoffs. The X11 helper uses its own XRandR measurements.
+static WAYLAND: std::sync::Mutex<Option<(String, Value)>> = std::sync::Mutex::new(None);
+
+pub fn publish_wayland_displays(screens: Vec<Display>) {
+    let backend = std::env::var("MACSHARE_HELPER_BACKEND").unwrap_or_default();
+    if cfg!(target_os = "linux")
+        && (backend == "uinput"
+            || (backend != "x11" && std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")))
+        && let Some(next) = wayland_layout(screens)
+    {
+        *WAYLAND.lock().unwrap() = Some(next);
+    }
+}
+
+pub(super) fn changed_wayland(previous: &Value) -> Option<(String, Value)> {
+    WAYLAND
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(_, d)| d != previous)
+        .cloned()
+}
+
+fn wayland_layout(mut screens: Vec<Display>) -> Option<(String, Value)> {
+    // The pinned screens.c has a fixed sixteen-monitor table. Do not
+    // publish incomplete or transient zero-sized geometry during hotplug.
+    if !(1..=16).contains(&screens.len())
+        || screens.iter().any(|s| {
+            !(1..=131072).contains(&s.w)
+                || !(1..=131072).contains(&s.h)
+                || s.x.unsigned_abs() > 2_097_152
+                || s.y.unsigned_abs() > 2_097_152
+        })
+    {
+        return None;
+    }
+    screens.sort_unstable_by_key(|d| (d.x, d.y, d.w, d.h));
+    screens.dedup_by_key(|d| (d.x, d.y, d.w, d.h));
+    // GPUI's Wayland platform has no primary-display designation.
+    let main = screens
+        .iter()
+        .position(|d| d.x == 0 && d.y == 0)
+        .unwrap_or(0);
+    let mut parts = Vec::with_capacity(screens.len());
+    let mut advertised = Vec::with_capacity(screens.len());
+    for (idx, d) in screens.iter().enumerate() {
+        let primary = idx == main;
+        parts.push(format!(
+            "{},{},{},{},{}",
+            d.x,
+            d.y,
+            d.w,
+            d.h,
+            u8::from(primary)
+        ));
+        advertised
+            .push(json!({"x":d.x,"y":d.y,"w":d.w,"h":d.h,"id":idx.to_string(),"primary":primary}));
+    }
+    Some((parts.join(";"), Value::Array(advertised)))
+}
+
+#[test]
+fn wayland_layout_is_stable_bounded_and_uses_logical_origins() {
+    let left = Display {
+        x: -1280,
+        y: -60,
+        w: 1280,
+        h: 720,
+    };
+    let main = Display {
+        x: 0,
+        y: 0,
+        w: 2560,
+        h: 1440,
+    };
+    let (list, advertised) = wayland_layout(vec![main, left, main]).unwrap();
+    assert_eq!(list, "-1280,-60,1280,720,0;0,0,2560,1440,1");
+    assert_eq!(advertised[1]["primary"], true);
+    assert_eq!(wayland_layout(vec![left, main]).unwrap().1, advertised);
+    assert!(wayland_layout(vec![left; 17]).is_none());
+    assert!(wayland_layout(vec![Display { w: 0, ..main }]).is_none());
+}
+
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub side: Side,

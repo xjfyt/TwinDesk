@@ -1043,8 +1043,10 @@ impl Desktop {
                     app.save(
                         |p| {
                             let defaults = Preferences::default();
-                            p.copy_shortcut = defaults.copy_shortcut;
-                            p.paste_shortcut = defaults.paste_shortcut;
+                            if !cfg!(target_os = "linux") {
+                                p.copy_shortcut = defaults.copy_shortcut;
+                                p.paste_shortcut = defaults.paste_shortcut;
+                            }
                             p.emergency_keys = defaults.emergency_keys;
                         },
                         cx,
@@ -1055,7 +1057,7 @@ impl Desktop {
             .child(self.input_status(dark, cx))
             .child(rows(dark, [mouse, self.toggle("输入法跟随键盘", |p| &mut p.input_source, cx)]))
             .child(titled("键盘切换", hotkey))
-            .when(visible_page(Page::Clipboard), |el| el.child(titled("文件快捷键", files)))
+            .when(!cfg!(target_os = "linux"), |el| el.child(titled("文件快捷键", files)))
             .child(hint(dark, "点按组合键后，按住至少两个修饰键并按字母、数字、F1–F12、空格或 Esc。单按 Esc 取消。"))
             .child(card(dark).child(reset))
             .child(titled("修饰键", self.modifier_rows(dark, cx)))

@@ -24,6 +24,7 @@ use anyhow::{Context, Result, bail};
 pub use bluetooth::Bluetooth;
 pub use controls::{Controls, InputAction};
 use flume::{Receiver, Sender};
+pub use geometry::publish_wayland_displays;
 use geometry::{Layout, Monitors};
 use native::Helper;
 pub use passthrough::DirectPad;
@@ -772,6 +773,12 @@ impl Worker {
         }
         if Instant::now() >= self.next_display_check {
             self.next_display_check = Instant::now() + DISPLAY_INTERVAL;
+            if cfg!(target_os = "linux")
+                && let Some((list, displays)) = geometry::changed_wayland(&self.monitors.advertised)
+            {
+                self.native(json!({"cmd":"screens","list":list}))?;
+                self.display_change(displays)?;
+            }
             #[cfg(target_os = "macos")]
             if let Some(displays) = geometry::local_displays() {
                 self.display_change(displays)?;

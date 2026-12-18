@@ -33,7 +33,7 @@ use std::{
 use twindesk_core::Mode;
 use twindesk_input::professional;
 pub use twindesk_input::professional::{Operation as ProOperation, Status as ProStatus};
-pub use twindesk_input::{Bluetooth, Controls, DirectPad, InputAction};
+pub use twindesk_input::{Bluetooth, Controls, DirectPad, InputAction, publish_wayland_displays};
 use twindesk_session::{
     discovery::{self, Nearby},
     link,

@@ -15,8 +15,117 @@ const MODS: [&str; 8] = [
     "ShiftRight",
 ];
 
-pub(super) fn switch_key(code: &str) -> bool {
-    MODS.contains(&code) || matches!(code, "Fn" | "Space" | "CapsLock")
+/// Refresh after a possible layout switch, without asking the OS for its
+/// entire keymap after ordinary spaces, shifted text and editing shortcuts.
+#[derive(Default)]
+pub(super) struct LayoutWatch {
+    held: u8,
+    used: u8,
+    space: bool,
+}
+
+impl LayoutWatch {
+    pub fn observe(&mut self, code: &str, down: bool) -> bool {
+        if let Some(i) = MODS.iter().position(|&s| s == code) {
+            let bit = 1 << i;
+            if down {
+                self.held |= bit;
+                return false;
+            }
+            // Keep modifier-only switches, including Alt+Shift, Ctrl+Shift
+            // and single-key IME toggles, regardless of release order.
+            let candidate = self.held & bit != 0 && self.used & bit == 0;
+            self.held &= !bit;
+            self.used &= !bit;
+            return candidate;
+        }
+        if down {
+            self.used |= self.held;
+            if code == "Space" {
+                self.space |= self.held != 0;
+            }
+            return false;
+        }
+        matches!(code, "Fn" | "CapsLock" | "KanaMode" | "Lang1" | "Lang2")
+            || (code == "Space" && std::mem::take(&mut self.space))
+    }
+}
+
+/// Track only physical lock keys pressed and released on this route.
+/// A response can update only those keys, once, before capture ends.
+#[derive(Default)]
+pub(super) struct LockFeedback {
+    pub enabled: bool,
+    held: u8,
+    changed: u8,
+    revision: u64,
+    waiting: bool,
+    pub restore: Option<Value>,
+}
+
+impl LockFeedback {
+    pub fn observe(&mut self, code: &str, down: bool) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let bit = match code {
+            "CapsLock" => 1,
+            "NumLock" => 2,
+            _ => return false,
+        };
+        if down {
+            self.held |= bit;
+            self.waiting = false;
+            self.restore = None;
+            return false;
+        }
+        if self.held & bit == 0 {
+            return false;
+        }
+        self.held &= !bit;
+        self.changed |= bit;
+        self.revision += 1;
+        self.waiting = true;
+        true
+    }
+
+    pub fn request_id(&self, ticket: u64) -> String {
+        format!("locks:{ticket}:{}", self.revision)
+    }
+
+    pub fn snapshot(&mut self, reply: &Value, route: u64) -> Option<Value> {
+        if !self.enabled || !std::mem::take(&mut self.waiting) {
+            return None;
+        }
+        let mut event = json!({"t":"kvm.caps","route":route,"lockRevision":self.revision});
+        if !self.copy_locks(reply, &mut event, "on") {
+            return None;
+        }
+        Some(event)
+    }
+
+    pub fn confirm(&mut self, event: &Value) {
+        if self.enabled && self.waiting && event["lockRevision"] == self.revision {
+            let mut command = json!({"cmd":"caps"});
+            if self.copy_locks(event, &mut command, "set") {
+                self.waiting = false;
+                self.restore = Some(command);
+            }
+        }
+    }
+
+    fn copy_locks(&self, from: &Value, to: &mut Value, caps_field: &str) -> bool {
+        let mut any = false;
+        for (bit, key, field) in [(1, "on", caps_field), (2, "num", "num")] {
+            if self.changed & bit != 0
+                && let Some(value) = from[key].as_bool()
+            {
+                to[field] = json!(value);
+                any = true;
+            }
+        }
+        any
+    }
 }
 
 fn valid_code(code: &str) -> bool {
@@ -240,12 +349,12 @@ impl Keys {
             mapped
         };
         if let Some(code) = mapped {
+            // Two physical keys can also converge on the same letter when
+            // the shortcut layout changes while the first is still held.
+            if !down && self.held.values().any(|held| held.as_ref() == Some(&code)) {
+                return Ok(commands);
+            }
             if let Some(i) = MODS.iter().position(|&k| k == code) {
-                // Several source keys can map to the same modifier. Release
-                // only when the last physical key targeting it comes up.
-                if !down && self.held.values().any(|held| held.as_ref() == Some(&code)) {
-                    return Ok(commands);
-                }
                 if self.modifiers[i] == down {
                     return Ok(commands);
                 }
@@ -271,6 +380,65 @@ mod tests {
     fn deliver(keys: &mut Keys, wire: Value) -> Vec<Value> {
         let event = keys.checked(&wire, false).unwrap();
         keys.receive(&event, true).unwrap()
+    }
+
+    #[test]
+    fn refresh_only_after_a_layout_candidate() {
+        let mut watch = LayoutWatch::default();
+        let mut stroke = |codes: &[&str]| {
+            for &code in codes {
+                assert!(!watch.observe(code, true));
+            }
+            let mut refresh = false;
+            for &code in codes.iter().rev() {
+                refresh |= watch.observe(code, false);
+            }
+            refresh
+        };
+        assert!(!stroke(&["Space"]));
+        assert!(!stroke(&["ShiftLeft", "KeyA"]));
+        assert!(!stroke(&["ControlRight", "KeyC"]));
+        assert!(!stroke(&["MetaLeft", "KeyV"]));
+        assert!(stroke(&["ControlLeft", "Space"]));
+        assert!(stroke(&["AltRight", "ShiftRight"]));
+        assert!(stroke(&["Fn"]));
+        assert!(stroke(&["CapsLock"]));
+        assert!(stroke(&["ShiftLeft"]));
+    }
+
+    #[test]
+    fn overlapping_layout_letters_only_release_the_last_source() {
+        let mut keys = Keys::default();
+        keys.set_layout(&json!({"layout":{"KeyY":"y","KeyZ":"z"}}));
+        deliver(&mut keys, json!({"t":"k.kd","code":"MetaLeft"}));
+        let first = deliver(&mut keys, json!({"t":"k.kd","code":"KeyY","ch":"z"}));
+        assert_eq!(first[0]["ev"]["code"], "KeyZ");
+        deliver(&mut keys, json!({"t":"k.ku","code":"MetaLeft"}));
+        deliver(&mut keys, json!({"t":"k.kd","code":"KeyZ"}));
+        assert!(deliver(&mut keys, json!({"t":"k.ku","code":"KeyY"})).is_empty());
+        let last = deliver(&mut keys, json!({"t":"k.ku","code":"KeyZ"}));
+        assert_eq!(last[0]["ev"], json!({"t":"k.ku","code":"KeyZ"}));
+        assert!(!keys.busy());
+    }
+
+    #[test]
+    fn lock_echo_only_accepts_the_latest_local_request_once() {
+        let mut locks = LockFeedback {
+            enabled: true,
+            ..Default::default()
+        };
+        locks.confirm(&json!({"lockRevision":0,"on":true}));
+        assert!(locks.restore.is_none());
+        assert!(!locks.observe("NumLock", false));
+        for _ in 0..2 {
+            assert!(!locks.observe("NumLock", true));
+            assert!(locks.observe("NumLock", false));
+        }
+        locks.confirm(&json!({"lockRevision":1,"num":false}));
+        assert!(locks.restore.is_none());
+        locks.confirm(&json!({"lockRevision":2,"num":true,"on":true,"cmd":"inject"}));
+        locks.confirm(&json!({"lockRevision":2,"num":false}));
+        assert_eq!(locks.restore, Some(json!({"cmd":"caps","num":true})));
     }
 
     #[test]

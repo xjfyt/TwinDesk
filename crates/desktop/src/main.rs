@@ -79,6 +79,26 @@ impl Desktop {
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if cfg!(target_os = "linux") {
+            fn publish(cx: &App) {
+                let screens = cx
+                    .displays()
+                    .iter()
+                    .map(|display| {
+                        let b = display.bounds();
+                        twindesk_core::crossing::Display {
+                            x: f32::from(b.origin.x).round() as i32,
+                            y: f32::from(b.origin.y).round() as i32,
+                            w: f32::from(b.size.width).round() as u32,
+                            h: f32::from(b.size.height).round() as u32,
+                        }
+                    })
+                    .collect();
+                twindesk_runtime::publish_wayland_displays(screens);
+            }
+            publish(cx);
+            cx.observe_displays(|_, cx| publish(cx)).detach();
+        }
         let runtime = Runtime::start();
         cx.on_app_quit(|app, cx| {
             let peer = app.file_peer.as_mut().and_then(Runtime::shutdown);
