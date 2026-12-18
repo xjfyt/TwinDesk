@@ -33,6 +33,7 @@ pub(crate) use history::{History, Record};
 pub struct Settings {
     pub size: usize,
     pub paused: bool,
+    pub receive_queue: bool,
     pub to_top: bool,
     pub save: bool,
     pub skip_apps: Vec<String>,
@@ -44,6 +45,7 @@ impl Default for Settings {
         Self {
             size: 20,
             paused: false,
+            receive_queue: false,
             to_top: true,
             save: false,
             skip_apps: Vec::new(),
@@ -110,17 +112,36 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub const MAX_SELECTION: usize = 20;
+pub const MAX_TEXT_BYTES: usize = 256 * 1024;
+pub const SEPARATOR: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Copy(u64),
+    Merge(Vec<u64>),
+    SendText(String),
+    /// Ordered history IDs, resolved in the current session only.
+    SendSelection(Vec<u64>),
     Pin(u64, bool),
     Remove(u64),
     Clear,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImageProgress {
+    Sending(u8),
+    Receiving(u8),
+}
+
 #[derive(Clone, Default)]
 pub struct View {
     pub entries: Arc<[Entry]>,
+    pub image_progress: Option<ImageProgress>,
+    pub peer_accepts: Option<bool>,
+    pub peer_images: bool,
+    pub peer_history_only: bool,
+    pub send_notice: Option<&'static str>,
     pub warning: Option<&'static str>,
     pub notice: Option<&'static str>,
 }
@@ -129,6 +150,7 @@ pub struct View {
 pub struct Entry {
     pub id: u64,
     pub received: bool,
+    pub temporary: bool,
     pub pinned: bool,
     pub at_ms: u64,
     pub bytes: usize,
@@ -138,18 +160,75 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The UI can search beyond the preview without copying entire items
-    /// into its render tree or sending a query to another machine.
     pub fn matches(&self, lowercase_query: &str) -> bool {
-        lowercase_query.is_empty()
-            || self
-                .text
-                .as_deref()
-                .unwrap_or(&self.preview)
-                .to_lowercase()
-                .contains(lowercase_query)
-            || (if self.received { "接收" } else { "发送" }).contains(lowercase_query)
-            || (self.pinned && "收藏".contains(lowercase_query))
+        self.match_offset(lowercase_query).is_some()
+    }
+
+    /// Byte offset of a match in the original text. The renderer can show
+    /// context without retaining a second copy of potentially private text.
+    pub fn match_offset(&self, query: &str) -> Option<usize> {
+        if query.is_empty() {
+            return Some(0);
+        }
+        let text = self.text.as_deref().unwrap_or(&self.preview);
+        if let Some(offset) = text.find(query) {
+            return Some(offset);
+        }
+        let direction = if self.received {
+            ["接收", "received"]
+        } else {
+            ["发送", "sent"]
+        };
+        if direction[0].contains(query)
+            || direction[1] == query
+            || (self.pinned
+                && ("收藏".contains(query) || matches!(query, "favorite" | "favorites")))
+            || (self.temporary && ("临时".contains(query) || query == "temporary"))
+            || (self.thumbnail.is_some() && matches!(query, "image" | "images"))
+        {
+            return Some(0);
+        }
+        // Chinese text, numbers and punctuation normally need no conversion.
+        if !query.chars().any(|c| c.is_lowercase() || c == '\u{307}') {
+            return None;
+        }
+        let target = text.to_lowercase().find(query)?;
+        if text.is_ascii() {
+            return Some(target);
+        }
+        // A Unicode lower-case mapping may expand in bytes (e.g. İ), so
+        // the offset in the searchable string need not be a UTF-8 boundary
+        // or the matching position in the original string.
+        let mut next = 0;
+        text.char_indices().find_map(|(i, c)| {
+            next += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            (next > target).then_some(i)
+        })
+    }
+
+    pub fn excerpt(&self, offset: usize) -> String {
+        let Some(text) = self
+            .text
+            .as_deref()
+            .filter(|s| offset > 12 && offset <= s.len())
+        else {
+            return self.preview.to_string();
+        };
+        let pos = text.floor_char_boundary(offset);
+        let Some((start, _)) = text[..pos].char_indices().rev().nth(11) else {
+            return self.preview.to_string();
+        };
+        let mut excerpt = String::new();
+        if start > 0 {
+            excerpt.push('…');
+        }
+        excerpt.extend(
+            text[start..]
+                .chars()
+                .take(160)
+                .map(|c| if c.is_control() { ' ' } else { c }),
+        );
+        excerpt
     }
 }
 

@@ -1,7 +1,10 @@
 // Recent ordering and pin rules: TwinDesk 3.3.5 shared/cliprecent.js
 // (C) 2026 inukaasith, GPL-3.0.
 use super::{Entry, Settings, View, remove_saved, store::Store, writer::Writer};
-use crate::{ClipResult, Item, picture};
+use crate::{
+    ClipResult, Item, picture,
+    wire::{QUEUE_BYTES, QUEUE_ITEMS},
+};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -35,6 +38,7 @@ impl Record {
             entry: Entry {
                 id: NEXT.fetch_add(1, Ordering::Relaxed),
                 received,
+                temporary: false,
                 pinned: false,
                 at_ms,
                 bytes: text.len(),
@@ -54,18 +58,23 @@ impl Record {
     ) -> ClipResult<Self> {
         let png = png.into();
         let (w, h) = pixels.dimensions();
-        let scale = w.max(h).div_ceil(96);
-        let small = image::imageops::resize(
-            pixels,
-            w.div_ceil(scale),
-            h.div_ceil(scale),
-            image::imageops::FilterType::Nearest,
-        );
+        // Nearest-neighbor sampling needs only the final pixels. A generic
+        // two-pass resizer allocates a full-width intermediate float image.
+        let edge = w.max(h).max(96);
+        let width = (w * 96).div_ceil(edge);
+        let height = (h * 96).div_ceil(edge);
+        let small = image::RgbaImage::from_fn(width, height, |x, y| {
+            *pixels.get_pixel(
+                (2 * x + 1) * w / (2 * width),
+                (2 * y + 1) * h / (2 * height),
+            )
+        });
         let thumbnail = picture::for_system(&small)?;
         Ok(Self {
             entry: Entry {
                 id: NEXT.fetch_add(1, Ordering::Relaxed),
                 received,
+                temporary: false,
                 pinned: false,
                 at_ms,
                 bytes: png.len(),
@@ -90,11 +99,14 @@ impl Record {
 #[derive(Default)]
 pub(crate) struct History {
     records: Vec<Record>,
+    snapshot: Option<Arc<[Entry]>>,
     profile: PathBuf,
     local_id: String,
     writer: Option<Writer>,
     warning: Option<&'static str>,
     notice: Option<&'static str>,
+    pub(crate) peer_history_only: bool,
+    pub(crate) send_notice: Option<&'static str>,
     pub(crate) dirty: bool,
 }
 
@@ -144,17 +156,27 @@ impl History {
         if trimmed || (!old.save && new.save) {
             self.changed(None);
         }
+        if old.receive_queue && !new.receive_queue {
+            self.records.retain(|r| !r.entry.temporary);
+            self.snapshot = None;
+            self.notice = None;
+            self.dirty = true;
+        }
     }
 
-    pub(crate) fn view(&self) -> View {
+    pub(crate) fn view(&mut self) -> View {
+        // Save status and private copies only change the notice. Preserve
+        // snapshot identity so the UI can reuse its full-text search.
+        let entries = self
+            .snapshot
+            .get_or_insert_with(|| self.records.iter().map(|r| r.entry.clone()).collect());
         View {
-            entries: self
-                .records
-                .iter()
-                .map(|record| record.entry.clone())
-                .collect(),
+            entries: entries.clone(),
+            peer_history_only: self.peer_history_only,
+            send_notice: self.send_notice,
             warning: self.warning,
             notice: self.notice,
+            ..Default::default()
         }
     }
 
@@ -164,6 +186,7 @@ impl History {
     }
 
     fn changed(&mut self, notice: Option<&'static str>) {
+        self.snapshot = None;
         self.notice = notice;
         self.dirty = true;
         if let Some(writer) = &self.writer {
@@ -193,7 +216,7 @@ impl History {
             images -= usize::from(r.png.is_some());
         }
         self.records.retain(|r| {
-            if r.entry.pinned {
+            if r.entry.pinned || r.entry.temporary {
                 return true;
             }
             if left == 0 || r.entry.bytes > bytes || (images == 0 && r.png.is_some()) {
@@ -204,20 +227,68 @@ impl History {
             left -= 1;
             true
         });
+        // Offline messages have a separate, memory-only allowance. They
+        // cannot evict a normal record or a saved favorite.
+        let mut queued = size.min(QUEUE_ITEMS);
+        let mut available = bytes.min(QUEUE_BYTES);
+        self.records.retain(|r| {
+            if !r.entry.temporary {
+                return true;
+            }
+            if queued == 0 || r.entry.bytes > available {
+                return false;
+            }
+            queued -= 1;
+            available -= r.entry.bytes;
+            true
+        });
         self.records.len() != before
+    }
+
+    pub(crate) fn receive_queue(&mut self, items: Vec<(&str, u64)>, settings: &Settings) {
+        if !settings.recording() || !settings.receive_queue {
+            return;
+        }
+        // The original queue is oldest first. Update the UI once, without
+        // scheduling an encrypted snapshot or touching the clipboard.
+        let mut added = false;
+        for (text, at) in items {
+            if self
+                .records
+                .iter()
+                .any(|r| r.entry.received && r.entry.text.as_deref() == Some(text))
+            {
+                continue;
+            }
+            let mut record = Record::text(text, true, at);
+            record.entry.temporary = true;
+            self.records.insert(0, record);
+            added = true;
+        }
+        if added {
+            self.trim(settings.size);
+            self.snapshot = None;
+            if self.records.iter().any(|r| r.entry.temporary) {
+                self.notify("离线文字仅在本次连接的最近记录中可用");
+            } else {
+                self.notify("最近记录容量不足，未接收离线文字");
+            }
+        }
     }
 
     pub(crate) fn add(&mut self, record: Record, settings: &Settings) {
         if !settings.recording() {
             return;
         }
-        if let Some(text) = &record.entry.text
-            && let Some(index) = self.records.iter().position(|other| {
-                other.entry.received == record.entry.received
-                    && other.entry.text.as_ref() == Some(text)
-            })
-        {
-            if self.records[index].entry.pinned || !settings.to_top {
+        if let Some(index) = self.records.iter().position(|other| {
+            other.entry.received == record.entry.received
+                && other.entry.bytes == record.entry.bytes
+                && other.entry.text == record.entry.text
+                && other.png == record.png
+        }) {
+            if self.records[index].entry.pinned
+                || (!settings.to_top && !self.records[index].entry.temporary)
+            {
                 return;
             }
             self.records.remove(index);
@@ -243,8 +314,44 @@ impl History {
         self.records[self.index(id)?].item()
     }
 
+    pub(crate) fn merge(&self, ids: &[u64]) -> ClipResult<Item> {
+        if !(2..=super::MAX_SELECTION).contains(&ids.len()) {
+            return Err("请选择 2 至 20 条文本");
+        }
+        self.selection(ids, false).map(Item::Text)
+    }
+
+    pub(crate) fn selection(&self, ids: &[u64], for_peer: bool) -> ClipResult<String> {
+        if !(1..=super::MAX_SELECTION).contains(&ids.len()) {
+            return Err(MISSING);
+        }
+        // Resolve the entire ordered selection in the worker. Never silently
+        // omit an evicted item or forward temporary queue entries.
+        let mut texts = Vec::with_capacity(ids.len());
+        let mut bytes = (ids.len() - 1) * super::SEPARATOR.len();
+        for (i, &id) in ids.iter().enumerate() {
+            if ids[..i].contains(&id) {
+                return Err(MISSING);
+            }
+            let entry = &self.records[self.index(id)?].entry;
+            if for_peer && entry.temporary {
+                return Err("临时接收的文字不能转发");
+            }
+            let text = entry.text.as_deref().ok_or(MISSING)?;
+            bytes += text.len();
+            if bytes > super::MAX_TEXT_BYTES {
+                return Err("合并后超过 256 KiB，请减少所选文本");
+            }
+            texts.push(text);
+        }
+        Ok(texts.join(super::SEPARATOR))
+    }
+
     pub(crate) fn pin(&mut self, id: u64, on: bool, size: usize) -> ClipResult<()> {
         let index = self.index(id)?;
+        if self.records[index].entry.temporary {
+            return Err("临时接收的文字不能收藏");
+        }
         if self.records[index].entry.pinned == on {
             return Ok(());
         }
@@ -273,6 +380,28 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_preserves_order_and_rejects_partial_or_oversize_selections() {
+        let mut h = History::default();
+        let cfg = Settings::default();
+        h.add(Record::text("第一", false, 1), &cfg);
+        h.add(Record::text("second", true, 2), &cfg);
+        let entries = h.view().entries;
+        let (a, b) = (entries[1].id, entries[0].id);
+        assert!(
+            matches!(h.merge(&[a,b]), Ok(Item::Text(t)) if t == ["第一","second"].join(super::super::SEPARATOR))
+        );
+        assert!(h.merge(&[a, a]).is_err());
+        assert!(h.merge(&[b]).is_err());
+        h.notify("notice");
+        assert!(Arc::ptr_eq(&entries, &h.view().entries));
+        h.add(Record::text(&"x".repeat(crate::MAX_TEXT), true, 3), &cfg);
+        let large = h.view().entries[0].id;
+        assert!(h.merge(&[a, large]).is_err());
+        h.remove(b).unwrap();
+        assert!(h.merge(&[a, b]).is_err());
+    }
 
     #[test]
     fn duplicate_rules_pins_and_stale_actions() {
@@ -312,17 +441,16 @@ mod tests {
     #[test]
     fn bounded_images_copy_original_pixels_and_reserve_pins() {
         let cfg = Settings::default();
-        let pixels = image::RgbaImage::from_pixel(192, 6, image::Rgba([20, 25, 90, 100]));
-        let png = picture::for_system(&pixels).unwrap();
+        let mut pixels = image::RgbaImage::from_pixel(192, 6, image::Rgba([20, 25, 90, 100]));
         let mut h = History::default();
         for n in 0..MAX_IMAGES {
-            h.add(
-                Record::image(&pixels, png.clone(), true, n as u64).unwrap(),
-                &cfg,
-            );
+            pixels.get_pixel_mut(0, 0)[0] = n as u8;
+            let png = picture::for_system(&pixels).unwrap();
+            h.add(Record::image(&pixels, png, true, n as u64).unwrap(), &cfg);
             let id = h.records[0].entry.id;
             h.pin(id, true, cfg.size).unwrap();
         }
+        let png = picture::for_system(&pixels).unwrap();
         h.add(Record::image(&pixels, png, false, 6).unwrap(), &cfg);
         assert_eq!(h.records.len(), MAX_IMAGES);
         let entry = &h.records[0].entry;
@@ -334,6 +462,46 @@ mod tests {
         );
         assert!(matches!(h.item(entry.id), Ok(Item::Image(img)) if img == pixels));
         assert!(entry.matches("图片"));
+    }
+
+    #[test]
+    fn same_png_respects_direction_pin_and_recency() {
+        let mut h = History::default();
+        let mut cfg = Settings::default();
+        let pixels = image::RgbaImage::from_fn(4096, 1, |x, _| image::Rgba([x as u8, 0, 0, 255]));
+        let png = Arc::new(picture::for_system(&pixels).unwrap());
+        let copy = |received, at| Record::image(&pixels, png.clone(), received, at).unwrap();
+        h.add(copy(true, 1), &cfg);
+        h.add(copy(false, 2), &cfg);
+        h.add(copy(true, 3), &cfg);
+        assert_eq!(h.records.len(), 2);
+        let entry = &h.records[0].entry;
+        assert_eq!(entry.at_ms, 3);
+        let small = picture::decode(entry.thumbnail.as_ref().unwrap()).unwrap();
+        assert_eq!(small.dimensions(), (96, 1));
+        assert_eq!(small.get_pixel(0, 0), pixels.get_pixel(21, 0));
+        let id = entry.id;
+        h.pin(id, true, cfg.size).unwrap();
+        h.add(copy(true, 4), &cfg);
+        cfg.to_top = false;
+        h.add(copy(false, 5), &cfg);
+        assert_eq!(h.records[0].entry.id, id);
+        assert_eq!(h.records[1].entry.at_ms, 2);
+    }
+
+    #[test]
+    fn search_finds_context_after_multibyte_case_expansion() {
+        let full = format!("{}\n👋NEEDLE", "İ".repeat(200));
+        let entry = Record::text(&full, false, 1).entry;
+        let at = entry.match_offset("needle").unwrap();
+        assert_eq!(&full[at..], "NEEDLE");
+        let excerpt = entry.excerpt(at);
+        assert!(excerpt.starts_with('…'));
+        assert!(excerpt.ends_with(" 👋NEEDLE"));
+        assert!(!excerpt.contains('\n'));
+        assert!(entry.matches("sent"));
+        assert!(!entry.matches("received"));
+        assert!(!entry.matches("不存在"));
     }
 
     #[test]

@@ -73,7 +73,13 @@ impl Writer {
 
     pub(super) fn schedule(&self, records: &[Record]) {
         // Record payloads (including the PNG) are immutable shared buffers.
-        let snapshot = records.to_vec();
+        // clip.queue is session-only even if encrypted history is enabled
+        // after receipt. Don't give this data to the writer thread at all.
+        let snapshot = records
+            .iter()
+            .filter(|r| !r.entry.temporary)
+            .cloned()
+            .collect();
         let previous = self.shared.queue.lock().unwrap().pending.replace(snapshot);
         if previous.is_none() {
             self.shared.changed.notify_one();
@@ -114,6 +120,23 @@ impl Drop for Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_text_never_reaches_storage() {
+        let (tx, rx) = flume::bounded(1);
+        let writer = Writer::start(move |records| {
+            tx.send(records.iter().map(|r| r.entry.id).collect::<Vec<_>>())?;
+            Ok(())
+        })
+        .unwrap();
+        let mut queue = Record::text("temporary", true, 2);
+        queue.entry.temporary = true;
+        let normal = Record::text("regular", true, 1);
+        let id = normal.entry.id;
+        writer.schedule(&[queue, normal]);
+        drop(writer);
+        assert_eq!(rx.try_recv().unwrap(), vec![id]);
+    }
+
     #[test]
     fn burst_flushes_only_the_latest_snapshot_or_discards_it() {
         for discard in [false, true] {
