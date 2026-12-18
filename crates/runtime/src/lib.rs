@@ -171,23 +171,42 @@ impl State {
         false
     }
 
+    // Local preconditions for a service change. An empty message means the
+    // request is unavailable and needs no user-facing warning.
+    fn service_ready(v: &View, op: ProOperation) -> Result<(), &'static str> {
+        if !cfg!(windows) || v.professional.busy {
+            return Err("");
+        }
+        if !matches!(op, ProOperation::Refresh) {
+            if v.mode != Mode::Home {
+                return Err("请先将键鼠切回本机。");
+            }
+            if !v.professional.available {
+                return Err("请先刷新登录与 UAC 服务状态");
+            }
+        }
+        if matches!(op, ProOperation::EnableSystem)
+            && (v.paired.is_none()
+                || !v.settings.mouse
+                || !v.settings.driven
+                || !v.settings.keyboard)
+        {
+            return Err("请先配对，开启键鼠共享并允许对方控制本机");
+        }
+        Ok(())
+    }
+
     fn manage_service(&self, op: ProOperation, dir: PathBuf) {
         let mut allowed = false;
         self.edit(|v| {
-            if !cfg!(windows) || v.professional.busy {
+            if let Err(message) = Self::service_ready(v, op) {
+                if !message.is_empty() {
+                    v.warning = message.into();
+                }
                 return;
             }
             if !matches!(op, ProOperation::Refresh) && (v.peer.is_some() || v.code.is_some()) {
                 v.warning = "请先断开连接或取消配对，再更改登录与 UAC 设置".into();
-                return;
-            }
-            if matches!(op, ProOperation::EnableSystem)
-                && (v.paired.is_none()
-                    || !v.settings.mouse
-                    || !v.settings.driven
-                    || !v.settings.keyboard)
-            {
-                v.warning = "请先配对，开启键鼠共享并允许对方控制本机".into();
                 return;
             }
             allowed = true;
@@ -395,6 +414,7 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
     let mut own_id = String::new();
     let mut current_peer: Option<String> = None;
     let mut generation = 0;
+    let mut pending_service = None::<(ProOperation, std::time::Instant)>;
     let mut code = None;
     let resume = twindesk_files::ResumeStore::default();
     let mut flush = None;
@@ -409,8 +429,19 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
             .recv(&commands, |r| r.map(Next::Ui).unwrap_or(Next::Stop))
             .recv(&rx, |r| r.map(Next::Link).unwrap_or(Next::Stop))
             .recv(&dirty, |_| Next::Dirty);
-        let next = if let Some(deadline) = flush {
-            if std::time::Instant::now() >= deadline {
+        if pending_service.is_some_and(|(_, deadline)| std::time::Instant::now() >= deadline) {
+            pending_service = None;
+            state.edit(|v| {
+                v.professional.busy = false;
+                v.professional.message = "断开连接超时，未更改服务，请重试".into();
+            });
+        }
+        let deadline = flush
+            .into_iter()
+            .chain(pending_service.map(|(_, at)| at))
+            .min();
+        let next = if let Some(deadline) = deadline {
+            if flush.is_some_and(|at| std::time::Instant::now() >= at) {
                 save_history();
                 flush = None;
                 continue;
@@ -437,7 +468,52 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                 });
             }
             Next::Ui(cmd) => match cmd {
-                Command::Professional(op) => state.manage_service(op, dir.clone()),
+                Command::Professional(op) => {
+                    let connected = {
+                        let v = state.view.lock().unwrap();
+                        v.peer.is_some() || v.code.is_some()
+                    };
+                    if !matches!(op, ProOperation::Refresh) && connected {
+                        // Switching service modes would disrupt a live input
+                        // channel. Close the session first, then continue with
+                        // the approved local setup once the link is idle.
+                        let ready = {
+                            let v = state.view.lock().unwrap();
+                            State::service_ready(&v, op).map(|()| v.code.is_some())
+                        };
+                        let cancel = match ready {
+                            Ok(cancel) => cancel,
+                            Err(message) => {
+                                if !message.is_empty() {
+                                    state.warn(message);
+                                }
+                                continue;
+                            }
+                        };
+                        state.edit(|v| {
+                            v.professional.busy = true;
+                            v.professional.message = "正在断开当前连接…".into();
+                        });
+                        let closed = send(if cancel {
+                            link::Command::Cancel
+                        } else {
+                            link::Command::Disconnect
+                        });
+                        if closed {
+                            pending_service = Some((
+                                op,
+                                std::time::Instant::now() + std::time::Duration::from_secs(10),
+                            ));
+                        } else {
+                            state.edit(|v| {
+                                v.professional.busy = false;
+                                v.professional.message = "断开连接失败，未更改服务，请重试".into();
+                            });
+                        }
+                    } else {
+                        state.manage_service(op, dir.clone());
+                    }
+                }
                 Command::ClearHistory => {
                     state.edit(|v| v.history = History::default());
                     save_history();
@@ -446,6 +522,10 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                     let _ = refresh.try_send(());
                 }
                 Command::Connect(a) => {
+                    if state.view.lock().unwrap().professional.busy {
+                        state.warn("正在管理登录与 UAC 服务，请稍后重新连接");
+                        continue;
+                    }
                     send(link::Command::Connect(a));
                 }
                 Command::Confirm(shown) if code.as_ref() == Some(&shown) => {
@@ -734,6 +814,10 @@ fn supervise(commands: Receiver<Command>, dirty: Receiver<()>, state: &State) ->
                         v.reset_session();
                         v.connection = text;
                     });
+                    if let Some((op, _)) = pending_service.take() {
+                        state.edit(|v| v.professional.busy = false);
+                        state.manage_service(op, dir.clone());
+                    }
                 }
             },
         }
@@ -815,6 +899,22 @@ mod tests {
         drop(active);
         assert!(outgoing.is_disconnected());
         assert_eq!(std::fs::read_dir(profile.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_changes_require_local_control_and_machine_pairing() {
+        let mut v = View::default();
+        v.professional.available = true;
+        v.peer = Some("peer".into());
+        assert!(State::service_ready(&v, ProOperation::Enable).is_ok());
+        assert!(State::service_ready(&v, ProOperation::EnableSystem).is_err());
+        v.mode = Mode::Driven;
+        assert!(State::service_ready(&v, ProOperation::Enable).is_err());
+        assert!(State::service_ready(&v, ProOperation::Disable).is_err());
+        v.mode = Mode::Home;
+        v.professional.busy = true;
+        assert!(State::service_ready(&v, ProOperation::Enable).is_err());
     }
 
     #[test]

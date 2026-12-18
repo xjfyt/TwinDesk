@@ -169,12 +169,20 @@ impl Helper {
                 && self.tx.as_ref().is_some_and(|tx| !tx.is_disconnected()),
             "键鼠助手已退出"
         );
+        // A Windows desktop switch starts a new agent; allow it time to
+        // launch and answer before treating the service channel as dead.
+        #[cfg(windows)]
+        let ping_wait = if self.via_service {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(1500)
+        };
+        #[cfg(not(windows))]
+        let ping_wait = Duration::from_millis(1500);
         if self
             .configuring
             .is_some_and(|t| t.elapsed() > Duration::from_secs(5))
-            || self
-                .ping
-                .is_some_and(|t| t.elapsed() > Duration::from_millis(1500))
+            || self.ping.is_some_and(|t| t.elapsed() > ping_wait)
         {
             bail!("键鼠助手响应超时");
         }

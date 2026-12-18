@@ -278,7 +278,8 @@ async fn relay(
                         own(strip.clone())?;
                     }
                     Some(
-                        "ev" | "local" | "letGo" | "shake" | "hotkey" | "emergency" | "adminWindow",
+                        "ev" | "local" | "letGo" | "shake" | "hotkey" | "emergency" | "adminWindow"
+                        | "secureDesktop" | "ready",
                     )
                     | None => {}
                     _ => continue,

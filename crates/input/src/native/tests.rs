@@ -6,7 +6,7 @@ struct Desktop {
     worker: Worker,
     native: Receiver<Value>,
     wire: Receiver<Value>,
-    _events: Receiver<Event>,
+    events: Receiver<Event>,
 }
 
 fn desktop(mouse: bool) -> Desktop {
@@ -65,8 +65,44 @@ fn desktop(mouse: bool) -> Desktop {
         worker,
         native,
         wire,
-        _events: received,
+        events: received,
     }
+}
+
+fn statuses(desktop: &Desktop) -> Vec<String> {
+    desktop
+        .events
+        .try_iter()
+        .filter_map(|e| match e {
+            Event::Status(text) => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn driving_pair() -> (Desktop, Desktop) {
+    let mut driver = desktop(true);
+    let mut peer = desktop(true);
+    driver.worker.helper_event("hotkey", &Value::Null).unwrap();
+    let take = driver.wire.try_recv().unwrap();
+    peer.worker.wire(take).unwrap();
+    let accept = peer.wire.try_recv().unwrap();
+    driver.worker.wire(accept).unwrap();
+    assert_eq!(
+        driver.worker.route.as_ref().map(|r| r.mode),
+        Some(crate::Mode::Driving)
+    );
+    assert_eq!(
+        peer.worker.route.as_ref().map(|r| r.mode),
+        Some(crate::Mode::Driven)
+    );
+    driver.native.drain().for_each(drop);
+    driver.wire.drain().for_each(drop);
+    peer.native.drain().for_each(drop);
+    peer.wire.drain().for_each(drop);
+    driver.events.drain().for_each(drop);
+    peer.events.drain().for_each(drop);
+    (driver, peer)
 }
 
 #[test]
@@ -155,6 +191,148 @@ fn explicit_switch_skips_corners_but_respects_policy_and_shake_preference() {
     driver.worker.helper_event("shake", &Value::Null).unwrap();
     assert!(driver.worker.route.is_none());
     assert_eq!(driver.wire.try_recv().unwrap()["t"], "kvm.release");
+}
+
+#[cfg(windows)]
+#[test]
+fn edge_drive_restates_capture_so_service_replay_keeps_capturing() {
+    let mut driver = desktop(true);
+    driver.worker.helper.as_mut().unwrap().via_service = true;
+    driver
+        .worker
+        .helper_event("edge", &json!({"offset":0.5}))
+        .unwrap();
+    let cmds = driver.native.drain().collect::<Vec<_>>();
+    assert!(cmds.iter().any(|m| {
+        m["cmd"] == "capture" && m["on"] == true && m["mouse"] == true && m["keyboard"] == true
+    }));
+    assert!(driver.worker.route.is_some());
+    assert_eq!(driver.wire.try_recv().unwrap()["t"], "kvm.take");
+}
+
+#[test]
+fn admin_window_and_secure_desktop_release_only_driven_routes() {
+    let (mut driver, mut peer) = driving_pair();
+
+    // The driver ignores adminWindow (only the driven side injects) and keeps
+    // its route; a letGo notice never ends a route either.
+    driver
+        .worker
+        .native_message(json!({"event":"adminWindow"}))
+        .unwrap();
+    driver
+        .worker
+        .native_message(json!({"event":"letGo","buttons":"0","silentMs":1600}))
+        .unwrap();
+    assert_eq!(
+        driver.worker.route.as_ref().map(|r| r.mode),
+        Some(crate::Mode::Driving)
+    );
+    assert!(driver.wire.is_empty());
+
+    // Driven: letGo is informational only.
+    peer.worker
+        .native_message(json!({"event":"letGo","buttons":"0","silentMs":1600}))
+        .unwrap();
+    assert!(peer.worker.route.is_some());
+    assert!(peer.wire.is_empty());
+    assert!(statuses(&peer).is_empty());
+
+    // Driven: clicks over an elevated window hand control back with a reason.
+    peer.worker
+        .native_message(json!({"event":"adminWindow"}))
+        .unwrap();
+    assert!(peer.worker.route.is_none());
+    assert_eq!(peer.wire.try_recv().unwrap()["t"], "kvm.home");
+    assert!(statuses(&peer).iter().any(|s| s.contains("管理员")));
+
+    // Secure desktop on the driven side homes and disables policy until it ends.
+    let (mut driver, mut peer) = driving_pair();
+    peer.worker
+        .native_message(json!({"event":"secureDesktop","on":true}))
+        .unwrap();
+    assert!(peer.worker.route.is_none());
+    assert!(peer.worker.secure_desktop);
+    assert_eq!(peer.wire.try_recv().unwrap()["t"], "kvm.home");
+    let config = peer
+        .native
+        .drain()
+        .find(|m| m["cmd"] == "kvmConfig")
+        .unwrap();
+    assert_eq!(config["driveOther"], false);
+    let policy = peer.wire.try_recv().unwrap();
+    assert_eq!(policy["t"], "kvm.policy");
+    assert_eq!(policy["drive"], false);
+    assert_eq!(policy["driven"], false);
+    assert!(statuses(&peer).iter().any(|s| s.contains("锁屏")));
+
+    peer.worker
+        .native_message(json!({"event":"secureDesktop","on":false}))
+        .unwrap();
+    assert!(!peer.worker.secure_desktop);
+    let config = peer
+        .native
+        .drain()
+        .find(|m| m["cmd"] == "kvmConfig")
+        .unwrap();
+    assert_eq!(config["driveOther"], true);
+    let policy = peer.wire.try_recv().unwrap();
+    assert_eq!(policy["drive"], true);
+    assert_eq!(policy["driven"], true);
+
+    // Secure desktop while driving (captureEnded arrives first) releases the
+    // route and explains where the pointer went.
+    driver
+        .worker
+        .native_message(json!({"event":"captureEnded","reason":"secureDesktop"}))
+        .unwrap();
+    driver
+        .worker
+        .native_message(json!({"event":"secureDesktop","on":true}))
+        .unwrap();
+    assert!(driver.worker.route.is_none());
+    assert!(driver.worker.secure_desktop);
+    assert_eq!(driver.wire.try_recv().unwrap()["t"], "kvm.release");
+    let status = statuses(&driver);
+    assert_eq!(
+        status.iter().filter(|s| s.contains("锁屏")).count(),
+        1,
+        "{status:?}"
+    );
+}
+
+#[test]
+fn helper_ready_event_homes_an_active_route_and_failures_schedule_restart() {
+    let (mut driver, _peer) = driving_pair();
+    driver
+        .worker
+        .native_message(json!({"event":"ready"}))
+        .unwrap();
+    assert!(driver.worker.route.is_none());
+    assert_eq!(driver.wire.try_recv().unwrap()["t"], "kvm.release");
+    assert!(statuses(&driver).iter().any(|s| s.contains("重新启动")));
+
+    let (mut driver, _peer) = driving_pair();
+    driver.worker.path = Some(std::path::PathBuf::from("missing-helper"));
+    driver
+        .worker
+        .failed(anyhow::anyhow!("键鼠助手已退出"))
+        .unwrap();
+    assert!(driver.worker.helper.is_none());
+    assert!(driver.worker.restart_at.is_some());
+    assert_eq!(
+        driver.worker.restart_delay,
+        std::time::Duration::from_secs(2)
+    );
+    assert_eq!(driver.wire.try_recv().unwrap()["t"], "kvm.release");
+    driver
+        .worker
+        .failed(anyhow::anyhow!("键鼠助手已退出"))
+        .unwrap();
+    assert_eq!(
+        driver.worker.restart_delay,
+        std::time::Duration::from_secs(4)
+    );
 }
 
 #[cfg(target_os = "linux")]

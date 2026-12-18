@@ -109,6 +109,8 @@ const OS: &str = if cfg!(target_os = "macos") {
 };
 const DISPLAY_INTERVAL: Duration = Duration::from_secs(3);
 const QUEUE_WAIT: Duration = Duration::from_millis(10);
+const RESTART_MIN: Duration = Duration::from_millis(1000);
+const RESTART_MAX: Duration = Duration::from_secs(5);
 
 // Older v1 peers have no policy frame; their take/refuse exchange is authoritative.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,6 +156,8 @@ struct Worker {
     secure_desktop: bool,
     drag_files: bool,
     incoming_drag: Option<drag::Incoming>,
+    restart_at: Option<Instant>,
+    restart_delay: Duration,
 }
 
 enum Wake {
@@ -246,6 +250,8 @@ impl Worker {
             secure_desktop: false,
             drag_files: false,
             incoming_drag: None,
+            restart_at: None,
+            restart_delay: RESTART_MIN,
         }
     }
 
@@ -403,6 +409,8 @@ impl Worker {
             self.emergency = false;
         }
         if !next.active() || self.emergency {
+            self.restart_at = None;
+            self.restart_delay = RESTART_MIN;
             self.stop();
             self.settings = next;
             return self.policy();
@@ -437,7 +445,10 @@ impl Worker {
                 None => bail!("缺少本机助手"),
             };
             match started {
-                Ok(helper) => self.helper = Some(helper),
+                Ok(helper) => {
+                    self.helper = Some(helper);
+                    self.restart_at = None;
+                }
                 Err(error) => return self.failed(error),
             }
             #[cfg(windows)]
@@ -447,7 +458,13 @@ impl Worker {
             {
                 if let Err(error) = helper.attach_service() {
                     self.stop();
-                    return self.failed(error);
+                    self.professional = false;
+                    self.policy()?;
+                    self.apply(self.settings.clone())?;
+                    self.status(format!(
+                        "登录与 UAC 服务不可用，已退回普通模式：{error}。请检查服务后重新连接"
+                    ));
+                    return Ok(());
                 }
                 self.status("正在连接 Windows 登录与 UAC 服务…");
             }
@@ -511,6 +528,18 @@ impl Worker {
     }
 
     fn tick(&mut self, commands: &Receiver<Command>) -> Result<()> {
+        if self.helper.is_none()
+            && self.path.is_some()
+            && self.settings.active()
+            && !self.emergency
+            && self.restart_at.is_some_and(|at| Instant::now() >= at)
+        {
+            // The helper is supervised here as the upstream app does: a crash,
+            // timeout or failed spawn never disables input until reconnect.
+            self.restart_at = None;
+            let settings = self.settings.clone();
+            self.apply(settings)?;
+        }
         let Some(helper) = &self.helper else {
             return Ok(());
         };
@@ -547,11 +576,14 @@ impl Worker {
             Some("secureDesktop") => {
                 self.secure_desktop = message["on"] == true;
                 if self.secure_desktop {
+                    let active = self.route.is_some();
                     self.home(true, None)?;
                     if self.incoming_drag.is_some() {
                         self.cancel_drag()?;
                     }
-                    self.status("已收回键鼠，请在本机处理锁屏或管理员提示");
+                    if active {
+                        self.status("已回到本机，请在管理员提示或锁屏界面使用本机键鼠");
+                    }
                 }
                 self.configure()?;
                 self.policy()
@@ -585,6 +617,8 @@ impl Worker {
                     helper.reply(&message)?;
                 }
                 if !was_ready && self.ready() {
+                    self.restart_at = None;
+                    self.restart_delay = RESTART_MIN;
                     self.policy()?;
                     #[cfg(windows)]
                     if self.professional {
@@ -621,9 +655,16 @@ impl Worker {
         self.monitors.clear_local();
     }
 
+    fn schedule_restart(&mut self) {
+        let delay = self.restart_delay;
+        self.restart_at = Some(Instant::now() + delay);
+        self.restart_delay = (delay * 2).min(RESTART_MAX);
+    }
+
     fn failed(&mut self, error: anyhow::Error) -> Result<()> {
         #[cfg(windows)]
         let fallback = self.helper.as_ref().is_some_and(|h| h.via_service);
+        let restartable = self.path.is_some() && self.settings.active() && !self.emergency;
         self.stop();
         self.status(error.to_string());
         if self.outgoing.is_disconnected() {
@@ -640,6 +681,13 @@ impl Worker {
             self.policy()?;
             self.apply(self.settings.clone())?;
             self.status("登录与 UAC 服务不可用，已退回普通模式。请检查服务后重新连接");
+            return Ok(());
+        }
+        if restartable {
+            self.schedule_restart();
+            // A congested session must not tear down the worker while the
+            // helper restarts; the peer times out on its own if the link fails.
+            let _ = self.policy();
             return Ok(());
         }
         // Stay in the command loop so the user can retry after granting access.

@@ -522,9 +522,24 @@ impl Worker {
                 self.home_with_files(true, offset(m), paths)?;
             }
             "local" if self.mode() == Mode::Driven => self.home(true, None)?,
-            "adminWindow" | "letGo" if self.mode() == Mode::Driven => {
+            // The driven helper could not inject into an elevated window (UIPI).
+            // It reports this once; hand the pointer back with a clear reason.
+            "adminWindow" if self.mode() == Mode::Driven => {
                 self.home(true, None)?;
-                self.status("当前窗口无法接收远程输入，已停止控制");
+                self.status(
+                    "当前窗口以管理员身份运行，不接受另一台电脑的键鼠；请使用本机键鼠，或开启登录与 UAC",
+                );
+            }
+            // The helper releases held buttons after the local app stalls. That
+            // is not a reason to end the route (upstream only logs it).
+            "letGo" => {}
+            // A restarted helper has no capture or armed return left. Any
+            // active route must be released so both sides agree.
+            "ready" => {
+                if self.route.is_some() {
+                    self.home(true, None)?;
+                    self.status("键鼠助手已重新启动，已收回控制");
+                }
             }
             "hotkey" if self.mode() != Mode::Home => self.home(true, None)?,
             // A native return can arrive just after a remote release. It must
@@ -548,8 +563,12 @@ impl Worker {
             }
             "captureEnded" if self.mode() == Mode::Driving => {
                 self.home(true, None)?;
-                if m["reason"] == "deadman" {
-                    self.status("键鼠助手超时，已自动收回控制");
+                match m["reason"].as_str() {
+                    Some("deadman") => self.status("键鼠助手超时，已自动收回控制"),
+                    Some("secureDesktop") => {
+                        self.status("已回到本机，请在管理员提示或锁屏界面使用本机键鼠")
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -617,7 +636,11 @@ impl Worker {
         }
         self.clear_drag()?;
         self.route = Some(route);
-        if edge.is_none() {
+        // Restate capture even after a native edge: the helper already began
+        // capturing itself, and the Windows service keeps the last capture
+        // command to replay to a new agent after a desktop switch. Skipping
+        // it left that replay as a stale "off" (UAC/lock screen loses input).
+        if edge.is_none() || (cfg!(windows) && !self.ordinary_desktop()) {
             self.native(json!({"cmd":"capture","on":true,"mouse":mouse,"keyboard":keyboard}))?;
         }
         self.native(json!({"cmd":"emergencyActive", "on":true}))?;
