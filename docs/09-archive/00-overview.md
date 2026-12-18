@@ -9,4 +9,5 @@
 
 - `CURRENT` [2026-12-17 双平台一对一桌面共享](plans/2026-12-17-desktop.md)
 - `CURRENT` [2026-12-17 Windows Professional 登录与 UAC](plans/2026-12-17-professional.md)
-- `CURRENT` [2026-12-17 桌面迭代优先级与后续功能](plans/2026-12-17-desktop-next.md)
+- `CURRENT` [2026-12-18 桌面优先级与验收边界](plans/2026-12-18-desktop.md)
+- `SUPERSEDED` [2026-12-17 桌面迭代优先级与后续功能](plans/2026-12-17-desktop-next.md)

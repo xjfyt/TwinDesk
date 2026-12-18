@@ -7,6 +7,10 @@
 
 ## 一、进程内命令
 
+主窗口的 `Runtime::start()` 使用主配置。可另外启动一个 `Runtime::start_file_peer()`，界面通过独立的命令队列、会话代次和配对码管理它。只装配文件发送、暂停、继续、取消。该连接收到的媒体、设备、输入、剪贴板请求不会进入主会话。
+
+`View.controls` 显示键鼠锁定、拓扑和可用操作，`View.media` 仅携带本次会话的媒体状态和最新画面。链接接续使用 `Handoff(Some(url))` 主动请求，`Handoff(None)` 清除提示。`device.handoff` 只生成待确认项。
+
 `Runtime::submit` 只表示命令进入队列。同步失败立即返回错误，实际连接、保存、传输结果由 `View` 反馈。
 
 | 命令 | 语义 |
@@ -16,10 +20,12 @@
 | `Disconnect`、`Forget` | 断开当前会话、移除本地保存的配对 |
 | `Save(session, Box<Preferences>)` | 校验会话代次和原授权身份，持久化后通知工作线程。目录和设备授权要求输入归属本机 |
 | `Professional(operation)` | Windows 本地窗口查询、启用已登录模式、授权登录屏幕或关闭服务；更改需本机控制，运行时先断开连接或取消配对，超时撤销本次请求，`professional` 返回服务状态，`via_service` 表示实际输入通道 |
-| `Act(session, action)` | 仅接受当前会话的 `Send`、`Copy`、`CopyFiles`、`PasteFiles`、`PasteTo`、`PasteIntoApp`、`PauseFiles(bool)`、`CancelFiles`、`Home`、`Recent`、`Folders`、`Device` 和平台专用 `TouchId` / `DeclineTouchId` / `ManageTouchId` |
+| `Act(session, action)` | 仅接受当前会话的 `Send`、`Copy`、`CopyFiles`、`PasteFiles`、`PasteTo`、`PasteIntoApp`、`PauseFiles(bool)`、`CancelFiles`、`Home`、`Recent`、`Folders`、`Input`、`Media`、`Handoff`、`Device` 和平台专用 `TouchId` / `DeclineTouchId` / `ManageTouchId` |
 | `ClearHistory` | 清空本机完成记录，保留用户文件 |
 
 ## 二、状态通知
+
+Windows 的 `Recall(id, sequence, receipt)` 仅供快捷历史面板请求在本机私有写入后取得新序号。目标窗口由本机界面保存，序号、会话、焦点或输入归属不符时不注入粘贴。
 
 `device.status_received` 表示已收到首个设备状态帧。系统文件同步独立于显式 `paste` 令牌。运行时记录本机剪贴板序号，文件线程提交整批路径后，剪贴板线程核对序号和批次有效性再写入。暂存路径不进入 `last_received`。
 

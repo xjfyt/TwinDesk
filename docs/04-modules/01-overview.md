@@ -3,7 +3,7 @@
 > **对应代码** — `Cargo.toml`、`crates/`
 >
 > **维护提示** — 工作区成员、公开接口或模块归属变化时更新
-> **最后验证** — 2026-12-17（源码核对）
+> **最后验证** — 2026-12-18（源码核对）
 
 ## 一、职责分配
 
@@ -17,7 +17,7 @@
 | `crates/drag` | [跨屏文件清单、投放和系统拖动](03-input.md) |
 | `crates/clipboard` | [系统剪贴板、同步策略、最近记录与加密存储](04-sharing.md) |
 | `crates/files` | [普通文件、目录批次与粘贴回执](04-sharing.md)、[只读共享和双向同步](06-folders.md) |
-| `crates/runtime` | [会话编排、偏好和传输记录、登录节点与生物识别](../01-overview/02-architecture.md)、[设备与通知](07-device.md) |
+| `crates/runtime` | [会话编排、偏好和传输记录、登录节点与生物识别](../01-overview/02-architecture.md)、[设备与通知](07-device.md)、[影音共享](08-media.md)与独立文件连接 |
 | `crates/desktop` | [GPUI 窗口、权限引导、诊断、常驻与启动](../11-hosts/01-desktop/01-overview.md)、[系统分享](../11-hosts/01-desktop/02-integration.md)、[Beta 更新](../06-build/03-updates.md) |
 
 ## 二、依赖方向

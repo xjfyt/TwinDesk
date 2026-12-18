@@ -1,6 +1,7 @@
 # 原生助手构建
 
 > **对应代码**
+> - `scripts/Media.cs`、`scripts/Media.swift` — Windows 和 macOS 普通桌面的独立影音助手，构建细节与权限见[影音共享](../04-modules/08-media.md)
 > - `scripts/build-helper.sh` — 编译 macOS 单设备 Swift 助手或 Linux 单设备 C 助手
 > - `scripts/build-helper.ps1`、`scripts/windows-tools.ps1`、`scripts/Enrollment.cs` — Windows 工具链、单设备助手、登录服务、Agent 和凭据提供程序
 > - `crates/desktop/assets/TwinDesk.icns`、`crates/desktop/assets/TwinDesk.ico`、`crates/desktop/build.rs` — macOS 应用图标、Windows 安装器与桌面可执行文件图标（浅色彩色版）
@@ -8,7 +9,7 @@
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径、图标来源或标准流协议变化时更新本文档
 > **最后验证** — 2026-12-18（图标改为本仓库 `crates/desktop/assets/` 浅色资源并新增 Windows 资源嵌入脚本；已核对图标字节、ICO 目录与 PNG 头，未重新构建安装包）
 
-在目标平台上运行对应脚本，生成供 Rust 宿主通过标准输入、标准输出调用的 JSONL 子进程。以下命令均从本仓库根目录执行。
+在目标平台上运行对应脚本。键鼠助手通过标准输入、标准输出交换 JSONL。Windows 和 macOS 另生成 `helpers/TwinDesk-media`（Windows 带 `.exe`），通过独立管道传输 JPEG 或 PCM。以下命令均从本仓库根目录执行。
 
 ## 一、选择源码
 
