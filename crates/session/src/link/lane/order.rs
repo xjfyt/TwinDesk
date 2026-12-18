@@ -82,6 +82,13 @@ impl Order {
         self.current.route != 0
     }
 
+    // The authenticated bundle lists the sequence before the JSON body.
+    // Repeated tail packets and the overlapping four-event window normally
+    // contain mostly events we have already applied or buffered.
+    pub fn needs_udp_event(&self, es: u32) -> bool {
+        self.active() && es > self.done && es - self.done <= 512 && !self.held.contains_key(&es)
+    }
+
     pub fn stop(&mut self, route: u32) {
         if route >= self.current.route {
             self.current = Move::default();
@@ -95,10 +102,13 @@ impl Order {
             return;
         }
         let (dx, dy) = (m.x - self.current.x, m.y - self.current.y);
+        // Ignore an uninjectable jump, but consume its sequence and rebase
+        // the running total. Otherwise subsequent small steps can remain
+        // frozen until the pointer moves an entire screenful in reverse.
+        self.current = m;
         if dx.abs() > 65536. || dy.abs() > 65536. {
             return;
         }
-        self.current = m;
         if dx != 0. || dy != 0. {
             out.push(json!({"t":"k.mm","route":m.route,"dx":dx,"dy":dy}));
         }
@@ -137,6 +147,14 @@ impl Order {
                 self.stop(route);
                 out.push(msg);
             }
+            "kvm.keepalive" => {
+                // WSS is ordered after all earlier event copies. A checkpoint
+                // only repairs the current route, never an upcoming one.
+                if let Some(m) = Move::fence(&msg) {
+                    self.apply(m, out);
+                }
+                out.push(msg);
+            }
             "k.mm" if msg.get("mn").is_some() => {
                 if let Some(m) = Move::fence(&msg) {
                     self.movement(m, out);
@@ -147,7 +165,7 @@ impl Order {
                     return Ok(());
                 };
                 // Never skip a key-up. Every numbered event must have an ordered WSS copy.
-                if udp && es - self.done > 512 {
+                if udp && !self.needs_udp_event(es) {
                     return Ok(());
                 }
                 ensure!(udp || es == self.done + 1, "键鼠通道事件序号中断");
@@ -185,6 +203,44 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_delta_rebases_without_a_jump_and_keeps_releases() {
+        let mut order = Order::default();
+        let mut out = vec![];
+        order
+            .process(json!({"t":"kvm.take","route":4}), false, &mut out)
+            .unwrap();
+        let down = json!({"t":"k.md","route":4,"es":1,"b":0,"mn":1,"mc":[0,0]});
+        let up = json!({"t":"k.mu","route":4,"es":2,"b":0,"mn":20,"mc":[80000,0]});
+        assert!(order.needs_udp_event(2));
+        order.process(up, true, &mut out).unwrap();
+        assert!(!order.needs_udp_event(2));
+        assert!(!order.needs_udp_event(513));
+        order.process(down, false, &mut out).unwrap();
+        assert!(!order.needs_udp_event(1));
+        let movement = Move {
+            route: 4,
+            mn: 21,
+            x: 80003.,
+            y: -5.,
+            es: 2,
+        };
+        order.movement(
+            Move {
+                mn: 19,
+                x: 100.,
+                ..movement
+            },
+            &mut out,
+        );
+        order.movement(movement, &mut out);
+        assert_eq!(
+            out.iter().map(kind).collect::<Vec<_>>(),
+            ["kvm.take", "k.md", "k.mu", "k.mm"]
+        );
+        assert_eq!(out[3], json!({"t":"k.mm","route":4,"dx":3.,"dy":-5.}));
+    }
+
     #[test]
     fn loss_reordering_crossing_and_wss_fallback() {
         let mut order = Order::default();

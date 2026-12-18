@@ -22,6 +22,8 @@ const PONG: u8 = 2;
 const MOVE: u8 = 3;
 const EVENTS: u8 = 4;
 const MS: Duration = Duration::from_millis(1);
+const ACTIVE_PING: Duration = Duration::from_millis(250);
+const IDLE_PING: Duration = Duration::from_millis(1000);
 
 pub(super) async fn bind() -> Option<(UdpSocket, u16)> {
     let bind = if cfg!(test) {
@@ -39,6 +41,145 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::time::timeout;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn heartbeat_repairs_a_lost_udp_tail_without_repeating_the_move_or_key_up() {
+        let (socket, _) = bind().await.unwrap();
+        // Drop every UDP datagram, but keep the lane marked healthy.
+        let (_sink, port) = bind().await.unwrap();
+        let mut lane = Lane::new(socket, Ipv4Addr::LOCALHOST, port, &[19; 32], true).unwrap();
+        let mut order = Order::default();
+        let mut output = vec![];
+        let mut take = json!({"t":"kvm.take","route":8});
+        assert!(lane.outgoing(&mut take).unwrap());
+        order.process(take, false, &mut output).unwrap();
+        lane.pong = Some(Instant::now());
+        let mut down = json!({"t":"k.kd","route":8,"code":"KeyA"});
+        assert!(lane.outgoing(&mut down).unwrap());
+        order.process(down, false, &mut output).unwrap();
+        for dx in [3, 5] {
+            let mut motion = json!({"t":"k.mm","route":8,"dx":dx,"dy":1});
+            assert!(!lane.outgoing(&mut motion).unwrap());
+        }
+        let delayed = lane.totals;
+        let mut beat = json!({"t":"kvm.keepalive","route":8});
+        assert!(lane.outgoing(&mut beat).unwrap());
+        assert!(beat.get("es").is_none());
+        order.process(beat, false, &mut output).unwrap();
+        assert_eq!(output[2], json!({"t":"k.mm","route":8,"dx":8.,"dy":2.}));
+        order.movement(delayed, &mut output);
+        let mut up = json!({"t":"k.ku","route":8,"code":"KeyA"});
+        assert!(lane.outgoing(&mut up).unwrap());
+        order.process(up.clone(), true, &mut output).unwrap();
+        order.process(up, false, &mut output).unwrap();
+        assert_eq!(
+            output.iter().map(kind).collect::<Vec<_>>(),
+            ["kvm.take", "k.kd", "k.mm", "kvm.keepalive", "k.ku"]
+        );
+        let mut idle = json!({"t":"kvm.keepalive","route":8});
+        assert!(lane.outgoing(&mut idle).unwrap());
+        assert!(idle.get("mn").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn timeout_repairs_legacy_heartbeat_only_but_skips_a_reliable_fence() {
+        let (socket, _) = bind().await.unwrap();
+        let (_sink, port) = bind().await.unwrap();
+        let mut lane = Lane::new(socket, Ipv4Addr::LOCALHOST, port, &[25; 32], true).unwrap();
+        lane.reset(3);
+        for event in [false, true] {
+            lane.pong = Some(Instant::now());
+            let mut motion = json!({"t":"k.mm","route":3,"dx":1,"dy":1});
+            assert!(!lane.outgoing(&mut motion).unwrap());
+            let mut beat = json!({"t":"kvm.keepalive","route":3});
+            assert!(lane.outgoing(&mut beat).unwrap());
+            assert!(beat.get("mn").is_some());
+            if event {
+                let mut up = json!({"t":"k.mu","route":3,"b":0});
+                assert!(lane.outgoing(&mut up).unwrap());
+            }
+            lane.ping = Instant::now();
+            lane.pong = Some(lane.ping - Duration::from_secs(1));
+            let fallback = lane.tick();
+            if event {
+                assert!(fallback.is_none());
+            } else {
+                let fallback = fallback.unwrap();
+                assert_eq!(fallback["t"], "k.mm");
+                assert_eq!(fallback["mn"], beat["mn"]);
+                assert_eq!(fallback["mc"], beat["mc"]);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stalled_timer_falls_back_before_key_up_and_requires_two_new_probes() {
+        let (socket, _) = bind().await.unwrap();
+        let (_sink, port) = bind().await.unwrap();
+        let mut lane = Lane::new(socket, Ipv4Addr::LOCALHOST, port, &[7; 32], true).unwrap();
+        lane.reset(11);
+        lane.start = Instant::now() - Duration::from_secs(3);
+        lane.pong = Some(Instant::now());
+        let mut down = json!({"t":"k.kd","route":11,"code":"KeyA"});
+        assert!(lane.outgoing(&mut down).unwrap());
+        let mut movement = json!({"t":"k.mm","route":11,"dx":6,"dy":2});
+        assert!(!lane.outgoing(&mut movement).unwrap());
+        lane.pong = Some(Instant::now() - Duration::from_secs(1));
+        let mut up = json!({"t":"k.ku","route":11,"code":"KeyA"});
+        assert!(lane.outgoing(&mut up).unwrap());
+        assert_eq!(up["es"], 2);
+        assert_eq!(up["mc"], json!([6., 2.]));
+        assert!(lane.pong.is_none() && lane.pending.is_none());
+        assert!(lane.history.is_empty() && lane.tick().is_none());
+        assert!(lane.outgoing(&mut movement).unwrap());
+        assert_eq!(movement["mc"], json!([12., 4.]));
+        let since = lane.recovery.as_ref().unwrap().since_us;
+        lane.observe_pong(since - 1);
+        lane.observe_pong(since);
+        lane.observe_pong(since);
+        assert!(lane.pong.is_none());
+        // Advance the synthetic clock by one successful probe interval.
+        lane.start -= Duration::from_millis(100);
+        lane.observe_pong(since + 100_000);
+        assert!(lane.pong.is_some());
+        assert!(!lane.outgoing(&mut movement).unwrap());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delayed_timer_coalesces_due_probe_and_move_retransmission() {
+        let (socket, _) = bind().await.unwrap();
+        let (_sink, port) = bind().await.unwrap();
+        socket.writable().await.unwrap();
+        let mut lane = Lane::new(socket, Ipv4Addr::LOCALHOST, port, &[17; 32], true).unwrap();
+        lane.reset(8);
+        let now = Instant::now();
+        lane.pong = Some(now);
+        lane.last_move = Some(now);
+        lane.moves.due = Some(now);
+        lane.totals.mn = 5;
+        lane.tick();
+        // One 8-byte probe and one 28-byte MOVE, each with 28 bytes of framing.
+        assert_eq!(lane.tx_bytes, 36 + 56);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delayed_pong_cannot_reactivate_a_stale_lane() {
+        let (socket, port) = bind().await.unwrap();
+        let mut lane = Lane::new(socket, Ipv4Addr::LOCALHOST, port, &[37; 32], true).unwrap();
+        lane.reset(4);
+        lane.start = Instant::now() - Duration::from_secs(2);
+        lane.observe_pong(1);
+        lane.observe_pong(u64::MAX);
+        assert!(lane.pong.is_none());
+        let mut motion = json!({"t":"k.mm","route":4,"dx":1,"dy":-1});
+        assert!(
+            lane.outgoing(&mut motion).unwrap(),
+            "keep WSS fallback active"
+        );
+        lane.observe_pong(lane.start.elapsed().as_micros() as u64);
+        assert!(lane.pong.is_some());
+        assert!(!lane.outgoing(&mut motion).unwrap());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn udp_move_and_key_precede_their_reliable_copy_without_repeating() {
@@ -106,15 +247,31 @@ impl Tail {
     }
 }
 
+// A heartbeat checkpoint is understood by newer desktops only. Keep the
+// original WSS fallback for older peers until a move or event covers it.
+#[derive(PartialEq, Eq)]
+enum Coverage {
+    Reliable,
+    UdpOnly,
+    Heartbeat,
+}
+
+struct Recovery {
+    since_us: u64,
+    first_us: Option<u64>,
+}
+
 pub(super) struct Lane {
     socket: UdpSocket,
     peer: SocketAddr,
     codec: Codec,
     order: Order,
     totals: Move,
+    coverage: Coverage,
     start: Instant,
     ping: Instant,
     pong: Option<Instant>,
+    recovery: Option<Recovery>,
     tx_bytes: u64,
     rx_bytes: u64,
     last_move: Option<Instant>,
@@ -140,9 +297,11 @@ impl Lane {
             codec: Codec::new(secret, host)?,
             order: Order::default(),
             totals: Move::default(),
+            coverage: Coverage::Reliable,
             start,
             ping: start,
             pong: None,
+            recovery: None,
             tx_bytes: 0,
             rx_bytes: 0,
             last_move: None,
@@ -158,13 +317,65 @@ impl Lane {
         (self.tx_bytes, self.rx_bytes, self.pong.is_some())
     }
 
-    fn interval(&self) -> Duration {
-        if self.pong.is_none() {
-            100 * MS
-        } else if self.order.active() || self.totals.route != 0 {
-            250 * MS
+    fn healthy_interval(&self) -> Duration {
+        if self.order.active() || self.totals.route != 0 {
+            ACTIVE_PING
         } else {
-            1000 * MS
+            IDLE_PING
+        }
+    }
+
+    fn pong_timeout(&self) -> Duration {
+        self.healthy_interval() * 3 + 50 * MS
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.pong
+            .is_some_and(|last| now.duration_since(last) >= self.pong_timeout())
+    }
+
+    fn downgrade(&mut self, now: Instant) {
+        self.pong = None;
+        self.recovery = Some(Recovery {
+            since_us: now.duration_since(self.start).as_micros() as u64,
+            first_us: None,
+        });
+        self.pending = None;
+        self.last_move = None;
+        self.moves = Tail::default();
+        self.events = Tail::default();
+        self.history.clear();
+        self.ping = now;
+    }
+
+    fn observe_pong(&mut self, sent_us: u64) {
+        // An old probe can come back long after we have fallen back to WSS.
+        // Its timestamp is the echo of our own monotonic microsecond clock.
+        let now = Instant::now();
+        if !self.expired(now)
+            && now
+                .duration_since(self.start)
+                .checked_sub(Duration::from_micros(sent_us))
+                .is_some_and(|age| age < self.pong_timeout())
+        {
+            // Startup still needs one probe. After an outage, require two
+            // distinct, recent probes sent since fallback before resuming.
+            if let Some(recovery) = &mut self.recovery {
+                if sent_us < recovery.since_us
+                    || recovery.first_us.is_some_and(|first| sent_us <= first)
+                {
+                    return;
+                }
+                if recovery
+                    .first_us
+                    .is_none_or(|first| sent_us - first > 500_000)
+                {
+                    recovery.first_us = Some(sent_us);
+                    return;
+                }
+                self.recovery = None;
+            }
+            self.pong = Some(now);
         }
     }
 
@@ -184,6 +395,7 @@ impl Lane {
             es: self.totals.es,
             ..Move::default()
         };
+        self.coverage = Coverage::Reliable;
         self.pending = None;
         self.last_move = None;
         self.moves = Tail::default();
@@ -231,7 +443,19 @@ impl Lane {
     /// False only for moves sent as UDP totals. Discrete events always have a WSS copy.
     pub fn outgoing(&mut self, msg: &mut Value) -> Result<bool> {
         let route = number(&msg["route"]).unwrap_or(0);
-        match kind(msg) {
+        let ty = kind(msg);
+        let now = Instant::now();
+        // The timer may not have run yet after a stalled WSS send. This
+        // very event carries the reliable move fence, so no extra WSS
+        // fallback message needs to compete with the key release.
+        if route != 0
+            && route == self.totals.route
+            && (ty == "k.mm" || event(ty))
+            && self.expired(now)
+        {
+            self.downgrade(now);
+        }
+        match ty {
             "kvm.take" => self.reset(route),
             "kvm.release" if route >= self.totals.route => self.reset(0),
             "kvm.home" | "kvm.refuse" => self.order.stop(route),
@@ -241,7 +465,7 @@ impl Lane {
                 self.totals.x += msg["dx"].as_f64().context("无效横向位移")?;
                 self.totals.y += msg["dy"].as_f64().context("无效纵向位移")?;
                 if self.pong.is_some() {
-                    let now = Instant::now();
+                    self.coverage = Coverage::UdpOnly;
                     if let Some(last) = self.last_move.filter(|t| *t + 2 * MS > now) {
                         self.pending = Some(last + 2 * MS);
                     } else {
@@ -250,10 +474,19 @@ impl Lane {
                     return Ok(false);
                 }
                 self.totals.stamp(msg);
+                self.coverage = Coverage::Reliable;
+            }
+            "kvm.keepalive" if self.coverage == Coverage::UdpOnly => {
+                // UDP probes may still work while every copy of the last
+                // MOVE is lost. Reuse an existing ordered route heartbeat.
+                // No es: legacy clients interpret es as a discrete event.
+                self.totals.stamp(msg);
+                self.coverage = Coverage::Heartbeat;
             }
             t if event(t) => {
                 self.totals.es = self.totals.es.checked_add(1).context("键鼠序号已用尽")?;
                 self.totals.stamp(msg);
+                self.coverage = Coverage::Reliable;
                 if self.pong.is_some() {
                     self.remember(msg)?;
                 }
@@ -279,34 +512,35 @@ impl Lane {
     fn tick(&mut self) -> Option<Value> {
         let now = Instant::now();
         let mut fallback = None;
+        let mut repeat_move = false;
         if now >= self.ping {
-            if self
-                .pong
-                .is_some_and(|last| now - last >= self.interval() * 3 + 50 * MS)
-            {
-                self.pong = None;
-                self.pending = None;
-                self.moves = Tail::default();
-                self.events = Tail::default();
-                if self.totals.mn != 0 {
+            if self.expired(now) {
+                self.downgrade(now);
+                if self.coverage != Coverage::Reliable {
                     let mut msg = json!({"t":"k.mm","dx":0,"dy":0});
                     self.totals.stamp(&mut msg);
+                    self.coverage = Coverage::Reliable;
                     fallback = Some(msg);
                 }
             }
-            self.ping = now + self.interval();
+            self.ping = now
+                + if self.pong.is_some() {
+                    self.healthy_interval()
+                } else {
+                    100 * MS
+                };
             self.send(
                 PING,
                 &(self.start.elapsed().as_micros() as u64).to_le_bytes(),
             );
-            if self.pong.is_some() && self.last_move.is_some_and(|t| now - t < MS * 3000) {
-                self.send(MOVE, &self.totals.bytes());
-            }
+            repeat_move =
+                self.pong.is_some() && self.last_move.is_some_and(|t| now - t < MS * 3000);
         }
         if self.pending.is_some_and(|t| t <= now) {
             self.flush_move(now);
-        }
-        if self.moves.ready(now) {
+        } else if (self.moves.ready(now) || repeat_move) && self.pending.is_none() {
+            // After a scheduler stall several deadlines can coincide. One
+            // fresh total covers them all, respecting the 2 ms move gap.
             self.send(MOVE, &self.totals.bytes());
         }
         if self.events.ready(now) {
@@ -341,7 +575,7 @@ impl Lane {
             match ty {
                 PING if body.len() == 8 => self.send(PONG, body),
                 PONG if body.len() == 8 => {
-                    self.pong = Some(Instant::now());
+                    self.observe_pong(u64::from_le_bytes(body.try_into()?));
                 }
                 MOVE => {
                     if let Some(m) = Move::decode(body) {
@@ -359,7 +593,9 @@ impl Lane {
                         let Some(data) = rest.get(6..6 + len) else {
                             break;
                         };
-                        if let Ok(mut msg @ Value::Object(_)) = serde_json::from_slice(data) {
+                        if self.order.needs_udp_event(es)
+                            && let Ok(mut msg @ Value::Object(_)) = serde_json::from_slice(data)
+                        {
                             msg["es"] = es.into();
                             self.order.process(msg, true, out)?;
                         }

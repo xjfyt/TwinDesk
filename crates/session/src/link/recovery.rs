@@ -6,6 +6,7 @@ use std::{net::SocketAddrV4, time::Duration};
 use tokio::time::Instant;
 
 const RETRIES: usize = 5;
+const ROUTE_DELAY: Duration = Duration::from_millis(300);
 const COOLDOWN: Duration = Duration::from_secs(90);
 // Leave room for a long sleep or network outage after timed retries run out.
 const LIMIT: usize = RETRIES + 2;
@@ -109,20 +110,40 @@ impl Recovery {
             .take(16)
             .collect();
         let invite = invited && !self.invited;
-        let fresh = routes.iter().any(|a| !self.routes.contains(a));
+        let mut fresh = routes
+            .iter()
+            .filter(|a| !self.routes.contains(a))
+            .peekable();
+        let changed = fresh.peek().is_some();
+        let untried = fresh.any(|a| !self.tried.contains(a));
         // Discovery may keep an old DHCP lease for another ten seconds.
         routes.sort_by_key(|a| self.routes.iter().position(|old| old == a));
         self.invited = invited;
         self.routes = routes;
+        // A DHCP change can arrive either during a failed dial or between
+        // attempts. Bring the next attempt forward, never replenish it.
+        let soon = Instant::now() + ROUTE_DELAY;
+        if let Plan::At(at) = &mut self.plan
+            && self.attempts > 0
+            && self.restart_until.is_none()
+            && untried
+        {
+            *at = (*at).min(soon);
+        }
         if let Plan::Dialling { rediscovered } = &mut self.plan {
-            *rediscovered = !self.routes.is_empty() && (*rediscovered || fresh || invite);
+            let wake = if self.attempts >= RETRIES {
+                changed || invite
+            } else {
+                untried
+            };
+            *rediscovered = !self.routes.is_empty() && (*rediscovered || wake);
         }
         if let Plan::Discovery { invite_only, at } = &mut self.plan {
             if *invite_only && (!invited || self.routes.is_empty()) {
                 *at = None;
-            } else if !self.routes.is_empty() && (invite || (!*invite_only && fresh)) {
+            } else if !self.routes.is_empty() && (invite || (!*invite_only && changed)) {
                 self.tried.clear();
-                *at = Some(Instant::now() + Duration::from_millis(300));
+                *at = Some(at.map_or(soon, |old| old.min(soon)));
             }
         }
     }
@@ -222,7 +243,14 @@ impl Recovery {
                     };
                     return format!("{err}，等待重新发现设备或延时重试");
                 }
-                let delay = Duration::from_secs((self.attempts + 1).min(3) as u64);
+                let delay = if matches!(self.plan, Plan::Dialling { rediscovered: true })
+                    && self.restart_until.is_none()
+                    && self.routes.iter().any(|a| !self.tried.contains(a))
+                {
+                    ROUTE_DELAY
+                } else {
+                    Duration::from_secs((self.attempts + 1).min(3) as u64)
+                };
                 self.plan = Plan::At(Instant::now() + delay);
                 return format!("{err}，准备重连（{}/{RETRIES}）", self.attempts + 1);
             }
@@ -409,6 +437,43 @@ mod tests {
         assert!(r.dial(&store).is_none());
         r.stop();
         assert!(r.deadline().is_none());
+    }
+
+    #[test]
+    fn new_address_shortens_only_the_next_retry_even_during_a_dial() {
+        let store = paired();
+        for during in [true, false] {
+            let mut r = Recovery::new(&store, true);
+            assert_eq!(r.dial(&store), Some(SAVED));
+            if during {
+                r.discovered(Some("host"), vec![sighting("host", MOVED, false)]);
+            }
+            r.lost(wire::Interrupted.into(), true, false);
+            if !during {
+                let old = r.deadline();
+                r.discovered(Some("host"), vec![sighting("host", SAVED, false)]);
+                assert_eq!(r.deadline(), old);
+                r.discovered(Some("host"), vec![sighting("host", MOVED, false)]);
+            }
+            assert!(r.deadline().unwrap() <= Instant::now() + ROUTE_DELAY);
+            assert_eq!(r.dial(&store), Some(MOVED));
+            assert_eq!(r.attempts, 2);
+            r.lost(wire::Interrupted.into(), true, false);
+            assert!(r.deadline().unwrap() > Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn changing_beacons_cannot_postpone_a_scheduled_probe() {
+        let store = paired();
+        let mut r = Recovery::new(&store, true);
+        r.attempts = RETRIES;
+        r.lost(wire::Interrupted.into(), true, false);
+        r.discovered(Some("host"), vec![sighting("host", MOVED, false)]);
+        let deadline = r.deadline().unwrap();
+        r.discovered(Some("host"), vec![sighting("host", SAVED, false)]);
+        assert_eq!(r.deadline(), Some(deadline));
+        assert_eq!(r.attempts, RETRIES);
     }
 
     #[test]
