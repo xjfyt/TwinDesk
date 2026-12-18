@@ -325,6 +325,20 @@ impl Desktop {
             .child(hint(dark, "只读共享允许对方浏览和下载。双方都选择同步目录后，文件会自动互传，同名冲突保留两份。默认从另一端恢复单端删除的文件。"));
         if let Some(sync) = p.folders.directory(true) {
             group = group.child(self.versions(dark, window, cx));
+            if v.sync_limit > 0 {
+                let summary = match (p.language == 1, v.empty_dirs) {
+                    (true, true) => {
+                        "Files and empty folders · Empty folders are merged, never deleted"
+                    }
+                    (true, false) => "Files only · The peer does not support empty folders",
+                    (false, true) => "文件和空目录 · 空目录仅合并，不跟随删除",
+                    (false, false) => "仅文件 · 对方暂不支持空目录同步",
+                };
+                group = group.child(literal_hint(
+                    dark,
+                    format!("{} / {} · {summary}", v.sync_entries, v.sync_limit),
+                ));
+            }
             if v.reused_bytes > 0 {
                 let prefix = if p.language == 1 {
                     "Sync reused local data · "

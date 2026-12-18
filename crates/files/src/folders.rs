@@ -24,6 +24,19 @@ use transfer::{Download, Upload};
 use uuid::Uuid;
 
 const MAX_ENTRIES: usize = 2048;
+const MAX_SYNC: usize = 8192;
+
+#[derive(Default, Clone, Copy)]
+struct SyncCaps {
+    empty_dirs: bool,
+    large: bool,
+}
+
+impl SyncCaps {
+    fn limit(self) -> usize {
+        if self.large { MAX_SYNC } else { MAX_ENTRIES }
+    }
+}
 const MAX_FILE: u64 = 1024 * 1024 * 1024;
 const MAX_TREE: u64 = 4 * MAX_FILE;
 const PAGE: usize = 96;
@@ -140,6 +153,9 @@ pub struct View {
     pub follow_removals: bool,
     pub mounted: bool,
     pub reused_bytes: u64,
+    pub sync_entries: usize,
+    pub sync_limit: usize,
+    pub empty_dirs: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +187,10 @@ enum Message {
         removals: bool,
         #[serde(default)]
         block_bytes: usize,
+        #[serde(default)]
+        empty_dirs: bool,
+        #[serde(default)]
+        max_sync: usize,
     },
     #[serde(rename = "folder.list")]
     List { epoch: String },
@@ -219,6 +239,7 @@ struct Listing {
     published: Arc<Catalog>,
     removed: BTreeMap<String, Entry>,
     next_page: Option<usize>,
+    after: Option<(bool, String)>,
     partial: BTreeMap<String, Entry>,
     requested: bool,
 }
@@ -233,6 +254,7 @@ struct Session {
     remote_sync: Option<String>,
     remote_removals: bool,
     remote_delta: bool,
+    caps: SyncCaps,
     full_only: bool,
     share: Listing,
     sync: Listing,
@@ -241,6 +263,7 @@ struct Session {
     last_full: Option<Instant>,
     snapshot: Option<BTreeMap<String, Entry>>,
     queue: VecDeque<Entry>,
+    directories: VecDeque<String>,
     archive: VecDeque<disk::Item>,
     mount: Option<mount::Bridge>,
     read: Option<Sender<std::fs::File>>,
@@ -272,6 +295,9 @@ impl Session {
         self.mount = None;
         self.view.mounted = false;
         self.view.reused_bytes = 0;
+        self.view.sync_entries = 0;
+        self.view.sync_limit = 0;
+        self.view.empty_dirs = false;
         self.full_only = false;
         self.share = Listing::default();
         self.sync = Listing::default();
@@ -280,6 +306,7 @@ impl Session {
         self.snapshot = None;
         self.next_scan = None;
         self.queue.clear();
+        self.directories.clear();
         self.archive.clear();
         self.up = None;
         self.down = None;
@@ -307,6 +334,8 @@ impl Session {
             share,
             removals: sync.is_some() && self.settings.follow_removals,
             block_bytes: if sync.is_some() { transfer::REGION } else { 0 },
+            empty_dirs: sync.is_some(),
+            max_sync: if sync.is_some() { MAX_SYNC } else { 0 },
             sync,
         });
     }
@@ -327,6 +356,8 @@ impl Session {
         }
         if self.root(true).is_some() {
             if self.remote_sync.is_some() {
+                self.view.sync_limit = self.caps.limit();
+                self.view.empty_dirs = self.caps.empty_dirs;
                 self.next_scan = Some(Instant::now());
                 self.status("正在比对两端文件…");
             } else {
@@ -445,6 +476,8 @@ impl Session {
                 sync,
                 removals,
                 block_bytes,
+                empty_dirs,
+                max_sync,
             } if valid_id(&epoch)
                 && epoch != self.remote
                 && sync.as_deref().is_none_or(valid_id)
@@ -457,6 +490,10 @@ impl Session {
                 self.remote_sync = sync;
                 self.remote_removals = removals;
                 self.remote_delta = block_bytes == transfer::REGION;
+                self.caps = SyncCaps {
+                    empty_dirs,
+                    large: max_sync >= MAX_SYNC,
+                };
                 self.view.supported = true;
                 self.view.share = share;
                 self.start();
@@ -464,7 +501,7 @@ impl Session {
             _ if self.remote.is_empty() || self.view.paused => {}
             Message::List { epoch } if epoch == self.epoch && self.share.scan.is_none() => {
                 if let Some(root) = self.root(false) {
-                    self.share.scan = Some(Scan::start(root.to_owned(), false, None)?);
+                    self.share.scan = Some(Scan::start(root.to_owned(), None, None)?);
                 }
             }
             Message::Next {
@@ -500,12 +537,14 @@ impl Session {
                 ensure!(
                     offset == listing.partial.len()
                         && entries.len() <= PAGE
-                        && offset + entries.len() <= MAX_ENTRIES,
+                        && offset + entries.len()
+                            <= if sync { self.caps.limit() } else { MAX_ENTRIES },
                     "目录清单过大或顺序有误"
                 );
                 for entry in entries {
                     ensure!(
                         disk::valid_entry(&entry, sync)
+                            && (!sync || !entry.dir || self.caps.empty_dirs)
                             && (!entry.removed
                                 || sync && self.view.follow_removals && entry.size == 0)
                             && listing.partial.insert(entry.path.clone(), entry).is_none(),
@@ -526,6 +565,7 @@ impl Session {
                             items.values().map(|e| e.size).sum::<u64>() <= MAX_TREE,
                             "对方同步目录过大"
                         );
+                        disk::validate_tree(&items, self.caps.limit())?;
                         self.snapshot = Some(items);
                     } else {
                         self.share.requested = false;
@@ -647,18 +687,42 @@ impl Session {
         } else {
             &mut self.share
         };
-        let entries: Vec<_> = listing
-            .published
-            .values()
-            .map(|f| &f.entry)
-            .chain(listing.removed.values())
-            .skip(offset)
-            .take(PAGE)
-            .cloned()
-            .collect();
+        // Seek to the previous page's last key. Re-scanning all preceding
+        // pages for each request made large inventories quadratic.
+        use std::ops::Bound::{Excluded, Unbounded};
+        if offset == 0 {
+            listing.after = None;
+        }
+        let mut entries = Vec::with_capacity(PAGE);
+        let mut removed = listing.after.as_ref().is_some_and(|(removed, _)| *removed);
+        let start = listing
+            .after
+            .as_ref()
+            .map_or(Unbounded, |(_, path)| Excluded(path.as_str()));
+        if !removed {
+            entries.extend(
+                listing
+                    .published
+                    .range::<str, _>((start, Unbounded))
+                    .take(PAGE)
+                    .map(|(_, f)| f.entry.clone()),
+            );
+        }
+        if entries.len() < PAGE {
+            let bound = if removed { start } else { Unbounded };
+            entries.extend(
+                listing
+                    .removed
+                    .range::<str, _>((bound, Unbounded))
+                    .take(PAGE - entries.len())
+                    .map(|(_, e)| e.clone()),
+            );
+            removed = true;
+        }
         let end = offset + entries.len();
         let last = end == listing.published.len() + listing.removed.len();
         listing.next_page = (!last).then_some(end);
+        listing.after = entries.last().map(|e| (removed, e.path.clone()));
         self.wire.push_back(Message::Page {
             epoch: self.epoch.clone(),
             sync,
@@ -696,14 +760,16 @@ impl Session {
         };
         if let Some(index) = self.index.as_ref().filter(|_| sync) {
             for file in items.values_mut() {
-                file.entry.changed = !index.matches(&file.entry);
+                file.entry.changed = !file.entry.dir && !index.matches(&file.entry);
             }
             if self.view.follow_removals {
-                listing.removed = index.removals(&items);
+                listing.removed = index.removals(&items, self.caps.limit());
             }
         }
         listing.published = Arc::new(items);
         if sync {
+            self.view.sync_entries = listing.published.len();
+            self.dirty = true;
             listing.requested = true;
         }
         self.send_page(sync, 0);
@@ -726,6 +792,17 @@ impl Session {
             }
         }
         for e in remote.into_values() {
+            if e.dir {
+                if let Some(local) = self.sync.published.get(&e.path) {
+                    self.skipped += usize::from(!local.entry.dir);
+                } else if count < self.caps.limit() {
+                    count += 1;
+                    self.directories.push_back(e.path);
+                } else {
+                    self.skipped += 1;
+                }
+                continue;
+            }
             if e.removed {
                 // A removal is just a proposal. Only archive an unchanged
                 // local file whose content BOTH indexes had acknowledged.
@@ -751,6 +828,10 @@ impl Session {
             let previous = (bytes, count);
             if let Some(item) = self.sync.published.get(&e.path) {
                 let local = &item.entry;
+                if local.dir {
+                    self.skipped += 1;
+                    continue;
+                }
                 if local.hash == e.hash {
                     index.record(local);
                     continue;
@@ -769,7 +850,7 @@ impl Session {
                 count += 1;
             }
             bytes += e.size;
-            if bytes > MAX_TREE || count > MAX_ENTRIES {
+            if bytes > MAX_TREE || count > self.caps.limit() {
                 self.skipped += 1;
                 (bytes, count) = previous;
             } else {
@@ -780,7 +861,9 @@ impl Session {
     }
 
     fn report(&mut self) {
-        self.status(if !self.queue.is_empty() {
+        self.status(if !self.directories.is_empty() {
+            format!("正在同步 · 待检查 {} 个目录", self.directories.len())
+        } else if !self.queue.is_empty() {
             format!("正在同步 · 待接收 {} 个文件", self.queue.len())
         } else if !self.archive.is_empty() {
             format!("正在同步 · 待移入恢复目录 {} 个文件", self.archive.len())
@@ -840,7 +923,6 @@ impl Session {
                                     self.view.reused_bytes.saturating_add(reused);
                                 let index = self.index.as_mut().unwrap();
                                 index.record(&entry);
-                                index.flush()?;
                                 if conflict {
                                     self.notify(format!("已为 {} 保留冲突副本", entry.path));
                                 }
@@ -872,6 +954,16 @@ impl Session {
                 self.pull(entry, temp, false)?;
                 self.read = Some(reply);
                 self.notify("正在校验系统请求的共享文件…");
+            } else if !self.directories.is_empty() {
+                for _ in 0..8 {
+                    let Some(path) = self.directories.pop_front() else {
+                        break;
+                    };
+                    if disk::ensure_folder(self.root(true).unwrap(), &path).is_err() {
+                        self.skipped += 1;
+                    }
+                }
+                self.report();
             } else if let Some(entry) = self.queue.pop_front() {
                 if let Err(e) = self.pull(entry, self.root(true).unwrap().to_owned(), true) {
                     self.skipped += 1;
@@ -918,11 +1010,11 @@ impl Session {
                     self.last_full = Some(Instant::now());
                     None
                 };
-                self.sync.scan = Some(Scan::start(root, true, cache)?);
+                self.sync.scan = Some(Scan::start(root, Some(self.caps), cache)?);
             }
         }
         if let Some(index) = &mut self.index {
-            index.flush()?;
+            index.flush_due()?;
         }
         if let Some(up) = &mut self.up
             && up.writable()
@@ -966,7 +1058,10 @@ pub fn run(
         if s.wire.len() > 64 {
             s.action(Action::Pause(true))?;
         }
-        let mut wait = if s.down.as_ref().is_some_and(Download::checking) {
+        let mut wait = if s.down.as_ref().is_some_and(Download::checking)
+            || s.down.is_none()
+                && (!s.directories.is_empty() || !s.queue.is_empty() || !s.archive.is_empty())
+        {
             Duration::ZERO
         } else {
             Duration::from_millis(40)
@@ -1006,6 +1101,9 @@ pub fn run(
         if let Err(error) = result.and_then(|_| s.step()) {
             s.notify(error.to_string());
         }
+    }
+    if let Some(mut index) = s.index {
+        index.flush()?;
     }
     Ok(())
 }

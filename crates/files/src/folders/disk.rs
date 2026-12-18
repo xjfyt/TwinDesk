@@ -3,7 +3,7 @@ use anyhow::Context;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
-    io::{ErrorKind, Read},
+    io::{BufReader, BufWriter, ErrorKind, Read},
     thread,
     time::SystemTime,
 };
@@ -27,11 +27,47 @@ pub(super) fn valid(path: &str) -> bool {
 pub(super) fn valid_entry(e: &Entry, sync: bool) -> bool {
     valid(&e.path)
         && e.size <= MAX_FILE
-        && if sync {
-            !e.dir && e.hash.len() == 64 && e.hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && if e.dir {
+            e.size == 0 && e.hash.is_empty() && !e.changed && !e.removed
+        } else if sync {
+            e.hash.len() == 64 && e.hash.bytes().all(|b| b.is_ascii_hexdigit())
         } else {
-            e.hash.is_empty() && (!e.dir || e.size == 0)
+            e.hash.is_empty()
         }
+}
+
+/// Count implied parents too: a list of many deep leaves must not create
+/// more entries than a subsequent local scan is permitted to traverse.
+pub(super) fn validate_tree(items: &BTreeMap<String, Entry>, limit: usize) -> Result<()> {
+    let mut names = std::collections::HashSet::new();
+    for item in items.values().filter(|e| !e.removed) {
+        let mut path = item.path.as_str();
+        while names.insert(path) {
+            ensure!(names.len() <= 2 * limit, "对方目录层级或数量超过限制");
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                break;
+            };
+            ensure!(items.get(parent).is_none_or(|e| e.removed), "同步路径冲突");
+            path = parent;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_folder(root: &Path, path: &str) -> Result<()> {
+    ensure!(valid(path), "无效的目录名");
+    paths::check_root(root)?;
+    let mut dir = root.to_owned();
+    for part in path.split('/') {
+        dir.push(part);
+        paths::check_parent(root, &dir)?;
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        paths::check_root(&dir)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -287,7 +323,11 @@ pub(super) struct Scan {
 }
 
 impl Scan {
-    pub fn start(root: PathBuf, sync: bool, cache: Option<Arc<Catalog>>) -> Result<Self> {
+    pub fn start(
+        root: PathBuf,
+        sync: Option<SyncCaps>,
+        cache: Option<Arc<Catalog>>,
+    ) -> Result<Self> {
         let (tx, rx) = flume::bounded(1);
         let handle = thread::Builder::new()
             .name("folder-inventory".into())
@@ -321,10 +361,12 @@ impl Drop for Scan {
 
 fn walk(
     root: &Path,
-    sync: bool,
+    caps: Option<SyncCaps>,
     cache: Option<&Catalog>,
     active: impl Fn() -> bool,
 ) -> Result<Catalog> {
+    let sync = caps.is_some();
+    let limit = caps.unwrap_or_default().limit();
     let mut catalog = Catalog::new();
     let mut stack = vec![String::new()];
     let mut seen = 0;
@@ -333,10 +375,30 @@ fn walk(
     while let Some(prefix) = stack.pop() {
         let dir = root.join(&prefix);
         paths::check_parent(root, &dir.join("child"))?;
-        for child in fs::read_dir(&dir).context("无法读取所选目录")? {
+        let mut children = fs::read_dir(&dir).context("无法读取所选目录")?.peekable();
+        if !prefix.is_empty() && caps.is_some_and(|c| c.empty_dirs) && children.peek().is_none() {
+            ensure!(catalog.len() < limit, "目录超过 {limit} 项");
+            catalog.insert(
+                prefix.clone(),
+                Item {
+                    entry: Entry {
+                        path: prefix,
+                        dir: true,
+                        size: 0,
+                        hash: String::new(),
+                        changed: false,
+                        removed: false,
+                    },
+                    stamp: Stamp::of(&dir.symlink_metadata()?)?,
+                    blocks: Arc::default(),
+                },
+            );
+            continue;
+        }
+        for child in children {
             ensure!(active(), "扫描已取消");
             seen += 1;
-            ensure!(seen <= MAX_ENTRIES * 2, "目录项过多，请选择较小的目录");
+            ensure!(seen <= limit * 2, "目录项过多，请选择较小的目录");
             let child = child?;
             let Some(name) = child.file_name().to_str().map(str::to_owned) else {
                 continue;
@@ -362,7 +424,7 @@ fn walk(
                 }
             }
             ensure!(size <= MAX_FILE, "目录含超过 1 GiB 的文件");
-            ensure!(catalog.len() < MAX_ENTRIES, "目录超过 2048 项");
+            ensure!(catalog.len() < limit, "目录超过 {limit} 项");
             let mut item = Item {
                 entry: Entry {
                     path: path.clone(),
@@ -386,6 +448,7 @@ fn walk(
                     total += size;
                     ensure!(total <= MAX_TREE, "同步目录超过 4 GiB");
                     if let Some(old) = cache.and_then(|items| items.get(&path))
+                        && !old.entry.dir
                         && old.stamp == item.stamp
                     {
                         item.entry.hash.clone_from(&old.entry.hash);
@@ -429,13 +492,15 @@ pub(super) struct Index {
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
-    dirty: bool,
+    dirty: Option<Instant>,
+    #[serde(skip)]
+    changes: usize,
 }
 
 impl Index {
     /// A skipped link, inaccessible path, or partially scanned directory
     /// must never be interpreted as a deletion.
-    pub fn removals(&self, items: &Catalog) -> BTreeMap<String, Entry> {
+    pub fn removals(&self, items: &Catalog, limit: usize) -> BTreeMap<String, Entry> {
         let root = self.path.parent().unwrap();
         self.hashes
             .iter()
@@ -464,12 +529,14 @@ impl Index {
                 }
                 None
             })
-            .take(MAX_ENTRIES.saturating_sub(items.len()))
+            .take(limit.saturating_sub(items.len()))
             .collect()
     }
 
     pub fn forget(&mut self, path: &str) {
-        self.dirty |= self.hashes.remove(path).is_some();
+        if self.hashes.remove(path).is_some() {
+            self.changed();
+        }
     }
 
     pub fn open(root: &Path, local: &str, remote: &str) -> Result<Self> {
@@ -478,23 +545,25 @@ impl Index {
         let path = root.join(format!(".twindesk-{local}.json"));
         let old = match path.symlink_metadata() {
             Ok(meta) => {
-                ensure!(meta.len() <= 4 * 1024 * 1024, "同步索引过大");
+                ensure!(meta.len() <= 8 * 1024 * 1024, "同步索引过大");
                 let file = paths::open_source(&path, meta.len())?;
                 ensure!(single(&file)?, "同步索引不是独立文件");
-                serde_json::from_reader::<_, Self>(file.take(meta.len())).ok()
+                let reader = BufReader::with_capacity(64 * 1024, file.take(meta.len()));
+                serde_json::from_reader::<_, Self>(reader).ok()
             }
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
         let hashes = old
-            .filter(|i| i.remote == remote && i.hashes.len() <= MAX_ENTRIES)
+            .filter(|i| i.remote == remote && i.hashes.len() <= MAX_SYNC)
             .map(|i| i.hashes)
             .unwrap_or_default();
         Ok(Self {
             remote: remote.to_owned(),
             hashes,
             path,
-            dirty: false,
+            dirty: None,
+            changes: 0,
         })
     }
 
@@ -504,24 +573,45 @@ impl Index {
 
     pub fn record(&mut self, entry: &Entry) {
         if !self.matches(entry) {
-            if self.hashes.len() >= MAX_ENTRIES && !self.hashes.contains_key(&entry.path) {
+            if self.hashes.len() >= MAX_SYNC && !self.hashes.contains_key(&entry.path) {
                 self.hashes.pop_first();
             }
             self.hashes.insert(entry.path.clone(), entry.hash.clone());
-            self.dirty = true;
+            self.changed();
         }
     }
 
+    fn changed(&mut self) {
+        self.dirty.get_or_insert_with(Instant::now);
+        self.changes += 1;
+    }
+
+    pub fn flush_due(&mut self) -> Result<()> {
+        if self.changes >= 32
+            || self
+                .dirty
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
+        {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
     pub fn flush(&mut self) -> Result<()> {
-        if self.dirty {
+        if self.dirty.is_some() {
             let root = self.path.parent().unwrap();
             paths::check_root(root)?;
             let tmp = NamedTempFile::new_in(root)?;
-            serde_json::to_writer(&tmp, self)?;
+            {
+                let mut writer = BufWriter::with_capacity(64 * 1024, &tmp);
+                serde_json::to_writer(&mut writer, self)?;
+                std::io::Write::flush(&mut writer)?;
+            }
             tmp.as_file().sync_all()?;
             paths::check_root(root)?;
             tmp.persist(&self.path).context("无法保存同步索引")?;
-            self.dirty = false;
+            self.dirty = None;
+            self.changes = 0;
         }
         Ok(())
     }

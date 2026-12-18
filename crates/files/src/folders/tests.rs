@@ -57,7 +57,9 @@ impl Pair {
                     self.chunks += usize::from(frame["t"] == "folder.chunk");
                     self.reused += usize::from(frame["t"] == "folder.reuse");
                     if self.legacy && frame["t"] == "folder.hello" {
-                        frame.as_object_mut().unwrap().remove("block_bytes");
+                        for field in ["block_bytes", "max_sync", "empty_dirs"] {
+                            frame.as_object_mut().unwrap().remove(field);
+                        }
                     }
                     if self.corrupt_ref && frame["t"] == "folder.reuse" {
                         frame["seq"] = serde_json::json!(444);
@@ -90,6 +92,122 @@ impl Pair {
             job.join().unwrap().unwrap();
         }
     }
+}
+
+#[test]
+fn empty_directories_are_negotiated_paged_and_never_replace_files() {
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (l, r) = (left.path(), right.path());
+    let (a, b) = (grant("right", l, true), grant("left", r, true));
+    fs::create_dir_all(l.join("资料/空层级/收件箱")).unwrap();
+    fs::create_dir_all(r.join("from-right")).unwrap();
+    for n in 0..PAGE + 2 {
+        fs::create_dir_all(l.join(format!("many/{n}"))).unwrap();
+    }
+    let mut old = Pair::start(&a, &b);
+    old.legacy = true;
+    old.until(|l, r| {
+        l.sync_status.contains("完成")
+            && r.sync_status.contains("完成")
+            && !l.empty_dirs
+            && r.sync_limit == MAX_ENTRIES
+    });
+    old.stop();
+    assert!(!l.join("from-right").exists());
+    assert!(!r.join("资料").exists());
+    fs::create_dir_all(l.join("same")).unwrap();
+    fs::write(r.join("same"), "keep").unwrap();
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|lv, rv| {
+        lv.empty_dirs
+            && rv.sync_limit == MAX_SYNC
+            && l.join("from-right").is_dir()
+            && r.join("资料/空层级/收件箱").is_dir()
+            && fs::read_dir(r.join("many")).is_ok_and(|it| it.count() == PAGE + 2)
+    });
+    assert_eq!(pair.gets, 0);
+    pair.stop();
+    assert!(l.join("same").is_dir());
+    assert_eq!(fs::read(r.join("same")).unwrap(), b"keep");
+    assert!(disk::ensure_folder(l, "../outside").is_err());
+}
+
+#[test]
+fn negotiated_inventory_accepts_8192_entries_and_rejects_overflow_and_legacy_dirs() {
+    let root = tempdir().unwrap();
+    let mut session = Session {
+        settings: grant("right", root.path(), true).effective(true, true),
+        view: View {
+            peer_id: "right".into(),
+            ..Default::default()
+        },
+        remote: token(),
+        remote_sync: Some(token()),
+        ..Default::default()
+    };
+    let page = |offset: usize, len: usize, last: bool, epoch: &str| Message::Page {
+        epoch: epoch.to_owned(),
+        sync: true,
+        offset,
+        last,
+        entries: (offset..offset + len)
+            .map(|n| Entry {
+                path: format!("parent/empty-{n}"),
+                dir: true,
+                size: 0,
+                changed: false,
+                removed: false,
+                hash: String::new(),
+            })
+            .collect(),
+    };
+    let epoch = session.remote.clone();
+    assert!(session.receive(page(0, 1, true, &epoch)).is_err());
+    session.caps = SyncCaps {
+        empty_dirs: true,
+        large: true,
+    };
+    for offset in (0..MAX_SYNC).step_by(PAGE) {
+        let len = PAGE.min(MAX_SYNC - offset);
+        if len < PAGE {
+            assert!(
+                session
+                    .receive(page(offset, len + 1, true, &epoch))
+                    .is_err()
+            );
+        }
+        session
+            .receive(page(offset, len, offset + len == MAX_SYNC, &epoch))
+            .unwrap();
+        session.wire.clear();
+    }
+    assert_eq!(session.snapshot.unwrap().len(), MAX_SYNC);
+}
+
+#[test]
+fn index_combines_small_updates_and_keeps_final_digest() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (local, remote) = (token(), token());
+    let mut index = Index::open(&root, &local, &remote).unwrap();
+    let mut entry = Entry {
+        path: "note.txt".into(),
+        dir: false,
+        size: 1,
+        hash: String::new(),
+        changed: true,
+        removed: false,
+    };
+    for n in 0..32 {
+        entry.hash = format!("{n:064x}");
+        index.record(&entry);
+        index.flush_due().unwrap();
+        assert_eq!(
+            root.join(format!(".twindesk-{local}.json")).exists(),
+            n == 31
+        );
+    }
+    assert!(Index::open(&root, &local, &remote).unwrap().matches(&entry));
 }
 
 #[test]
@@ -384,7 +502,7 @@ fn links_neither_advertised_nor_followed_at_publication() {
     fs::write(outside.path().join("secret"), "secret").unwrap();
     fs::hard_link(outside.path().join("secret"), root.join("hard")).unwrap();
     symlink(outside.path(), root.join("escape")).unwrap();
-    let scan = Scan::start(root.clone(), false, None).unwrap();
+    let scan = Scan::start(root.clone(), None, None).unwrap();
     loop {
         if let Some(items) = scan.poll() {
             assert!(items.unwrap().is_empty());
