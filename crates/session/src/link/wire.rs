@@ -344,7 +344,8 @@ pub(super) fn error(code: &str, message: &str) -> Value {
 fn message_limit(t: &str) -> Option<usize> {
     Some(match t {
         "clip.image" => MAX_PNG_BASE64 + MAX_AUTH,
-        "clip.image.part" => 512 * 1024,
+        "media.hello" | "media.offer" | "media.accept" | "media.stop" | "media.ack" => MAX_AUTH,
+        "media.frame" | "media.audio" | "clip.image.part" => 512 * 1024,
         "clip" | "clip.text" | "drag.start" | "fclip.offer" => 2 * 1024 * 1024,
         "clip.queue" => return None, // not negotiated by our clip.policy
         "folder.page" => 2 * 1024 * 1024,

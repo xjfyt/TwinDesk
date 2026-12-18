@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+url = "2.5"
 anyhow.workspace = true
 flume.workspace = true
 serde.workspace = true
@@ -21,6 +22,8 @@ twindesk-drag.workspace = true
 twindesk-session.workspace = true
 
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 aws-lc-rs = "1"
