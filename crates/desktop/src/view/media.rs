@@ -1,0 +1,433 @@
+use super::*;
+use twindesk_runtime::{
+    InputAction,
+    media::{Action as Media, Frame, Kind, Notice, View},
+};
+
+#[derive(Clone, Copy)]
+struct Language(bool);
+
+impl Language {
+    fn text(self, zh: &'static str, en: &'static str) -> &'static str {
+        if self.0 { en } else { zh }
+    }
+
+    fn kind(self, kind: Kind) -> &'static str {
+        match kind {
+            Kind::Screen => self.text("屏幕", "Screen"),
+            Kind::Window => self.text("单个窗口", "Window"),
+            Kind::Camera => self.text("摄像头", "Camera"),
+            Kind::Extend => self.text("扩展显示器", "Extended display"),
+            Kind::Sound => self.text("系统声音", "System audio"),
+            Kind::Mic => self.text("麦克风", "Microphone"),
+        }
+    }
+}
+
+// Keep one texture per viewer and release it explicitly on replacement,
+// page switches and close. Playing a long stream must not grow the atlas.
+struct Texture(std::sync::Weak<Frame>, Arc<RenderImage>);
+
+fn picture(view: &View, window: &mut Window, cx: &mut App) -> Div {
+    let panel = div().size_full().overflow_hidden().bg(rgb(0x101012));
+    let Some(frame) = &view.frame else {
+        return panel;
+    };
+    let texture = window.use_keyed_state("media-texture", cx, |_, cx| {
+        cx.on_release(|state: &mut Option<Texture>, cx| {
+            if let Some(Texture(_, previous)) = state.take() {
+                cx.drop_image(previous, None);
+            }
+        })
+        .detach();
+        None::<Texture>
+    });
+    let image = texture.update(cx, |state, _| {
+        let key = Arc::downgrade(frame);
+        if let Some(Texture(old, image)) = state.as_ref()
+            && old.ptr_eq(&key)
+        {
+            return image.clone();
+        }
+        let image = Arc::new(RenderImage::new([frame.as_ref().clone()]));
+        if let Some(Texture(_, previous)) = state.replace(Texture(key, image.clone())) {
+            let _ = window.drop_image(previous);
+        }
+        image
+    });
+    panel.child(img(image).size_full().object_fit(ObjectFit::Contain))
+}
+
+struct Viewer {
+    desktop: WeakEntity<Desktop>,
+    session: u64,
+    id: String,
+}
+struct ViewerHandle(AnyWindowHandle);
+impl Global for ViewerHandle {}
+
+impl Viewer {
+    fn open(id: String, cx: &mut Context<Desktop>) {
+        if let Some(handle) = cx.try_global::<ViewerHandle>().map(|h| h.0)
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let desktop = cx.entity();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(960.), px(540.)), cx)),
+            window_min_size: Some(size(px(360.), px(240.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("TwinDesk".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.set_global(ViewerHandle(window.window_handle()));
+            cx.new(|cx| {
+                cx.observe_in(
+                    &desktop,
+                    window,
+                    |viewer: &mut Viewer, desktop, window, cx| {
+                        if viewer.live(desktop.read(cx)) {
+                            cx.notify();
+                        } else {
+                            window.remove_window();
+                        }
+                    },
+                )
+                .detach();
+                cx.observe_release_in(&desktop, window, |_, _, window, _| window.remove_window())
+                    .detach();
+                Viewer {
+                    desktop: desktop.downgrade(),
+                    session: desktop.read(cx).state.session,
+                    id,
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn live(&self, app: &Desktop) -> bool {
+        self.session == app.state.session
+            && app
+                .state
+                .media
+                .streams
+                .iter()
+                .any(|s| s.id == self.id && !s.sending && !s.kind.audio() && s.live)
+    }
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(desktop) = self.desktop.upgrade() else {
+            return div();
+        };
+        let app = desktop.read(cx);
+        if !self.live(app) {
+            return div();
+        }
+        let media = app.state.media.clone();
+        let lang = Language(app.state.settings.language == 1);
+        let mut controls = line().px(px(12.)).child(
+            div()
+                .flex_1()
+                .child(app.state.peer.clone().unwrap_or_default()),
+        );
+        if app.state.mode == Mode::Driving {
+            controls = controls.child(lang.text("正在控制对方", "Controlling peer"));
+        } else if app.state.mode == Mode::Home
+            && app.state.controls.can_take
+            && media
+                .streams
+                .iter()
+                .any(|s| s.id == self.id && s.kind != Kind::Camera)
+        {
+            controls = controls.child(
+                button("viewer-control", lang.text("键鼠控制", "Take control")).on_click(
+                    cx.listener(|viewer, _, _, cx| {
+                        let _ = viewer.desktop.update(cx, |app, cx| {
+                            if viewer.live(app)
+                                && app.state.mode == Mode::Home
+                                && app.state.controls.can_take
+                            {
+                                app.action(Action::Input(InputAction::Take), cx);
+                            }
+                        });
+                    }),
+                ),
+            );
+        }
+        controls = controls.child(
+            button("viewer-stop", lang.text("停止接收", "Stop viewing")).on_click(cx.listener(
+                |viewer, _, _, cx| {
+                    let _ = viewer.desktop.update(cx, |app, cx| {
+                        if viewer.live(app) {
+                            app.action(Action::Media(Media::Stop(viewer.id.clone())), cx);
+                        }
+                    });
+                },
+            )),
+        );
+        div()
+            .v_flex()
+            .size_full()
+            .child(controls)
+            .child(div().flex_1().min_h_0().child(picture(&media, window, cx)))
+    }
+}
+
+impl Desktop {
+    fn media_button(
+        &self,
+        id: impl Into<ElementId>,
+        title: &'static str,
+        action: Media,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let session = self.state.session;
+        let stop = matches!(action, Media::Stop(_));
+        button(id, title)
+            .disabled(!stop && self.state.mode != Mode::Home)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if session == app.state.session && (stop || app.state.mode == Mode::Home) {
+                    app.action(Action::Media(action.clone()), cx);
+                }
+            }))
+    }
+
+    pub(super) fn media(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let state = &self.state;
+        let media = &state.media;
+        let lang = Language(state.settings.language == 1);
+        let mut body = stack();
+        let Some(peer) = &state.peer else {
+            return body.child(note(
+                lang.text(
+                    "请先连接另一台电脑，再选择共享内容。",
+                    "Connect to a computer before sharing.",
+                ),
+                false,
+            ));
+        };
+        if !media.ready {
+            return body.child(note(lang.text("等待对方桌面响应。旧版本和登录节点不支持媒体共享。","Waiting for the other desktop. Older versions and login nodes do not support media sharing."),false));
+        }
+        body = body.child(note(format!("{} · {}",peer,
+            if media.active {
+                lang.text("正在共享本机内容。切换页面或最小化不会停止共享。","Sharing from this computer. Switching pages or minimizing keeps sharing active.")
+            } else {
+                lang.text("发送邀请后，对方接受才会开始采集。双方均可随时停止。","Capture starts only after the recipient accepts. Either side can stop at any time.")
+            }),media.active));
+        if let Some(notice) = media.notice {
+            body = body.child(note(
+                match notice {
+                    Notice::Busy => lang.text("网络繁忙，请重试。", "Network busy. Try again."),
+                    Notice::Timeout => lang.text(
+                        "邀请或连接已超时。",
+                        "The invitation or connection timed out.",
+                    ),
+                    Notice::List => lang.text(
+                        "无法列出窗口，请检查屏幕录制权限。",
+                        "Cannot list windows. Check screen recording permission.",
+                    ),
+                    Notice::Invalid => lang.text(
+                        "收到无效媒体内容，已停止接收。",
+                        "Invalid media received. Playback stopped.",
+                    ),
+                    Notice::Device => lang.text(
+                        "媒体设备不可用，请检查权限、窗口状态或设备占用。",
+                        "Media unavailable. Check permissions, window state and device use.",
+                    ),
+                },
+                true,
+            ));
+        }
+        if state.mode != Mode::Home {
+            body = body.child(note(
+                if state.mode == Mode::Driving {
+                    lang.text(
+                        "正在控制对方。请用返回本机快捷键退出控制。",
+                        "Controlling peer. Use your return shortcut to release control.",
+                    )
+                } else {
+                    lang.text(
+                        "对方正在控制本机。请先取回控制权再操作共享权限。",
+                        "The peer controls this computer. Regain control before granting access.",
+                    )
+                },
+                true,
+            ));
+        }
+        let mut streams = vec![];
+        for (i, s) in media.streams.iter().enumerate() {
+            let label = match (s.sending, s.live) {
+                (true, true) => lang.text("正在发送", "Sending"),
+                (true, false) => lang.text("等待接受", "Waiting"),
+                (false, true) => lang.text("正在接收", "Receiving"),
+                (false, false) => lang.text("对方邀请", "Invitation"),
+            };
+            let title = if s.name.is_empty() {
+                lang.kind(s.kind).to_owned()
+            } else {
+                format!("{} · {}", lang.kind(s.kind), s.name)
+            };
+            let mut row = line().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{label} · {title}")),
+            );
+            if !s.sending && !s.live {
+                row = row.child(self.media_button(
+                    ("media-accept", i),
+                    lang.text("接受", "Accept"),
+                    Media::Accept(s.id.clone(), s.kind),
+                    cx,
+                ));
+            }
+            if !s.sending && s.live && !s.kind.audio() {
+                let id = s.id.clone();
+                row = row.child(
+                    button("media-open", lang.text("独立窗口", "Pop out")).on_click(cx.listener(
+                        move |app, _, _, cx| {
+                            if app
+                                .state
+                                .media
+                                .streams
+                                .iter()
+                                .any(|s| s.id == id && s.live && !s.sending)
+                            {
+                                Viewer::open(id.clone(), cx);
+                            }
+                        },
+                    )),
+                );
+            }
+            let stop = if s.live {
+                lang.text("停止", "Stop")
+            } else if s.sending {
+                lang.text("取消", "Cancel")
+            } else {
+                lang.text("拒绝", "Decline")
+            };
+            streams.push(row.child(self.media_button(
+                ("media-stop", i),
+                stop,
+                Media::Stop(s.id.clone()),
+                cx,
+            )));
+        }
+        if !streams.is_empty() {
+            body = body.child(rows(dark, streams));
+        }
+        if media.frame.is_some() {
+            body = body.child(
+                div()
+                    .w_full()
+                    .h(px(280.))
+                    .flex_none()
+                    .child(picture(media, window, cx)),
+            );
+            if media
+                .streams
+                .iter()
+                .any(|s| !s.sending && s.live && !s.kind.audio() && s.kind != Kind::Camera)
+            {
+                let session = state.session;
+                body = body.child(card(dark).child(line().child(literal_details(dark,
+                    lang.text("边看边控","Remote control"),
+                    lang.text("使用已授权的整机键鼠共享，控制范围不限于画面中的窗口。","Uses existing keyboard and mouse permissions for the whole desktop, including other windows.")))
+                    .child(button("media-control", lang.text("键鼠控制","Take control"))
+                    .disabled(!state.controls.can_take || state.mode != Mode::Home)
+                    .on_click(cx.listener(move |app,_,_,cx| {
+                        if session == app.state.session && app.state.mode == Mode::Home && app.state.controls.can_take && app.state.media.frame.is_some() {
+                            app.action(Action::Input(InputAction::Take),cx);
+                        }
+                    })))));
+            }
+        }
+        if !media.local_helper {
+            return body.child(note(lang.text("本机仅支持接收画面。发送或播放声音需要 Windows 或 macOS 媒体助手。","View only. Sending or playing sound requires the Windows or macOS media helper."),false));
+        }
+        let mut local = vec![];
+        for (i, source) in media.sources.iter().enumerate() {
+            let kind = source.kind;
+            let title = if source.name.is_empty() {
+                lang.kind(kind).to_owned()
+            } else {
+                source.name.clone()
+            };
+            let help = match kind {
+                Kind::Screen if source.name.is_empty() => lang.text(
+                    "主显示器上的全部内容，包括通知。",
+                    "Everything on the primary monitor, including notifications.",
+                ),
+                Kind::Extend => lang.text(
+                    "创建虚拟显示器。把窗口移到该屏幕即可在对方查看。",
+                    "Creates a virtual display. Move windows onto it to show them on the peer.",
+                ),
+                Kind::Camera => lang.text(
+                    "仅发送视频，麦克风需另行开启。",
+                    "Video only. Share the microphone separately.",
+                ),
+                Kind::Mic => lang.text(
+                    "默认输入设备。建议佩戴耳机。",
+                    "Default input. Headphones recommended.",
+                ),
+                Kind::Sound if cfg!(windows) => lang.text(
+                    "发送所有应用的声音，需要 Windows 内部版本 20348 或更高。",
+                    "App audio requires Windows build 20348 or newer.",
+                ),
+                Kind::Sound => lang.text(
+                    "发送应用声音，需要屏幕录制权限。",
+                    "App audio requires screen recording permission.",
+                ),
+                Kind::Window if cfg!(target_os = "macos") => lang.text(
+                    "邀请仅共享此窗口。移到扩展屏会共享整个新屏幕。",
+                    "Invite shares this window only. Move & share shows the entire new display.",
+                ),
+                _ => lang.kind(kind),
+            };
+            let busy = media
+                .streams
+                .iter()
+                .any(|s| s.sending && s.kind.audio() == kind.audio());
+            let mut item = line().child(literal_details(dark, title, help));
+            if cfg!(target_os = "macos") && kind == Kind::Window {
+                item = item.child(
+                    self.media_button(
+                        ("media-extend", i),
+                        lang.text("移到扩展屏并共享", "Move & share"),
+                        Media::ExtendWindow(source.clone()),
+                        cx,
+                    )
+                    .disabled(state.mode != Mode::Home || busy),
+                );
+            }
+            local.push(
+                item.child(
+                    self.media_button(
+                        ("media-source", i),
+                        lang.text("邀请", "Invite"),
+                        Media::Offer(source.clone()),
+                        cx,
+                    )
+                    .disabled(
+                        state.mode != Mode::Home || busy || (kind.audio() && !media.peer_audio),
+                    ),
+                ),
+            );
+        }
+        body.child(line().child(literal_details(dark,lang.text("共享本机内容","Share from this computer"),
+            lang.text("可同时发送一路画面和一路声音。刷新可选择单个窗口或其他显示器。","Send one video and one audio source at a time. Refresh to select a window or another display.")))
+            .child(self.media_button("media-refresh",lang.text("刷新列表","Refresh"),Media::Refresh,cx)
+                .disabled(media.listing || state.mode != Mode::Home))).child(rows(dark,local))
+    }
+}

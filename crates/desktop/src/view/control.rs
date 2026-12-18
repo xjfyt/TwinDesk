@@ -4,6 +4,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenuItem},
     slider::{Slider, SliderEvent, SliderState},
 };
+use twindesk_runtime::{Bluetooth, InputAction};
 
 #[derive(Clone)]
 struct PeerScreen;
@@ -279,13 +280,240 @@ impl Desktop {
         let status = details(dark, mode, help).when(!state.input.is_empty(), |el| {
             el.child(hint(dark, state.input.clone()))
         });
+        let locked = state.controls.locked;
+        let lock_label = match (locked, p.language == 1) {
+            (true, true) => "Unlock",
+            (false, true) => "Stay here",
+            (true, false) => "解除锁定",
+            (false, false) => "锁定在本机",
+        };
         card(dark).child(
             line().child(status).child(
+                button("local-lock", lock_label)
+                    .disabled(state.peer.is_none())
+                    .on_click(cx.listener(move |app, _, _, cx| app.action(Action::Input(InputAction::Lock(!locked)), cx))),
+            ).child(
                 button("home", "返回本机")
                     .disabled(state.peer.is_none())
                     .on_click(cx.listener(|app, _, _, cx| app.action(Action::Home, cx))),
             ),
-        )
+        ).when(locked, |card| card.child(hint(dark, if p.language == 1 {
+            "Input stays on this computer until you unlock or disconnect. Clipboard and files remain available."
+        } else {
+            "已暂停双向键鼠切换，文件和剪贴板仍可共享。解除锁定或断开连接后恢复。"
+        }).pb(px(8.))))
+    }
+
+    fn display_routes(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let controls = &self.state.controls;
+        let english = self.state.settings.language == 1;
+        let can_take = controls.can_take && self.state.mode == Mode::Home;
+        let generation = controls.generation;
+        let mut items = vec![
+            row(if english {
+                "Control this peer"
+            } else {
+                "直接控制对方"
+            })
+            .child(
+                button("take-peer", if english { "Switch" } else { "切换到对方" })
+                    .disabled(!can_take)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.action(Action::Input(InputAction::Take), cx)
+                    })),
+            ),
+        ];
+        #[cfg(windows)]
+        items.push(line()
+            .child(details(dark, if english { "Gamepad pointer" } else { "手柄控制指针" },
+                if english { "XInput · Left stick to move, A/B to click, Back to return. Local mouse and keyboard stay here." }
+                else { "XInput 手柄左摇杆移动，A / B 左右点击，Back 返回。本机键鼠仍可使用。" }))
+            .child(button("gamepad-control", if english { "Use gamepad" } else { "用手柄控制" })
+                .disabled(!can_take || self.state.via_service)
+                .on_click(cx.listener(|app, _, _, cx| app.action(Action::Input(InputAction::Gamepad), cx)))));
+        if !cfg!(target_os = "linux") {
+            let active = !matches!(controls.bluetooth, Bluetooth::Off | Bluetooth::Failed);
+            let help = match (controls.bluetooth, english) {
+                (Bluetooth::Off, false) => {
+                    "双方开启后下次跨屏使用蓝牙。限普通桌面，至少一端使用 Windows，文件仍走局域网。"
+                }
+                (Bluetooth::Off, true) => {
+                    "Enable on both standard desktops, at least one on Windows. Files stay on the LAN."
+                }
+                (Bluetooth::Waiting, false) => "等待对方开启蓝牙键鼠，当前仍走局域网。",
+                (Bluetooth::Waiting, true) => {
+                    "Waiting for the peer to enable Bluetooth input. Input still uses the LAN."
+                }
+                (Bluetooth::Connecting, false) => "正在连接并验证蓝牙通道，当前仍走局域网。",
+                (Bluetooth::Connecting, true) => {
+                    "Connecting and verifying Bluetooth. Input still uses the LAN."
+                }
+                (Bluetooth::Ready, false) => {
+                    "蓝牙通道已就绪，从下一次接管开始使用。关闭时将收回蓝牙控制。"
+                }
+                (Bluetooth::Ready, true) => {
+                    "Bluetooth ready for the next switch. Turning it off ends Bluetooth control."
+                }
+                (Bluetooth::Failed, false) => {
+                    "蓝牙不可用，已回退到局域网。请检查两端蓝牙权限和距离。"
+                }
+                (Bluetooth::Failed, true) => {
+                    "Back on the LAN. Check Bluetooth permissions and range on both computers."
+                }
+            };
+            let label = match (active, english) {
+                (true, true) => "Turn off",
+                (true, false) => "关闭",
+                (false, true) => "Enable",
+                (false, false) => "开启",
+            };
+            items.push(
+                line()
+                    .child(details(
+                        dark,
+                        if english {
+                            "Bluetooth input · Experimental"
+                        } else {
+                            "蓝牙键鼠 · 实验性"
+                        },
+                        help,
+                    ))
+                    .child(
+                        button("ble-input", label)
+                            .disabled(
+                                !active
+                                    && (self.state.mode != Mode::Home
+                                        || self.state.peer.is_none()
+                                        || self.state.via_service
+                                        || !self.state.settings.mouse
+                                        || controls.locked),
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.action(Action::Input(InputAction::Bluetooth(!active)), cx)
+                            })),
+                    ),
+            );
+        }
+        if !controls.displays_available {
+            items.push(hint(dark, if english {
+                "Individual displays require two connected Windows or macOS desktops in standard mode."
+            } else {
+                "连接后，双方使用普通模式的 Windows 或 macOS 助手时，可指定显示器和跨屏边缘。"
+            }).py(px(8.)));
+            return rows(dark, items);
+        }
+        let peer = if english { "Peer" } else { "对方" };
+        let here = if english { "Local" } else { "本机" };
+        let disabled = self.state.mode != Mode::Home;
+        for (target, d) in controls.remote.iter().enumerate() {
+            items.push(
+                row(format!(
+                    "{peer} {} · {} × {}  ({}, {})",
+                    target + 1,
+                    d.w,
+                    d.h,
+                    d.x,
+                    d.y
+                ))
+                .child(
+                    button(
+                        ("jump-screen", target),
+                        if english { "Jump" } else { "跳转" },
+                    )
+                    .disabled(!can_take)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.action(Action::Input(InputAction::Jump { generation, target }), cx)
+                    })),
+                ),
+            );
+        }
+        let side_name = |side| {
+            tr(match side {
+                Side::Left => "左侧",
+                Side::Right => "右侧",
+                Side::Top => "上方",
+                Side::Bottom => "下方",
+            })
+        };
+        let off = if english { "Off" } else { "未指定" };
+        for (source, d) in controls.local.iter().enumerate() {
+            let current = controls.edges[source];
+            let (side, target) = current.unwrap_or((self.state.settings.side, 0));
+            let app = cx.weak_entity();
+            let choose_side = button(("screen-edge", source), format!("{} ▾", side_name(side)))
+                .disabled(disabled || current.is_none())
+                .dropdown_menu(move |mut menu, _, _| {
+                    for next in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+                        let app = app.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(side_name(next))
+                                .checked(next == side)
+                                .on_click(move |_, _, cx| {
+                                    let _ = app.update(cx, |app, cx| {
+                                        app.action(
+                                            Action::Input(InputAction::Map {
+                                                generation,
+                                                source,
+                                                edge: Some((next, target)),
+                                            }),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                });
+            let app = cx.weak_entity();
+            let count = controls.remote.len();
+            let title = move |target: Option<usize>| {
+                target.map_or_else(|| off.to_owned(), |i| format!("{peer} {}", i + 1))
+            };
+            let choose_peer = button(
+                ("screen-link", source),
+                format!("{} ▾", title(current.map(|(_, t)| t))),
+            )
+            .disabled(disabled)
+            .dropdown_menu(move |mut menu, _, _| {
+                for next in std::iter::once(None).chain((0..count).map(Some)) {
+                    let app = app.clone();
+                    let edge = next.map(|index| (side, index));
+                    menu = menu.item(
+                        PopupMenuItem::new(title(next))
+                            .checked(current == edge)
+                            .on_click(move |_, _, cx| {
+                                let _ = app.update(cx, |app, cx| {
+                                    app.action(
+                                        Action::Input(InputAction::Map {
+                                            generation,
+                                            source,
+                                            edge,
+                                        }),
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+            items.push(
+                line()
+                    .child(details(
+                        dark,
+                        format!("{here} {}", source + 1),
+                        format!("{} × {}  ({}, {})", d.w, d.h, d.x, d.y),
+                    ))
+                    .child(choose_side)
+                    .child(choose_peer),
+            );
+        }
+        items.push(hint(dark, if english {
+            "Select a peer display, then a local edge. Only assigned edges cross until cleared, disconnected or displays change. Hold a modifier to cross a shared edge."
+        } else {
+            "先选对方显示器，再选本机边缘。指定后仅映射的边缘可跨屏。全部取消、断开连接或屏幕变化后恢复整体布局。相邻屏幕间的边缘需设置并按住跨屏键。"
+        }).py(px(8.)));
+        rows(dark, items)
     }
 
     fn choose_excluded(&self, cx: &mut Context<Self>) {
@@ -478,7 +706,8 @@ impl Desktop {
                     .child(directions)
                     .child(titled("当前状态", self.input_status(dark, cx))),
             ),
-            ("屏幕", titled("对方电脑的位置", self.arrangement(dark, cx))),
+            ("屏幕", stack().child(titled("对方电脑的位置", self.arrangement(dark, cx)))
+                .child(titled(if p.language == 1 { "Display routing" } else { "指定显示器" }, self.display_routes(dark, cx)))),
             (
                 "触边切换",
                 stack().child(edge).when(p.crossing_modifier != 0, |el| {
