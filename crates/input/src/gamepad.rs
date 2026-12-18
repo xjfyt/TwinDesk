@@ -21,6 +21,73 @@ fn read(index: u32) -> Option<XINPUT_GAMEPAD> {
     (unsafe { XInputGetState(index, &mut state) } == 0).then_some(state.Gamepad)
 }
 
+pub(super) fn snapshot(index: u32) -> Option<[u8; 12]> {
+    read(index).map(report)
+}
+
+// The pinned clients use a sequential button mask and positive Y down.
+fn report(pad: XINPUT_GAMEPAD) -> [u8; 12] {
+    use windows_sys::Win32::UI::Input::XboxController::*;
+    let mut bits = 0u16;
+    for (bit, mask) in [
+        XINPUT_GAMEPAD_A,
+        XINPUT_GAMEPAD_B,
+        XINPUT_GAMEPAD_X,
+        XINPUT_GAMEPAD_Y,
+        XINPUT_GAMEPAD_LEFT_SHOULDER,
+        XINPUT_GAMEPAD_RIGHT_SHOULDER,
+        XINPUT_GAMEPAD_BACK,
+        XINPUT_GAMEPAD_START,
+        XINPUT_GAMEPAD_LEFT_THUMB,
+        XINPUT_GAMEPAD_RIGHT_THUMB,
+        XINPUT_GAMEPAD_DPAD_UP,
+        XINPUT_GAMEPAD_DPAD_DOWN,
+        XINPUT_GAMEPAD_DPAD_LEFT,
+        XINPUT_GAMEPAD_DPAD_RIGHT,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if pad.wButtons & mask != 0 {
+            bits |= 1 << bit;
+        }
+    }
+    let mut bytes = [0; 12];
+    bytes[..2].copy_from_slice(&bits.to_le_bytes());
+    for (i, value) in [
+        pad.sThumbLX,
+        pad.sThumbLY.saturating_neg(),
+        pad.sThumbRX,
+        pad.sThumbRY.saturating_neg(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bytes[2 + 2 * i..4 + 2 * i].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[10] = pad.bLeftTrigger;
+    bytes[11] = pad.bRightTrigger;
+    bytes
+}
+
+#[test]
+fn full_report_keeps_trigger_and_button_ranges() {
+    use windows_sys::Win32::UI::Input::XboxController::*;
+    let bytes = report(XINPUT_GAMEPAD {
+        wButtons: XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_DPAD_RIGHT,
+        sThumbLX: -1,
+        sThumbLY: i16::MIN,
+        sThumbRX: i16::MAX,
+        sThumbRY: 255,
+        bLeftTrigger: 255,
+        bRightTrigger: 129,
+    });
+    assert_eq!(
+        bytes,
+        [68, 32, 255, 255, 255, 127, 255, 127, 1, 255, 255, 129]
+    );
+}
+
 fn axis(value: i16) -> f64 {
     let dead = f64::from(XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
     let v = f64::from(value);

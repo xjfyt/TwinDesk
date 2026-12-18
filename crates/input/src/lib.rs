@@ -3,6 +3,7 @@
 mod bluetooth;
 mod controls;
 mod drag;
+mod focus;
 mod foreground;
 #[cfg(windows)]
 mod gamepad;
@@ -11,6 +12,7 @@ mod gesture;
 mod keyboard;
 mod motion;
 mod native;
+mod passthrough;
 pub mod professional;
 mod route;
 #[cfg(target_os = "macos")]
@@ -22,6 +24,7 @@ pub use controls::{Controls, InputAction};
 use flume::{Receiver, Sender};
 use geometry::{Layout, Monitors};
 use native::Helper;
+pub use passthrough::DirectPad;
 use route::Route;
 use serde_json::{Value, json};
 use std::{
@@ -76,8 +79,21 @@ impl Settings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusChange {
+    Lend,
+    Acquire,
+    Release,
+}
+
 #[derive(Debug)]
 pub enum Command {
+    /// The session router waits for the old owner to finish releasing input
+    /// before it enables another authenticated connection.
+    Focus {
+        change: FocusChange,
+        done: Sender<bool>,
+    },
     #[cfg(windows)]
     Biometric(professional::Biometric),
     Settings(Settings),
@@ -130,6 +146,9 @@ struct Peer {
     keyboard: bool,
     swap: bool,
     portals: bool,
+    direct_pad: bool,
+    ble_v2: bool,
+    ble_available: bool,
 }
 
 impl Default for Peer {
@@ -142,6 +161,9 @@ impl Default for Peer {
             keyboard: true,
             swap: true,
             portals: false,
+            direct_pad: false,
+            ble_v2: false,
+            ble_available: true,
         }
     }
 }
@@ -159,6 +181,7 @@ struct Worker {
     controls: Controls,
     portal_capable: bool,
     ble: bluetooth::Lane,
+    direct: Option<passthrough::Channel>,
     #[cfg(windows)]
     gamepad: Option<gamepad::Pad>,
     next_display_check: Instant,
@@ -173,6 +196,8 @@ struct Worker {
     incoming_drag: Option<drag::Incoming>,
     restart_at: Option<Instant>,
     restart_delay: Duration,
+    // Drop the native helper before releasing the process-wide slot.
+    focus: focus::Focus,
 }
 
 enum Wake {
@@ -197,6 +222,33 @@ pub fn run(
         #[cfg(windows)]
         professional,
         settings,
+        focus::Focus::Independent,
+        commands,
+        events,
+        outgoing,
+    )
+}
+
+/// Multiple sessions can stay connected. Only the focused one may own input.
+pub fn run_with_focus(
+    helper: PathBuf,
+    #[cfg(windows)] professional: bool,
+    settings: Settings,
+    focused: bool,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    outgoing: Sender<Value>,
+) -> Result<()> {
+    let initial = focus::Focus::initial(focused);
+    if focused && !initial.active() {
+        bail!("另一条连接尚未释放键鼠，请稍后重连");
+    }
+    serve(
+        Some(helper),
+        #[cfg(windows)]
+        professional,
+        settings,
+        initial,
         commands,
         events,
         outgoing,
@@ -213,13 +265,22 @@ pub fn run_machine(
     settings.drive = false;
     settings.gestures = false;
     settings.input_source = false;
-    serve(None, true, settings, commands, events, outgoing)
+    serve(
+        None,
+        true,
+        settings,
+        focus::Focus::Independent,
+        commands,
+        events,
+        outgoing,
+    )
 }
 
 fn serve(
     path: Option<PathBuf>,
     #[cfg(windows)] professional: bool,
     settings: Settings,
+    focus: focus::Focus,
     commands: Receiver<Command>,
     events: Sender<Event>,
     outgoing: Sender<Value>,
@@ -232,6 +293,7 @@ fn serve(
         events,
         outgoing,
     );
+    worker.focus = focus;
     let result = worker.listen(&commands);
     worker.stop();
     result
@@ -258,6 +320,7 @@ impl Worker {
             controls: Controls::default(),
             portal_capable: false,
             ble: bluetooth::Lane::default(),
+            direct: None,
             #[cfg(windows)]
             gamepad: None,
             next_display_check: Instant::now(),
@@ -272,6 +335,7 @@ impl Worker {
             incoming_drag: None,
             restart_at: None,
             restart_delay: RESTART_MIN,
+            focus: focus::Focus::Independent,
         }
     }
 
@@ -291,6 +355,9 @@ impl Worker {
                 .map_or(Duration::from_millis(250), Route::wait);
             if let Some(until) = self.incoming_drag.as_ref().and_then(|d| d.waiting) {
                 timeout = timeout.min(until.saturating_duration_since(Instant::now()));
+            }
+            if let Some(link) = &self.direct {
+                timeout = timeout.min(link.wait());
             }
             #[cfg(windows)]
             if let Some(pad) = &self.gamepad {
@@ -324,6 +391,16 @@ impl Worker {
                 Some(Wake::Exited) => Err(anyhow::anyhow!("键鼠助手已退出")),
                 Some(Wake::Native(message)) => self.native_message(message),
                 Some(Wake::Command(command)) => match command {
+                    Command::Focus { change, done } => {
+                        let result = self.set_focus(change);
+                        let _ = done.try_send(matches!(result, Ok(true)));
+                        result.map(|_| ())
+                    }
+                    Command::Local(_) | Command::ArmDrag { .. } | Command::DragHelper(_)
+                        if !self.focus.active() =>
+                    {
+                        continue;
+                    }
                     #[cfg(windows)]
                     Command::Biometric(request) => {
                         if self.path.is_some() && self.professional && self.ready() {
@@ -333,6 +410,7 @@ impl Worker {
                         }
                     }
                     Command::Settings(next) => self.apply(next),
+                    Command::Home if self.direct.is_some() => self.close_direct(true),
                     Command::Home => self.bring_home(),
                     Command::Local(action) => self.local_action(action),
                     Command::Wire(m) if m["t"] == "bye" => break,
@@ -400,7 +478,8 @@ impl Worker {
     }
 
     fn ready(&self) -> bool {
-        !self.secure_desktop
+        self.focus.active()
+            && !self.secure_desktop
             && !self.emergency
             && self.settings.active()
             && self.helper.as_ref().is_some_and(|helper| helper.ready)
@@ -424,11 +503,27 @@ impl Worker {
             "t":"kvm.policy", "os":OS, "drive":self.ready() && self.settings.drive && !self.controls.locked,
             "driven":self.ready() && self.settings.driven && !self.controls.locked, "keyboard":self.settings.keyboard,
             "displayRoutesV1":self.portal_capable,
+            "padV1":self.pad_available(),
+            "bleInputV2":self.can_bluetooth(),
             "mouse":self.settings.enabled,
         }))
     }
 
     fn apply(&mut self, next: Settings) -> Result<()> {
+        if !self.focus.active() {
+            if !next.active() {
+                self.emergency = false;
+            }
+            self.settings = next;
+            return self.policy();
+        }
+        if self.direct.is_some()
+            && (next.drive != self.settings.drive
+                || next.driven != self.settings.driven
+                || !next.enabled)
+        {
+            self.close_direct(true)?;
+        }
         let old = &self.settings;
         let changed_layout = old.side != next.side || old.along != next.along;
         let rearm = old.resistance_px != next.resistance_px || old.take_back != next.take_back;
@@ -524,7 +619,7 @@ impl Worker {
     fn configure(&mut self) -> Result<()> {
         let portals = self.portal_rules();
         let custom = self.custom_layout();
-        let pad = self.using_gamepad();
+        let pad = self.using_gamepad() || self.controls.direct.exclusive();
         let keyboard = self.settings.keyboard && self.peer.keyboard;
         let gestures = self.settings.gestures && keyboard && self.ordinary_desktop();
         let Some(helper) = &mut self.helper else {
@@ -569,8 +664,12 @@ impl Worker {
     }
 
     fn tick(&mut self, commands: &Receiver<Command>) -> Result<()> {
-        if self.ble.expired() {
-            self.end_bluetooth(true)?;
+        if !self.focus.active() {
+            return Ok(());
+        }
+        self.tick_bluetooth()?;
+        if self.direct.is_some() {
+            self.tick_direct()?;
         }
         if self.helper.is_none()
             && self.path.is_some()
@@ -611,7 +710,12 @@ impl Worker {
     fn native_message(&mut self, message: Value) -> Result<()> {
         match message["event"].as_str() {
             Some(name) if name.starts_with("ble.") => self.ble_event(&message),
-            None if message["id"] == "bleStart" => self.ble_event(&message),
+            None if message["id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("bleStart:")) =>
+            {
+                self.ble_event(&message)
+            }
             Some(name) if name.starts_with("drag") => self.native_drag_event(message),
             Some("emergency") => {
                 self.emergency = true;
@@ -622,6 +726,7 @@ impl Worker {
             Some("secureDesktop") => {
                 self.secure_desktop = message["on"] == true;
                 if self.secure_desktop {
+                    self.close_direct(true)?;
                     let active = self.route.is_some();
                     self.home(true, None)?;
                     if self.incoming_drag.is_some() {
@@ -697,9 +802,11 @@ impl Worker {
     }
 
     fn stop(&mut self) {
+        let _ = self.close_direct(true);
         if self.controls.bluetooth != Bluetooth::Off {
             let _ = self.end_bluetooth(false);
         }
+        self.ble = bluetooth::Lane::default();
         #[cfg(windows)]
         {
             self.gamepad = None;
@@ -730,7 +837,8 @@ impl Worker {
     fn failed(&mut self, error: anyhow::Error) -> Result<()> {
         #[cfg(windows)]
         let fallback = self.helper.as_ref().is_some_and(|h| h.via_service);
-        let restartable = self.path.is_some() && self.settings.active() && !self.emergency;
+        let restartable =
+            self.focus.active() && self.path.is_some() && self.settings.active() && !self.emergency;
         self.stop();
         self.status(error.to_string());
         if self.outgoing.is_disconnected() {

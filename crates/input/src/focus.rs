@@ -1,0 +1,85 @@
+use super::{FocusChange, Worker};
+use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static IN_USE: AtomicBool = AtomicBool::new(false);
+
+pub(super) struct Lease;
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        IN_USE.store(false, Ordering::Release);
+    }
+}
+
+pub(super) enum Focus {
+    Independent,
+    Standby,
+    Owner(Lease),
+}
+
+impl Focus {
+    pub fn initial(requested: bool) -> Self {
+        if requested
+            && IN_USE
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            Self::Owner(Lease)
+        } else {
+            Self::Standby
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        !matches!(self, Self::Standby)
+    }
+}
+
+impl Worker {
+    pub(super) fn set_focus(&mut self, change: FocusChange) -> Result<bool> {
+        // The router's snapshot may predate a remote take, secure desktop,
+        // emergency stop or lock. Never lend based solely on that snapshot.
+        if change == FocusChange::Lend
+            && (!self.focus.active()
+                || self.route.is_some()
+                || self.secure_desktop
+                || self.emergency
+                || self.controls.locked
+                || self.controls.direct.exclusive())
+        {
+            return Ok(false);
+        }
+        let active = change == FocusChange::Acquire;
+        if matches!(self.focus, Focus::Independent) || self.focus.active() == active {
+            return Ok(self.focus.active() == active);
+        }
+        if !active {
+            self.restart_at = None;
+            self.stop();
+            self.focus = Focus::Standby;
+            self.policy()?;
+            return Ok(true);
+        }
+        self.focus = Focus::initial(true);
+        if !self.focus.active() {
+            return Ok(false);
+        }
+        if let Err(e) = self.apply(self.settings.clone()) {
+            self.stop();
+            self.focus = Focus::Standby;
+            return Err(e);
+        }
+        Ok(true)
+    }
+}
+
+#[test]
+fn handoff_is_exclusive_until_release() {
+    let first = Focus::initial(true);
+    assert!(first.active());
+    assert!(!Focus::initial(true).active());
+    assert!(!Focus::initial(false).active());
+    drop(first);
+    assert!(Focus::initial(true).active());
+}

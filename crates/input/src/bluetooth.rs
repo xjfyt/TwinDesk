@@ -16,6 +16,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(18);
+const PAIR_WAIT: Duration = Duration::from_secs(60);
+const IDLE_PROBE: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Bluetooth {
@@ -60,6 +62,7 @@ impl Cipher {
 
 struct Stream {
     host: bool,
+    retried: bool,
     tag: String,
     dev: Option<String>,
     tx: Cipher,
@@ -67,16 +70,22 @@ struct Stream {
     bytes: Vec<u8>,
     queued: usize,
     started: Instant,
+    last_rx: Instant,
+    next_probe: Instant,
     proved: bool,
 }
 
 impl Stream {
     fn new(local: &Offer, peer: &Offer) -> Result<Self> {
+        let host = local.mac || (!peer.mac && local.secret < peer.secret);
+        Self::with_role(local, peer, host, false)
+    }
+
+    fn with_role(local: &Offer, peer: &Offer, host: bool, retried: bool) -> Result<Self> {
         ensure!(
             !(local.mac && peer.mac) && local.secret != peer.secret,
             "蓝牙需要一端使用 Windows"
         );
-        let host = local.mac || (!peer.mac && local.secret < peer.secret);
         let (server, client) = if host { (local, peer) } else { (peer, local) };
         let prk = Salt::new(HKDF_SHA256, &server.secret).extract(&client.secret);
         let derive = |host: bool| -> Result<Cipher> {
@@ -97,6 +106,7 @@ impl Stream {
         };
         Ok(Self {
             host,
+            retried,
             tag: server.tag(),
             dev: None,
             tx: derive(host)?,
@@ -104,6 +114,8 @@ impl Stream {
             bytes: Vec::new(),
             queued: 0,
             started: Instant::now(),
+            last_rx: Instant::now(),
+            next_probe: Instant::now() + IDLE_PROBE,
             proved: false,
         })
     }
@@ -128,6 +140,7 @@ impl Stream {
             .context("蓝牙加密失败")?;
         let data = [prefix.as_slice(), &body, tag.as_ref()].concat();
         self.queued += data.len();
+        self.next_probe = Instant::now() + IDLE_PROBE;
         Ok(json!({"cmd":"bleSend","dev":dev,"data":B64.encode(data)}))
     }
 
@@ -155,6 +168,7 @@ impl Stream {
                 .ok()
                 .context("蓝牙帧认证失败")?;
             messages.push(serde_json::from_slice(plain)?);
+            self.last_rx = Instant::now();
             start = end;
         }
         self.bytes.drain(..start);
@@ -167,27 +181,67 @@ pub(super) struct Lane {
     local: Option<Offer>,
     remote: Option<Offer>,
     stream: Option<Stream>,
-}
-
-impl Lane {
-    pub fn expired(&self) -> bool {
-        self.stream
-            .as_ref()
-            .is_some_and(|s| !s.proved && s.started.elapsed() >= TIMEOUT)
-    }
+    waiting: Option<Instant>,
 }
 
 impl Worker {
+    pub(super) fn can_bluetooth(&self) -> bool {
+        self.path.is_some()
+            && self.ready()
+            && self.settings.enabled
+            && self.ordinary_desktop()
+            && !cfg!(target_os = "linux")
+    }
+
+    pub(super) fn retire_bluetooth(&mut self) -> Result<()> {
+        self.ble.remote = None;
+        if self.ble.local.is_some() {
+            self.end_bluetooth(false)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn tick_bluetooth(&mut self) -> Result<()> {
+        if self.ble.local.is_none() {
+            return Ok(());
+        }
+        if !self.can_bluetooth() {
+            return self.retire_bluetooth();
+        }
+        if self.ble.waiting.is_some_and(|t| t.elapsed() >= PAIR_WAIT) {
+            return self.end_bluetooth(true);
+        }
+        let Some(s) = &mut self.ble.stream else {
+            return Ok(());
+        };
+        if !s.proved {
+            if s.started.elapsed() >= TIMEOUT {
+                return self.end_bluetooth(true);
+            }
+        } else if self.peer.ble_v2 {
+            if s.last_rx.elapsed() > IDLE_PROBE * 3 {
+                return self.end_bluetooth(true);
+            }
+            if Instant::now() >= s.next_probe {
+                let Ok(packet) = s.seal(&json!({"t":"idle"})) else {
+                    return self.end_bluetooth(true);
+                };
+                self.native(packet)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn bluetooth(&mut self, enabled: bool) -> Result<()> {
         if !enabled {
             return self.end_bluetooth(false);
         }
         if self.ble.local.is_some()
-            || !self.ready()
-            || !self.ordinary_desktop()
-            || self.path.is_none()
+            || !self.can_bluetooth()
+            || !self.peer.ble_available
+            || !self.peer.linked
+            || self.controls.locked
             || self.route.is_some()
-            || cfg!(target_os = "linux")
         {
             return Ok(());
         }
@@ -215,7 +269,10 @@ impl Worker {
             }
             return Ok(());
         }
-        if self.ble.remote.is_some() || !matches!(message["os"].as_str(), Some("mac" | "win")) {
+        if !self.peer.ble_available
+            || !self.peer.linked
+            || !matches!(message["os"].as_str(), Some("mac" | "win"))
+        {
             return Ok(());
         }
         let Some(secret) = message["offer"]
@@ -226,6 +283,33 @@ impl Worker {
         else {
             return Ok(());
         };
+        if let Some(old_tag) = message["retry"].as_str() {
+            if self.peer.ble_v2
+                && cfg!(windows)
+                && message["os"] == "win"
+                && self
+                    .ble
+                    .stream
+                    .as_ref()
+                    .is_some_and(|s| !s.host && !s.proved && !s.retried && s.tag == old_tag)
+                && self
+                    .ble
+                    .remote
+                    .as_ref()
+                    .is_some_and(|remote| !remote.mac && remote.secret != secret)
+            {
+                self.native(json!({"cmd":"bleScan","on":false}))?;
+                if let Some(dev) = self.ble.stream.as_ref().and_then(|s| s.dev.as_ref()) {
+                    self.native(json!({"cmd":"bleClose","dev":dev}))?;
+                }
+                self.ble.remote = Some(Offer { secret, mac: false });
+                return self.retry_bluetooth(true);
+            }
+            return Ok(());
+        }
+        if self.ble.remote.is_some() {
+            return Ok(());
+        }
         self.ble.remote = Some(Offer {
             secret,
             mac: message["os"] == "mac",
@@ -241,23 +325,69 @@ impl Worker {
             let Ok(stream) = Stream::new(local, peer) else {
                 return self.end_bluetooth(true);
             };
-            let command = if stream.host {
-                json!({"cmd":"bleStart","info":stream.tag,"id":"bleStart"})
-            } else {
-                json!({"cmd":"bleScan","on":true})
-            };
-            self.ble.stream = Some(stream);
-            self.native(command)?;
-            self.controls.bluetooth = Bluetooth::Connecting;
+            return self.start_bluetooth(stream);
         } else {
             self.controls.bluetooth = Bluetooth::Waiting;
+            self.ble.waiting = Some(Instant::now());
         }
         self.publish_controls();
         Ok(())
     }
 
+    fn start_bluetooth(&mut self, stream: Stream) -> Result<()> {
+        let command = if stream.host {
+            json!({"cmd":"bleStart","info":stream.tag,"id":format!("bleStart:{}",stream.tag)})
+        } else {
+            json!({"cmd":"bleScan","on":true})
+        };
+        self.ble.stream = Some(stream);
+        self.ble.waiting = None;
+        self.native(command)?;
+        self.controls.bluetooth = Bluetooth::Connecting;
+        self.publish_controls();
+        Ok(())
+    }
+
+    // Windows adapters may only support the central role. Switch once before
+    // proof and rotate the contribution so counters never repeat under a key.
+    fn retry_bluetooth(&mut self, host: bool) -> Result<()> {
+        let (Some(local), Some(peer), Some(old)) =
+            (&mut self.ble.local, &self.ble.remote, &self.ble.stream)
+        else {
+            return self.end_bluetooth(true);
+        };
+        if !self.peer.ble_v2
+            || local.mac
+            || peer.mac
+            || old.proved
+            || old.retried
+            || old.host == host
+        {
+            return self.end_bluetooth(true);
+        }
+        let retry = if host {
+            None
+        } else {
+            SystemRandom::new()
+                .fill(&mut local.secret)
+                .ok()
+                .context("无法生成蓝牙会话密钥")?;
+            Some(json!({"t":"kvm.ble","os":"win","offer":B64.encode(local.secret),"retry":old.tag}))
+        };
+        let Ok(stream) = Stream::with_role(local, peer, host, true) else {
+            return self.end_bluetooth(true);
+        };
+        if let Some(message) = retry {
+            self.native(json!({"cmd":"bleStop"}))?;
+            self.send(message)?;
+        }
+        self.start_bluetooth(stream)
+    }
+
     pub(super) fn end_bluetooth(&mut self, failed: bool) -> Result<()> {
         let active = self.ble.local.take().is_some();
+        self.ble.waiting = None;
+        self.ble.remote = None;
         let mut result = Ok(());
         if self.route.as_ref().is_some_and(|r| r.bluetooth) {
             result = self.home(true, None);
@@ -303,13 +433,23 @@ impl Worker {
             return Ok(());
         };
         let kind = message["event"].as_str().unwrap_or_default();
-        if (message["id"] == "bleStart" && message["ok"] != true)
+        if let Some(tag) = message["id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("bleStart:"))
+            && (!stream.host || tag != stream.tag)
+        {
+            return Ok(());
+        }
+        if (kind.is_empty() && message["ok"] != true)
             || (kind == "ble.state"
                 && matches!(
                     message["state"].as_str(),
                     Some("off" | "unsupported" | "unauthorized")
                 ))
         {
+            if stream.host && message["state"] != "off" && message["state"] != "unauthorized" {
+                return self.retry_bluetooth(false);
+            }
             return self.end_bluetooth(true);
         }
         let Some(dev) = message["dev"]

@@ -106,6 +106,106 @@ fn driving_pair() -> (Desktop, Desktop) {
 }
 
 #[test]
+fn standby_caches_peer_layout_without_starting_input_or_echoing_policy() {
+    let mut standby = desktop(true);
+    standby.worker.path = Some("inactive".into());
+    standby.worker.helper = None;
+    standby.worker.focus = crate::focus::Focus::Standby;
+    standby
+        .worker
+        .apply(standby.worker.settings.clone())
+        .unwrap();
+    let policy = standby.wire.try_recv().unwrap();
+    assert_eq!(policy["drive"], false);
+    assert_eq!(policy["driven"], false);
+    standby.worker.wire(json!({"t":"kvm.policy","drive":true,"driven":true,"keyboard":true,"displayRoutesV1":true})).unwrap();
+    standby
+        .worker
+        .wire(json!({"t":"kvm.layout","pcSide":"left","along":30}))
+        .unwrap();
+    standby.worker.wire(json!({"t":"kvm.displays","displayEpoch":8,"displays":[{"x":0,"y":0,"w":1280,"h":720}]})).unwrap();
+    assert!(standby.worker.peer.portals);
+    assert_eq!(standby.worker.monitors.incoming.unwrap().along, -30);
+    assert_eq!(standby.worker.controls.remote[0].w, 1280);
+    assert!(standby.wire.is_empty());
+    standby
+        .worker
+        .wire(json!({"t":"kvm.take","route":2}))
+        .unwrap();
+    assert_eq!(standby.wire.try_recv().unwrap()["t"], "kvm.refuse");
+    assert!(standby.worker.helper.is_none());
+    assert!(standby.worker.route.is_none());
+}
+
+#[test]
+fn direct_pad_needs_current_local_approval_and_cannot_run_while_locked() {
+    use crate::{DirectPad, passthrough::Channel};
+    let mut peer = desktop(true);
+    peer.worker.path = Some("ordinary".into());
+    let id = uuid::Uuid::new_v4();
+    peer.worker.direct = Some(Channel::new(id, 0));
+    peer.worker.controls.pad_token = id.as_u128();
+    peer.worker.controls.direct = DirectPad::Incoming;
+    peer.worker
+        .wire(json!({"t":"kvm.pad","op":"accept","id":id.to_string()}))
+        .unwrap();
+    peer.worker.wire(json!({"t":"kvm.pad","op":"state","seq":1,"id":id.to_string(),"data":"AAAAAAAAAAAAAAAA"})).unwrap();
+    peer.worker
+        .local_action(InputAction::ApprovePad {
+            token: 0,
+            ds4: false,
+        })
+        .unwrap();
+    assert_eq!(peer.worker.controls.direct, DirectPad::Incoming);
+    assert!(peer.native.is_empty() && peer.wire.is_empty());
+    peer.worker.local_action(InputAction::Lock(true)).unwrap();
+    assert_eq!(peer.worker.controls.direct, DirectPad::Idle);
+    assert!(peer.worker.direct.is_none());
+    assert_eq!(peer.wire.try_recv().unwrap()["op"], "close");
+}
+
+#[cfg(windows)]
+#[test]
+fn bluetooth_reverses_roles_once_and_ignores_a_late_start_failure() {
+    let mut a = desktop(true);
+    let mut b = desktop(true);
+    for d in [&mut a, &mut b] {
+        d.worker.path = Some("ordinary".into());
+        d.worker.peer.ble_v2 = true;
+        d.worker.bluetooth(true).unwrap();
+    }
+    a.worker.wire(b.wire.try_recv().unwrap()).unwrap();
+    b.worker.wire(a.wire.try_recv().unwrap()).unwrap();
+    let first = a.native.try_recv().unwrap();
+    let second = b.native.try_recv().unwrap();
+    let (mut host, mut guest, old) = if first["cmd"] == "bleStart" {
+        (a, b, first)
+    } else {
+        (b, a, second)
+    };
+    host.worker
+        .native_message(json!({"event":"ble.state","state":"unsupported"}))
+        .unwrap();
+    guest.worker.wire(host.wire.try_recv().unwrap()).unwrap();
+    let new = guest
+        .native
+        .drain()
+        .find(|m| m["cmd"] == "bleStart")
+        .unwrap();
+    assert_ne!(old["info"], new["info"]);
+    host.worker
+        .native_message(json!({"id":old["id"],"ok":false}))
+        .unwrap();
+    assert_eq!(host.worker.controls.bluetooth, crate::Bluetooth::Connecting);
+    guest
+        .worker
+        .native_message(json!({"event":"ble.state","state":"unsupported"}))
+        .unwrap();
+    assert_eq!(guest.worker.controls.bluetooth, crate::Bluetooth::Failed);
+    assert_eq!(guest.wire.try_recv().unwrap()["off"], true);
+}
+
+#[test]
 fn session_lock_releases_capture_rejects_stale_edges_and_blocks_incoming_take() {
     let (mut driver, _) = driving_pair();
     driver.worker.path = Some("ordinary".into());

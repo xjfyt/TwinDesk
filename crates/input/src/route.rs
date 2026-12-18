@@ -371,6 +371,19 @@ impl Worker {
         let Some(kind) = m["t"].as_str() else {
             return Ok(());
         };
+        if !self.focus.active()
+            && !matches!(
+                kind,
+                "kvm.policy"
+                    | "kvm.link"
+                    | "kvm.layout"
+                    | "kvm.displays"
+                    | "kvm.take"
+                    | "kvm.release"
+            )
+        {
+            return Ok(());
+        }
         let id = m["route"]
             .as_u64()
             .filter(|n| (1..=9_007_199_254_740_991).contains(n));
@@ -386,6 +399,7 @@ impl Worker {
         let legacy = m.get("route").is_none() && self.route.as_ref().is_some_and(|r| !r.heartbeat);
         match kind {
             "kvm.ble" => self.ble_offer(m)?,
+            "kvm.pad" => self.pad_wire(m)?,
             "kvm.layout" => {
                 if let Some(layout) = Layout::from_wire(&m["pcSide"], &m["along"]) {
                     self.monitors.incoming = Some(layout.reverse());
@@ -502,6 +516,10 @@ impl Worker {
             peer.keyboard = m["keyboard"] == true;
             peer.swap = swap(m, peer);
             peer.portals = m["displayRoutesV1"] == true;
+            peer.direct_pad = m["padV1"] == true;
+            peer.ble_v2 = m["bleInputV2"] == true;
+            peer.ble_available = m["bleInputV2"] != false
+                && (m["os"] == "win" || (m["os"] == "mac" && cfg!(windows)));
         }
         if peer != self.peer {
             if self.route.as_ref().is_some_and(|r| {
@@ -515,6 +533,12 @@ impl Worker {
                 self.home(true, None)?;
             }
             self.peer = peer;
+            if !peer.ble_available || !peer.linked {
+                self.retire_bluetooth()?;
+            }
+            if self.direct.is_some() && !self.pad_authorized() {
+                self.close_direct(true)?;
+            }
             self.publish_controls();
             self.configure()?;
         }
@@ -632,6 +656,7 @@ impl Worker {
 
     pub(super) fn can_drive(&self) -> bool {
         self.ready()
+            && !self.controls.direct.exclusive()
             && !self.controls.locked
             && self.settings.drive
             && self.peer.linked
@@ -684,6 +709,9 @@ impl Worker {
         destination: Option<(twindesk_core::crossing::Side, usize)>,
     ) -> Result<()> {
         let mut layout = self.settings.layout();
+        if self.direct.is_some() {
+            self.close_direct(true)?;
+        }
         let keyboard = self.settings.keyboard && self.peer.keyboard && !self.using_gamepad();
         let modifiers = mouse && keyboard && self.ordinary_desktop();
         self.local_route += 1;
@@ -801,6 +829,7 @@ impl Worker {
             });
         let keyboard = self.settings.keyboard && self.peer.keyboard && m["keyboard"] != false;
         let permitted = self.ready()
+            && !self.controls.direct.exclusive()
             && (m["bleV1"] != true
                 || (self.controls.bluetooth == super::Bluetooth::Ready && m["heartbeat"] == true))
             && !self.controls.locked
@@ -816,6 +845,9 @@ impl Worker {
         }
         if self.mode() == Mode::Driven {
             self.home(false, None)?;
+        }
+        if self.direct.is_some() {
+            self.close_direct(true)?;
         }
         self.clear_drag()?;
         let fallback = self

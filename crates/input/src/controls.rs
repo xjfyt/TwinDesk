@@ -7,7 +7,11 @@ use twindesk_core::crossing::Display;
 
 #[derive(Clone, Debug, Default)]
 pub struct Controls {
+    pub direct: super::DirectPad,
+    pub pad_token: u128,
+    pub pad_peer: bool,
     pub bluetooth: super::Bluetooth,
+    pub bluetooth_available: bool,
     pub locked: bool,
     pub can_take: bool,
     pub displays_available: bool,
@@ -22,6 +26,12 @@ pub struct Controls {
 
 #[derive(Clone, Copy, Debug)]
 pub enum InputAction {
+    SendPad,
+    ApprovePad {
+        token: u128,
+        ds4: bool,
+    },
+    StopPad(u128),
     Bluetooth(bool),
     #[cfg(windows)]
     Gamepad,
@@ -52,7 +62,11 @@ impl Worker {
     pub(super) fn publish_controls(&self) {
         if self.path.is_some() {
             let mut view = self.controls.clone();
+            view.bluetooth_available =
+                self.can_bluetooth() && self.peer.ble_available && self.peer.linked;
+            view.pad_peer = self.peer.direct_pad && self.ordinary_desktop();
             view.can_take = self.ready()
+                && !view.direct.exclusive()
                 && !view.locked
                 && self.settings.drive
                 && self.settings.enabled
@@ -113,6 +127,12 @@ impl Worker {
             return Ok(());
         }
         match action {
+            InputAction::SendPad => self.request_direct(),
+            InputAction::ApprovePad { token, ds4 } => self.approve_direct(token, ds4),
+            InputAction::StopPad(token) if token == self.controls.pad_token => {
+                self.close_direct(true)
+            }
+            InputAction::StopPad(_) => Ok(()),
             InputAction::Bluetooth(on) => self.bluetooth(on),
             #[cfg(windows)]
             InputAction::Gamepad => {
@@ -136,6 +156,9 @@ impl Worker {
                     return Ok(());
                 }
                 self.controls.locked = locked;
+                if locked {
+                    self.close_direct(true)?;
+                }
                 if self.route.is_some() {
                     self.home(true, None)?;
                     self.configure()?;
