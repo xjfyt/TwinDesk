@@ -35,7 +35,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
     Assert-NativeMachine "$PWD\target\$target\release\twindesk-desktop.exe" $tools.Arch
     & "$PSScriptRoot\build-helper.ps1" @options
-    & $compiler "/DDesktopVersion=$version" "/DNumericVersion=$numeric" "/DDesktopArch=$($tools.Arch)" "/DRustTarget=$target" "$PSScriptRoot\windows.iss"
+    $desktopHash = (Get-FileHash -LiteralPath "$PWD\target\$target\release\twindesk-desktop.exe" -Algorithm SHA256).Hash
+    & $compiler "/DDesktopHash=$desktopHash" "/DDesktopVersion=$version" "/DNumericVersion=$numeric" "/DDesktopArch=$($tools.Arch)" "/DRustTarget=$target" "$PSScriptRoot\windows.iss"
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }
 } finally {
     $env:GPUI_FXC_PATH = $previousFxc

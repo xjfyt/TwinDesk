@@ -33,13 +33,13 @@ rustup target add aarch64-pc-windows-msvc
 .\scripts\package-windows.ps1 -Arch arm64
 ```
 
-脚本按 MSVC 目标编译桌面、调用 `build-helper.ps1`，在 ISCC 打包前检查桌面和凭据 DLL 的 PE 机器类型。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向含上游固定提交的本地 Git 仓库。两个安装包都含桌面、助手、Agent、服务、凭据提供程序及许可，构建和安装都不启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。
+脚本按 MSVC 目标编译桌面、调用 `build-helper.ps1`，在 ISCC 打包前检查桌面、手柄助手和凭据 DLL 的 PE 机器类型，向安装器传入主程序 SHA-256。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向含上游固定提交的本地 Git 仓库。两个安装包都含桌面、助手、Agent、服务、凭据提供程序及许可，构建和安装都不启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。
 
 桌面、安装器、快捷方式和托盘使用的浅色彩色图标只放在本仓库 `crates/desktop/assets/`，打包脚本不再从上游检出取图标。Windows 桌面构建由 `crates/desktop/build.rs` 经 winresource 在编译期把 `TwinDesk.ico` 按资源 ID `1` 和产品版本信息嵌入 `twindesk-desktop.exe`（需要 Windows SDK 的 `rc.exe`），标题栏、任务栏和资源管理器直接显示该图标，无需联网或额外图标文件；`build-helper.ps1` 再把同一文件复制为 `target/helpers/TwinDesk.ico` 供安装器读取。
 
 [Inno Setup 6 的引导程序](https://jrsoftware.org/ishelp/topic_setup_setuparchitecture.htm)是 x86；内置载荷按目标编译。安装器通过 [x64os / arm64](https://jrsoftware.org/ishelp/topic_archidentifiers.htm) 限定系统并使用 64 位安装模式，ARM64 要求 Windows 11 和 .NET Framework 4.8.1。请勿以安装器外壳的 PE 机器类型判断桌面架构。
 
-新装位置为 `%ProgramFiles%\TwinDesk\TwinDesk.exe`，程序名、发布者、开始菜单目录与快捷方式统一为 `TwinDesk`，无 `xjfyt` 或 `TwinDesk Rust` 后缀。升级保留 `TwinDesk-Rust-Professional` AppId 以沿用卸载记录，并接受该身份记录的旧目录；安装器拒绝已被其他安装占用或带 Electron 应用文件的目录。升级前先在旧应用内移除已启用的服务，退出应用。升级会替换旧的 `twindesk-desktop.exe` 并清理旧快捷方式。安装完成后显示「Launch TwinDesk」选项，默认勾选，点击「完成」即启动应用；静默安装不会启动。
+新装位置为 `%ProgramFiles%\TwinDesk\TwinDesk.exe`，程序名、发布者、开始菜单目录与快捷方式统一为 `TwinDesk`，无 `xjfyt` 或 `TwinDesk Rust` 后缀。升级保留 `TwinDesk-Rust-Professional` AppId 以沿用卸载记录，并接受该身份记录的旧目录；安装器拒绝已被其他安装占用或带 Electron 应用文件的目录。升级前先在旧应用内移除已启用的服务，退出应用。升级会替换旧的 `twindesk-desktop.exe` 并清理旧快捷方式。通过[安装自检](03-updates.md)后显示「Launch TwinDesk」选项，默认勾选，点击「完成」即启动应用；静默安装仅执行无界面的自检。
 
 新登录启动项使用 `TwinDesk`。已注册的 `xjfyt.TwinDesk` 与 `TwinDesk Rust` 旧值沿用原名，以保留任务管理器的禁用状态。升级只修正指向本目录旧程序的命令，卸载只删除命令精确匹配本目录的登录项。同名项指向其他程序时不会覆盖。
 
@@ -69,7 +69,7 @@ sudo apt-get install build-essential cmake pkg-config git python3 \
 sh scripts/package-linux.sh
 ```
 
-可用 `--arch x64` 或 `--arch arm64` 约束本机架构，`--source-root ../TwinDesk` 使用本机上游源码。脚本检查桌面与单设备助手的 ELF 类型、架构和执行权限，再输出 `target/installer/TwinDesk-<version>-Linux-<arch>.tar.gz`。解压到空目录，以普通用户运行 `./TwinDesk/TwinDesk`。`helpers/` 必须保留在主程序旁。
+可用 `--arch x64` 或 `--arch arm64` 约束本机架构，`--source-root ../TwinDesk` 使用本机上游源码。脚本检查桌面、单设备助手和手柄客户端的 ELF 类型、架构和执行权限，再输出 `target/installer/TwinDesk-<version>-Linux-<arch>.tar.gz`。解压到空目录，以普通用户运行 `./TwinDesk/TwinDesk`。`helpers/` 必须保留在主程序旁。
 
 运行需要图形桌面、支持 Vulkan 的图形驱动、字体和上述库的运行时版本。精简系统请检查 `ldd TwinDesk/TwinDesk` 和 `ldd TwinDesk/helpers/macshare-linuxhelper`；中文界面可安装 `fonts-noto-cjk`。系统文件选择器需可用的桌面门户。键鼠共享优先使用 X11，Wayland 和不同发行版的兼容性待实测。
 

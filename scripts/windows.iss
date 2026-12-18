@@ -35,6 +35,8 @@ SolidCompression=yes
 Source: "..\target\{#RustTarget}\release\twindesk-desktop.exe"; DestDir: "{app}"; DestName: "TwinDesk.exe"; Flags: ignoreversion
 Source: "..\target\helpers\macshare-winhelper.exe"; DestDir: "{app}\helpers"; Flags: ignoreversion
 Source: "..\target\helpers\TwinDesk-media.exe"; DestDir: "{app}\helpers"; Flags: ignoreversion
+Source: "..\target\helpers\twindesk-pad.exe"; DestDir: "{app}\helpers"; Flags: ignoreversion
+Source: "..\target\helpers\ViGEmClient-LICENSE.txt"; DestDir: "{app}\helpers"; Flags: ignoreversion
 Source: "..\target\helpers\TwinDesk.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\windows-helper\bin\macshare-winhelper-agent.exe"; DestDir: "{app}\windows-helper\bin"; Flags: ignoreversion
 Source: "..\target\windows\fullkvm\bin\twindesk-fullkvm.exe"; DestDir: "{app}\windows\fullkvm\bin"; Flags: ignoreversion
@@ -53,7 +55,7 @@ Type: files; Name: "{app}\twindesk-desktop.exe"
 Name: "{commonprograms}\TwinDesk"; Filename: "{app}\TwinDesk.exe"; IconFilename: "{app}\TwinDesk.ico"; AppUserModelID: "org.twindesk.rust"
 
 [Run]
-Filename: "{app}\TwinDesk.exe"; Description: "Launch TwinDesk"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\TwinDesk.exe"; Description: "Launch TwinDesk"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: CanLaunch
 
 [Code]
 const
@@ -61,6 +63,129 @@ const
   LoginName = 'TwinDesk';
   LegacyLogin = 'xjfyt.TwinDesk';
   LegacyName = 'TwinDesk Rust';
+  LastPayload = 11;
+
+var
+  OldPathList: array[0..11] of String;
+  OldHash: array[0..11] of String;
+  SnapshotDir: String;
+  IsUpgrade, HaveSnapshot, Validated, ProbeFailed: Boolean;
+
+function BackupFileName(Index: Integer): String;
+begin
+  Result := SnapshotDir + '\' + IntToStr(Index) + '.bin';
+end;
+
+procedure DiscardSnapshot();
+var I: Integer;
+begin
+  if SnapshotDir = '' then Exit;
+  for I := 0 to LastPayload do
+    if FileExists(BackupFileName(I)) then DeleteFile(BackupFileName(I));
+  RemoveDir(SnapshotDir);
+  SnapshotDir := '';
+end;
+
+procedure SavePayload();
+var
+  I: Integer;
+  Root, Dir: String;
+begin
+  Root := ExpandConstant('{app}\');
+  Dir := Root + '.twindesk-upgrade';
+  { No recursive copies, no profile data, no reuse of an existing directory. }
+  if not CreateDir(Dir) then
+    RaiseException('Cannot create upgrade backup. Check the installation folder.');
+  SnapshotDir := Dir;
+  OldPathList[0] := Root + 'TwinDesk.exe';
+  OldPathList[1] := Root + 'helpers\macshare-winhelper.exe';
+  OldPathList[2] := Root + 'helpers\TwinDesk-media.exe';
+  OldPathList[3] := Root + 'helpers\twindesk-pad.exe';
+  OldPathList[4] := Root + 'helpers\ViGEmClient-LICENSE.txt';
+  OldPathList[5] := Root + 'TwinDesk.ico';
+  OldPathList[6] := Root + 'windows-helper\bin\macshare-winhelper-agent.exe';
+  OldPathList[7] := Root + 'windows\fullkvm\bin\twindesk-fullkvm.exe';
+  OldPathList[8] := Root + 'windows\fullkvm\bin\TwinDeskUnlock.dll';
+  OldPathList[9] := Root + 'LICENSE';
+  OldPathList[10] := Root + 'NOTICE';
+  OldPathList[11] := Root + 'twindesk-desktop.exe';
+  for I := 0 to LastPayload do begin
+    if FileExists(OldPathList[I]) then begin
+      OldHash[I] := GetSHA256OfFile(OldPathList[I]);
+      if not FileCopy(OldPathList[I], BackupFileName(I), True) then
+        RaiseException('Cannot save the previous version. Close TwinDesk and retry.');
+      if OldHash[I] <> GetSHA256OfFile(BackupFileName(I)) then
+        RaiseException('The previous version changed during backup.');
+    end;
+  end;
+  HaveSnapshot := True;
+end;
+
+function RestorePayload(): Boolean;
+var I: Integer;
+begin
+  Result := True;
+  { Restore helpers first. Refuse to import a changed backup. }
+  for I := LastPayload downto 0 do begin
+    try
+      if OldHash[I] = '' then begin
+        if FileExists(OldPathList[I]) and not DeleteFile(OldPathList[I]) then
+          Result := False;
+      end else if FileExists(OldPathList[I]) and (GetSHA256OfFile(OldPathList[I]) = OldHash[I]) then
+        Continue
+      else if GetSHA256OfFile(BackupFileName(I)) <> OldHash[I] then
+        Result := False
+      else if not FileCopy(BackupFileName(I), OldPathList[I], False) then
+        Result := False
+      else if GetSHA256OfFile(OldPathList[I]) <> OldHash[I] then
+        Result := False;
+    except
+      Result := False;
+    end;
+  end;
+end;
+
+function CheckDesktop(): Boolean;
+var
+  App, Params: String;
+  Code: Integer;
+begin
+  Result := False;
+  App := ExpandConstant('{app}\TwinDesk.exe');
+  Params := '--check-install {#DesktopVersion}';
+  if WizardSilent then Params := Params + ' --headless';
+  try
+    if CompareText(GetSHA256OfFile(App), '{#DesktopHash}') <> 0 then Exit;
+    if ExecAsOriginalUser(App, Params, ExpandConstant('{app}'), SW_HIDE,
+        ewWaitUntilTerminated, Code) then Result := Code = 0;
+  except
+    Result := False;
+  end;
+end;
+
+function CanLaunch(): Boolean;
+begin
+  Result := Validated;
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  if ProbeFailed then Result := 11 else Result := 0;
+end;
+
+procedure DeinitializeSetup();
+begin
+  if HaveSnapshot and not Validated then begin
+    if not RestorePayload() then begin
+      SuppressibleMsgBox('Cannot fully restore the previous files. Keep the backup in ' +
+        SnapshotDir + ' and reinstall the previous package.', mbError, MB_OK, IDOK);
+      Exit;
+    end;
+    if ProbeFailed then
+      SuppressibleMsgBox('The new build did not pass startup checks. Previous program files restored. Reinstall the previous package to repair registration.', mbError, MB_OK, IDOK);
+  end;
+  DiscardSnapshot();
+end;
 
 function UsesManager(const Name: String): Boolean;
 var
@@ -97,7 +222,17 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if (CurStep = ssInstall) and IsUpgrade then SavePayload();
   if CurStep = ssPostInstall then begin
+    Validated := CheckDesktop();
+    if not Validated then begin
+      ProbeFailed := True;
+      if HaveSnapshot then
+        WizardForm.FinishedLabel.Caption := 'Startup check failed. Close this wizard to restore the previous files.'
+      else
+        SuppressibleMsgBox('TwinDesk did not pass startup checks. Please reinstall a compatible build.', mbError, MB_OK, IDOK);
+      Exit;
+    end;
     UpdateLogin(LegacyLogin, False);
     UpdateLogin(LegacyName, False);
     UpdateLogin(LoginName, False);
@@ -126,6 +261,8 @@ begin
   Upgrade := RegQueryStringValue(HKLM64,
     'Software\Microsoft\Windows\CurrentVersion\Uninstall\TwinDesk-Rust-Professional_is1',
     'Inno Setup: App Path', Previous) and (CompareText(Folder, Previous) = 0);
+  IsUpgrade := Upgrade and (FileExists(Folder + '\TwinDesk.exe') or
+    FileExists(Folder + '\twindesk-desktop.exe'));
   if (CompareText(Folder, ExpandConstant('{autopf}\TwinDesk')) <> 0) and
      not (Upgrade and ((CompareText(Folder, ExpandConstant('{autopf}\xjfyt\TwinDesk')) = 0) or
                        (CompareText(Folder, ExpandConstant('{autopf}\TwinDesk Rust')) = 0))) then
