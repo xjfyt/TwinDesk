@@ -85,6 +85,89 @@ struct CachedPrefix {
     digest: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Interrupted {
+    cached: Cached,
+    temp: PathBuf,
+    identity: (u64, u64),
+}
+
+#[cfg(unix)]
+fn identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().ok()?;
+    (m.nlink() == 1).then_some((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed file holds the handle open and info is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.nNumberOfLinks != 1
+    {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+impl Interrupted {
+    pub fn restore(self, at: Instant) -> Option<Parked> {
+        let Cached {
+            first,
+            root,
+            tree,
+            partial,
+        } = self.cached;
+        let p = partial?;
+        let nonce = self
+            .temp
+            .file_name()?
+            .to_str()?
+            .strip_prefix(".twindesk-receive-")?;
+        if nonce.len() != 24
+            || !nonce.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !root.is_absolute()
+            || !tree.valid_cache(&root)
+            || identifier(&json!(first)).is_none()
+            || p.bytes == 0
+            || p.bytes > MAX_PREFIX
+            || p.bytes > p.size
+            || p.size > MAX_SIZE
+        {
+            return None;
+        }
+        paths::check_parent(&root, &self.temp).ok()?;
+        let size = self.temp.symlink_metadata().ok()?.len();
+        if size > p.size {
+            return None;
+        }
+        let file = paths::open_source(&self.temp, size).ok()?;
+        if identity(&file)? != self.identity {
+            return None;
+        }
+        let prefix = Prefix::interrupted(file, p.bytes, p.digest).ok()?;
+        std::fs::remove_file(&self.temp).ok()?;
+        Some(Parked {
+            first,
+            root,
+            tree,
+            at,
+            partial: Some(Partial {
+                token: p.token,
+                rel: p.rel,
+                size: p.size,
+                prefix,
+            }),
+        })
+    }
+}
+
 impl Parked {
     pub(super) fn into_cache(self) -> (Cached, Option<Prefix>) {
         let mut prefix = None;
@@ -207,6 +290,41 @@ impl Drop for Queue {
 }
 
 impl Queue {
+    pub fn live_progress(&self, id: &str) -> Option<u64> {
+        let file = self.files.get(id)?;
+        file.writing.as_ref()?;
+        Some(file.bytes)
+    }
+
+    pub fn interrupted(&self) -> Option<(String, u64, Interrupted)> {
+        let (id, file) = self.files.iter().find(|(_, f)| {
+            f.resume_id.is_some() && f.writing.is_some() && (1..=MAX_PREFIX).contains(&f.bytes)
+        })?;
+        let key = file.batch.as_ref()?;
+        let batch = self.batches.get(key)?;
+        let (temp, handle, digest) = file.writing.as_ref()?.sink.interrupted();
+        Some((
+            id.clone(),
+            file.bytes,
+            Interrupted {
+                cached: Cached {
+                    first: batch.cont.clone().unwrap_or_else(|| key.clone()),
+                    root: file.root.clone(),
+                    tree: batch.tree.clone(),
+                    partial: Some(CachedPrefix {
+                        token: file.resume_id?,
+                        rel: file.rel.clone(),
+                        size: file.size,
+                        bytes: file.bytes,
+                        digest,
+                    }),
+                },
+                temp: temp.to_owned(),
+                identity: identity(handle)?,
+            },
+        ))
+    }
+
     pub fn active(&self) -> bool {
         !self.files.is_empty()
     }

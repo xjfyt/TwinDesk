@@ -69,15 +69,20 @@ impl Worker {
 
 #[test]
 fn interrupted_batch_resumes_only_missing_bytes_with_fresh_ids_and_confirmed_history() {
-    interrupted_batch(false);
+    interrupted_batch(false, false);
 }
 
 #[test]
 fn restart_requires_continue_and_reuses_verified_prefix_and_directory() {
-    interrupted_batch(true);
+    interrupted_batch(true, false);
 }
 
-fn interrupted_batch(restart: bool) {
+#[test]
+fn live_journal_restores_only_verified_progress_without_shutdown() {
+    interrupted_batch(true, true);
+}
+
+fn interrupted_batch(restart: bool, live: bool) {
     let root = tempdir().unwrap();
     let src = root.path().join("src");
     let dst = root.path().join("dst");
@@ -85,7 +90,15 @@ fn interrupted_batch(restart: bool) {
     fs::write(src.join("a"), b"already sent").unwrap();
     let data: Vec<u8> = (0..1_300_005).map(|n| (n % 251) as u8).collect();
     fs::write(src.join("b"), &data).unwrap();
-    let (outbox, inbox) = (ResumeStore::default(), ResumeStore::default());
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (outbox, inbox) = if live {
+        (
+            ResumeStore::load(left.path()).unwrap(),
+            ResumeStore::load(right.path()).unwrap(),
+        )
+    } else {
+        (ResumeStore::default(), ResumeStore::default())
+    };
     let a = Worker::start(&src, &outbox, "B");
     let b = Worker::start(&dst, &inbox, "A");
     a.command(Command::Send(vec![src.clone()]));
@@ -101,13 +114,32 @@ fn interrupted_batch(restart: bool) {
     // In-order barrier: the receiver has processed the first chunk.
     b.deliver(json!({"t":"file.offer","id":"probe","name":"probe","size":0}));
     assert_eq!(b.next("file.accept")["id"], "probe");
+    // Read each live journal before either worker gets a chance to export
+    // its shutdown state. These are isolated temporary profiles.
+    let crashed = live.then(|| {
+        let deadline = Instant::now() + WAIT;
+        for dir in [&left, &right] {
+            let file = dir.path().join(".transfer-live-v1");
+            while !file.is_file() {
+                assert!(Instant::now() < deadline, "missing live journal");
+                thread::sleep(Duration::from_millis(40));
+            }
+            assert!(file.metadata().unwrap().len() < 8192);
+        }
+        (
+            ResumeStore::load(left.path()).unwrap(),
+            ResumeStore::load(right.path()).unwrap(),
+        )
+    });
     a.stop();
     b.stop();
     assert_eq!(fs::read_dir(dst.join("src")).unwrap().count(), 1);
     assert!(outbox.take("C").1.is_none());
     assert!(inbox.take("C").2.is_none());
 
-    let (outbox, inbox) = if restart {
+    let (outbox, inbox) = if let Some(pair) = crashed {
+        pair
+    } else if restart {
         let reload = |store: ResumeStore| {
             let profile = tempdir().unwrap();
             store.shutdown(profile.path()).unwrap();

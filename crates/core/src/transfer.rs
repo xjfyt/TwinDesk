@@ -114,6 +114,19 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    /// A live journal may predate the last complete write. Admit only the
+    /// checkpointed bytes, which are rehashed during restoration.
+    pub fn interrupted(file: File, bytes: u64, digest: String) -> io::Result<Self> {
+        if bytes == 0 || bytes > MAX_SIZE || file.metadata()?.len() < bytes {
+            return Err(invalid("invalid interrupted checkpoint"));
+        }
+        Ok(Self {
+            file,
+            bytes,
+            digest,
+        })
+    }
+
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -161,8 +174,10 @@ impl Incoming {
         if size > MAX_SIZE {
             return Err(invalid("file too large"));
         }
-        let file =
-            NamedTempFile::new_in(target.parent().ok_or_else(|| invalid("missing parent"))?)?;
+        let file = tempfile::Builder::new()
+            .prefix(".twindesk-receive-")
+            .rand_bytes(24)
+            .tempfile_in(target.parent().ok_or_else(|| invalid("missing parent"))?)?;
         Ok(Self {
             id,
             remaining: size,
@@ -171,6 +186,16 @@ impl Incoming {
             file,
             target,
         })
+    }
+
+    /// The supervisor records the identity and digest, never a reusable
+    /// final destination or a writable handle.
+    pub fn interrupted(&self) -> (&Path, &File, String) {
+        (
+            self.file.path(),
+            self.file.as_file(),
+            format!("{:x}", self.hash.clone().finalize()),
+        )
     }
 
     pub fn checkpoint(self) -> io::Result<Prefix> {

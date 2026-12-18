@@ -186,7 +186,7 @@ pub fn check_parent(root: &Path, target: &Path) -> io::Result<()> {
 
 // Only directories atomically created by this batch may be reused. Thus a
 // pre-existing Photos (even a symlink) becomes Photos 2 for the entire tree.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Tree {
     dirs: HashMap<PathBuf, PathBuf>,
     #[serde(skip)]

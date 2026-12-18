@@ -311,6 +311,8 @@ pub fn run_with_resume(
     let mut sending = send::Queue::default();
     let mut receiving = receive::Queue::default();
     let (mut generation, retry, partial) = resume.take(&peer_id);
+    let mut journal = resume::Journal::new(&resume);
+    let mut warned = false;
     if settings.send
         && let Some(retry) = retry
     {
@@ -332,6 +334,14 @@ pub fn run_with_resume(
         }
         let state = sending.state();
         let transfers = (sending.active(), receiving.active());
+        if journal
+            .update(&resume, &generation, &peer_id, &sending, &receiving)
+            .is_err()
+            && !warned
+        {
+            warned = true;
+            output.status("无法保存异常退出断点，当前传输继续");
+        }
         if let Err(error) = output.flush(&outgoing, state, transfers) {
             result = Err(error);
             break;
@@ -496,6 +506,7 @@ pub fn run_with_resume(
             },
         }
     }
+    journal.retire();
     // A queued cancellation or permission change wins a race with teardown.
     // Never start queued work (or publish a queued file.end) after disconnect.
     if !revoked && !peer_id.is_empty() && !commands.drain().any(|cmd| revokes_retry(&cmd)) {

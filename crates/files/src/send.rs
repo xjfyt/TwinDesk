@@ -420,6 +420,20 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub fn live_retry(&self) -> Option<Retry> {
+        let batch = self.current.as_ref()?;
+        if batch.kind != "send" || batch.phase != Phase::Streaming {
+            return None;
+        }
+        batch.retry.clone()
+    }
+
+    pub fn live_id(&self) -> Option<(&str, u64)> {
+        let batch = self.current.as_ref()?;
+        (batch.kind == "send" && batch.phase == Phase::Streaming)
+            .then_some((batch.file.as_ref()?.id.as_str(), batch.sent))
+    }
+
     pub fn active(&self) -> bool {
         self.current.is_some()
     }

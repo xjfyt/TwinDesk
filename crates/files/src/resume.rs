@@ -4,20 +4,21 @@
 //! this state on clean exit while it owns the exclusive profile lock.
 use crate::{
     paths,
-    receive::{Cached, Parked},
+    receive::{Cached, Interrupted, Parked},
     send::Retry,
 };
 use anyhow::{Result, ensure};
 use std::{
     fs,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
 const CACHE: &str = ".transfer-v1";
+const LIVE: &str = ".transfer-live-v1";
 const MAX_HEADER: u64 = 16 * 1024 * 1024;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -26,6 +27,14 @@ struct Header {
     at: SystemTime,
     retry: Option<Retry>,
     partial: Option<Cached>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LiveHeader {
+    peer: String,
+    at: SystemTime,
+    retry: Option<Retry>,
+    partial: Option<Interrupted>,
 }
 
 pub(super) const TTL: Duration = Duration::from_secs(30 * 60);
@@ -40,6 +49,7 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
+    profile: Option<PathBuf>,
     generation: u64,
     entry: Option<Entry>,
     reaping: bool,
@@ -58,6 +68,32 @@ impl ResumeStore {
     pub fn load(profile: &Path) -> Result<Self> {
         let store = Self::default();
         let root = paths::paste_root(profile)?;
+        store.0.lock().unwrap().profile = Some(root.clone());
+        let live = root.join(LIVE);
+        match live.symlink_metadata() {
+            Ok(meta) => {
+                let file = paths::open_source(&live, meta.len());
+                fs::remove_file(&live)?;
+                ensure!(meta.len() <= MAX_HEADER);
+                let header: LiveHeader = serde_json::from_reader(file?.take(meta.len()))?;
+                let age = header.at.elapsed()?;
+                let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                let partial = header.partial.and_then(|p| p.restore(at));
+                if age < TTL && !header.peer.is_empty() {
+                    store.remember(
+                        ResumeEpoch(0),
+                        Entry {
+                            peer: header.peer,
+                            retry: header.retry.and_then(Retry::after_restart),
+                            partial,
+                            at,
+                        },
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         let path = root.join(CACHE);
         let meta = match path.symlink_metadata() {
             Ok(m) => m,
@@ -135,6 +171,11 @@ impl ResumeStore {
         let mut state = self.0.lock().unwrap();
         state.generation = state.generation.wrapping_add(1);
         state.entry = None;
+        if let Some(profile) = &state.profile
+            && paths::check_root(profile).is_ok()
+        {
+            let _ = fs::remove_file(profile.join(LIVE));
+        }
         ResumeEpoch(state.generation)
     }
 
@@ -206,5 +247,102 @@ impl ResumeStore {
         if !state.reaping {
             state.entry = None;
         }
+    }
+}
+
+/// Write only metadata at a low cadence. Never copy the payload from the
+/// staging file. Invalidation precedes outbound file.end and its ACK.
+pub(super) struct Journal {
+    profile: Option<PathBuf>,
+    sender: Option<String>,
+    receiver: Option<String>,
+    bytes: (u64, u64),
+    last: Instant,
+}
+
+impl Journal {
+    pub fn new(store: &ResumeStore) -> Self {
+        Self {
+            profile: store.0.lock().unwrap().profile.clone(),
+            sender: None,
+            receiver: None,
+            bytes: (0, 0),
+            last: Instant::now(),
+        }
+    }
+
+    pub fn retire(&mut self) {
+        if self.sender.is_some() || self.receiver.is_some() {
+            if let Some(root) = &self.profile
+                && paths::check_root(root).is_ok()
+            {
+                let _ = fs::remove_file(root.join(LIVE));
+            }
+            self.sender = None;
+            self.receiver = None;
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        store: &ResumeStore,
+        generation: &ResumeEpoch,
+        peer: &str,
+        sending: &crate::send::Queue,
+        receiving: &crate::receive::Queue,
+    ) -> Result<()> {
+        if self.profile.is_none() || peer.is_empty() {
+            return Ok(());
+        }
+        let source = sending.live_id();
+        if self
+            .sender
+            .as_deref()
+            .is_some_and(|id| source.is_none_or(|s| s.0 != id))
+            || self
+                .receiver
+                .as_deref()
+                .is_some_and(|id| receiving.live_progress(id).is_none())
+        {
+            self.retire();
+        }
+        if self.last.elapsed() < Duration::from_secs(2) {
+            return Ok(());
+        }
+        self.last = Instant::now();
+        let sender = source.map(|(id, _)| id.to_owned());
+        let partial = receiving.interrupted();
+        let receiver = partial.as_ref().map(|p| p.0.clone());
+        let bytes = (
+            source.map_or(0, |s| s.1),
+            partial.as_ref().map_or(0, |p| p.1),
+        );
+        if sender.is_none() && receiver.is_none()
+            || self.sender == sender && self.receiver == receiver && self.bytes == bytes
+        {
+            return Ok(());
+        }
+        let root = self.profile.as_ref().unwrap();
+        paths::check_root(root)?;
+        let header = LiveHeader {
+            peer: peer.to_owned(),
+            at: SystemTime::now(),
+            retry: sending.live_retry(),
+            partial: partial.map(|(_, _, p)| p),
+        };
+        let data = serde_json::to_vec(&header)?;
+        ensure!(data.len() as u64 <= MAX_HEADER);
+        let mut temp = tempfile::NamedTempFile::new_in(root)?;
+        temp.write_all(&data)?;
+        temp.as_file().sync_data()?;
+        let state = store.0.lock().unwrap();
+        if state.generation == generation.0 {
+            paths::check_root(root)?;
+            temp.persist(root.join(LIVE))?;
+            self.sender = sender;
+            self.receiver = receiver;
+            self.bytes = bytes;
+        }
+        Ok(())
     }
 }
