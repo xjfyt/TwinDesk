@@ -1,7 +1,7 @@
 # 迭代条目台账
 
 > **维护提示** — 立项、交付范围、验证证据和发布状态变化时同步
-> **最后验证** — 2026-12-18（TD-044 至 TD-051 构建与轻量验证，待多机实测）
+> **最后验证** — 2026-12-18（TD-044 至 TD-052 构建与轻量验证，待多机实测）
 
 ## 一、事项
 
@@ -60,10 +60,13 @@
 | TD-049 | 冲突文件验收 | 同步改名期间重新采样，停止后严格复核两端内容 | [目录](../04-modules/06-folders.md) |
 | TD-050 | Windows 键鼠诊断 | 同屏区分服务进程、助手接通状态与网络传输，提示上次中断阶段 | [登录与 UAC](../04-modules/05-professional.md) |
 | TD-051 | 移动端独立构建 | 从固定上游源码打包 Android 两个变体和 iOS 未签名 IPA，单独发布源码与校验清单 | [构建](../06-build/01-local-build.md) |
+| TD-052 | Windows 保留登录服务升级 | Beta.6 起支持已登记原目录的交互升级。按原运行状态暂停和恢复主服务，保留授权与配对。待实际安装验收 | [安装与回退](../06-build/03-updates.md) · [登录与 UAC](../04-modules/05-professional.md) |
 
 ## 二、当前证据与差距
 
-[Beta.4](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.4) 对应 `ac24100`，包含至 TD-039 的改动。TD-040 至 TD-050 在 [六个桌面目标](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50250849643)完成测试和打包，创建预发布时返回 403。正式下载以 [Releases](https://github.com/xjfyt/TwinDesk-Rust/releases) 为准。
+[Beta.4](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.4) 对应 `ac24100`，包含至 TD-039 的改动。TD-040 至 TD-050 随 [Beta.5](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.5) 发布，提交 `9f21f4a`，[六个目标与发布任务](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50253113618)全部通过。
+
+TD-052 在 Windows 通过更新模块 9 项测试、严格 Clippy 和安装助手编译。只读检查识别了原目录的运行中主服务和已停止的节点，拒绝错误路径。模拟主服务暂停、恢复、重复恢复、禁止启动和节点忙等状态。实际停服、覆盖安装、异常恢复及双机重连待验证。
 
 TD-051 的 [Mobile 3.3.5 Build 2](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/mobile-v3.3.5-build.2) 对应 `6e5c13c`。[Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50251097245) 编译并校验 Android 标准版、完整版与 iOS 未签名 IPA，同时发布了移动端源码包和摘要清单。未做真机安装和跨设备验收。
 

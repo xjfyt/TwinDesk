@@ -1,9 +1,9 @@
 # 本地构建
 
-> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`mobile/verify.py`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
+> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`mobile/verify.py`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-18（核对移动端构建流程、Windows 快捷方式与进程标识，验证本机 x64 可执行文件的七种尺寸图标提取。未安装或验证真实任务栏）
+> **最后验证** — 2026-12-18（TD-052，核对 Windows 交互升级助手的构建与调用流程，未实测安装、服务恢复或任务栏）
 
 ## 一、环境
 
@@ -35,7 +35,9 @@ rustup target add aarch64-pc-windows-msvc
 
 Windows 包还包含 `helpers/TwinDesk-display.exe` 及 MttVDD 与 VddSwitch 的许可。安装助手在编译期嵌入 [VddSwitch 固定版本](https://github.com/xjfyt/VddSwitch/tree/cebc78793301a35586ca7cc3d44e200117eee493/packaging/mttvdd) 对应架构的 INF、DLL、签名目录与配置模板，来源及许可见 [NOTICE](../../NOTICE)。这些文件按原始字节保存在 `crates/display-setup/mttvdd`，无需相邻源码目录。构建要求 SDK 的 `signtool.exe`，检查 DLL 架构及 INF、DLL 与签名目录的一致性。安装 TwinDesk、静默更新、卸载均不修改显示设备。启用步骤和已有驱动的处理见[影音共享](../04-modules/08-media.md)。
 
-脚本按 MSVC 目标编译桌面、调用 `build-helper.ps1`，在 ISCC 打包前检查桌面、手柄助手和凭据 DLL 的 PE 机器类型，向安装器传入主程序 SHA-256。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向含上游固定提交的本地 Git 仓库。两个安装包都含桌面、助手、Agent、服务、凭据提供程序及许可，构建和安装都不启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。
+脚本按 MSVC 目标编译桌面、调用 `build-helper.ps1`，在 ISCC 打包前检查桌面、手柄助手和凭据 DLL 的 PE 机器类型。可用 `-Iscc` 指定编译器路径，用 `-SourceRoot` 指向含上游固定提交的本地 Git 仓库。两个安装包都含桌面、助手、Agent、服务、凭据提供程序及许可。构建和首次安装不会启用服务。安装后见[登录与 UAC](../04-modules/05-professional.md)。
+
+[TD-052](../08-progress/04-iteration-ledger.md) 的打包脚本另用 .NET Framework 的 `csc.exe` 将 `scripts/UpgradeServices.cs` 编译为 `target/UpgradeServices.exe`，向 ISCC 传入主程序和升级助手各自的 SHA-256。升级助手只在安装器临时目录解包，调用前核对摘要，不写入应用目录。它检查安装目录和服务归属，仅在符合条件的交互升级中临时停止和恢复原先运行的主服务。
 
 桌面、安装器和托盘的浅色彩色图标来自 `crates/desktop/assets/`。Windows 构建由 `crates/desktop/build.rs` 调用 winresource 和 Windows SDK 的 `rc.exe`，将 `TwinDesk.ico` 按资源 ID `1` 与产品版本信息嵌入桌面程序。`build-helper.ps1` 还会复制同一文件到 `target/helpers/TwinDesk.ico` 供安装器使用。
 
@@ -45,7 +47,9 @@ Windows 包还包含 `helpers/TwinDesk-display.exe` 及 MttVDD 与 VddSwitch 的
 
 [Inno Setup 6 的引导程序](https://jrsoftware.org/ishelp/topic_setup_setuparchitecture.htm)是 x86；内置载荷按目标编译。安装器通过 [x64os / arm64](https://jrsoftware.org/ishelp/topic_archidentifiers.htm) 限定系统并使用 64 位安装模式，ARM64 要求 Windows 11 和 .NET Framework 4.8.1。请勿以安装器外壳的 PE 机器类型判断桌面架构。
 
-新装位置为 `%ProgramFiles%\TwinDesk\TwinDesk.exe`，程序名、发布者、开始菜单目录与快捷方式统一为 `TwinDesk`，无 `xjfyt` 或 `TwinDesk Rust` 后缀。升级保留 `TwinDesk-Rust-Professional` AppId 以沿用卸载记录，并接受该身份记录的旧目录；安装器拒绝已被其他安装占用或带 Electron 应用文件的目录。升级前先在旧应用内移除已启用的服务，退出应用。升级会替换旧的 `twindesk-desktop.exe` 并清理旧快捷方式。通过[安装自检](03-updates.md)后显示「Launch TwinDesk」选项，默认勾选，点击「完成」即启动应用；静默安装仅执行无界面的自检。
+新装位置为 `%ProgramFiles%\TwinDesk\TwinDesk.exe`，程序名、发布者、开始菜单目录与快捷方式统一为 `TwinDesk`。升级保留 `TwinDesk-Rust-Professional` AppId 以沿用卸载记录，并接受该身份记录的旧目录。安装器拒绝已被其他安装占用或带 Electron 应用文件的目录。
+
+从 Beta.6 安装包起，可在已登记且含 `TwinDesk.exe` 的原目录[保留登录服务交互升级](03-updates.md)。仅有旧文件名 `twindesk-desktop.exe` 的安装仍需先移除本安装已注册的登录服务，升级会替换旧程序并清理旧快捷方式。通过安装自检后显示「Launch TwinDesk」选项，默认勾选，点击「完成」即启动应用。静默安装仅执行无界面的自检，不自动维护服务。
 
 新登录启动项使用 `TwinDesk`。已注册的 `xjfyt.TwinDesk` 与 `TwinDesk Rust` 旧值沿用原名，以保留任务管理器的禁用状态。升级只修正指向本目录旧程序的命令，卸载只删除命令精确匹配本目录的登录项。同名项指向其他程序时不会覆盖。
 

@@ -104,7 +104,7 @@ def main(command):
         raise ValueError(f"{tag} is already taken. Check for drafts and re-run all jobs.")
     os.chdir("packages")
     assets = verify_packages(version)
-    notes = f"""**Windows**：按系统架构下载 x64 或 ARM64 安装包。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。若已启用服务，升级前请在本机「登录与 UAC」点击「关闭并移除服务」，再退出应用。安装后按需重新启用服务，建议两台电脑升级到同一版本。可在「影音」单独选择安装 MttVDD 虚拟显示驱动，安装后会持续保留设备。已有 VddSwitch 时检查其切换策略。
+    notes = f"""**Windows**：按系统架构下载 x64 或 ARM64 安装包。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。直接运行新安装包，在本机确认升级即可。正常的同目录交互升级会暂时停止并恢复原本运行的 TwinDesk 登录服务，保留原授权和配对。升级期间远程键鼠会短暂中断。若旧版应用内提示移除服务，请直接运行此页的新版安装包。建议两台电脑升级到同一版本。可在「影音」单独选择安装 MttVDD 虚拟显示驱动，安装后会持续保留设备。已有 VddSwitch 时检查其切换策略。
 **macOS 13+**：Apple Silicon 选 arm64，Intel 选 x64。解压后将 TwinDesk.app 放入「应用程序」。若已有原版同名应用，请放入单独的子目录，避免覆盖。此包使用临时签名，未公证。
 **Linux（实验性，Ubuntu 24.04）**：x86_64 选 x64，aarch64 选 arm64。解压 tar.gz 后以普通用户运行 `./TwinDesk/TwinDesk`，保留 helpers 目录。建议使用 X11，支持可选跨屏拖放，Wayland 剪贴板需兼容的数据控制协议或 XWayland 桥接。常驻需要桌面托盘支持。
 

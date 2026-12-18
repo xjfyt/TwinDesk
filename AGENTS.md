@@ -15,7 +15,9 @@
 2. 系统助手只执行本机模块构建的命令。网络元数据不能直接当作系统命令或本机绝对路径。
 3. 使用独立配置目录。不得把真实设备密钥、剪贴板内容、用户文件、日志或本地产物提交到 Git。
 4. 平台接口发生变化时核对两端协议。不得将本机编译结果记为跨设备通过。
-5. Windows 使用 `scripts/package-windows.ps1` 和 Inno Setup 为 x64、ARM64 各构建一个统一安装包，默认包含[登录与 UAC](docs/04-modules/05-professional.md)组件。`crates/display-setup` 在单独的 Windows 安装助手中嵌入对应架构的 MttVDD，相关文件按原始字节保存并在打包时核对驱动目录签名。安装或卸载 TwinDesk 不改动显示设备。管理操作只能由本机窗口发起；安装文件和用户选择启用服务是两个独立步骤。机器节点只读已授权配对，仅允许键鼠。
+5. Windows 使用 `scripts/package-windows.ps1` 和 Inno Setup 为 x64、ARM64 各构建一个统一安装包，默认包含[登录与 UAC](docs/04-modules/05-professional.md)组件。`crates/display-setup` 在单独的 Windows 安装助手中嵌入对应架构的 MttVDD，相关文件按原始字节保存并在打包时核对驱动目录签名。安装或卸载 TwinDesk 不改动显示设备。管理操作只能由本机窗口发起。首次安装不自动启用服务。机器节点只读已授权配对，仅允许键鼠。
+   - [TD-052](docs/06-build/03-updates.md) 仅允许 Beta.6 起的交互安装包对已登记原目录中的 `TwinDesk.exe` 执行服务维护。经本机确认，核对主服务与登录节点的注册路径和状态。节点仍在运行时等待它自行退出后重试。暂时停止原先运行的主服务，自检成功或确认旧文件完整恢复后才尝试恢复运行。节点由主服务管理。保留注册、启动类型和授权，不启动原已停止的服务，不接管其他安装。静默升级、旧版目标和卸载保留原限制。
+   - 应用内安装以目标包版本判断。Beta.6 起可在主连接空闲且键鼠属于本机时通过正常退出通知对端，再按原设置重连。保留额外连接、传输、同步、影音、配对、解锁请求和服务操作等限制。
 6. `rust` 分支代码和构建入口变更会触发 [Desktop build](.github/workflows/desktop.yml)。Windows、macOS、Linux 各自的 x64 和 ARM64 目标全部成功后自动发布一条 Beta 预发布，含六个包与校验清单。Linux 优先使用原生 Wayland 剪贴板，回退到 X11。写入验证仅在独立测试合成器或 Xvfb 中运行。X11 拖放助手由 `scripts/linux-xdnd.py` 在临时副本中适配，托盘使用 StatusNotifier，XDG 启动项仅按本机选择写入。Linux 用原生 Ubuntu 24.04 运行器和 `scripts/package-linux.sh` 打包桌面、单设备助手和手柄客户端。应用和包使用 TwinDesk；保留旧配置、应用标识和仓库路径以兼容升级。实际结果以对应提交的 Actions 和 Release 记录为准。
 7. [Mobile build](.github/workflows/mobile.yml) 仅由移动端工作流、`mobile/` 变更或手动操作触发。使用固定提交的上游 Android 与 iOS 原生源码，单独发布 `mobile-v` 开头的预发布。变更基线时同步核对版本、许可、源码包、应用标识和移动端协议。
 
