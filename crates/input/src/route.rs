@@ -670,6 +670,12 @@ impl Worker {
     }
 
     fn edge(&mut self, m: &Value) -> Result<()> {
+        if m["event"] == "portal" && m["id"].as_str().is_some_and(|id| id.starts_with("peer-")) {
+            if self.route.is_some() {
+                return self.bring_home();
+            }
+            return self.hit_target(m);
+        }
         let destination = if m["event"] == "portal" && self.portal_capable && self.peer.portals {
             m["id"]
                 .as_str()

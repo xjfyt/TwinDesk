@@ -696,3 +696,103 @@ fn linux_numeric_layout_reply_is_scoped_to_this_route() {
         .unwrap();
     assert_eq!(driver.wire.try_recv().unwrap()["ch"], "z");
 }
+
+#[test]
+fn second_edge_reuses_the_same_helper_and_rejects_stale_edges() {
+    use crate::{
+        FocusChange, Handoff,
+        focus::{Focus, TEST_LEASE},
+    };
+    let _guard = TEST_LEASE.lock().unwrap();
+    let mut main = desktop(true);
+    main.worker.path = Some("simulated".into());
+    main.worker.focus = Focus::initial(true);
+    main.worker.extra_edge = Some((21, Side::Right));
+    main.worker.portal_capable = true;
+    main.worker
+        .display_change(json!([{"id":"1","x":0,"y":0,"w":1280,"h":720}]))
+        .unwrap();
+    let config = main.native.drain().last().unwrap();
+    assert_eq!(config["portals"][0]["source"]["side"], "right");
+    main.worker
+        .native_message(json!({"ok":true,"id":config["id"]}))
+        .unwrap();
+    main.events.drain().for_each(drop);
+    main.worker
+        .native_message(json!({"event":"portal","id":"peer-20-1","offset":0.4}))
+        .unwrap();
+    assert!(main.events.is_empty());
+    assert_eq!(main.native.try_recv().unwrap()["on"], false);
+    main.worker
+        .native_message(json!({"event":"portal","id":config["portals"][0]["id"],"offset":0.4}))
+        .unwrap();
+    let Event::Cross(hit) = main.events.try_recv().unwrap() else {
+        panic!()
+    };
+    // A revoke can race the new owner's configuration acknowledgement.
+    let canceled = Handoff::new(hit);
+    main.worker.pending_edge = Some(canceled.clone());
+    canceled.revoke();
+    main.worker.enter_target().unwrap();
+    assert!(main.worker.pending_edge.is_none());
+    assert!(main.worker.route.is_none());
+    let transfer = Handoff::new(hit);
+    assert!(
+        main.worker
+            .set_focus(FocusChange::Lend, Some(transfer.clone()))
+            .unwrap()
+    );
+    assert!(main.worker.helper.is_none());
+    let mut extra = desktop(true);
+    extra.worker.path = Some("simulated".into());
+    extra.worker.helper = None;
+    extra.worker.focus = Focus::Standby;
+    extra.worker.settings.driven = false;
+    extra.worker.settings.side = Side::Right;
+    assert!(
+        extra
+            .worker
+            .set_focus(FocusChange::Visit, Some(transfer.clone()))
+            .unwrap()
+    );
+    extra.worker.enter_target().unwrap();
+    assert!(extra.worker.route.is_none(), "wait for new configuration");
+    let config = main.native.drain().last().unwrap();
+    assert_eq!(config["cmd"], "kvmConfig");
+    extra
+        .worker
+        .native_message(json!({"ok":true,"id":config["id"]}))
+        .unwrap();
+    extra.worker.enter_target().unwrap();
+    let take = extra.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
+    assert_eq!(take["side"], "left");
+    assert_eq!(take["offset"], 0.4);
+    assert!(!main.wire.drain().any(|m| m["t"] == "kvm.take"));
+    assert!(
+        main.native
+            .drain()
+            .any(|m| m["cmd"] == "capture" && m["on"] == true)
+    );
+    extra
+        .worker
+        .wire(json!({"t":"kvm.home","route":take["route"]}))
+        .unwrap();
+    assert!(
+        extra
+            .worker
+            .set_focus(FocusChange::Release, Some(transfer.clone()))
+            .unwrap()
+    );
+    assert!(
+        main.worker
+            .set_focus(FocusChange::Acquire, Some(transfer))
+            .unwrap()
+    );
+    assert!(extra.worker.helper.is_none());
+    assert!(
+        main.native
+            .drain()
+            .any(|m| m["cmd"] == "kvmConfig" && m["side"] == "left")
+    );
+    assert!(main.worker.helper.is_some());
+}

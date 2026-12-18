@@ -251,6 +251,7 @@ impl Router {
 
     fn handle_input(&mut self, event: input::Event, state: &State) -> Result<()> {
         match event {
+            input::Event::Cross(_) => {} // handled by the session selector
             input::Event::Mode(mode) => {
                 if self.mode != mode {
                     if mode == Mode::Driving || self.mode == Mode::Driven && mode == Mode::Home {
@@ -288,32 +289,101 @@ impl Router {
     }
 }
 
+struct Armed {
+    target: super::InputTarget,
+    token: u64,
+    // Sender is owned by the exact companion session, never the supervisor.
+    ended: Receiver<()>,
+}
+
+fn arm(
+    router: &Router,
+    state: &State,
+    target: Option<super::InputTarget>,
+    token: u64,
+) -> Result<Option<Armed>> {
+    let mut armed = None;
+    if let Some(target) = target {
+        let (watch, ended) = flume::bounded(0);
+        if router.mode == Mode::Home
+            && router.settings.mouse
+            && router.settings.drive
+            && router.settings.side != target.side
+            && target.side == router.settings.companion_side
+            && state.view.lock().unwrap().controls.extra_available
+            && let Some(commands) = target.commands.upgrade()
+            && commands
+                .try_send(super::Command::Act(
+                    target.session,
+                    Action::WatchTarget(watch),
+                ))
+                .is_ok()
+        {
+            armed = Some(Armed {
+                target,
+                token,
+                ended,
+            });
+        } else {
+            state.warn("额外设备触边不可用，请检查屏幕位置和连接");
+        }
+    }
+    router.input.push(input::Command::ArmTarget(
+        armed.as_ref().map(|a| (a.token, a.target.side)),
+    ))?;
+    state.edit(|v| v.edge_enabled = armed.is_some());
+    Ok(armed)
+}
+
 struct Lending {
+    handoff: Option<input::Handoff>,
     revoke: Option<Sender<()>>,
     released: Receiver<()>,
+}
+
+impl Lending {
+    fn revoke(&mut self) {
+        if let Some(edge) = &self.handoff {
+            edge.revoke();
+        }
+        self.revoke.take();
+    }
 }
 
 impl Drop for Lending {
     fn drop(&mut self) {
         // When the primary disconnects, let the companion release its helper
         // before a reconnect can request the same process-wide slot.
-        self.revoke.take();
+        self.revoke();
         if !self.released.is_disconnected() {
             let _ = self.released.recv_timeout(Duration::from_secs(4));
         }
     }
 }
 
-fn focus(input: &Port<input::Command, input::Event>, change: FocusChange) -> Result<bool> {
+fn focus(
+    input: &Port<input::Command, input::Event>,
+    change: FocusChange,
+    handoff: Option<&input::Handoff>,
+) -> Result<bool> {
     let (done, ack) = flume::bounded(1);
-    input.push(input::Command::Focus { change, done })?;
+    input.push(input::Command::Focus {
+        change,
+        done,
+        handoff: handoff.cloned(),
+    })?;
     // A timed-out helper must not be treated as released. Drop the session
     // rather than allow a second owner or replay a delayed acknowledgement.
     ack.recv_timeout(Duration::from_secs(4))
         .map_err(|_| anyhow::anyhow!("切换键鼠超时"))
 }
 
-fn lend(router: &Router, state: &State, target: super::InputTarget) -> Result<Option<Lending>> {
+fn lend(
+    router: &Router,
+    state: &State,
+    target: &super::InputTarget,
+    handoff: Option<input::Handoff>,
+) -> Result<Option<Lending>> {
     {
         let view = state.view.lock().unwrap();
         if router.mode != Mode::Home
@@ -329,7 +399,10 @@ fn lend(router: &Router, state: &State, target: super::InputTarget) -> Result<Op
             return Ok(None);
         }
     }
-    if !focus(&router.input, FocusChange::Lend)? {
+    let Some(commands) = target.commands.upgrade() else {
+        return Ok(None);
+    };
+    if !focus(&router.input, FocusChange::Lend, handoff.as_ref())? {
         state.warn("键鼠仍在使用，请先返回本机");
         return Ok(None);
     }
@@ -340,12 +413,12 @@ fn lend(router: &Router, state: &State, target: super::InputTarget) -> Result<Op
     settings.along = 0;
     settings.driven = false;
     let grant = super::InputGrant {
+        handoff: handoff.clone(),
         settings: Box::new(settings),
         revoked,
         _released: released_tx,
     };
-    if target
-        .commands
+    if commands
         .try_send(super::Command::Act(
             target.session,
             Action::AcquireTarget(grant),
@@ -353,7 +426,7 @@ fn lend(router: &Router, state: &State, target: super::InputTarget) -> Result<Op
         .is_err()
     {
         ensure!(
-            focus(&router.input, FocusChange::Acquire)?,
+            focus(&router.input, FocusChange::Acquire, handoff.as_ref())?,
             "恢复主连接失败"
         );
         state.warn("额外连接繁忙或已关闭");
@@ -361,12 +434,14 @@ fn lend(router: &Router, state: &State, target: super::InputTarget) -> Result<Op
     }
     state.edit(|v| v.alternate_input = true);
     Ok(Some(Lending {
+        handoff,
         revoke: Some(revoke),
         released,
     }))
 }
 
 enum Next {
+    Disarm,
     Restore,
     Folders(folders::View),
     Device(device::View),
@@ -489,8 +564,13 @@ fn serve(
         };
         let mut meters = [Meter::default(), Meter::default()];
         let mut lending: Option<Lending> = None;
+        let mut armed: Option<Armed> = None;
+        let mut token = 0u64;
         while !requests.is_disconnected() && !incoming.is_disconnected() {
             let mut selector = flume::Selector::new();
+            if let Some(bound) = &armed {
+                selector = selector.recv(&bound.ended, |_| Next::Disarm);
+            }
             if let Some(loan) = &lending {
                 selector = selector.recv(&loan.released, |_| Next::Restore);
             }
@@ -521,10 +601,18 @@ fn serve(
                 .wait();
             match next {
                 Next::Stop => break,
+                Next::Disarm => {
+                    if let Some(loan) = &mut lending {
+                        loan.revoke();
+                    }
+                    armed = arm(&router, state, None, token)?;
+                }
                 Next::Restore => {
-                    lending.take();
+                    let mut loan = lending.take().unwrap();
+                    let handoff = loan.handoff.take();
+                    drop(loan);
                     ensure!(
-                        focus(&router.input, FocusChange::Acquire)?,
+                        focus(&router.input, FocusChange::Acquire, handoff.as_ref())?,
                         "恢复主连接失败"
                     );
                     state.edit(|v| v.alternate_input = false);
@@ -532,10 +620,15 @@ fn serve(
                 Next::Failed => anyhow::bail!("共享服务退出"),
                 Next::Wire(m) => router.wire(m)?,
                 Next::Request(Request::Save(p, epoch)) => {
+                    let changed = p.input() != router.settings.input()
+                        || p.companion_side != router.settings.companion_side;
+                    if changed && armed.is_some() {
+                        armed = arm(&router, state, None, token)?;
+                    }
                     if let Some(loan) = &mut lending
-                        && p.input() != router.settings.input()
+                        && changed
                     {
-                        loan.revoke.take();
+                        loan.revoke();
                     }
                     router.update(*p)?;
                     if let Some(epoch) = epoch {
@@ -544,17 +637,27 @@ fn serve(
                 }
                 Next::Request(Request::Act(action, reset)) => match action {
                     Action::SelectTarget(Some(target)) if lending.is_none() => {
-                        lending = lend(&router, state, target)?;
+                        if armed.is_some() {
+                            armed = arm(&router, state, None, token)?;
+                        }
+                        lending = lend(&router, state, &target, None)?;
                     }
                     Action::SelectTarget(None) => {
                         if let Some(loan) = &mut lending {
-                            loan.revoke.take();
+                            loan.revoke();
                         }
                     }
-                    Action::SelectTarget(_) | Action::AcquireTarget(_) => {}
+                    Action::ArmTarget(target) if lending.is_none() => {
+                        token = token.wrapping_add(1);
+                        armed = arm(&router, state, target, token)?;
+                    }
+                    Action::SelectTarget(_)
+                    | Action::AcquireTarget(_)
+                    | Action::ArmTarget(_)
+                    | Action::WatchTarget(_) => {}
                     Action::Home | Action::Input(_) if lending.is_some() => {
                         if let Some(loan) = &mut lending {
-                            loan.revoke.take();
+                            loan.revoke();
                         }
                     }
                     Action::Folders(action) => {
@@ -638,6 +741,21 @@ fn serve(
                     }
                     Action::Copy(text) => router.clip.push(clip::Command::CopyText(text))?,
                 },
+                Next::Input(input::Event::Cross(hit)) => {
+                    if let Some(bound) = &armed
+                        && bound.token == hit.token
+                        && !bound.ended.is_disconnected()
+                        && hit.fresh()
+                        && lending.is_none()
+                    {
+                        lending = lend(
+                            &router,
+                            state,
+                            &bound.target,
+                            Some(input::Handoff::new(hit)),
+                        )?;
+                    }
+                }
                 Next::Input(e) => router.handle_input(e, state)?,
                 Next::Folders(view) => state.edit(|v| v.folders = view),
                 Next::Media(view) => state.edit(|v| v.media = view),
@@ -759,6 +877,9 @@ fn serve_companion(
     // This token must outlive the scope. A disconnect does not allow the
     // original desktop to resume until the secondary helper has exited.
     let mut grant: Option<super::InputGrant> = None;
+    let mut _watch: Option<Sender<()>> = None;
+    let mut deadline: Option<std::time::Instant> = None;
+    let mut returning = false;
     thread::scope(|scope| {
         let input_wire = session.input_outgoing;
         let mut idle = prefs.input();
@@ -795,7 +916,7 @@ fn serve_companion(
             if let Some(active) = &grant {
                 selector = selector.recv(&active.revoked, |_| Next::Restore);
             }
-            let next = selector
+            let selector = selector
                 .recv(&input.events, |v| {
                     v.map(Next::Input).unwrap_or(Next::Failed)
                 })
@@ -803,24 +924,45 @@ fn serve_companion(
                 .recv(&incoming, |v| v.map(Next::Wire).unwrap_or(Next::Stop))
                 .recv(&files.events, |v| {
                     v.map(Next::Files).unwrap_or(Next::Failed)
-                })
-                .wait();
+                });
+            let next = if returning
+                || deadline.is_some_and(|d| d <= std::time::Instant::now())
+                || grant.as_ref().is_some_and(|g| g.revoked.is_disconnected())
+            {
+                drop(selector);
+                Next::Restore
+            } else if let Some(until) = deadline {
+                selector.wait_deadline(until).unwrap_or(Next::Restore)
+            } else {
+                selector.wait()
+            };
             match next {
                 Next::Stop => break,
                 Next::Failed => anyhow::bail!("额外连接已停止"),
+                Next::Request(Request::Act(Action::WatchTarget(tx), _)) => {
+                    _watch = Some(tx);
+                }
                 Next::Request(Request::Act(Action::AcquireTarget(next), _))
                     if grant.is_none() && !next.revoked.is_disconnected() =>
                 {
                     input.push(input::Command::Settings((*next.settings).clone()))?;
                     grant = Some(next);
-                    if focus(&input, FocusChange::Acquire)? {
+                    let handoff = grant.as_ref().unwrap().handoff.as_ref();
+                    let change = if handoff.is_some() {
+                        FocusChange::Visit
+                    } else {
+                        FocusChange::Acquire
+                    };
+                    if focus(&input, change, handoff)? {
+                        deadline =
+                            handoff.map(|_| std::time::Instant::now() + Duration::from_secs(1));
                         state.edit(|v| {
                             v.alternate_input = true;
                             v.warning.clear();
                         });
                     } else {
                         ensure!(
-                            focus(&input, FocusChange::Release)?,
+                            focus(&input, FocusChange::Release, None)?,
                             "无法释放额外连接的输入"
                         );
                         grant.take();
@@ -828,10 +970,16 @@ fn serve_companion(
                     }
                 }
                 Next::Restore => {
+                    let handoff = grant.as_ref().and_then(|g| g.handoff.as_ref());
                     ensure!(
-                        focus(&input, FocusChange::Release)?,
+                        focus(&input, FocusChange::Release, handoff)?,
                         "无法释放额外连接的输入"
                     );
+                    if deadline.is_some() {
+                        state.warn("触边接管超时，请检查对方是否允许控制");
+                    }
+                    returning = false;
+                    deadline = None;
                     state.edit(|v| {
                         v.mode = Mode::Home;
                         v.alternate_input = false;
@@ -849,7 +997,17 @@ fn serve_companion(
                     input.push(input::Command::Home)?;
                 }
                 Next::Input(event) => match event {
-                    input::Event::Mode(mode) => state.edit(|v| v.mode = mode),
+                    input::Event::Mode(mode) => {
+                        if grant.as_ref().is_some_and(|g| g.handoff.is_some()) {
+                            if mode == Mode::Driving {
+                                deadline = None;
+                            }
+                            if mode == Mode::Home && deadline.is_none() {
+                                returning = true;
+                            }
+                        }
+                        state.edit(|v| v.mode = mode);
+                    }
                     input::Event::Controls(controls) => state.edit(|v| v.controls = controls),
                     input::Event::Status(text) if grant.is_some() => state.edit(|v| v.input = text),
                     _ => {}

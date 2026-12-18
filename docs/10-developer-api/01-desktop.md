@@ -9,7 +9,9 @@
 
 主窗口的 `Runtime::start()` 使用主配置。可另外启动一个 `Runtime::start_file_peer()`，界面通过独立的命令队列、会话代次和配对码管理它。支持文件发送、暂停、继续、取消和待机键鼠。该连接收到的媒体、设备、输入、剪贴板请求不会进入主会话。
 
-主连接通过 `select_input_target(session, Some((&peer, peer_session, side)))` 切换，传 `None` 收回。两条连接均检查会话代次。主连接的 `View.alternate_input` 表示已让出助手，目标连接的同名字段表示已获得授权。两者均不代表对端已接受接管。恢复主连接前等待目标停止助手。拒绝、断线或会话变化会使旧授权失效。
+主连接通过 `select_input_target(session, Some((&peer, peer_session, side)))` 切换，传 `None` 收回。两条连接均检查会话代次。主连接的 `View.alternate_input` 表示已让出助手，目标连接的同名字段表示已获得授权。两者均不代表对端已接受接管。恢复主连接前等待目标释放助手。拒绝、断线或会话变化会使旧授权失效。
+
+`arm_input_edge(session, Some((&peer, peer_session, side)))` 开启当前连接的第二个触边方向，传 `None` 关闭。`View.controls.extra_available` 表示本机助手和屏幕布局支持，`View.edge_enabled` 表示已登记触边方向。目标会话结束时撤销登记。`WatchTarget`、`AcquireTarget` 与 `input::Handoff` 只在本机线程间传递，额外连接不持有主连接的永久授权。
 
 `View.controls` 显示键鼠锁定、拓扑和可用操作，`View.media` 仅携带本次会话的媒体状态和最新画面。链接接续使用 `Handoff(Some(url))` 主动请求，`Handoff(None)` 清除提示。`device.handoff` 只生成待确认项。
 

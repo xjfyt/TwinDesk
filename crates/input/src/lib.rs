@@ -3,7 +3,9 @@
 mod bluetooth;
 mod controls;
 mod drag;
+mod edge_target;
 mod focus;
+pub use edge_target::{EdgeHit, Handoff};
 mod foreground;
 #[cfg(windows)]
 mod gamepad;
@@ -83,6 +85,7 @@ impl Settings {
 pub enum FocusChange {
     Lend,
     Acquire,
+    Visit,
     Release,
 }
 
@@ -91,6 +94,7 @@ pub enum Command {
     /// The session router waits for the old owner to finish releasing input
     /// before it enables another authenticated connection.
     Focus {
+        handoff: Option<Handoff>,
         change: FocusChange,
         done: Sender<bool>,
     },
@@ -101,6 +105,7 @@ pub enum Command {
     Wire(Value),
     Home,
     DragPolicy(bool),
+    ArmTarget(Option<(u64, Side)>),
     ArmDrag {
         wire_id: String,
         command: Value,
@@ -111,6 +116,7 @@ pub enum Command {
 
 #[derive(Debug)]
 pub enum Event {
+    Cross(EdgeHit),
     Mode(Mode),
     Controls(Controls),
     Status(String),
@@ -199,6 +205,8 @@ struct Worker {
     restart_at: Option<Instant>,
     restart_delay: Duration,
     // Drop the native helper before releasing the process-wide slot.
+    extra_edge: Option<(u64, Side)>,
+    pending_edge: Option<Handoff>,
     focus: focus::Focus,
 }
 
@@ -337,6 +345,8 @@ impl Worker {
             incoming_drag: None,
             restart_at: None,
             restart_delay: RESTART_MIN,
+            extra_edge: None,
+            pending_edge: None,
             focus: focus::Focus::Independent,
         }
     }
@@ -371,8 +381,16 @@ impl Worker {
                 Some(Wake::Exited) => Err(anyhow::anyhow!("键鼠助手已退出")),
                 Some(Wake::Native(message)) => self.native_message(message),
                 Some(Wake::Command(command)) => match command {
-                    Command::Focus { change, done } => {
-                        let result = self.set_focus(change);
+                    Command::ArmTarget(edge) => {
+                        self.extra_edge = edge;
+                        self.configure()
+                    }
+                    Command::Focus {
+                        change,
+                        done,
+                        handoff,
+                    } => {
+                        let result = self.set_focus(change, handoff);
                         let _ = done.try_send(matches!(result, Ok(true)));
                         result.map(|_| ())
                     }
@@ -657,7 +675,10 @@ impl Worker {
     }
 
     fn configure(&mut self) -> Result<()> {
-        let portals = self.portal_rules();
+        let mut portals = self.portal_rules();
+        if let Some(target) = self.target_rule() {
+            portals.push(target);
+        }
         let custom = self.custom_layout();
         let pad = self.using_gamepad() || self.controls.direct.exclusive();
         let keyboard = self.settings.keyboard && self.peer.keyboard;
@@ -744,6 +765,7 @@ impl Worker {
             #[cfg(windows)]
             self.native(json!({"cmd":"displays", "id":native::DISPLAYS}))?;
         }
+        self.enter_target()?;
         self.tick_route(commands)
     }
 
@@ -783,6 +805,9 @@ impl Worker {
             None if message["id"] == "portals" => {
                 self.portal_capable =
                     message["ok"] == true && message["version"].as_u64().is_some_and(|v| v >= 3);
+                if self.extra_edge.is_some() {
+                    self.configure()?;
+                }
                 self.policy()
             }
             None if message["id"]
@@ -842,6 +867,7 @@ impl Worker {
     }
 
     fn stop(&mut self) {
+        self.pending_edge = None;
         let _ = self.close_direct(true);
         if self.controls.bluetooth != Bluetooth::Off {
             let _ = self.end_bluetooth(false);

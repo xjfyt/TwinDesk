@@ -69,6 +69,7 @@ pub struct View {
     /// On primary, the input helper has been released to a companion.
     /// On companion, the local user selected this session for outgoing input.
     pub alternate_input: bool,
+    pub edge_enabled: bool,
     pub controls: Controls,
     pub input: String,
     pub clipboard: String,
@@ -101,6 +102,7 @@ impl View {
         self.code = None;
         self.mode = Mode::Home;
         self.alternate_input = false;
+        self.edge_enabled = false;
         self.controls = Controls::default();
         self.via_service = false;
         self.can_drag_to_peer = false;
@@ -130,12 +132,13 @@ pub struct Unlock {
 /// Only local Runtime handles can create the two halves of a focus handoff.
 /// They are never decoded from incoming messages or saved to disk.
 pub struct InputTarget {
-    commands: Sender<Command>,
+    commands: flume::WeakSender<Command>,
     session: u64,
     side: twindesk_core::crossing::Side,
 }
 
 pub struct InputGrant {
+    handoff: Option<twindesk_input::Handoff>,
     settings: Box<twindesk_input::Settings>,
     revoked: Receiver<()>,
     _released: Sender<()>,
@@ -143,6 +146,8 @@ pub struct InputGrant {
 
 pub enum Action {
     SelectTarget(Option<InputTarget>),
+    ArmTarget(Option<InputTarget>),
+    WatchTarget(Sender<()>),
     AcquireTarget(InputGrant),
     Input(InputAction),
     Handoff(Option<String>),
@@ -360,6 +365,23 @@ impl Runtime {
         session: u64,
         target: Option<(&Runtime, u64, twindesk_core::crossing::Side)>,
     ) -> Result<()> {
+        self.target(session, target, Action::SelectTarget)
+    }
+
+    pub fn arm_input_edge(
+        &self,
+        session: u64,
+        target: Option<(&Runtime, u64, twindesk_core::crossing::Side)>,
+    ) -> Result<()> {
+        self.target(session, target, Action::ArmTarget)
+    }
+
+    fn target(
+        &self,
+        session: u64,
+        target: Option<(&Runtime, u64, twindesk_core::crossing::Side)>,
+        action: fn(Option<InputTarget>) -> Action,
+    ) -> Result<()> {
         anyhow::ensure!(!self.companion, "请从主连接切换键鼠");
         let selection = if let Some((peer, epoch, side)) = target {
             let view = peer.state.lock().unwrap();
@@ -374,12 +396,16 @@ impl Runtime {
             Some(InputTarget {
                 session: epoch,
                 side,
-                commands: peer.commands.as_ref().context("额外连接已关闭")?.clone(),
+                commands: peer
+                    .commands
+                    .as_ref()
+                    .context("额外连接已关闭")?
+                    .downgrade(),
             })
         } else {
             None
         };
-        self.submit(Command::Act(session, Action::SelectTarget(selection)))
+        self.submit(Command::Act(session, action(selection)))
     }
 
     pub fn snapshot(&self) -> View {
@@ -1022,6 +1048,7 @@ mod tests {
             let (revoke, revoked) = flume::bounded(0);
             let (released_tx, released) = flume::bounded(0);
             let grant = InputGrant {
+                handoff: None,
                 settings: Box::new(settings),
                 revoked,
                 _released: released_tx,

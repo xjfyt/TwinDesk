@@ -163,6 +163,40 @@ impl Desktop {
                                 })),
                         ),
                     );
+                if !cfg!(target_os = "linux") {
+                    let on = self.state.edge_enabled;
+                    let available = can_switch
+                        && side != self.state.settings.side
+                        && self.state.controls.extra_available
+                        && self.state.controls.can_take
+                        && self.state.controls.bluetooth == twindesk_runtime::Bluetooth::Off;
+                    body = body.child(
+                        row("本次连接允许从另一侧触边").child(
+                            button("alternate-edge", if on { "关闭触边" } else { "启用触边" })
+                                .disabled(disabled || (!on && !available))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(slot) = app.file_peer.as_ref() {
+                                        app.message = app
+                                            .runtime
+                                            .arm_input_edge(
+                                                session,
+                                                (!on).then_some((slot, epoch, side)),
+                                            )
+                                            .err()
+                                            .map(|e| e.to_string())
+                                            .unwrap_or_default();
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                    );
+                    let tip = if on && available {
+                        "从指定一侧移向额外电脑，返回本机后可直接从原来的一侧移向主设备。"
+                    } else {
+                        "触边需要本机单屏、普通模式、两个不同方位。请关闭蓝牙、手柄和逐屏映射，确认主设备允许接管。"
+                    };
+                    body = body.child(hint(dark, tip));
+                }
                 if !can_switch {
                     body = body.child(hint(
                         dark,

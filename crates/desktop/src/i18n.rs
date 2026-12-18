@@ -129,6 +129,21 @@ fn english(text: &str) -> Option<&'static str> {
         "添加文件夹" => "Add folder",
         "全部发送" => "Send all",
         "暂存架最多放入 64 项" => "The shelf holds up to 64 items",
+        "本次连接允许从另一侧触边" => "Use a second edge for this session",
+        "启用触边" => "Enable edge",
+        "关闭触边" => "Disable edge",
+        "从指定一侧移向额外电脑，返回本机后可直接从原来的一侧移向主设备。" => {
+            "Cross the selected edge to reach the additional computer. Return here to cross to the primary peer."
+        }
+        "触边需要本机单屏、普通模式、两个不同方位。请关闭蓝牙、手柄和逐屏映射，确认主设备允许接管。" => {
+            "Use one local display, standard mode and two different edges. Disable Bluetooth, gamepad and custom mappings. The primary peer must allow control."
+        }
+        "触边接管超时，请检查对方是否允许控制" => {
+            "Switch timed out. Check the peer's control permissions."
+        }
+        "额外设备触边不可用，请检查屏幕位置和连接" => {
+            "Check the connection and screen positions to enable the second edge."
+        }
         "额外设备" => "Additional device",
         "自动下载并校验新版，安装前询问" => {
             "Download and verify updates automatically. Ask before installing."

@@ -18,6 +18,7 @@ pub struct Controls {
     pub locked: bool,
     pub can_take: bool,
     pub displays_available: bool,
+    pub extra_available: bool,
     pub generation: u64,
     pub local: Vec<Display>,
     pub remote: Vec<Display>,
@@ -82,6 +83,10 @@ impl Worker {
                 && self.peer.mouse
                 && self.peer.driven
                 && self.peer.linked;
+            view.extra_available = self.portal_capable
+                && self.ordinary_desktop()
+                && self.monitors.local.len() == 1
+                && !self.custom_layout();
             view.displays_available = self.portal_capable
                 && self.peer.portals
                 && self.controls.remote_epoch > 0
