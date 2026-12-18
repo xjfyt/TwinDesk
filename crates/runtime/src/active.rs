@@ -18,7 +18,7 @@ use twindesk_clipboard as clip;
 use twindesk_core::Mode;
 use twindesk_drag as drag;
 use twindesk_files as files;
-use twindesk_input as input;
+use twindesk_input::{self as input, FocusChange};
 
 pub(super) struct Session {
     pub companion: bool,
@@ -280,7 +280,86 @@ impl Router {
     }
 }
 
+struct Lending {
+    revoke: Option<Sender<()>>,
+    released: Receiver<()>,
+}
+
+impl Drop for Lending {
+    fn drop(&mut self) {
+        // When the primary disconnects, let the companion release its helper
+        // before a reconnect can request the same process-wide slot.
+        self.revoke.take();
+        if !self.released.is_disconnected() {
+            let _ = self.released.recv_timeout(Duration::from_secs(4));
+        }
+    }
+}
+
+fn focus(input: &Port<input::Command, input::Event>, change: FocusChange) -> Result<bool> {
+    let (done, ack) = flume::bounded(1);
+    input.push(input::Command::Focus { change, done })?;
+    // A timed-out helper must not be treated as released. Drop the session
+    // rather than allow a second owner or replay a delayed acknowledgement.
+    ack.recv_timeout(Duration::from_secs(4))
+        .map_err(|_| anyhow::anyhow!("切换键鼠超时"))
+}
+
+fn lend(router: &Router, state: &State, target: super::InputTarget) -> Result<Option<Lending>> {
+    {
+        let view = state.view.lock().unwrap();
+        if router.mode != Mode::Home
+            || view.controls.locked
+            || view.controls.direct.exclusive()
+            || view.professional.busy
+            || !router.settings.mouse
+            || !router.settings.drive
+            || view.peer.is_none()
+        {
+            drop(view);
+            state.warn("请先返回本机、停止手柄直通、解除锁定并开启控制对方");
+            return Ok(None);
+        }
+    }
+    if !focus(&router.input, FocusChange::Lend)? {
+        state.warn("键鼠仍在使用，请先返回本机");
+        return Ok(None);
+    }
+    let (revoke, revoked) = flume::bounded(0);
+    let (released_tx, released) = flume::bounded(0);
+    let mut settings = router.settings.input();
+    settings.side = target.side;
+    settings.along = 0;
+    settings.driven = false;
+    let grant = super::InputGrant {
+        settings: Box::new(settings),
+        revoked,
+        _released: released_tx,
+    };
+    if target
+        .commands
+        .try_send(super::Command::Act(
+            target.session,
+            Action::AcquireTarget(grant),
+        ))
+        .is_err()
+    {
+        ensure!(
+            focus(&router.input, FocusChange::Acquire)?,
+            "恢复主连接失败"
+        );
+        state.warn("额外连接繁忙或已关闭");
+        return Ok(None);
+    }
+    state.edit(|v| v.alternate_input = true);
+    Ok(Some(Lending {
+        revoke: Some(revoke),
+        released,
+    }))
+}
+
 enum Next {
+    Restore,
     Folders(folders::View),
     Device(device::View),
     Media(media::View),
@@ -303,7 +382,7 @@ fn serve(
     requests: Receiver<Request>,
 ) -> Result<()> {
     if session.companion {
-        return serve_files(session, prefs, state, outgoing, incoming, requests);
+        return serve_companion(session, prefs, state, outgoing, incoming, requests);
     }
     thread::scope(|scope| {
         let input = worker(scope, 256, |cmd, e| {
@@ -318,11 +397,12 @@ fn serve(
                     && std::env::var_os("TWINDESK_HELPER").is_none()
                     && std::env::var_os("TWINDESK_PROFILE").is_none()
             };
-            input::run(
+            input::run_with_focus(
                 settings::helper(),
                 #[cfg(windows)]
                 professional,
                 prefs.input(),
+                true,
                 cmd,
                 e,
                 outgoing.clone(),
@@ -400,8 +480,13 @@ fn serve(
             drag_ids: HashMap::new(),
         };
         let mut meters = [Meter::default(), Meter::default()];
+        let mut lending: Option<Lending> = None;
         while !requests.is_disconnected() && !incoming.is_disconnected() {
-            let next = flume::Selector::new()
+            let mut selector = flume::Selector::new();
+            if let Some(loan) = &lending {
+                selector = selector.recv(&loan.released, |_| Next::Restore);
+            }
+            let next = selector
                 .recv(&requests, |v| v.map(Next::Request).unwrap_or(Next::Stop))
                 .recv(&router.input.events, |v| {
                     v.map(Next::Input).unwrap_or(Next::Failed)
@@ -428,15 +513,42 @@ fn serve(
                 .wait();
             match next {
                 Next::Stop => break,
+                Next::Restore => {
+                    lending.take();
+                    ensure!(
+                        focus(&router.input, FocusChange::Acquire)?,
+                        "恢复主连接失败"
+                    );
+                    state.edit(|v| v.alternate_input = false);
+                }
                 Next::Failed => anyhow::bail!("共享服务退出"),
                 Next::Wire(m) => router.wire(m)?,
                 Next::Request(Request::Save(p, epoch)) => {
+                    if let Some(loan) = &mut lending
+                        && p.input() != router.settings.input()
+                    {
+                        loan.revoke.take();
+                    }
                     router.update(*p)?;
                     if let Some(epoch) = epoch {
                         router.files.push(files::Command::Rearm(epoch))?;
                     }
                 }
                 Next::Request(Request::Act(action, reset)) => match action {
+                    Action::SelectTarget(Some(target)) if lending.is_none() => {
+                        lending = lend(&router, state, target)?;
+                    }
+                    Action::SelectTarget(None) => {
+                        if let Some(loan) = &mut lending {
+                            loan.revoke.take();
+                        }
+                    }
+                    Action::SelectTarget(_) | Action::AcquireTarget(_) => {}
+                    Action::Home | Action::Input(_) if lending.is_some() => {
+                        if let Some(loan) = &mut lending {
+                            loan.revoke.take();
+                        }
+                    }
                     Action::Folders(action) => {
                         if router.mode == Mode::Home
                             || !matches!(action, folders::Action::Mount(true))
@@ -628,7 +740,7 @@ fn file_event(state: &State, meters: &mut [Meter; 2], e: files::Event) {
     });
 }
 
-fn serve_files(
+fn serve_companion(
     session: Session,
     prefs: Preferences,
     state: &State,
@@ -636,7 +748,26 @@ fn serve_files(
     incoming: Receiver<Value>,
     requests: Receiver<Request>,
 ) -> Result<()> {
+    // This token must outlive the scope. A disconnect does not allow the
+    // original desktop to resume until the secondary helper has exited.
+    let mut grant: Option<super::InputGrant> = None;
     thread::scope(|scope| {
+        let input_wire = outgoing.clone();
+        let mut idle = prefs.input();
+        idle.driven = false;
+        idle.drive = false;
+        let input = worker(scope, 256, move |cmd, e| {
+            input::run_with_focus(
+                settings::helper(),
+                #[cfg(windows)]
+                false,
+                idle,
+                false,
+                cmd,
+                e,
+                input_wire,
+            )
+        });
         // Enforce the role here as well as at profile load. A future caller
         // passing ordinary desktop preferences cannot grant receive access.
         let settings = files::Settings {
@@ -652,7 +783,14 @@ fn serve_files(
         });
         let mut meters = [Meter::default(), Meter::default()];
         while !requests.is_disconnected() && !incoming.is_disconnected() {
-            let next = flume::Selector::new()
+            let mut selector = flume::Selector::new();
+            if let Some(active) = &grant {
+                selector = selector.recv(&active.revoked, |_| Next::Restore);
+            }
+            let next = selector
+                .recv(&input.events, |v| {
+                    v.map(Next::Input).unwrap_or(Next::Failed)
+                })
                 .recv(&requests, |v| v.map(Next::Request).unwrap_or(Next::Stop))
                 .recv(&incoming, |v| v.map(Next::Wire).unwrap_or(Next::Stop))
                 .recv(&files.events, |v| {
@@ -661,11 +799,62 @@ fn serve_files(
                 .wait();
             match next {
                 Next::Stop => break,
-                Next::Failed => anyhow::bail!("文件连接已停止"),
+                Next::Failed => anyhow::bail!("额外连接已停止"),
+                Next::Request(Request::Act(Action::AcquireTarget(next), _))
+                    if grant.is_none() && !next.revoked.is_disconnected() =>
+                {
+                    input.push(input::Command::Settings((*next.settings).clone()))?;
+                    grant = Some(next);
+                    if focus(&input, FocusChange::Acquire)? {
+                        state.edit(|v| {
+                            v.alternate_input = true;
+                            v.warning.clear();
+                        });
+                    } else {
+                        ensure!(
+                            focus(&input, FocusChange::Release)?,
+                            "无法释放额外连接的输入"
+                        );
+                        grant.take();
+                        state.warn("键鼠正在使用，未能切换");
+                    }
+                }
+                Next::Restore => {
+                    ensure!(
+                        focus(&input, FocusChange::Release)?,
+                        "无法释放额外连接的输入"
+                    );
+                    state.edit(|v| {
+                        v.mode = Mode::Home;
+                        v.alternate_input = false;
+                        v.input.clear();
+                        v.controls = Default::default();
+                    });
+                    grant.take();
+                }
+                Next::Request(Request::Act(Action::Input(input::InputAction::Take), _))
+                    if grant.is_some() =>
+                {
+                    input.push(input::Command::Local(input::InputAction::Take))?;
+                }
+                Next::Request(Request::Act(Action::Home, _)) if grant.is_some() => {
+                    input.push(input::Command::Home)?;
+                }
+                Next::Input(event) => match event {
+                    input::Event::Mode(mode) => state.edit(|v| v.mode = mode),
+                    input::Event::Controls(controls) => state.edit(|v| v.controls = controls),
+                    input::Event::Status(text) if grant.is_some() => state.edit(|v| v.input = text),
+                    _ => {}
+                },
                 Next::Wire(m) => {
                     let t = m["t"].as_str().unwrap_or_default();
                     if t.starts_with("files.") || t.starts_with("file.") {
                         files.push(files::Command::Wire(m))?;
+                    } else if t.starts_with("kvm.")
+                        || t.starts_with("k.")
+                        || matches!(t, "ping" | "pong")
+                    {
+                        input.push(input::Command::Wire(m))?;
                     }
                 }
                 Next::Files(files::Event::Completed { name, bytes, .. }) => state.edit(|v| {
@@ -688,7 +877,7 @@ fn serve_files(
                         files.push(files::Command::Rearm(epoch))?;
                     }
                 }
-                _ => state.warn("此连接只支持发送文件"),
+                _ => state.warn("额外连接仅支持发送文件和切换键鼠目标"),
             }
         }
         Ok(())

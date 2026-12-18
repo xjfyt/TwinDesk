@@ -26,6 +26,7 @@ pub struct Preferences {
     pub language: u8,
     pub setup_complete: bool,
     pub auto_update: bool,
+    pub auto_download: bool,
     pub auto_reconnect: bool,
     pub device: crate::device::Settings,
     pub folders: crate::folders::Settings,
@@ -42,6 +43,7 @@ pub struct Preferences {
     pub drive: bool,
     pub driven: bool,
     pub side: Side,
+    pub companion_side: Side,
     pub along: i32,
     pub resistance_px: u16,
     pub hotkey: String,
@@ -93,6 +95,7 @@ impl Default for Preferences {
             language: 0,
             setup_complete: false,
             auto_update: false,
+            auto_download: false,
             auto_reconnect: true,
             device: Default::default(),
             folders: Default::default(),
@@ -107,6 +110,7 @@ impl Default for Preferences {
             keyboard: true,
             drive: true,
             driven: true,
+            companion_side: Side::Right,
             side: if cfg!(windows) {
                 Side::Left
             } else {

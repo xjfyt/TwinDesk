@@ -33,7 +33,7 @@ use std::{
 use twindesk_core::Mode;
 use twindesk_input::professional;
 pub use twindesk_input::professional::{Operation as ProOperation, Status as ProStatus};
-pub use twindesk_input::{Bluetooth, Controls, InputAction};
+pub use twindesk_input::{Bluetooth, Controls, DirectPad, InputAction};
 use twindesk_session::{
     discovery::{self, Nearby},
     link,
@@ -66,6 +66,9 @@ pub struct View {
     pub peer: Option<String>,
     pub session: u64,
     pub mode: Mode,
+    /// On primary, the input helper has been released to a companion.
+    /// On companion, the local user selected this session for outgoing input.
+    pub alternate_input: bool,
     pub controls: Controls,
     pub input: String,
     pub clipboard: String,
@@ -97,6 +100,7 @@ impl View {
         self.peer = None;
         self.code = None;
         self.mode = Mode::Home;
+        self.alternate_input = false;
         self.controls = Controls::default();
         self.via_service = false;
         self.can_drag_to_peer = false;
@@ -123,7 +127,23 @@ pub struct Unlock {
     pub enrolled: bool,
 }
 
+/// Only local Runtime handles can create the two halves of a focus handoff.
+/// They are never decoded from incoming messages or saved to disk.
+pub struct InputTarget {
+    commands: Sender<Command>,
+    session: u64,
+    side: twindesk_core::crossing::Side,
+}
+
+pub struct InputGrant {
+    settings: Box<twindesk_input::Settings>,
+    revoked: Receiver<()>,
+    _released: Sender<()>,
+}
+
 pub enum Action {
+    SelectTarget(Option<InputTarget>),
+    AcquireTarget(InputGrant),
     Input(InputAction),
     Handoff(Option<String>),
     Device(device::Action),
@@ -282,6 +302,7 @@ impl State {
 }
 
 pub struct Runtime {
+    companion: bool,
     state: Arc<Mutex<View>>,
     commands: Option<Sender<Command>>,
     pub updates: Receiver<()>,
@@ -293,8 +314,8 @@ impl Runtime {
         Self::start_worker(false)
     }
 
-    /// Independently paired file channel. No system input, clipboard,
-    /// device actions, login service, discovery or media workers.
+    /// Independently paired channel. Outbound input requires a live grant
+    /// from the main desktop. No clipboard, login service or media workers.
     pub fn start_file_peer() -> Self {
         Self::start_worker(true)
     }
@@ -327,12 +348,40 @@ impl Runtime {
             }
         });
         Self {
+            companion,
             state,
             commands: Some(commands),
             updates,
             worker: Some(worker),
         }
     }
+    pub fn select_input_target(
+        &self,
+        session: u64,
+        target: Option<(&Runtime, u64, twindesk_core::crossing::Side)>,
+    ) -> Result<()> {
+        anyhow::ensure!(!self.companion, "请从主连接切换键鼠");
+        let selection = if let Some((peer, epoch, side)) = target {
+            let view = peer.state.lock().unwrap();
+            anyhow::ensure!(
+                peer.companion
+                    && view.session == epoch
+                    && view.peer.is_some()
+                    && view.mode == Mode::Home
+                    && !view.alternate_input,
+                "目标连接已改变"
+            );
+            Some(InputTarget {
+                session: epoch,
+                side,
+                commands: peer.commands.as_ref().context("额外连接已关闭")?.clone(),
+            })
+        } else {
+            None
+        };
+        self.submit(Command::Act(session, Action::SelectTarget(selection)))
+    }
+
     pub fn snapshot(&self) -> View {
         self.state.lock().unwrap().clone()
     }
@@ -424,7 +473,7 @@ fn supervise(
         .unwrap_or_default();
     let name = twindesk_session::display_name(&device_name, "TwinDesk");
     let name = if companion {
-        twindesk_session::display_name(&format!("{name} · Files"), "TwinDesk Files")
+        twindesk_session::display_name(&format!("{name} · 2"), "TwinDesk · 2")
     } else {
         name
     };
@@ -462,7 +511,8 @@ fn supervise(
     let mut code = None;
     let resume = twindesk_files::ResumeStore::load(&dir).unwrap_or_else(|_| {
         state.warn("无法载入上次文件传输，请检查配置目录");
-        Default::default()
+        // A damaged record was consumed. Keep journaling future transfers.
+        twindesk_files::ResumeStore::load(&dir).unwrap_or_default()
     });
     let mut flush = None;
     enum Next {
@@ -516,7 +566,7 @@ fn supervise(
             }
             Next::Ui(cmd) => match cmd {
                 Command::Professional(_) | Command::Save(..) if companion => {
-                    state.warn("文件连接仅允许传输操作");
+                    state.warn("请在主连接修改设置或管理登录服务");
                 }
                 Command::Professional(op) => {
                     let connected = {
@@ -927,7 +977,7 @@ mod tests {
                 lan: true,
             },
             prefs,
-            state,
+            state.clone(),
             tx,
             rx,
         );
@@ -943,11 +993,50 @@ mod tests {
         loop {
             let msg = outgoing.recv_deadline(deadline).unwrap();
             let kind = msg["t"].as_str().unwrap();
+            if kind == "kvm.policy" {
+                assert_eq!(msg["drive"], false);
+                assert_eq!(msg["driven"], false);
+                continue;
+            }
             assert!(kind.starts_with("file.") || kind.starts_with("files."));
             if kind == "file.refuse" {
                 assert_eq!(msg["id"], "probe");
                 break;
             }
+        }
+        // Exercise grant and revocation without starting a system helper.
+        // Linux has a concurrent primary-session test using the same slot.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let settings = Preferences {
+                mouse: false,
+                keyboard: false,
+                drive: false,
+                driven: false,
+                ..Default::default()
+            }
+            .input();
+            let (revoke, revoked) = flume::bounded(0);
+            let (released_tx, released) = flume::bounded(0);
+            let grant = InputGrant {
+                settings: Box::new(settings),
+                revoked,
+                _released: released_tx,
+            };
+            active
+                .send(active::Request::Act(Action::AcquireTarget(grant), None))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !state.view.lock().unwrap().alternate_input {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(revoke);
+            assert_eq!(
+                released.recv_timeout(Duration::from_secs(3)),
+                Err(flume::RecvTimeoutError::Disconnected)
+            );
+            assert!(!state.view.lock().unwrap().alternate_input);
         }
         drop(active);
         assert!(outgoing.is_disconnected());
