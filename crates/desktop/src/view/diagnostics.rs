@@ -1,6 +1,57 @@
+mod assessment;
+
 use super::*;
 use crate::i18n::tr;
+use assessment::Assessment;
 use twindesk_runtime::transfer_size;
+use twindesk_session::link::Stats;
+
+fn indicator(dark: bool, diagnosis: Assessment) -> Rgba {
+    match diagnosis {
+        Assessment::Normal => good(dark),
+        Assessment::Sampling | Assessment::Offline | Assessment::Pairing => muted(dark),
+        Assessment::Congested => rgb(if dark { 0xff6961 } else { 0xff3b30 }),
+        _ => rgb(0xe8a10c),
+    }
+}
+
+pub(super) fn network_status(dark: bool, stats: &Stats) -> Div {
+    let (title, color) = if let Some(active) = Assessment::active_limit(stats.pressure) {
+        (active.guidance().0, indicator(dark, active))
+    } else if stats.rtt_ms.is_none() {
+        ("等待有效的心跳样本", muted(dark))
+    } else {
+        ("当前未限速", good(dark))
+    };
+    let mut label = div().v_flex().flex_1().min_w_0().child(tr(title));
+    if let Some(ms) = stats.rtt_ms {
+        let timing = if let Some(jitter) = stats.jitter_ms {
+            format!("RTT {ms} ms · {} {jitter} ms", tr("心跳抖动"))
+        } else {
+            format!("RTT {ms} ms")
+        };
+        label = label.child(hint(dark, timing));
+    }
+    line().child(dot(color, 7.)).child(label)
+}
+
+fn live_metrics(dark: bool, stats: &Stats) -> Div {
+    let delay = |sample: Option<u64>| sample.map_or_else(|| "—".into(), |ms| format!("{ms} ms"));
+    let values = [
+        ("往返延迟", delay(stats.rtt_ms)),
+        ("心跳抖动", delay(stats.jitter_ms)),
+        ("未回心跳等待", delay(stats.pending_ms)),
+        ("累计受限时间", format!("{} s", stats.pressure_secs)),
+    ];
+    line().children(values.into_iter().map(|(label, value)| {
+        div()
+            .v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(hint(dark, label))
+            .child(div().font_weight(FontWeight::MEDIUM).child(value))
+    }))
+}
 
 fn status(dark: bool, ok: bool, yes: &'static str, no: &'static str) -> Div {
     div()
@@ -49,6 +100,47 @@ impl Desktop {
                     ),
             ));
         }
+        let diagnosis = Assessment::check(v);
+        let (title, advice) = diagnosis.guidance();
+        let observation = line()
+            .child(dot(indicator(dark, diagnosis), 8.))
+            .child(details(dark, title, advice))
+            .when(
+                v.settings.setup_complete && v.port != 0 && v.peer.is_none(),
+                |line| {
+                    line.child(button("diagnose-connect", "连接").on_click(cx.listener(
+                        |app, _, _, cx| {
+                            app.navigate(Page::Connection, cx);
+                        },
+                    )))
+                },
+            );
+        body = body.child(titled(
+            "主连接快照",
+            rows(
+                dark,
+                std::iter::once(observation)
+                    .chain(v.peer.is_some().then(|| live_metrics(dark, &v.stats)))
+                    .chain([line()
+                        .child(
+                            hint(
+                                dark,
+                                "摘要仅含版本、系统、状态和指标，复制后可能随剪贴板同步。",
+                            )
+                            .min_w_0()
+                            .flex_1(),
+                        )
+                        .child(button("copy-summary", "复制诊断摘要").on_click(cx.listener(
+                            |app, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    assessment::summary(&app.state),
+                                ));
+                                app.message = tr("已复制诊断摘要").into();
+                                cx.notify();
+                            },
+                        )))]),
+            ),
+        ));
         let access = &self.access;
         let mut checks = card(dark).child(
             row("原生助手")
@@ -187,7 +279,7 @@ impl Desktop {
                 ),
             )
             .child(divider(dark))
-            .child(self.toggle("自动重新连接", |p| &mut p.auto_reconnect, cx));
+            .child(self.toggle("自动重新连接", flag!(auto_reconnect), cx));
         if let Some(error) = &v.discovery_error {
             network = network.child(note(error.clone(), true).mb(px(12.)));
         }
@@ -229,28 +321,17 @@ impl Desktop {
                     ),
                 ),
                 (
-                    "往返延迟",
-                    s.rtt_ms
-                        .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms")),
+                    "近 60 秒往返延迟 P50 / P95",
+                    match (s.rtt_p50_ms, s.rtt_p95_ms) {
+                        (Some(median), Some(p95)) => {
+                            format!("{median} / {p95} ms · n={}", s.rtt_samples)
+                        }
+                        _ => "—".to_string(),
+                    },
                 ),
                 (
-                    if english {
-                        "RTT P95 · 60 s"
-                    } else {
-                        "近 60 秒往返延迟 P95"
-                    },
-                    s.rtt_p95_ms.map_or_else(
-                        || "—".to_string(),
-                        |ms| format!("{ms} ms · n={}", s.rtt_samples),
-                    ),
-                ),
-                (
-                    if english {
-                        "Input queue peak"
-                    } else {
-                        "键鼠队列采样峰值"
-                    },
-                    format!("{} / 64", s.input_peak),
+                    "键鼠队列峰值 · 当前 / 近 60 秒",
+                    format!("{}/64 · {}/64", s.input_peak, s.input_peak_60s),
                 ),
                 ("发送速率", format!("{}/s", transfer_size(s.tx_bps))),
                 ("接收速率", format!("{}/s", transfer_size(s.rx_bps))),
@@ -260,44 +341,6 @@ impl Desktop {
                 metrics = metrics.child(divider(dark)).child(row(key).child(value));
             }
         }
-        let summary = format!(
-            "TwinDesk {} · {} {}\nTCP ready: {} · discovery error: {} · local address count: {}\nHelper installed: {} · helper ready: {} · connected: {} · service running: {} · service attached: {}\nRTT (ms): {} · P95/60s: {} (n={}) · input queue peak: {}/64 · UDP: {} · file: {} · tx/rx (B/s): {}/{}",
-            option_env!("TWINDESK_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            v.port != 0,
-            v.discovery_error.is_some(),
-            v.addresses.len(),
-            v.helper_installed,
-            v.controls.helper_ready,
-            v.peer.is_some(),
-            v.professional.active,
-            v.via_service,
-            v.stats
-                .rtt_ms
-                .map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
-            v.stats
-                .rtt_p95_ms
-                .map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
-            v.stats.rtt_samples,
-            v.stats.input_peak,
-            v.stats.input_udp,
-            v.stats.file_channel.unwrap_or("-"),
-            v.stats.tx_bps,
-            v.stats.rx_bps
-        );
-        metrics = metrics.child(line().justify_end().child(
-            button("copy-summary", "复制诊断摘要").on_click(cx.listener(move |app, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(summary.clone()));
-                app.message = if english {
-                    "Diagnostics copied"
-                } else {
-                    "已复制诊断摘要"
-                }
-                .into();
-                cx.notify();
-            })),
-        ));
         body.child(titled("网络", network))
             .child(titled("连接诊断", metrics))
     }

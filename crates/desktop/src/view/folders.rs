@@ -1,9 +1,12 @@
 use super::*;
+use gpui_kit::component::input::{Input, InputState};
+use std::{collections::HashMap, path::PathBuf};
 use twindesk_runtime::folders::{Action as FolderAction, Settings as FolderSettings, Version};
 
 enum Pick {
     Grant(bool),
     Download(String),
+    Export(Entity<Versions>, Arc<Version>),
 }
 
 #[derive(Default)]
@@ -12,29 +15,134 @@ struct Browser {
     page: usize,
 }
 
+struct VersionRow {
+    version: Arc<Version>,
+    search: String,
+    keep: Option<Arc<Version>>,
+}
+
+impl From<Version> for VersionRow {
+    fn from(version: Version) -> Self {
+        Self {
+            search: version.path.to_lowercase(),
+            keep: None,
+            version: Arc::new(version),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Versions {
     settings: Option<FolderSettings>,
-    items: Vec<Version>,
+    items: Vec<VersionRow>,
+    hits: Vec<usize>,
+    by_size: Vec<usize>,
+    preview: bool,
+    eligible: bool,
+    query: String,
+    largest_first: bool,
+    bytes: u64,
     page: usize,
     busy: bool,
 }
 
+const PRUNE_LIMIT: usize = 128;
+type Selection = Vec<(Arc<Version>, Arc<Version>)>;
+
+impl Versions {
+    // Run once on the background executor. The disk catalog is newest first.
+    fn from_items(items: Vec<Version>) -> Self {
+        let mut latest = HashMap::new();
+        let items: Vec<_> = items
+            .into_iter()
+            .map(|item| {
+                let mut row = VersionRow::from(item);
+                let newer = latest
+                    .entry(row.version.path.clone())
+                    .or_insert_with(|| row.version.clone());
+                if row.version.older_than(newer) {
+                    row.keep = Some(newer.clone());
+                }
+                row
+            })
+            .collect();
+        let mut by_size: Vec<_> = (0..items.len()).collect();
+        by_size.sort_by_key(|&i| std::cmp::Reverse(items[i].version.bytes));
+        Self {
+            items,
+            by_size,
+            ..Default::default()
+        }
+    }
+
+    // Reuse the matching indices across progress, status and focus updates.
+    fn filter(&mut self, query: String, largest_first: bool) {
+        self.page = 0;
+        self.query = query;
+        self.largest_first = largest_first;
+        self.bytes = 0;
+        self.preview = false;
+        self.eligible = false;
+        self.hits.clear();
+        for i in 0..self.items.len() {
+            let index = if largest_first { self.by_size[i] } else { i };
+            let row = &self.items[index];
+            if self.query.is_empty() || row.search.contains(&self.query) {
+                self.hits.push(index);
+                self.eligible |= row.keep.is_some();
+                self.bytes += row.version.bytes;
+            }
+        }
+    }
+
+    fn preview_cleanup(&mut self) {
+        if self.busy || self.preview || !self.eligible {
+            return;
+        }
+        self.hits.retain(|&i| self.items[i].keep.is_some());
+        if !self.largest_first {
+            self.hits.reverse();
+        }
+        self.hits.truncate(PRUNE_LIMIT);
+        self.bytes = self.hits.iter().map(|&i| self.items[i].version.bytes).sum();
+        self.page = 0;
+        self.preview = true;
+    }
+
+    fn selection(&self) -> Selection {
+        if !self.preview || self.busy {
+            return Vec::new();
+        }
+        self.hits
+            .iter()
+            .filter_map(|&i| {
+                let row = &self.items[i];
+                Some((row.version.clone(), row.keep.clone()?))
+            })
+            .collect()
+    }
+}
+
+enum ArchiveTask {
+    List,
+    Cleanup(Selection),
+    Restore(Arc<Version>),
+    Export(Arc<Version>, PathBuf),
+}
+
 enum ArchiveResult {
-    Listed(Vec<Version>),
-    Restored(std::path::PathBuf),
+    Listed(Box<Versions>, Option<(usize, usize)>),
+    Restored(PathBuf),
 }
 
 impl Desktop {
-    fn archive_task(
-        &self,
-        panel: Entity<Versions>,
-        restore: Option<Version>,
-        cx: &mut Context<Self>,
-    ) {
+    fn archive_task(&self, panel: Entity<Versions>, action: ArchiveTask, cx: &mut Context<Self>) {
         let view = self.runtime.snapshot();
         if view.mode != Mode::Home
             || view.settings.folders != self.state.settings.folders
+            || view.port == 0
+            || (!matches!(action, ArchiveTask::List)
+                && panel.read(cx).settings.as_ref() != Some(&view.settings.folders))
             || panel.read(cx).busy
             || self.saving
         {
@@ -42,27 +150,63 @@ impl Desktop {
         }
         panel.update(cx, |p, _| p.busy = true);
         cx.notify();
-        let folders = view.settings.folders;
+        let rescan = matches!(action, ArchiveTask::Restore(_));
+        let folders = view.settings.folders.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = match restore {
-                Some(item) => item.restore_copy(&folders).map(ArchiveResult::Restored),
-                None => folders.versions().map(ArchiveResult::Listed),
+            let result = match action {
+                ArchiveTask::List => folders.versions().map(|items| {
+                    ArchiveResult::Listed(Box::new(Versions::from_items(items)), None)
+                }),
+                ArchiveTask::Cleanup(selected) => {
+                    let total = selected.len();
+                    let removed = selected
+                        .into_iter()
+                        .filter(|(old, keep)| old.prune_older(&folders, keep).is_ok())
+                        .count();
+                    folders.versions().map(|items| {
+                        ArchiveResult::Listed(
+                            Box::new(Versions::from_items(items)),
+                            Some((removed, total - removed)),
+                        )
+                    })
+                }
+                ArchiveTask::Restore(item) => {
+                    item.restore_copy(&folders).map(ArchiveResult::Restored)
+                }
+                ArchiveTask::Export(item, dir) => item
+                    .export_copy(&folders, &dir)
+                    .map(ArchiveResult::Restored),
             };
             (folders, result)
         });
         cx.spawn(async move |this, cx| {
             let (folders, result) = task.await;
             let _ = this.update(cx, |app, cx| {
+                if rescan
+                    && result.is_ok()
+                    && app.state.settings.folders == folders
+                    && app.state.peer.is_some()
+                    && app.state.folders.sync_limit > 0
+                {
+                    app.action(Action::Folders(FolderAction::SyncNow), cx);
+                }
                 panel.update(cx, |p, _| {
                     p.busy = false;
                     if app.state.settings.folders != folders {
                         return;
                     }
                     match result {
-                        Ok(ArchiveResult::Listed(items)) => {
-                            p.settings = Some(folders);
-                            p.page = 0;
-                            p.items = items;
+                        Ok(ArchiveResult::Listed(mut rows, result)) => {
+                            rows.settings = Some(folders);
+                            rows.filter(p.query.clone(), p.largest_first);
+                            *p = *rows;
+                            if let Some((removed, skipped)) = result {
+                                app.message = if app.state.settings.language == 1 {
+                                    format!("Deleted {removed} older versions · Skipped {skipped}")
+                                } else {
+                                    format!("已删除 {removed} 个旧版本，跳过 {skipped} 个")
+                                };
+                            }
                         }
                         Ok(ArchiveResult::Restored(path)) => {
                             let prefix = if app.state.settings.language == 1 {
@@ -72,7 +216,12 @@ impl Desktop {
                             };
                             app.message = format!("{prefix}{}", path.display());
                         }
-                        Err(error) => app.message = error.to_string(),
+                        Err(error) => {
+                            if p.preview {
+                                *p = Versions::default();
+                            }
+                            app.message = error.to_string();
+                        }
                     }
                 });
                 cx.notify();
@@ -123,10 +272,10 @@ impl Desktop {
                             "版本记录"
                         },
                     )
-                    .disabled(disabled)
-                    .on_click(
-                        cx.listener(move |app, _, _, cx| app.archive_task(load.clone(), None, cx)),
-                    ),
+                    .disabled(disabled || state.preview)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.archive_task(load.clone(), ArchiveTask::List, cx)
+                    })),
                 )
                 .child(
                     self.switch(
@@ -135,7 +284,7 @@ impl Desktop {
                         } else {
                             "保留被替换的旧版本"
                         },
-                        |p| &mut p.folders.keep_versions,
+                        flag!(folders.keep_versions),
                         cx,
                     )
                     .disabled(disabled),
@@ -144,14 +293,97 @@ impl Desktop {
         if !open {
             return body;
         }
+        let search = window.use_keyed_state(
+            ("folder-search", self.state.session as usize),
+            cx,
+            |window, cx| InputState::new(window, cx).placeholder(tr("搜索文件名或相对路径")),
+        );
+        let query = search.read(cx).value().trim().to_lowercase();
+        if !panel.read(cx).preview && panel.read(cx).query != query {
+            panel.update(cx, |p, _| p.filter(query, p.largest_first));
+        }
         let state = panel.read(cx);
-        let pages = state.items.len().div_ceil(PAGE).max(1);
-        let page = state.page.min(pages - 1);
-        for (i, item) in state.items.iter().skip(page * PAGE).take(PAGE).enumerate() {
-            let copy = item.clone();
+        let mut order = segments(dark);
+        for (largest, title) in [(false, "最近归档"), (true, "大文件优先")] {
             let panel = panel.clone();
+            order = order.child(
+                segment(
+                    ("version-order", usize::from(largest)),
+                    title,
+                    state.largest_first == largest,
+                    dark,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    panel.update(cx, |p, _| p.filter(p.query.clone(), largest));
+                    cx.notify();
+                })),
+            );
+        }
+        let count = state.hits.len();
+        let total = state.items.len();
+        let size = twindesk_runtime::transfer_size(state.bytes);
+        if state.preview {
+            let cancel = panel.clone();
+            let summary = if en {
+                format!("To delete · {count} versions · {size}")
+            } else {
+                format!("待删除 {count} 个旧版本 · {size}")
+            };
+            body = body
+                .child(divider(dark))
+                .child(
+                    line()
+                        .child(literal_details(dark, tr("清理预览"), summary))
+                        .child(
+                            button("versions-cancel", "取消")
+                                .disabled(state.busy)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cancel.update(cx, |p, _| {
+                                        p.filter(p.query.clone(), p.largest_first)
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(hint(
+                    dark,
+                    tr("仅永久删除预览中所有页的旧版本，每个路径保留最新归档。无法撤销。"),
+                ));
+        } else {
+            body = body.child(divider(dark)).child(
+                line()
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Input::new(&search)
+                                .small()
+                                .cleanable(true)
+                                .aria_label(tr("搜索文件名或相对路径")),
+                        ),
+                    )
+                    .child(order)
+                    .child(literal_hint(dark, format!("{count} / {total} · {size}"))),
+            );
+        }
+        let pages = count.div_ceil(PAGE).max(1);
+        let page = state.page.min(pages - 1);
+        for &i in state.hits.iter().skip(page * PAGE).take(PAGE) {
+            let item = &state.items[i].version;
             let age = i18n::age(item.archived.elapsed().unwrap_or_default().as_secs());
             let size = twindesk_runtime::transfer_size(item.bytes);
+            if state.preview {
+                body = body
+                    .child(divider(dark))
+                    .child(line().child(literal_details(
+                        dark,
+                        item.path.clone(),
+                        format!("{age} · {size}"),
+                    )));
+                continue;
+            }
+            let copy = item.clone();
+            let export = item.clone();
+            let export_panel = panel.clone();
+            let panel = panel.clone();
             body = body.child(divider(dark)).child(
                 line()
                     .child(literal_details(
@@ -160,25 +392,37 @@ impl Desktop {
                         format!("{age} · {size}"),
                     ))
                     .child(
+                        button(("folder-version-export", i), "另存到…")
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.pick_folder(
+                                    Pick::Export(export_panel.clone(), export.clone()),
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
                         button(
                             ("folder-version-restore", i),
                             if en { "Restore copy" } else { "恢复副本" },
                         )
                         .disabled(disabled)
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.archive_task(panel.clone(), Some(copy.clone()), cx)
+                            app.archive_task(panel.clone(), ArchiveTask::Restore(copy.clone()), cx)
                         })),
                     ),
             );
         }
         body = body.child(hint(
             dark,
-            if state.items.is_empty() {
+            if state.preview {
+                tr("每次最多清理 128 个版本。归档有变化或无法确认时会跳过。")
+            } else if state.items.is_empty() {
                 tr("还没有归档文件")
-            } else if en {
-                "Restored files rejoin sync. Existing names get a number."
+            } else if state.hits.is_empty() {
+                tr("没有匹配的记录。")
             } else {
-                "恢复后会重新参与同步。同名时自动编号，保留现有文件和归档。"
+                tr("恢复副本会参与同步。另存到其他位置可单独保留副本。同名时自动编号。")
             },
         ));
         let mut footer = line().justify_end();
@@ -201,6 +445,37 @@ impl Desktop {
                     })),
                 );
             }
+        }
+        if state.preview {
+            let confirm = panel.clone();
+            return body.child(
+                footer.child(
+                    button("versions-confirm", "确认永久删除")
+                        .danger()
+                        .disabled(disabled || count == 0)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let selected = confirm.read(cx).selection();
+                            if !selected.is_empty() {
+                                app.archive_task(
+                                    confirm.clone(),
+                                    ArchiveTask::Cleanup(selected),
+                                    cx,
+                                );
+                            }
+                        })),
+                ),
+            );
+        }
+        let show = panel.clone();
+        if state.eligible {
+            footer = footer.child(
+                button("versions-preview", "预览清理")
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        show.update(cx, |p, _| p.preview_cleanup());
+                        cx.notify();
+                    })),
+            );
         }
         body.child(
             footer.child(
@@ -229,6 +504,7 @@ impl Desktop {
                     Pick::Grant(true) => "启用双向同步",
                     Pick::Grant(false) => "共享此目录",
                     Pick::Download(_) => "下载到此处",
+                    Pick::Export(..) => "保存归档副本",
                 })
                 .into(),
             ),
@@ -244,7 +520,7 @@ impl Desktop {
                         };
                         if session != app.state.session
                             || app.runtime.snapshot().mode != Mode::Home
-                            || peer.is_empty()
+                            || (!matches!(pick, Pick::Export(..)) && peer.is_empty())
                             || peer != app.state.folders.peer_id
                         {
                             app.message = tr("连接已改变，请重新操作").into();
@@ -257,6 +533,11 @@ impl Desktop {
                                         Err(e) => app.message = e.to_string(),
                                     }
                                 }
+                                Pick::Export(panel, item) => app.archive_task(
+                                    panel,
+                                    ArchiveTask::Export(item, directory),
+                                    cx,
+                                ),
                                 Pick::Download(path) => app.action(
                                     Action::Folders(FolderAction::Download { path, directory }),
                                     cx,
@@ -338,10 +619,30 @@ impl Desktop {
                     (false, true) => "文件和空目录 · 空目录仅合并，不跟随删除",
                     (false, false) => "仅文件 · 对方暂不支持空目录同步",
                 };
-                group = group.child(literal_hint(
-                    dark,
-                    format!("{} / {} · {summary}", v.sync_entries, v.sync_limit),
-                ));
+                let schedule = if v.scanning {
+                    "正在扫描本机同步目录…"
+                } else if v.watching {
+                    "监听文件变化 · 每 90 秒复查"
+                } else {
+                    "定时检查 · 每 20 秒一次"
+                };
+                group = group.child(
+                    card(dark).child(
+                        line()
+                            .child(literal_details(
+                                dark,
+                                tr(schedule),
+                                format!("{} / {} · {summary}", v.sync_entries, v.sync_limit),
+                            ))
+                            .child(
+                                button("folder-check-sync", "立即比对")
+                                    .disabled(!connected || paused || v.scanning)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.action(Action::Folders(FolderAction::SyncNow), cx)
+                                    })),
+                            ),
+                    ),
+                );
             }
             if v.reused_bytes > 0 {
                 let prefix = if p.language == 1 {
@@ -372,7 +673,7 @@ impl Desktop {
                         })),
                 )
                 .child(
-                    self.switch("跟随重命名和删除", |p| &mut p.folders.follow_removals, cx)
+                    self.switch("跟随重命名和删除", flag!(folders.follow_removals), cx)
                         .disabled(
                             self.saving || self.state.port == 0 || self.state.mode != Mode::Home,
                         ),
@@ -579,5 +880,86 @@ impl Desktop {
             lines.push(footer);
         }
         group.child(titled("对方共享的目录", rows(dark, lines)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FolderSettings, Versions};
+    use std::fs;
+
+    #[test]
+    fn version_filter_counts_only_matching_paths_and_resets_page() {
+        let root = tempfile::tempdir().unwrap();
+        let slot = root
+            .path()
+            .join(".twindesk-recovery")
+            .join("b95df893-6fa3-4d44-b527-4f81ff9407cb");
+        fs::create_dir_all(slot.join("Docs")).unwrap();
+        fs::write(slot.join("Docs/汇总.txt"), b"1234").unwrap();
+        fs::write(slot.join("Docs/copy.txt"), b"1").unwrap();
+        fs::write(slot.join("other.txt"), b"123456").unwrap();
+        let mut grant = FolderSettings::default();
+        grant.select("peer", true, root.path().into()).unwrap();
+        let mut state = Versions {
+            page: 8,
+            ..Versions::from_items(grant.versions().unwrap())
+        };
+        state.filter("docs/".into(), true);
+        assert_eq!((state.page, state.hits.len(), state.bytes), (0, 2, 5));
+        assert_eq!(state.items[state.hits[0]].version.path, "Docs/汇总.txt");
+        state.filter("unknown".into(), false);
+        assert!(state.hits.is_empty() && state.bytes == 0);
+    }
+
+    #[test]
+    fn version_cleanup_is_a_bounded_preview_of_filtered_older_versions() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..3 {
+            let slot = root
+                .path()
+                .join(".twindesk-recovery")
+                .join(format!("b95df893-6fa3-4d44-b527-4f81ff9407c{i}"));
+            fs::create_dir_all(&slot).unwrap();
+            fs::write(slot.join("report"), vec![0; i + 1]).unwrap();
+            let other = root
+                .path()
+                .join(".twindesk-recovery")
+                .join(format!("b95df893-6fa3-4d44-b527-4f81ff9407d{i}"));
+            fs::create_dir_all(&other).unwrap();
+            fs::write(other.join("other"), b"other").unwrap();
+        }
+        let mut grant = FolderSettings::default();
+        grant.select("peer", true, root.path().into()).unwrap();
+        let mut versions = grant.versions().unwrap();
+        for (i, v) in versions.iter_mut().enumerate() {
+            v.archived = UNIX_EPOCH + Duration::from_secs(100 - i as u64);
+        }
+        let old = versions
+            .iter()
+            .rev()
+            .find(|v| v.path == "report")
+            .unwrap()
+            .clone();
+        versions.extend(std::iter::repeat_n(old, super::PRUNE_LIMIT));
+        let mut state = Versions::from_items(versions);
+        state.filter("report".into(), true);
+        assert!(state.selection().is_empty());
+        state.preview_cleanup();
+        let selected = state.selection();
+        assert_eq!(selected.len(), super::PRUNE_LIMIT);
+        assert!(
+            selected
+                .iter()
+                .all(|(old, keep)| old.path == "report" && old.older_than(keep))
+        );
+        assert_eq!(
+            state.bytes,
+            selected.iter().map(|(v, _)| v.bytes).sum::<u64>()
+        );
+        state.filter(state.query.clone(), true);
+        assert!(state.selection().is_empty());
+        assert_eq!(grant.versions().unwrap().len(), 6);
     }
 }

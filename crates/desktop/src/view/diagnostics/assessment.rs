@@ -1,0 +1,260 @@
+//! Local observations, not a bandwidth test. Never infer packet loss or
+//! end-to-end input lag from the authenticated WSS heartbeat.
+use twindesk_runtime::View;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Assessment {
+    ListenerPending,
+    DiscoveryFailed,
+    Pairing,
+    Offline,
+    Fluctuating,
+    Congested,
+    InputQueue,
+    HighLatency,
+    Spikes,
+    InputFallback,
+    FileFallback,
+    Sampling,
+    Normal,
+}
+
+impl Assessment {
+    pub(super) fn active_limit(pressure: u8) -> Option<Self> {
+        match pressure {
+            1 => Some(Self::Fluctuating),
+            2 => Some(Self::Congested),
+            _ => None,
+        }
+    }
+
+    pub(super) fn check(view: &View) -> Self {
+        if view.peer.is_none() {
+            return if view.port == 0 {
+                Self::ListenerPending
+            } else if view.code.is_some() {
+                Self::Pairing
+            } else if view.discovery_error.is_some() {
+                Self::DiscoveryFailed
+            } else {
+                Self::Offline
+            };
+        }
+
+        let s = &view.stats;
+        // The transport already decides when to slow down and recover. Older
+        // minute-wide peaks should never hide the current scheduling state.
+        if let Some(active) = Self::active_limit(s.pressure) {
+            return active;
+        }
+        if s.input_peak_60s >= 48 {
+            return Self::InputQueue;
+        }
+        // At fewer than 20 samples nearest-rank P95 is just the maximum.
+        if s.rtt_ms.is_some()
+            && let Some(typical) = s.rtt_p50_ms
+        {
+            if s.rtt_samples >= 5 && typical >= 80 {
+                return Self::HighLatency;
+            }
+            if s.rtt_samples >= 20
+                && s.rtt_p95_ms
+                    .is_some_and(|p| p >= typical.saturating_add(50))
+            {
+                return Self::Spikes;
+            }
+        }
+        if s.input_fallback {
+            Self::InputFallback
+        } else if s.file_fallback {
+            Self::FileFallback
+        } else if s.rtt_ms.is_none() || s.rtt_samples < 5 {
+            Self::Sampling
+        } else {
+            Self::Normal
+        }
+    }
+
+    pub(super) fn guidance(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ListenerPending => (
+                "本机监听尚未就绪",
+                "若持续未就绪，请检查是否已有 TwinDesk 正在运行。",
+            ),
+            Self::DiscoveryFailed => (
+                "附近设备发现失败",
+                "可在「连接」中手动输入对方地址。检查两台设备是否在同一局域网。",
+            ),
+            Self::Pairing => ("等待配对确认", "请在「连接」中核对两端的六位数字。"),
+            Self::Offline => ("主设备未连接", "连接后会自动采集延迟、键鼠队列和传输速率。"),
+            Self::Fluctuating => (
+                "网络波动 · 优先保障键鼠",
+                "文件和文件夹传输会适当降速，连接稳定后自动逐步提速。",
+            ),
+            Self::Congested => (
+                "网络拥塞 · 优先保障键鼠",
+                "文件和文件夹传输会进一步降速，网络恢复后自动提速。若拥塞持续，可暂停大文件发送。",
+            ),
+            Self::InputQueue => (
+                "键鼠队列曾接近满载",
+                "近一分钟内本机队列曾达到 75%。可暂停大文件发送，观察一分钟后峰值是否下降。",
+            ),
+            Self::HighLatency => (
+                "心跳延迟偏高",
+                "往返延迟中位数达到 80 毫秒。试用有线网络，或暂停大流量任务后对比。",
+            ),
+            Self::Spikes => (
+                "心跳延迟波动较大",
+                "P95 比中位数高至少 50 毫秒。请对比空闲和传输期间的延迟。",
+            ),
+            Self::InputFallback => (
+                "键鼠已回退到 WSS",
+                "键鼠仍可通过加密连接发送。如有卡顿，请检查局域网是否允许 UDP 通信。",
+            ),
+            Self::FileFallback => (
+                "最近一次文件传输使用了备用通道",
+                "传输仍可继续。若速度较慢，请确认两端版本及本地网络访问权限。",
+            ),
+            Self::Sampling => (
+                "等待有效的心跳样本",
+                "收集到至少 5 次近期心跳回复后评估延迟。",
+            ),
+            Self::Normal => (
+                "暂未检测到明显拥堵",
+                "心跳延迟反映连接的往返时间。键鼠响应还受系统负载和显示延迟影响。",
+            ),
+        }
+    }
+}
+
+// Build only on click. Whitelist each value, including static channel names.
+// Never append transport strings, logs or status/error messages to this report.
+pub(super) fn summary(v: &View) -> String {
+    let s = &v.stats;
+    let channel = s
+        .file_channel
+        .filter(|name| matches!(*name, "fx" | "fx2" | "wss"))
+        .unwrap_or("-");
+    let latency = |ms: Option<u64>| ms.map_or_else(|| "-".to_owned(), |ms| ms.to_string());
+    format!(
+        concat!(
+            "TwinDesk {} · {} {}\n",
+            "Primary: {:?} · TCP ready: {} · discovery error: {} · local address count: {}\n",
+            "Helper installed: {} · helper ready: {} · connected: {} · service running: {} · service attached: {}\n",
+            "RTT (ms): {} · P50/P95 (60s): {}/{} (n={}) · input peak (current/60s, capacity 64): {}/{}\n",
+            "Pressure: {} · jitter (ms): {} · oldest pending (ms): {} · limited (s): {}\n",
+            "UDP: {} · input fallback: {} · file: {} · file fallback: {} · tx/rx (B/s): {}/{}"
+        ),
+        option_env!("TWINDESK_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        Assessment::check(v),
+        v.port != 0,
+        v.discovery_error.is_some(),
+        v.addresses.len(),
+        v.helper_installed,
+        v.controls.helper_ready,
+        v.peer.is_some(),
+        v.professional.active,
+        v.via_service,
+        latency(s.rtt_ms),
+        latency(s.rtt_p50_ms),
+        latency(s.rtt_p95_ms),
+        s.rtt_samples,
+        s.input_peak,
+        s.input_peak_60s,
+        s.pressure,
+        latency(s.jitter_ms),
+        latency(s.pending_ms),
+        s.pressure_secs,
+        s.input_udp,
+        s.input_fallback,
+        channel,
+        s.file_fallback,
+        s.tx_bps,
+        s.rx_bps
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use twindesk_session::link::Stats;
+
+    #[test]
+    fn requires_fresh_samples_before_classifying_latency() {
+        let mut v = View {
+            peer: Some("peer".into()),
+            stats: Stats {
+                rtt_ms: Some(100),
+                rtt_p50_ms: Some(80),
+                rtt_p95_ms: Some(130),
+                rtt_samples: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(Assessment::check(&v), Assessment::Sampling);
+        v.stats.rtt_samples = 5;
+        assert_eq!(Assessment::check(&v), Assessment::HighLatency);
+        v.stats.rtt_p50_ms = Some(7);
+        assert_eq!(Assessment::check(&v), Assessment::Normal);
+        v.stats.rtt_samples = 20;
+        assert_eq!(Assessment::check(&v), Assessment::Spikes);
+        v.stats.rtt_ms = None;
+        assert_eq!(Assessment::check(&v), Assessment::Sampling);
+        v.stats.input_peak_60s = 48;
+        assert_eq!(Assessment::check(&v), Assessment::InputQueue);
+    }
+
+    #[test]
+    fn live_limit_precedes_old_peaks_but_never_overrides_disconnect() {
+        let mut view = View {
+            port: 1,
+            peer: Some("peer".into()),
+            stats: Stats {
+                input_peak_60s: 63,
+                pressure: 2,
+                jitter_ms: Some(14),
+                pending_ms: Some(1200),
+                pressure_secs: 39,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(Assessment::check(&view), Assessment::Congested);
+        let report = summary(&view);
+        assert!(report.contains(
+            "Pressure: 2 · jitter (ms): 14 · oldest pending (ms): 1200 · limited (s): 39"
+        ));
+        view.stats.pressure = 1;
+        assert_eq!(Assessment::check(&view), Assessment::Fluctuating);
+        view.stats.pressure = 0;
+        assert_eq!(Assessment::check(&view), Assessment::InputQueue);
+        view.peer = None;
+        view.stats.pressure = 2;
+        assert_eq!(Assessment::check(&view), Assessment::Offline);
+    }
+
+    #[test]
+    fn summary_excludes_peer_and_local_data() {
+        let v = View {
+            name: "private-local".into(),
+            identity: "private-key".into(),
+            transport: "private-transport".into(),
+            peer: Some("private-peer".into()),
+            clipboard: "private-content".into(),
+            discovery_error: Some("private-error".into()),
+            addresses: vec![[192, 0, 2, 1].into()],
+            stats: Stats {
+                file_channel: Some("private-channel"),
+                file_fallback: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = summary(&v);
+        assert!(report.contains("FileFallback"));
+        assert!(!report.contains("private-") && !report.contains("192.0.2.1"));
+    }
+}
