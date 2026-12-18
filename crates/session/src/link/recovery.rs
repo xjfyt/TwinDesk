@@ -40,16 +40,20 @@ pub(super) struct Recovery {
     routes: Vec<SocketAddrV4>,
     invited: bool,
     tried: Vec<SocketAddrV4>,
+    maintenance: Option<flume::Receiver<()>>,
+    restart_until: Option<Instant>,
 }
 
 impl Recovery {
     pub fn new(store: &Store, enabled: bool) -> Self {
-        // If both roles have been paired, elect just one at startup. After
-        // login only the actual guest is responsible for the next redial.
+        // Keep the last authenticated dialler across upgrades. Otherwise a
+        // dual-role guest with a larger ID would wait forever on restart.
         let pin = store
             .peer()
             .filter(|p| {
-                !store.is_machine() && (p.token_hash.is_none() || store.id() < p.id.as_str())
+                !store.is_machine()
+                    && p.last_guest
+                        .unwrap_or_else(|| p.token_hash.is_none() || store.id() < p.id.as_str())
             })
             .and_then(|p| p.pin.as_ref());
         Self {
@@ -65,6 +69,8 @@ impl Recovery {
             routes: vec![],
             invited: false,
             tried: vec![],
+            maintenance: None,
+            restart_until: None,
         }
     }
 
@@ -72,10 +78,23 @@ impl Recovery {
         self.enabled = enabled;
     }
 
+    pub fn pause(&mut self, until: flume::Receiver<()>) {
+        self.maintenance = Some(until);
+    }
+
+    pub fn paused(&self) -> Option<&flume::Receiver<()>> {
+        self.maintenance.as_ref().filter(|rx| !rx.is_disconnected())
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn stop(&mut self) {
         self.plan = Plan::Stopped;
         self.attempts = 0;
         self.tried.clear();
+        self.restart_until = None;
     }
 
     pub fn discovered(&mut self, id: Option<&str>, devices: Vec<Nearby>) {
@@ -109,6 +128,9 @@ impl Recovery {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
+        if self.paused().is_some() {
+            return None;
+        }
         match self.plan {
             Plan::At(at) | Plan::Cooling(at) if self.enabled => Some(at),
             Plan::Discovery { at, .. } if self.enabled => at,
@@ -166,6 +188,19 @@ impl Recovery {
                 return format!("{err}，等待唤醒邀请");
             }
             if err.is::<wire::Interrupted>() {
+                // A local UAC confirmation or installer can easily take longer
+                // than five probes. Only an authenticated, online 1012 opens
+                // this bounded window. Login replies cannot extend it.
+                if err.is::<wire::Restarting>() && self.restart_until.is_none() {
+                    self.restart_until = Some(Instant::now() + COOLDOWN);
+                }
+                if self.attempts >= RETRIES
+                    && self.restart_until.is_some_and(|end| Instant::now() < end)
+                {
+                    self.attempts = RETRIES - 1;
+                    self.plan = Plan::At(Instant::now() + Duration::from_secs(3));
+                    return "等待对方重启或完成服务设置，3 秒后重试".into();
+                }
                 if self.attempts >= LIMIT {
                     self.plan = Plan::Cooling(Instant::now() + COOLDOWN);
                     return format!("{err}，90 秒后重试");
@@ -219,6 +254,70 @@ mod tests {
             })
             .unwrap();
         store
+    }
+
+    #[test]
+    fn maintenance_never_overrides_manual_stop_or_disabled_reconnect() {
+        let store = paired();
+        let mut r = Recovery::new(&store, true);
+        for stop in [true, false] {
+            let (guard, until) = flume::bounded(0);
+            r.pause(until);
+            r.lost(wire::Interrupted.into(), true, true);
+            assert!(r.dial(&store).is_none());
+            if stop {
+                r.stop();
+            } else {
+                r.enable(false);
+            }
+            drop(guard);
+            r.discovered(Some("host"), vec![sighting("host", MOVED, true)]);
+            assert!(r.dial(&store).is_none());
+        }
+    }
+
+    #[test]
+    fn restart_window_is_bounded_and_respects_a_final_refusal() {
+        let store = paired();
+        let mut r = Recovery::new(&store, true);
+        let restart = || anyhow::Error::new(wire::Interrupted).context(wire::Restarting);
+        r.lost(restart(), true, true);
+        let until = r.restart_until.unwrap();
+        for _ in 0..LIMIT {
+            assert_eq!(r.dial(&store), Some(SAVED));
+            r.lost(wire::Interrupted.into(), true, false);
+            assert!(r.deadline().unwrap() <= Instant::now() + Duration::from_secs(3));
+            assert_eq!(r.restart_until, Some(until));
+        }
+        r.restart_until = Some(Instant::now());
+        assert_eq!(r.dial(&store), Some(SAVED));
+        r.lost(restart(), true, false);
+        assert!(r.deadline().unwrap() > Instant::now() + Duration::from_secs(80));
+        r.lost(anyhow::anyhow!("released"), true, false);
+        assert!(r.dial(&store).is_none());
+    }
+
+    #[test]
+    fn upgrade_keeps_the_authenticated_dialler_when_both_roles_are_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        // This peer sorts first, so legacy profiles defer to that peer.
+        for (guest, expected) in [(None, None), (Some(true), Some(SAVED)), (Some(false), None)] {
+            store
+                .remember("!", |p| {
+                    p.token_hash = Some([2; 32]);
+                    p.pin = Some(Pin {
+                        fp: [1; 32],
+                        token: "ab".repeat(32),
+                        address: Some(SAVED),
+                    });
+                    p.last_guest = guest;
+                })
+                .unwrap();
+            let reopened = Store::open(dir.path()).unwrap();
+            assert_eq!(Recovery::new(&reopened, true).dial(&reopened), expected);
+            assert!(Recovery::new(&reopened, false).dial(&reopened).is_none());
+        }
     }
 
     fn sighting(id: &str, address: SocketAddrV4, invited: bool) -> Nearby {

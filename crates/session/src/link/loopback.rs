@@ -148,8 +148,7 @@ fn transfer(from: &Session, to: &Session, id: &str, n: usize) {
     assert_eq!(from.next("file.done")["id"], id);
 }
 
-#[test]
-fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
+fn paired_endpoints() -> (EndPoint, EndPoint) {
     let host = EndPoint::start("host");
     let guest = EndPoint::start("guest");
     guest
@@ -163,6 +162,48 @@ fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
     assert_eq!(code, guest.code());
     host.cmd.send(Command::Confirm(code.clone())).unwrap();
     guest.cmd.send(Command::Confirm(code)).unwrap();
+    (host, guest)
+}
+
+#[test]
+fn service_maintenance_recovers_either_role_and_shutdown_asks_for_retry() {
+    let (host, guest) = paired_endpoints();
+    let disconnected = |endpoint: &EndPoint| {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            match endpoint.events.recv_deadline(deadline).unwrap() {
+                Event::Disconnected(reason) => break reason,
+                Event::Code { .. } | Event::Connected { .. } => panic!("unexpected login"),
+                _ => {}
+            }
+        }
+    };
+    for local in [&host, &guest] {
+        let sessions = (host.session(), guest.session());
+        let (guard, until) = flume::bounded(0);
+        local.cmd.send(Command::Maintenance(until)).unwrap();
+        disconnected(&host);
+        let reason = disconnected(&guest);
+        if std::ptr::eq(local, &host) {
+            assert!(reason.contains("重连"), "{reason}");
+        }
+        assert!(matches!(
+            local.events.recv_timeout(WAIT),
+            Ok(Event::MaintenanceReady(_))
+        ));
+        drop(sessions);
+        drop(guard);
+    }
+    let (_host, _guest) = (host.session(), guest.session());
+    host.cmd.send(Command::Shutdown).unwrap();
+    assert!(disconnected(&guest).contains("重连"));
+    host.stop();
+    guest.stop();
+}
+
+#[test]
+fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
+    let (host, guest) = paired_endpoints();
     let (a, b) = (host.session(), guest.session());
     for msg in [
         json!({"t":"folder.page","entries":["x".repeat(150_000)]}),

@@ -48,6 +48,9 @@ pub enum Command {
     /// Full, untrusted discovery snapshot, including removals.
     Discovered(Vec<crate::discovery::Nearby>),
     AutoReconnect(bool),
+    /// Suspend both directions until the local maintenance guard is dropped.
+    Maintenance(Receiver<()>),
+    Shutdown,
     Confirm(String),
     Cancel,
     Disconnect,
@@ -86,6 +89,7 @@ pub enum Event {
         incoming: Receiver<Value>,
     },
     Disconnected(String),
+    MaintenanceReady(Receiver<()>),
     Stats(Stats),
 }
 
@@ -148,6 +152,7 @@ enum Start {
 
 enum End {
     Stop,
+    Maintenance(Receiver<()>),
     Cancel,
     Forget,
     Redial(SocketAddrV4),
@@ -244,11 +249,16 @@ impl Worker {
         .await?;
         self.report_pair().await?;
         loop {
+            let paused = self.recovery.paused().cloned();
             let pending = self.recovery.deadline();
             let start = tokio::select! {
                 biased;
                 cmd = self.commands.recv_async() => match cmd {
-                    Err(_) => return Ok(()),
+                    Err(_) | Ok(Command::Shutdown) => return Ok(()),
+                    Ok(Command::Maintenance(until)) => {
+                        self.pause(until).await?;
+                        continue;
+                    }
                     Ok(Command::Discovered(devices)) => {
                         self.recovery.discovered(self.store.peer().map(|p| p.id.as_str()), devices);
                         continue;
@@ -260,7 +270,7 @@ impl Worker {
                         }
                         continue;
                     }
-                    Ok(Command::Connect(_)) if self.store.is_machine() => continue,
+                    Ok(Command::Connect(_)) if self.store.is_machine() || paused.is_some() => continue,
                     Ok(Command::Connect(address)) => {
                         self.manual = None;
                         self.recovery.stop();
@@ -281,10 +291,17 @@ impl Worker {
                     }
                     Ok(Command::Confirm(_)) => continue,
                 },
-                () = std::future::ready(()), if self.manual.is_some() => {
+                _ = async { paused.as_ref().unwrap().recv_async().await }, if paused.is_some() => continue,
+                () = std::future::ready(()), if self.manual.is_some() && paused.is_none() => {
                     Start::Guest { address: self.manual.take().unwrap(), automatic: false }
                 }
-                incoming = listener.next(None) => Start::Host(Box::new(incoming)),
+                mut incoming = listener.next(None) => {
+                    if paused.is_some() {
+                        wire::restart(&mut incoming.socket).await;
+                        continue;
+                    }
+                    Start::Host(Box::new(incoming))
+                }
                 () = async {tokio::time::sleep_until(pending.unwrap()).await}, if pending.is_some() => {
                     let Some(address) = self.recovery.dial(&self.store) else { continue };
                     Start::Guest { address, automatic: true }
@@ -296,6 +313,12 @@ impl Worker {
                 () = listener.busy(files) => unreachable!(),
             }
         }
+    }
+
+    async fn pause(&mut self, until: Receiver<()>) -> Result<()> {
+        self.manual = None;
+        self.recovery.pause(until.clone());
+        emit(&self.events, Event::MaintenanceReady(until)).await
     }
 
     fn forget(&mut self) -> String {
@@ -367,10 +390,12 @@ impl Worker {
                 paired_id.get_or_init(|| remote.id.clone());
                 if self.store.peer().is_some_and(|p| {
                     p.name != remote.name
+                        || p.last_guest != Some(guest)
                         || (address.is_some() && p.pin.as_ref().and_then(|p| p.address) != address)
                 }) {
                     self.store.remember(&remote.id, |peer| {
                         peer.name = remote.name.clone();
+                        peer.last_guest = Some(guest);
                         if let (Some(addr), Some(pin)) = (address, &mut peer.pin) {
                             pin.address = Some(addr);
                         }
@@ -400,7 +425,12 @@ impl Worker {
                 tokio::select! {
                     biased;
                     cmd = self.commands.recv_async() => match cmd {
-                        Err(_) => break End::Stop,
+                        Err(_) | Ok(Command::Shutdown) => break End::Stop,
+                        Ok(Command::Maintenance(until)) => {
+                            if !until.is_disconnected() {
+                                break End::Maintenance(until);
+                            }
+                        }
                         Ok(Command::Discovered(devices)) => {
                             self.recovery.discovered(paired_id.get().map(String::as_str), devices);
                         }
@@ -448,10 +478,38 @@ impl Worker {
         if let Some(mut ws) = socket
             && !matches!(&end, End::Lost(err) if err.is::<wire::Interrupted>())
         {
-            wire::finish(&mut ws, last).await;
+            if !guest
+                && phase == Phase::Online
+                && self.recovery.enabled()
+                && matches!(end, End::Stop | End::Maintenance(_))
+            {
+                wire::restart(&mut ws).await;
+            } else {
+                wire::finish(&mut ws, last).await;
+            }
         }
+        let eligible = !self.store.is_machine()
+            && guest
+            && self
+                .store
+                .peer()
+                .and_then(|p| p.pin.as_ref())
+                .is_some_and(|pin| automatic || pin.address == address)
+            && phase != Phase::Pair;
         let message = match end {
             End::Stop => return Ok(true),
+            End::Maintenance(until) => {
+                // An inbound, unauthenticated probe must not cancel the
+                // existing recovery plan or arm a reverse connection.
+                if visible {
+                    self.recovery
+                        .lost(wire::Interrupted.into(), eligible, phase == Phase::Online);
+                    self.report_pair().await?;
+                    emit(&self.events, Event::Disconnected("等待连接".into())).await?;
+                }
+                self.pause(until).await?;
+                return Ok(false);
+            }
             End::Redial(addr) => {
                 self.recovery.stop();
                 self.manual = Some(addr);
@@ -470,11 +528,6 @@ impl Worker {
             // Ignore unauthenticated probes which never reached the user.
             End::Lost(_) if !visible => return Ok(false),
             End::Lost(err) => {
-                let pin = self.store.peer().and_then(|p| p.pin.as_ref());
-                let eligible = !self.store.is_machine()
-                    && guest
-                    && pin.is_some_and(|pin| automatic || pin.address == address)
-                    && phase != Phase::Pair;
                 let stable = online_since.is_some_and(|at| at.elapsed() >= SILENCE * 2);
                 self.recovery.lost(err, eligible, stable)
             }

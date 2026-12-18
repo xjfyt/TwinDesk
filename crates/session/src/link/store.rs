@@ -33,6 +33,10 @@ pub(super) struct Peer {
     pub pin: Option<Pin>,
     // Accepting this peer requires only the hash of the token we issued.
     pub token_hash: Option<[u8; 32]>,
+    // Old profiles elected by ID when both credentials existed. Remember
+    // the actual dialler only after a successful authenticated login.
+    #[serde(default)]
+    pub last_guest: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -175,6 +179,7 @@ impl Store {
             name: String::new(),
             pin: None,
             token_hash: None,
+            last_guest: None,
         });
         ensure!(
             peer.id == id && self.id() != id,

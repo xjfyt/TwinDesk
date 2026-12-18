@@ -32,7 +32,7 @@ use tokio_tungstenite::{
         Error as WsError, Message,
         error::ProtocolError,
         handshake::server::{ErrorResponse, Request, Response},
-        protocol::{WebSocketConfig, frame::coding::CloseCode},
+        protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
     },
 };
 
@@ -51,6 +51,13 @@ impl std::fmt::Display for Interrupted {
     }
 }
 impl std::error::Error for Interrupted {}
+#[derive(Debug)]
+pub(super) struct Restarting;
+impl std::fmt::Display for Restarting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("对方正在重启或更改服务")
+    }
+}
 #[derive(Debug)]
 pub(super) struct Asleep;
 impl std::fmt::Display for Asleep {
@@ -424,6 +431,9 @@ pub(super) async fn receive(
             }
             // Tungstenite queues and flushes control-frame pongs on the next read.
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            Some(Ok(Message::Close(Some(frame)))) if online && frame.code == CloseCode::Restart => {
+                return Err(anyhow::Error::new(Interrupted).context(Restarting));
+            }
             Some(Ok(Message::Close(Some(frame))))
                 if matches!(frame.code, CloseCode::Restart | CloseCode::Again) =>
             {
@@ -501,6 +511,21 @@ pub(super) async fn transmit(
     Ok(len)
 }
 
+fn restart_frame() -> CloseFrame {
+    CloseFrame {
+        code: CloseCode::Restart,
+        reason: "Restart".into(),
+    }
+}
+
+pub(super) async fn restart(socket: &mut Socket) {
+    let _ = timeout(
+        Duration::from_millis(300),
+        socket.close(Some(restart_frame())),
+    )
+    .await;
+}
+
 pub(super) async fn finish(socket: &mut Socket, last: Option<Value>) {
     let _ = timeout(Duration::from_millis(300), async {
         if let Some(value) = last {
@@ -515,6 +540,18 @@ pub(super) async fn finish(socket: &mut Socket, last: Option<Value>) {
 mod tests {
     use super::*;
     use futures_util::stream::iter;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn restart_retries_during_login_or_online_but_clean_close_stops() {
+        for online in [false, true] {
+            for restart in [false, true] {
+                let frame = Message::Close(restart.then(restart_frame));
+                let err = recv(&mut iter([Ok(frame)]), online).await.unwrap_err();
+                assert_eq!(err.is::<Interrupted>(), restart);
+                assert_eq!(err.is::<Restarting>(), online && restart);
+            }
+        }
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn only_sleep_waits_for_an_invite_and_no_refusal_is_a_transport_failure() {
