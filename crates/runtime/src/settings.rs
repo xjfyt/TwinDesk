@@ -293,9 +293,39 @@ impl Preferences {
         }
     }
     pub(crate) fn load(dir: &Path) -> Result<Self> {
-        let prefs = match File::open(dir.join("settings.json")) {
-            Ok(file) => {
-                serde_json::from_reader(file).context("设置文件损坏，请检查 settings.json")?
+        let prefs = match fs::read(dir.join("settings.json")) {
+            Ok(bytes) => {
+                let mut prefs: Self =
+                    serde_json::from_slice(&bytes).context("设置文件损坏，请检查 settings.json")?;
+                // A change made in the device settings UI binds the grants to
+                // sharingPeer. Only migrate an unbound, complete legacy default
+                // block. Respect sparse/manual settings and subsequent opt-outs.
+                if prefs.sharing_peer.is_none()
+                    && prefs.device
+                        == (crate::device::Settings {
+                            share_status: false,
+                            ..Default::default()
+                        })
+                    && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && raw.get("statusDefaultApplied").is_none()
+                    && let Some(device) = raw["device"].as_object()
+                    && [
+                        "shareStatus",
+                        "allowAudio",
+                        "allowPower",
+                        "shareWake",
+                        "wakeAddresses",
+                        "sendNotifications",
+                        "receiveNotifications",
+                        "sendApps",
+                        "receiveApps",
+                    ]
+                    .iter()
+                    .all(|key| device.contains_key(*key))
+                {
+                    prefs.device.share_status = true;
+                }
+                prefs
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e).context("无法读取设置文件"),
@@ -321,7 +351,22 @@ impl Preferences {
     pub(crate) fn save(&self, dir: &Path) -> Result<()> {
         self.validate()?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut tmp, self)?;
+        // Keep migration metadata on disk, outside runtime preference
+        // comparisons. Never re-enable a later opt-out after forgetting a peer.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Saved<'a> {
+            #[serde(flatten)]
+            settings: &'a Preferences,
+            status_default_applied: bool,
+        }
+        serde_json::to_writer_pretty(
+            &mut tmp,
+            &Saved {
+                settings: self,
+                status_default_applied: true,
+            },
+        )?;
         tmp.as_file().sync_all()?;
         tmp.persist(dir.join("settings.json"))?;
         Ok(())
@@ -430,6 +475,47 @@ mod tests {
         p.file_clipboard = true;
         p.save(dir.path()).unwrap();
         assert_eq!(Preferences::load(dir.path()).unwrap(), p);
+    }
+
+    #[test]
+    fn migrates_only_old_unbound_device_defaults_and_remembers_later_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut old = serde_json::to_value(Preferences::default()).unwrap();
+        old["device"]["shareStatus"] = false.into();
+        let load = |value: &serde_json::Value| {
+            fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+            Preferences::load(dir.path()).unwrap()
+        };
+        let mut upgraded = load(&old);
+        assert_eq!(upgraded.device, crate::device::Settings::default());
+        upgraded.device.share_status = false;
+        upgraded.revoke_shares();
+        upgraded.save(dir.path()).unwrap();
+        assert!(!Preferences::load(dir.path()).unwrap().device.share_status);
+        old["sharingPeer"] = "paired".into();
+        assert!(!load(&old).device.share_status);
+        old.as_object_mut().unwrap().remove("sharingPeer");
+        old["device"]["allowPower"] = true.into();
+        assert!(!load(&old).device.share_status);
+    }
+
+    #[test]
+    fn upgrade_reconnects_by_default_but_keeps_disabled_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        for (raw, enabled) in [
+            (r#"{"setupComplete":true}"#, true),
+            (r#"{"autoReconnect":false}"#, false),
+        ] {
+            fs::write(dir.path().join("settings.json"), raw).unwrap();
+            let prefs = Preferences::load(dir.path()).unwrap();
+            assert_eq!(prefs.auto_reconnect, enabled);
+            prefs.save(dir.path()).unwrap();
+            assert_eq!(
+                Preferences::load(dir.path()).unwrap().auto_reconnect,
+                enabled
+            );
+        }
     }
 
     #[test]

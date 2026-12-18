@@ -102,10 +102,16 @@ fn handshake_is_distinct_from_a_peer_declining_status() {
     let (mut s, _) = pair(Settings::default());
     assert!(s.view.ready && !s.view.status_received);
     s.wire(json!({"t":"device.state", "status":null})).unwrap();
-    assert!(s.view.status_received && s.view.remote.is_none());
+    assert!(s.view.status_received && s.view.status_disabled && s.view.remote.is_none());
+    s.wire(json!({"t":"device.state","audio":false})).unwrap();
+    assert!(s.view.status_received && !s.view.status_disabled && s.view.remote.is_none());
     s.wire(json!({"t":"device.state", "status":{"windows":true,"battery":41}}))
         .unwrap();
     assert_eq!(s.view.remote.unwrap().battery, Some(41));
+    assert!(!s.view.status_disabled);
+    s.wire(json!({"t":"device.state","status":{"windows":true,"volume":110}}))
+        .unwrap();
+    assert!(s.view.remote.is_none() && !s.view.status_disabled);
 }
 
 #[test]

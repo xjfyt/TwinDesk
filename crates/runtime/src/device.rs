@@ -91,6 +91,7 @@ pub struct View {
     pub local: Status,
     pub remote: Option<Status>,
     pub status_received: bool,
+    pub status_disabled: bool,
     pub can_audio: bool,
     pub can_power: bool,
     pub helper: bool,
@@ -324,7 +325,13 @@ impl Session {
             self.reset_helper()?;
             self.next_poll = Instant::now();
         }
-        self.publish()?;
+        // When status sharing was off the cached snapshot can still have
+        // the default platform and stale power data. Probe before publishing.
+        if self.settings.share_status && !old.share_status {
+            self.next_poll = Instant::now();
+        } else {
+            self.publish()?;
+        }
         self.policy()
     }
 
@@ -527,6 +534,7 @@ impl Session {
         match kind {
             "device.state" => {
                 self.view.status_received = true;
+                self.view.status_disabled = m.get("status").is_some_and(Value::is_null);
                 self.view.remote = Status::deserialize(&m["status"])
                     .ok()
                     .filter(|s| s.battery.unwrap_or(0) <= 100 && s.volume.unwrap_or(0) <= 100);

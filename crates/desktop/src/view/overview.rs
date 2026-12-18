@@ -183,8 +183,10 @@ impl Desktop {
             .or_else(|| state.paired.as_ref().map(|p| p.name.as_str()));
         let remote = if let Some(s) = v.remote {
             facts(s)
+        } else if v.status_disabled {
+            tr("已连接 · 对方已关闭状态共享").into()
         } else if v.status_received {
-            tr("已连接 · 对方未开启状态共享").into()
+            tr("已连接 · 暂时无法读取对方状态").into()
         } else if v.ready {
             tr("已连接 · 正在读取对方状态…").into()
         } else if state.peer.is_some() {
@@ -209,8 +211,15 @@ impl Desktop {
                 remote,
             ))
             .child(
-                button("device-connection", "连接")
-                    .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Connection, cx))),
+                button(
+                    "device-connection",
+                    if state.peer.is_some() {
+                        "连接设置"
+                    } else {
+                        "连接"
+                    },
+                )
+                .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Connection, cx))),
             );
         let mut computers = card(dark)
             .child(
