@@ -29,6 +29,12 @@ namespace MacShare
     {
         static readonly BinaryWriter Output = new BinaryWriter(Console.OpenStandardOutput());
         const int Block = 3840;
+        // A single byte from our parent selects a fixed local encoder profile.
+        static volatile int tier = 2;
+        static readonly int[] Delay = { 333, 167, 100 };
+        static readonly int[] Widths = { 640, 960, 1280 };
+        static readonly int[] Heights = { 360, 540, 720 };
+        static readonly long[] Quality = { 42, 55, 68 };
         static void Packet(byte[] bytes)
         {
             Output.Write(bytes.Length);
@@ -52,13 +58,19 @@ namespace MacShare
                 }) { IsBackground = true }.Start();
                 // Close on parent death even while the source is silent or blocked.
                 new Thread(delegate() {
-                    try { Console.OpenStandardInput().ReadByte(); }
+                    try
+                    {
+                        var control = Console.OpenStandardInput();
+                        int value;
+                        while ((value = control.ReadByte()) >= 0 && value <= 2) tier = value;
+                    }
                     finally { Environment.Exit(0); }
                 }) { IsBackground = true }.Start();
                 SetProcessDpiAwarenessContext(new IntPtr(-4));
                 switch (args[0])
                 {
                     case "list": ListSources(); break;
+                    case "move": Packet(new byte[] { (byte)(MoveWindowToDisplay(args[1], args[2]) ? 1 : 0) }); break;
                     case "screen": case "window": Desktop(args[0] == "window", args[1]); break;
                     case "camera": Camera(); break;
                     case "mic": Wave(true); break;
@@ -79,6 +91,8 @@ namespace MacShare
         [DllImport("user32.dll")] static extern bool EnumWindows(WindowCallback callback, IntPtr arg);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int n);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
@@ -104,6 +118,19 @@ namespace MacShare
                     !String.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase)) Environment.Exit(1);
             }
             finally { CloseDesktop(desktop); }
+        }
+
+        static bool MoveWindowToDisplay(string key, string monitor)
+        {
+            var parts = key.Split('-');
+            var hwnd = new IntPtr(long.Parse(parts[0]));
+            var screen = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == monitor);
+            uint pid;
+            if (screen == null || !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsZoomed(hwnd) ||
+                GetWindowThreadProcessId(hwnd, out pid) == 0 || pid != uint.Parse(parts[1])) return false;
+            var bounds = screen.WorkingArea;
+            // Preserve size, stacking and focus. Never derive a position from the network.
+            return SetWindowPos(hwnd, IntPtr.Zero, bounds.X + 16, bounds.Y + 16, 0, 0, 0x0015);
         }
 
         static void ListSources()
@@ -160,7 +187,8 @@ namespace MacShare
                     if (bounds.Width < 1 || bounds.Height < 1 || (long)bounds.Width * bounds.Height > 34000000) return;
                     // Scale a monitor in the blit itself. Do not allocate an
                     // entire 4K/8K RGB backing store for a 720p preview.
-                    double scale = window ? 1 : Math.Min(1, Math.Min(1280.0 / bounds.Width, 720.0 / bounds.Height));
+                    int profile = tier;
+                    double scale = window ? 1 : Math.Min(1, Math.Min((double)Widths[profile] / bounds.Width, (double)Heights[profile] / bounds.Height));
                     Size size = new Size(Math.Max(1, (int)(bounds.Width * scale)), Math.Max(1, (int)(bounds.Height * scale)));
                     if (bitmap == null || bitmap.Size != size)
                     {
@@ -200,8 +228,8 @@ namespace MacShare
                         }
                     }
                     RequireUserDesktop();
-                    Send(bitmap);
-                    Thread.Sleep(Math.Max(1, 100 - (int)timer.ElapsedMilliseconds));
+                    Send(bitmap, profile);
+                    Thread.Sleep(Math.Max(1, Delay[profile] - (int)timer.ElapsedMilliseconds));
                 }
             }
             finally { if (bitmap != null) bitmap.Dispose(); }
@@ -209,9 +237,9 @@ namespace MacShare
 
         static readonly ImageCodecInfo Jpeg = ImageCodecInfo.GetImageEncoders().First(c => c.MimeType == "image/jpeg");
 
-        static void Send(Bitmap original)
+        static void Send(Bitmap original, int profile)
         {
-            double ratio = Math.Min(1, Math.Min(1280.0 / original.Width, 720.0 / original.Height));
+            double ratio = Math.Min(1, Math.Min((double)Widths[profile] / original.Width, (double)Heights[profile] / original.Height));
             using (var scaled = ratio < 1 ? new Bitmap(Math.Max(1, (int)(original.Width * ratio)),
                                                        Math.Max(1, (int)(original.Height * ratio))) : null)
             {
@@ -223,14 +251,20 @@ namespace MacShare
                         g.DrawImage(original, 0, 0, scaled.Width, scaled.Height);
                     }
                 }
-                foreach (long quality in new long[] { 68, 35, 16 })
+                foreach (long quality in new long[] { Quality[profile], 35, 16 })
                 {
                     using (var buffer = new MemoryStream())
                     using (var options = new EncoderParameters(1))
                     {
                         options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
                         (scaled ?? original).Save(buffer, Jpeg, options);
-                        if (buffer.Length <= 360 * 1024) { Packet(buffer.ToArray()); return; }
+                        if (buffer.Length <= 360 * 1024)
+                        {
+                            Output.Write((int)buffer.Length);
+                            Output.Write(buffer.GetBuffer(), 0, (int)buffer.Length);
+                            Output.Flush();
+                            return;
+                        }
                     }
                 }
             }
@@ -253,7 +287,7 @@ namespace MacShare
                     var watch = Stopwatch.StartNew();
                     while (watch.ElapsedMilliseconds < 8000)
                     {
-                        Thread.Sleep(100);
+                        Thread.Sleep(Delay[tier]);
                         using (var frame = reader.TryAcquireLatestFrame())
                         {
                             if (frame == null || frame.VideoMediaFrame == null) continue;
@@ -269,7 +303,7 @@ namespace MacShare
                                     var bits = b.LockBits(new Rectangle(Point.Empty, b.Size), ImageLockMode.WriteOnly, b.PixelFormat);
                                     try { Marshal.Copy(bytes, 0, bits.Scan0, bytes.Length); }
                                     finally { b.UnlockBits(bits); }
-                                    Send(b);
+                                    Send(b, tier);
                                     watch.Restart();
                                 }
                             }

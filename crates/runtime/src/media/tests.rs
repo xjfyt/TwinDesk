@@ -115,3 +115,82 @@ fn nv12_has_even_black_letterboxing_and_correct_chroma_order() {
     assert_eq!(bytes[640], 82);
     assert_eq!(&bytes[chroma + 640..chroma + 642], &[90, 240]);
 }
+
+#[test]
+fn control_reserves_queue_and_lost_credit_recovers_without_retransmission() {
+    let (mut s, wire) = session();
+    let mut ch = Channel::new("test".into(), Kind::Screen, Some(defaults()[0].clone()));
+    ch.stream.live = true;
+    s.channels.push(ch);
+    s.mode = Mode::Driven;
+    let sample = |n| Sample::Data("test".into(), vec![n], Instant::now());
+    s.wire.try_send(json!({"t":"k.mm"})).unwrap();
+    s.sample(sample(1));
+    assert_eq!(wire.try_recv().unwrap()["t"], "k.mm");
+    assert!(wire.is_empty());
+    s.sample(sample(2));
+    assert_eq!(wire.try_recv().unwrap()["seq"], 1);
+    for i in 3..=20 {
+        s.sample(sample(i));
+    }
+    assert!(wire.is_empty());
+    s.channels[0].sent = Some(Instant::now() - Duration::from_millis(751));
+    s.sample(sample(21));
+    let resumed = wire.try_recv().unwrap();
+    assert_eq!(resumed["seq"], 2);
+    assert_eq!(resumed["data"], STANDARD.encode([21]));
+}
+
+#[test]
+fn stale_decode_cannot_reappear_after_stop_or_reused_wire_id() {
+    let (mut s, wire) = session();
+    let id = "123456789abcdef0123456789abcdef0";
+    let offer = json!({"t":"media.offer","kind":"screen","id":id});
+    s.wire(offer.clone());
+    s.act(Action::Accept(id.into(), Kind::Screen));
+    let token = s.channels[0].generation;
+    s.act(Action::Stop(id.into()));
+    s.wire(offer);
+    s.act(Action::Accept(id.into(), Kind::Screen));
+    let before = wire.len();
+    s.sample(Sample::Decoded(
+        token,
+        Some(Arc::new(Frame::new(image::RgbaImage::new(1, 1)))),
+    ));
+    assert!(s.view.frame.is_none() && s.channels[0].stream.live);
+    assert_eq!(before, wire.len());
+}
+
+#[test]
+fn adaptive_video_backs_off_quickly_and_recovers_after_three_clear_seconds() {
+    let mut rate = rate::Rate::new();
+    let start = Instant::now();
+    rate.update(start, Quality::Auto, false, true);
+    for n in 1..=10 {
+        rate.sent(n, 80_000, start);
+        rate.ack(n, start + Duration::from_millis(20));
+    }
+    let stats = rate
+        .update(start + Duration::from_secs(1), Quality::Auto, false, false)
+        .unwrap();
+    assert_eq!(
+        (stats.tier, stats.fps, stats.kbps, stats.ack_ms),
+        (1, 10, 6400, Some(20))
+    );
+    for second in 2..=4 {
+        let now = start + Duration::from_secs(second);
+        rate.sent(second + 10, 10_000, now - Duration::from_millis(20));
+        rate.ack(second + 10, now);
+        let result = rate.update(now, Quality::Auto, false, false).unwrap();
+        assert_eq!(result.tier, if second == 4 { 2 } else { 1 });
+    }
+    let next = start + Duration::from_secs(5);
+    assert_eq!(
+        rate.update(next, Quality::Auto, true, false).unwrap().tier,
+        1
+    );
+    assert_eq!(
+        rate.update(next, Quality::Saver, false, true).unwrap().tier,
+        0
+    );
+}

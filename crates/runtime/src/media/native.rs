@@ -12,6 +12,7 @@ pub(super) struct Worker {
     child: Child,
     playback: Option<Sender<Vec<u8>>>,
     video: Option<Sender<Arc<Frame>>>,
+    profile: Option<Sender<u8>>,
 }
 
 impl Drop for Worker {
@@ -65,6 +66,7 @@ fn spawn(program: &std::path::Path, args: &[&str]) -> std::io::Result<Worker> {
         child,
         playback: None,
         video: None,
+        profile: None,
     })
 }
 
@@ -85,6 +87,20 @@ fn packet(reader: &mut impl Read, pcm: bool) -> Option<Vec<u8>> {
 }
 
 impl Worker {
+    pub(super) fn move_window(
+        source: &Source,
+        target: &Source,
+        tx: Sender<Sample>,
+    ) -> std::io::Result<Self> {
+        let mut worker = start(&["move", &source.key, &target.key])?;
+        let mut stdout = worker.child.stdout.take().unwrap();
+        thread::spawn(move || {
+            let moved = packet(&mut stdout, false).is_some_and(|data| data == [1]);
+            let _ = tx.send(Sample::Moved(moved));
+        });
+        Ok(worker)
+    }
+
     pub(super) fn outputs(tx: Sender<Sample>) -> std::io::Result<Option<Self>> {
         #[cfg(target_os = "linux")]
         {
@@ -231,10 +247,28 @@ impl Worker {
         };
         let pcm = source.kind.audio();
         let mut worker = start(&[kind, &source.key, &std::process::id().to_string()])?;
+        if !pcm {
+            let mut pipe = worker.child.stdin.take().unwrap();
+            let (profile, changes) = flume::bounded::<u8>(2);
+            worker.profile = Some(profile);
+            thread::spawn(move || {
+                while let Ok(tier) = changes.recv() {
+                    if pipe.write_all(&[tier]).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
         let mut stdout = worker.child.stdout.take().unwrap();
         thread::spawn(move || {
             while let Some(bytes) = packet(&mut stdout, pcm) {
-                if tx.send(Sample::Data(id.clone(), bytes)).is_err() {
+                // Never let the pipe accumulate stale frames when the media
+                // worker is backlogged. Life-cycle events still use send.
+                if tx
+                    .try_send(Sample::Data(id.clone(), bytes, Instant::now()))
+                    .is_err()
+                    && tx.is_disconnected()
+                {
                     return;
                 }
             }
@@ -265,6 +299,12 @@ impl Worker {
     pub(super) fn write(&self, samples: Vec<u8>) {
         if let Some(tx) = &self.playback {
             let _ = tx.try_send(samples);
+        }
+    }
+
+    pub(super) fn quality(&self, tier: u8) {
+        if let Some(profile) = &self.profile {
+            let _ = profile.try_send(tier);
         }
     }
 

@@ -1,7 +1,7 @@
 use super::*;
 use twindesk_runtime::{
     InputAction,
-    media::{Action as Media, Frame, Kind, Notice, View},
+    media::{Action as Media, Frame, Kind, Notice, Quality, View},
 };
 
 #[derive(Clone, Copy)]
@@ -341,6 +341,46 @@ impl Desktop {
                 Media::Stop(s.id.clone()),
                 cx,
             )));
+            if cfg!(windows) && s.sending && s.live && s.kind == Kind::Window {
+                let displays = media
+                    .sources
+                    .iter()
+                    .filter(|display| display.kind == Kind::Screen && display.key != "default")
+                    .collect::<Vec<_>>();
+                if displays.len() > 1 {
+                    streams.push(line().child(literal_hint(dark,lang.text(
+                        "移动本机普通窗口，停止共享后保留新位置。请先退出最大化。",
+                        "Move the local window. Restore it first. It stays there after sharing stops."))));
+                    for (index, display) in displays.into_iter().enumerate() {
+                        streams.push(
+                            literal_row(display.name.clone()).child(
+                                self.media_button(
+                                    ("media-move-window", index),
+                                    lang.text("移到此屏", "Move here"),
+                                    Media::MoveWindow(s.id.clone(), display.clone()),
+                                    cx,
+                                )
+                                .disabled(state.mode != Mode::Home || media.listing),
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(stats) = s.video {
+                let target = ["360p", "540p", "720p"][usize::from(stats.tier)];
+                let ack = stats
+                    .ack_ms
+                    .map_or_else(|| "—".into(), |n| format!("{n} ms"));
+                let text = format!(
+                    "{target} · {} fps · {} kb/s · {} {ack} · {} {}",
+                    stats.fps,
+                    stats.kbps,
+                    lang.text("确认", "ACK"),
+                    lang.text("丢帧", "Dropped"),
+                    stats.dropped
+                );
+                streams.push(line().child(literal_hint(dark, text)));
+            }
             if s.for_app && !s.sending && !s.live {
                 let help = match s.kind {
                     Kind::Camera if cfg!(windows) => lang.text(
@@ -425,6 +465,50 @@ impl Desktop {
         if !media.local_helper {
             return body.child(note(lang.text("本机可接收画面。Linux 可将专门授权的邀请输出到已配置的虚拟设备。","This computer can view video. Linux can route app invitations to configured virtual devices."),false));
         }
+        let session = state.session;
+        let mut quality = literal_row(lang.text("发送画质", "Send quality"));
+        for (index, (value, title)) in [
+            (Quality::Auto, lang.text("自动", "Auto")),
+            (Quality::Saver, lang.text("省流", "Saver")),
+            (Quality::Detail, lang.text("清晰", "Detail")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            quality = quality.child(
+                segment(
+                    ("media-quality", index),
+                    title,
+                    media.quality == value,
+                    dark,
+                )
+                .disabled(state.mode != Mode::Home)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if app.state.session == session && app.state.mode == Mode::Home {
+                        app.action(Action::Media(Media::Quality(value)), cx);
+                    }
+                })),
+            );
+        }
+        let description = match media.quality {
+            Quality::Auto => lang.text(
+                "按网络和键鼠状态调整，最高 720p · 10 fps。",
+                "Adjusts to network and input activity, up to 720p at 10 fps.",
+            ),
+            Quality::Saver => lang.text(
+                "最高 360p · 3 fps，减少流量和处理器占用。",
+                "Up to 360p at 3 fps to reduce bandwidth and CPU usage.",
+            ),
+            Quality::Detail => lang.text(
+                "最高 720p · 10 fps，适合阅读文字。拥堵时会丢帧。",
+                "Up to 720p at 10 fps for text. Drops frames under congestion.",
+            ),
+        };
+        body = body.child(
+            card(dark)
+                .child(quality)
+                .child(literal_hint(dark, description).pb(px(10.))),
+        );
         let mut local = vec![];
         for (i, source) in media.sources.iter().enumerate() {
             let kind = source.kind;

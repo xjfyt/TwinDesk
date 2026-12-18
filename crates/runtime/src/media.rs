@@ -2,6 +2,8 @@
 //! Keep capture, JPEG decode, playback and helper lifecycle off the GPUI thread.
 mod native;
 mod outputs;
+mod rate;
+pub use rate::{Quality, VideoStats};
 
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -49,12 +51,14 @@ pub struct Source {
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    Quality(Quality),
     Refresh,
     Offer(Source),
     OfferToApp(Source),
     RefreshOutputs,
     Route(String, Source),
     ExtendWindow(Source),
+    MoveWindow(String, Source),
     Accept(String, Kind),
     Stop(String),
 }
@@ -72,6 +76,7 @@ pub struct Stream {
     pub sending: bool,
     pub live: bool,
     pub for_app: bool,
+    pub video: Option<VideoStats>,
     /// Local selection only. No window titles or process IDs in invitations.
     pub name: String,
 }
@@ -88,6 +93,7 @@ pub enum Notice {
 
 #[derive(Clone, Default)]
 pub struct View {
+    pub quality: Quality,
     pub ready: bool,
     pub local_helper: bool,
     pub peer_audio: bool,
@@ -106,7 +112,9 @@ pub struct View {
 enum Sample {
     List(Option<Vec<Source>>),
     Outputs(Option<Vec<Source>>),
-    Data(String, Vec<u8>),
+    Moved(bool),
+    Data(String, Vec<u8>, Instant),
+    Decoded(Uuid, Option<Arc<Frame>>),
     Failed(String),
 }
 
@@ -121,6 +129,10 @@ struct Channel {
     previous_video: Vec<u8>,
     seq: u64,
     acknowledged: u64,
+    decoder: Option<Sender<Vec<u8>>>,
+    generation: Uuid,
+    sent: Option<Instant>,
+    rate: rate::Rate,
 }
 
 impl Channel {
@@ -132,6 +144,7 @@ impl Channel {
                 sending: local.is_some(),
                 live: false,
                 for_app: false,
+                video: None,
                 name: local.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
             },
             local,
@@ -143,6 +156,10 @@ impl Channel {
             previous_video: vec![],
             seq: 0,
             acknowledged: 0,
+            decoder: None,
+            generation: Uuid::new_v4(),
+            sent: None,
+            rate: rate::Rate::new(),
         }
     }
 
@@ -154,6 +171,46 @@ impl Channel {
         {
             self.heartbeat = Instant::now();
         }
+    }
+
+    fn adjust_video(&mut self, quality: Quality, control: bool, force: bool) -> bool {
+        if !self.stream.sending || !self.stream.live || self.stream.kind.audio() {
+            return false;
+        }
+        let Some(stats) = self.rate.update(Instant::now(), quality, control, force) else {
+            return false;
+        };
+        if self.stream.video.is_none_or(|old| old.tier != stats.tier)
+            && let Some(helper) = &self.worker
+        {
+            helper.quality(stats.tier);
+        }
+        self.stream.video = Some(stats);
+        true
+    }
+
+    fn enqueue_video(&mut self, data: Vec<u8>, results: &Sender<Sample>) -> bool {
+        // JPEG decoding must never hold up control, audio or the session router.
+        // One decoding job and one waiting frame at most. Bind results to a
+        // locally generated token: a peer can reuse a wire id after a stop.
+        let token = self.generation;
+        let decoder = self.decoder.get_or_insert_with(|| {
+            let (jobs, input) = flume::bounded::<Vec<u8>>(1);
+            let results = results.clone();
+            std::thread::spawn(move || {
+                while let Ok(bytes) = input.recv() {
+                    if input.is_disconnected() {
+                        break;
+                    }
+                    let frame = decode(&bytes).map(Arc::new);
+                    if results.send(Sample::Decoded(token, frame)).is_err() {
+                        break;
+                    }
+                }
+            });
+            jobs
+        });
+        decoder.try_send(data).is_ok()
     }
 }
 
@@ -266,6 +323,38 @@ impl Session {
         let extend = matches!(action, Action::ExtendWindow(_));
         let for_app = matches!(action, Action::OfferToApp(_));
         match action {
+            Action::MoveWindow(id, target)
+                if cfg!(windows)
+                    && self.list.is_none()
+                    && target.kind == Kind::Screen
+                    && target.key != "default"
+                    && self.view.sources.contains(&target) =>
+            {
+                let Some(i) = self.position(&id) else { return };
+                let channel = &self.channels[i];
+                let Some(source) = channel
+                    .local
+                    .as_ref()
+                    .filter(|s| s.kind == Kind::Window && channel.stream.live)
+                else {
+                    return;
+                };
+                match native::Worker::move_window(source, &target, self.samples.clone()) {
+                    Ok(worker) => {
+                        self.list = Some((worker, Instant::now()));
+                        self.view.listing = true;
+                        self.notice(None);
+                    }
+                    Err(_) => self.notice(Some(Notice::Device)),
+                }
+            }
+            Action::Quality(quality) => {
+                self.view.quality = quality;
+                for channel in &mut self.channels {
+                    channel.adjust_video(quality, false, true);
+                }
+                self.dirty = true;
+            }
             Action::RefreshOutputs
                 if self.list.is_none()
                     && self
@@ -440,6 +529,7 @@ impl Session {
                 c.worker = Some(worker);
                 c.stream.live = true;
                 c.seen = Instant::now();
+                c.adjust_video(self.view.quality, false, true);
                 self.notice(None);
             }
             "media.ack" if c.stream.live => {
@@ -447,6 +537,9 @@ impl Session {
                     return;
                 };
                 c.seen = Instant::now();
+                if seq > c.acknowledged && !c.stream.kind.audio() {
+                    c.rate.ack(seq, c.seen);
+                }
                 c.acknowledged = seq.max(c.acknowledged);
             }
             "media.frame" | "media.audio" if !c.stream.sending && c.stream.live => {
@@ -492,17 +585,8 @@ impl Session {
                     if let Some(worker) = &c.worker {
                         worker.write(data);
                     }
-                } else {
-                    let Some(frame) = decode(&data) else {
-                        self.stop(i, true, Some(Notice::Invalid));
-                        return;
-                    };
-                    let frame = Arc::new(frame);
-                    if let Some(worker) = &c.worker {
-                        worker.video(frame.clone());
-                    }
-                    self.view.frame = Some(frame);
-                    self.dirty = true;
+                } else if c.enqueue_video(data, &self.samples) {
+                    return; // acknowledge when decoding finishes
                 }
                 c.ack(&self.wire);
             }
@@ -512,6 +596,27 @@ impl Session {
 
     fn sample(&mut self, sample: Sample) {
         match sample {
+            Sample::Moved(ok) => {
+                self.list = None;
+                self.view.listing = false;
+                self.notice((!ok).then_some(Notice::Device));
+            }
+            Sample::Decoded(token, frame) => {
+                let Some(i) = self.channels.iter().position(|c| c.generation == token) else {
+                    return;
+                };
+                let Some(frame) = frame else {
+                    self.stop(i, true, Some(Notice::Invalid));
+                    return;
+                };
+                let c = &mut self.channels[i];
+                if let Some(worker) = &c.worker {
+                    worker.video(frame.clone());
+                }
+                self.view.frame = Some(frame);
+                self.dirty = true;
+                c.ack(&self.wire);
+            }
             Sample::Outputs(items) => {
                 self.list = None;
                 self.view.listing = false;
@@ -577,22 +682,56 @@ impl Session {
                     self.stop(i, true, Some(issue));
                 }
             }
-            Sample::Data(id, data) => {
+            Sample::Data(id, data, captured) => {
                 let Some(i) = self.position(&id) else { return };
                 let c = &mut self.channels[i];
                 let audio = c.stream.kind.audio();
+                let control = self.mode != Mode::Home;
+                // Dropped data or acknowledgements must not stall the stream.
+                // Discard the old credit once and probe with fresh content.
+                if c.seq > c.acknowledged
+                    && c.sent
+                        .is_some_and(|at| at.elapsed() >= Duration::from_millis(750))
+                {
+                    c.acknowledged = c.seq;
+                    c.previous_video.clear();
+                    if !audio {
+                        c.rate.drop_frame();
+                    }
+                }
                 // Reserve headroom for keyboard and clipboard. No retransmission
                 // queue and at most two video frames or six audio blocks in flight.
                 if !c.stream.sending
                     || !c.stream.live
-                    || self.wire.len() >= if audio { 8 } else { 4 }
                     || (!audio
                         && !c.stream.for_app
                         && c.previous_video == data
                         && c.last_frame
                             .is_some_and(|at| at.elapsed() < Duration::from_secs(2)))
-                    || c.seq - c.acknowledged >= if audio { 6 } else { 2 }
                 {
+                    return;
+                }
+                if captured.elapsed() > Duration::from_millis(if audio { 80 } else { 150 })
+                    || self.wire.len()
+                        >= if audio {
+                            6
+                        } else if control {
+                            1
+                        } else {
+                            3
+                        }
+                    || c.seq - c.acknowledged
+                        >= if audio {
+                            6
+                        } else if control {
+                            1
+                        } else {
+                            2
+                        }
+                {
+                    if !audio {
+                        c.rate.drop_frame();
+                    }
                     return;
                 }
                 let t = if audio { "media.audio" } else { "media.frame" };
@@ -603,10 +742,17 @@ impl Session {
                     .is_ok()
                 {
                     c.seq = seq;
+                    let now = Instant::now();
+                    c.sent = Some(now);
+                    if !audio {
+                        c.rate.sent(seq, data.len(), now);
+                    }
                     if !audio && !c.stream.for_app {
                         c.previous_video = data;
                         c.last_frame = Some(Instant::now());
                     }
+                } else if !audio {
+                    c.rate.drop_frame();
                 }
             }
         }
@@ -624,6 +770,7 @@ impl Session {
         }
         for i in (0..self.channels.len()).rev() {
             let c = &mut self.channels[i];
+            self.dirty |= c.adjust_video(self.view.quality, self.mode != Mode::Home, false);
             if c.seen.elapsed()
                 >= if c.stream.live {
                     LIVE_TIMEOUT

@@ -29,8 +29,9 @@ func writeSamples(_ bytes: UnsafeRawPointer, _ count: Int) -> Int {
     return count
 }
 
-private func dimensions(_ width: Int, _ height: Int) -> (Int, Int) {
-    let scale = min(1.0, 1280.0 / Double(max(1, width)), 720.0 / Double(max(1, height)))
+private func dimensions(_ width: Int, _ height: Int, tier: Int = 2) -> (Int, Int) {
+    let scale = min(1.0, [640.0, 960.0, 1280.0][tier] / Double(max(1, width)),
+                    [360.0, 540.0, 720.0][tier] / Double(max(1, height)))
     return (max(2, Int(Double(width) * scale) & ~1), max(2, Int(Double(height) * scale) & ~1))
 }
 
@@ -42,6 +43,20 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
     let camera = AVCaptureSession()
     var stream: SCStream?
     var last: TimeInterval = 0
+    // Profile changes and sample encoding run on the same serial queue.
+    var tier = 2
+    var displayTier = 2 // main queue only, including setup before capture starts
+    var config: SCStreamConfiguration?
+    func adjust(_ next: Int) {
+        queue.async { [self] in tier = next }
+        DispatchQueue.main.async { [self] in
+            displayTier = next
+            if let cfg = config, let active = stream {
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale([3, 6, 10][next]))
+                active.updateConfiguration(cfg) { _ in }
+            }
+        }
+    }
 
     func open(_ kind: String, _ key: String) {
         if kind == "extend" {
@@ -81,7 +96,7 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
                 let cfg = SCStreamConfiguration()
                 cfg.width = size.0
                 cfg.height = size.1
-                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale([3, 6, 10][displayTier]))
                 cfg.queueDepth = 3
                 cfg.showsCursor = true
                 cfg.capturesAudio = false
@@ -89,6 +104,7 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
                 do {
                     try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
                     stream = capture
+                    config = cfg
                     capture.startCapture { error in if error != nil { exit(1) } }
                 } catch { exit(1) }
             }
@@ -134,13 +150,13 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
         guard sample.isValid, let buffer = sample.imageBuffer else { return }
         autoreleasepool {
             let image = CIImage(cvImageBuffer: buffer)
-            let (width, height) = dimensions(Int(image.extent.width), Int(image.extent.height))
+            let (width, height) = dimensions(Int(image.extent.width), Int(image.extent.height), tier: tier)
             let transform = CGAffineTransform(scaleX: CGFloat(width) / image.extent.width,
                                               y: CGFloat(height) / image.extent.height)
             let scaled = image.transformed(by: transform)
             guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return }
             let bitmap = NSBitmapImageRep(cgImage: cg)
-            for quality in [0.68, 0.35, 0.16] {
+            for quality in [[0.42, 0.55, 0.68][tier], 0.35, 0.16] {
                 if let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: quality]),
                    data.count <= 360 * 1024 {
                     packet(data)
@@ -164,7 +180,7 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         let now = ProcessInfo.processInfo.systemUptime
-        if now - last >= 0.095 {
+        if now - last >= [0.33, 0.165, 0.095][tier] {
             last = now
             send(sample)
         }
@@ -298,11 +314,13 @@ for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screens
     _ = NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: nil) { _ in exit(1) }
 }
 // Closing the parent's stdin pipe also ends a quiet or stalled capture.
+private let video = MediaVideo()
 DispatchQueue.global().async {
-    _ = FileHandle.standardInput.readData(ofLength: 1)
+    while let tier = FileHandle.standardInput.readData(ofLength: 1).first, tier <= 2 {
+        video.adjust(Int(tier))
+    }
     exit(0)
 }
-private let video = MediaVideo()
 switch kind {
 case "screen", "window", "list", "extend":
     video.open(kind, args.count > 2 ? args[2] : "default")
