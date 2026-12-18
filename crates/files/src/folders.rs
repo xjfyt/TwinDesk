@@ -6,6 +6,7 @@ mod mount;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod watch;
 
 use crate::paths;
 use anyhow::{Result, anyhow, ensure};
@@ -22,6 +23,7 @@ use std::{
 };
 use transfer::{Download, Upload};
 use uuid::Uuid;
+use watch::Watch;
 
 const MAX_ENTRIES: usize = 2048;
 const MAX_SYNC: usize = 8192;
@@ -42,6 +44,9 @@ const MAX_FILE: u64 = 1024 * 1024 * 1024;
 const MAX_TREE: u64 = 4 * MAX_FILE;
 const PAGE: usize = 96;
 const INTERVAL: Duration = Duration::from_secs(20);
+const WATCH_INTERVAL: Duration = Duration::from_secs(90);
+const FULL_INTERVAL: Duration = Duration::from_secs(300);
+const MIN_INTERVAL: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(90);
 
 fn token() -> String {
@@ -154,6 +159,8 @@ pub struct View {
     pub follow_removals: bool,
     pub mounted: bool,
     pub reused_bytes: u64,
+    pub watching: bool,
+    pub scanning: bool,
     pub sync_entries: usize,
     pub sync_limit: usize,
     pub empty_dirs: bool,
@@ -163,6 +170,7 @@ pub struct View {
 #[derive(Clone, Debug)]
 pub enum Action {
     Refresh,
+    SyncNow,
     Download { path: String, directory: PathBuf },
     Mount(bool),
     Pause(bool),
@@ -195,6 +203,8 @@ enum Message {
         dir_removals: bool,
         #[serde(default)]
         max_sync: usize,
+        #[serde(default)]
+        sync_events: bool,
     },
     #[serde(rename = "folder.list")]
     List { epoch: String },
@@ -258,12 +268,15 @@ struct Session {
     remote_sync: Option<String>,
     remote_removals: bool,
     remote_delta: bool,
+    remote_events: bool,
     caps: SyncCaps,
     full_only: bool,
     share: Listing,
     sync: Listing,
     index: Option<Index>,
+    watch: Option<Watch>,
     next_scan: Option<Instant>,
+    last_scan: Option<Instant>,
     last_full: Option<Instant>,
     snapshot: Option<BTreeMap<String, Entry>>,
     queue: VecDeque<Entry>,
@@ -308,6 +321,10 @@ impl Session {
         self.share = Listing::default();
         self.sync = Listing::default();
         self.index = None;
+        self.watch = None;
+        self.view.watching = false;
+        self.view.scanning = false;
+        self.last_scan = None;
         self.last_full = None;
         self.snapshot = None;
         self.next_scan = None;
@@ -344,6 +361,7 @@ impl Session {
             empty_dirs: sync.is_some(),
             dir_removals: sync.is_some() && self.settings.follow_removals,
             max_sync: if sync.is_some() { MAX_SYNC } else { 0 },
+            sync_events: sync.is_some(),
             sync,
         });
     }
@@ -414,8 +432,11 @@ impl Session {
                 self.advertise();
                 self.start();
             }
-            Action::Refresh if !self.view.paused => {
-                if self.settings.receive && self.view.share.is_some() {
+            Action::Refresh | Action::SyncNow if !self.view.paused => {
+                if matches!(action, Action::Refresh)
+                    && self.settings.receive
+                    && self.view.share.is_some()
+                {
                     self.unmount();
                     self.request_list();
                 }
@@ -489,6 +510,7 @@ impl Session {
                 empty_dirs,
                 dir_removals,
                 max_sync,
+                sync_events,
             } if valid_id(&epoch)
                 && epoch != self.remote
                 && sync.as_deref().is_none_or(valid_id)
@@ -501,6 +523,7 @@ impl Session {
                 self.remote_sync = sync;
                 self.remote_removals = removals;
                 self.remote_delta = block_bytes == transfer::REGION;
+                self.remote_events = sync_events;
                 self.caps = SyncCaps {
                     empty_dirs,
                     dir_removals,
@@ -513,7 +536,7 @@ impl Session {
             _ if self.remote.is_empty() || self.view.paused => {}
             Message::List { epoch } if epoch == self.epoch && self.share.scan.is_none() => {
                 if let Some(root) = self.root(false) {
-                    self.share.scan = Some(Scan::start(root.to_owned(), None, None)?);
+                    self.share.scan = Some(Scan::start(root.to_owned(), None, None, false)?);
                 }
             }
             Message::Next {
@@ -588,6 +611,12 @@ impl Session {
                         );
                         disk::validate_tree(&items, self.caps.limit())?;
                         self.snapshot = Some(items);
+                        // Answer a new inventory without waiting for our own
+                        // periodic check. An outstanding scan already serves
+                        // as the reply, so two idle peers never echo pages.
+                        if self.remote_events && !self.sync.requested && self.sync.scan.is_none() {
+                            self.scan_soon(Instant::now());
+                        }
                     } else {
                         self.share.requested = false;
                         self.view.entries = Arc::new(items.into_values().collect());
@@ -649,6 +678,8 @@ impl Session {
             }
             Message::Unavailable { epoch, sync } if epoch == self.remote => {
                 if sync {
+                    self.sync.requested = false;
+                    self.snapshot = None;
                     self.status("对方暂时无法读取同步目录");
                 } else {
                     self.share.requested = false;
@@ -753,6 +784,15 @@ impl Session {
         });
     }
 
+    // Coalesce bursts without postponing a manual refresh or a pending
+    // deadline. Bound the cost of both local writes and peer inventories.
+    fn scan_soon(&mut self, now: Instant) {
+        let at = self
+            .last_scan
+            .map_or(now, |last| now.max(last + MIN_INTERVAL));
+        self.next_scan = Some(self.next_scan.map_or(at, |old| old.min(at)));
+    }
+
     fn poll_scan(&mut self, sync: bool) -> Result<()> {
         let listing = if sync {
             &mut self.sync
@@ -764,11 +804,17 @@ impl Session {
         };
         listing.scan = None;
         if sync {
-            self.next_scan = Some(Instant::now() + INTERVAL);
+            self.view.scanning = false;
+            self.dirty = true;
         }
-        let mut items = match done {
-            Ok(items) => items,
+        let (mut items, watch) = match done {
+            Ok(result) => result,
             Err(error) => {
+                if sync {
+                    self.view.watching = false;
+                    self.last_full = None;
+                    self.next_scan.get_or_insert(Instant::now() + INTERVAL);
+                }
                 listing.published = Arc::default();
                 listing.next_page = None;
                 listing.requested = false;
@@ -790,6 +836,22 @@ impl Session {
         }
         listing.published = Arc::new(items);
         if sync {
+            let now = Instant::now();
+            self.last_scan = Some(now);
+            self.view.watching = watch.is_some();
+            self.watch = watch;
+            let interval = if self.view.watching {
+                WATCH_INTERVAL
+            } else {
+                INTERVAL
+            };
+            // A refresh requested while the scanner was busy must survive
+            // publication of its older result. Count a full check only on
+            // success, even if hashing a slow disk took several minutes.
+            if self.next_scan.is_none() {
+                let last = *self.last_full.get_or_insert(now);
+                self.next_scan = Some((last + FULL_INTERVAL).min(now + interval));
+            }
             self.view.sync_entries = listing.published.len();
             self.dirty = true;
             listing.requested = true;
@@ -939,6 +1001,36 @@ impl Session {
         }
     }
 
+    // Receiving a command or dropping the sender wakes us immediately.
+    // Poll only local work that has no command (a scanner, WebDAV request
+    // or transfer timeout) at the original interactive cadence.
+    fn wait(&self) -> Duration {
+        if self.down.as_ref().is_some_and(Download::checking)
+            || self.down.is_none()
+                && (!self.directories.is_empty()
+                    || !self.queue.is_empty()
+                    || !self.archive.is_empty()
+                    || !self.retire_dirs.is_empty()
+                    || self.sync.requested && self.snapshot.is_some())
+        {
+            return Duration::ZERO;
+        }
+        if self.dirty
+            || self.mount.is_some()
+            || self.up.is_some()
+            || self.down.is_some()
+            || self.share.scan.is_some()
+            || self.sync.scan.is_some()
+            || self.index.as_ref().is_some_and(Index::pending)
+        {
+            return Duration::from_millis(40);
+        }
+        let idle = Duration::from_secs(1);
+        self.next_scan.map_or(idle, |at| {
+            at.saturating_duration_since(Instant::now()).min(idle)
+        })
+    }
+
     fn step(&mut self) -> Result<()> {
         if self.read.as_ref().is_some_and(Sender::is_disconnected) {
             self.failed();
@@ -997,6 +1089,19 @@ impl Session {
         }
         self.poll_scan(false)?;
         self.poll_scan(true)?;
+        if let Some(watch) = &self.watch {
+            match watch.changed() {
+                Some(true) => self.scan_soon(Instant::now()),
+                Some(false) => {}
+                None => {
+                    self.watch = None;
+                    self.view.watching = false;
+                    self.dirty = true;
+                    let fallback = Instant::now() + INTERVAL;
+                    self.next_scan = Some(self.next_scan.map_or(fallback, |at| at.min(fallback)));
+                }
+            }
+        }
         if self.down.is_none() {
             if let Some((entry, reply)) = self.mount.as_ref().and_then(mount::Bridge::request) {
                 let temp = paths::paste_root(&std::env::temp_dir())?;
@@ -1058,6 +1163,15 @@ impl Session {
             } else if self.next_scan.is_some_and(|t| t <= Instant::now())
                 && self.sync.scan.is_none()
             {
+                // Do not replace a paginated inventory in the middle of
+                // delivery. A stalled peer cannot block retries indefinitely.
+                if self.sync.next_page.is_some()
+                    && self.last_scan.is_some_and(|last| last.elapsed() < TIMEOUT)
+                {
+                    self.next_scan = Some(Instant::now() + Duration::from_secs(1));
+                    return Ok(());
+                }
+                self.last_scan = Some(Instant::now());
                 self.next_scan = Some(Instant::now() + INTERVAL);
                 let root = self.root(true).unwrap().to_owned();
                 if self.index.is_none() {
@@ -1069,18 +1183,22 @@ impl Session {
                 }
                 let cache = if self
                     .last_full
-                    .is_some_and(|time| time.elapsed() < Duration::from_secs(300))
+                    .is_some_and(|time| time.elapsed() < FULL_INTERVAL)
                 {
                     Some(self.sync.published.clone())
                 } else {
-                    self.last_full = Some(Instant::now());
+                    self.last_full = None;
                     None
                 };
                 let caps = SyncCaps {
                     dir_removals: self.view.follow_dir_removals,
                     ..self.caps
                 };
-                self.sync.scan = Some(Scan::start(root, Some(caps), cache)?);
+                self.sync.scan = Some(Scan::start(root, Some(caps), cache, self.remote_events)?);
+                self.watch = None;
+                self.next_scan = None;
+                self.view.scanning = true;
+                self.dirty = true;
             }
         }
         // A large directory batch updates only this local baseline. Coalesce
@@ -1132,17 +1250,7 @@ pub fn run(
         if s.wire.len() > 64 {
             s.action(Action::Pause(true))?;
         }
-        let mut wait = if s.down.as_ref().is_some_and(Download::checking)
-            || s.down.is_none()
-                && (!s.directories.is_empty()
-                    || !s.queue.is_empty()
-                    || !s.archive.is_empty()
-                    || !s.retire_dirs.is_empty())
-        {
-            Duration::ZERO
-        } else {
-            Duration::from_millis(40)
-        };
+        let mut wait = s.wait();
         if let Some(msg) = s.wire.front() {
             wait = Duration::from_millis(2);
             if outgoing.len() < 4 {

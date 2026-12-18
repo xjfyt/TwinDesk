@@ -1,3 +1,5 @@
+mod prune;
+
 use super::*;
 use anyhow::Context;
 use sha2::{Digest, Sha256};
@@ -141,20 +143,40 @@ impl Stamp {
 
 #[cfg(windows)]
 fn directory_handle(path: &Path, deleting: bool) -> Result<(File, Stamp)> {
-    use std::os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    };
+    checked_handle(path, deleting, true)
+}
+
+#[cfg(windows)]
+fn checked_handle(path: &Path, deleting: bool, directory: bool) -> Result<(File, Stamp)> {
+    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     };
     let file = File::options()
         .access_mode(FILE_READ_ATTRIBUTES | if deleting { DELETE } else { 0 })
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let meta = file.metadata()?;
-    ensure!(meta.is_dir() && !paths::linked(&meta), "目录已变更");
+    ensure!(
+        !paths::linked(&meta)
+            && if directory {
+                meta.is_dir()
+            } else {
+                meta.is_file() && single(&file)?
+            },
+        "文件已更改"
+    );
+    let stamp = handle_stamp(&file)?;
+    Ok((file, stamp))
+}
+
+#[cfg(windows)]
+fn handle_stamp(file: &File) -> Result<Stamp> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let meta = file.metadata()?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the open handle and output record are live throughout this call.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -164,17 +186,17 @@ fn directory_handle(path: &Path, deleting: bool) -> Result<(File, Stamp)> {
     ensure!(id != 0 && meta.creation_time() != 0, "无法确认目录身份");
     let mut stamp = Stamp::of(&meta)?;
     stamp.identity = Some((info.dwVolumeSerialNumber, id, meta.creation_time()));
-    Ok((file, stamp))
+    Ok(stamp)
 }
 
 #[cfg(windows)]
-fn remove_confirmed(root: &Path, rel: &str, stamp: &Stamp) -> Result<()> {
+fn remove_confirmed(root: &Path, rel: &str, stamp: &Stamp, directory: bool) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
     let path = root.join(rel);
-    let (handle, actual) = directory_handle(&path, true)?;
+    let (handle, actual) = checked_handle(&path, true, directory)?;
     ensure!(&actual == stamp, "目录已变更");
     paths::check_parent(root, &path)?;
     let action = FILE_DISPOSITION_INFO { DeleteFile: true };
@@ -196,7 +218,7 @@ fn remove_confirmed(root: &Path, rel: &str, stamp: &Stamp) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn remove_confirmed(root: &Path, rel: &str, stamp: &Stamp) -> Result<()> {
+fn remove_confirmed(root: &Path, rel: &str, stamp: &Stamp, directory: bool) -> Result<()> {
     use libc::{O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY};
     use std::{
         ffi::CString,
@@ -210,19 +232,30 @@ fn remove_confirmed(root: &Path, rel: &str, stamp: &Stamp) -> Result<()> {
     let mut parts = rel.split('/').peekable();
     while let Some(part) = parts.next() {
         let name = CString::new(part)?;
+        let open = if !directory && parts.peek().is_none() {
+            O_CLOEXEC | O_NOFOLLOW | O_RDONLY | libc::O_NONBLOCK
+        } else {
+            flags
+        };
         // SAFETY: a single live component relative to an owned directory fd.
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), open) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         // SAFETY: openat returned a fresh descriptor, owned solely by child.
         let child = unsafe { File::from_raw_fd(fd) };
         if parts.peek().is_none() {
-            ensure!(&Stamp::of(&child.metadata()?)? == stamp, "目录已变更");
+            let meta = child.metadata()?;
+            let remove = if directory {
+                libc::AT_REMOVEDIR
+            } else {
+                ensure!(meta.is_file() && single(&child)?, "归档文件已改变");
+                0
+            };
+            ensure!(&Stamp::of(&meta)? == stamp, "文件已更改");
             // SAFETY: parent and name are valid and held until unlinkat returns.
-            // AT_REMOVEDIR rejects files, symlinks and nonempty directories.
-            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0
-            {
+            // No link traversal. AT_REMOVEDIR additionally requires an empty directory.
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), remove) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
             return Ok(());
@@ -251,7 +284,7 @@ impl Item {
         paths::check_parent(root, &path)?;
         paths::check_root(&path)?;
         ensure!(fs::read_dir(&path)?.next().is_none(), "目录不再为空");
-        remove_confirmed(root, rel, &self.stamp)
+        remove_confirmed(root, rel, &self.stamp, true)
     }
 
     /// Never unlink a peer-named file. Move a verified local entry under an
@@ -290,10 +323,14 @@ impl Item {
         paths::check_parent(root, &path)?;
         ensure!(!self.entry.dir, "不是普通文件");
         let file = paths::open_source(&path, self.entry.size)?;
-        ensure!(
-            single(&file)? && Stamp::of(&file.metadata()?)? == self.stamp,
-            "文件已更改"
-        );
+        let stamp = Stamp::of(&file.metadata()?)?;
+        #[cfg(windows)]
+        let stamp = if self.stamp.identifiable() {
+            handle_stamp(&file)?
+        } else {
+            stamp
+        };
+        ensure!(single(&file)? && stamp == self.stamp, "文件已更改");
         Ok(file)
     }
 }
@@ -309,6 +346,7 @@ pub struct Version {
     pub archived: SystemTime,
     grant: String,
     directory: PathBuf,
+    single_path: bool,
     item: Item,
 }
 
@@ -321,8 +359,10 @@ impl Settings {
             .ok_or_else(|| anyhow!("请先选择同步目录"))?;
         paths::check_root(root)?;
         let recovery = root.join(".twindesk-recovery");
-        if !recovery.try_exists()? {
-            return Ok(Vec::new());
+        match recovery.symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
         }
         paths::check_root(&recovery)?;
         let mut versions = Vec::new();
@@ -344,6 +384,7 @@ impl Settings {
             }
             paths::check_root(&directory)?;
             let archived = meta.created().or_else(|_| meta.modified())?;
+            let (before, start) = (versions.len(), visited);
             let mut pending = vec![String::new()];
             while let Some(prefix) = pending.pop() {
                 let dir = directory.join(&prefix);
@@ -385,12 +426,30 @@ impl Settings {
                             stamp: Stamp::of(&meta)?,
                             blocks: Arc::default(),
                         };
-                        if item.open(&directory).is_err() {
-                            continue;
+                        // Unix directory metadata includes the inode and link
+                        // count. Defer opening each file until a local action.
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            if meta.nlink() != 1 {
+                                continue;
+                            }
                         }
+                        #[cfg(windows)]
+                        let item = {
+                            let Ok(file) = item.open(&directory) else {
+                                continue;
+                            };
+                            let mut item = item;
+                            if let Ok(stamp) = handle_stamp(&file) {
+                                item.stamp = stamp;
+                            }
+                            item
+                        };
                         versions.push(Version {
                             grant: self.sync_id.clone(),
                             directory: directory.clone(),
+                            single_path: false,
                             path,
                             archived,
                             bytes: meta.len(),
@@ -398,6 +457,11 @@ impl Settings {
                         });
                     }
                 }
+            }
+            // Only suggest slots matching the one-file archive layout. Count
+            // even the hidden or unsupported entries skipped by the browser.
+            if let [version] = &mut versions[before..] {
+                version.single_path = visited - start == version.path.split('/').count();
             }
         }
         versions.sort_by_key(|v| std::cmp::Reverse(v.archived));
@@ -409,6 +473,28 @@ impl Version {
     /// Never overwrite an edit, delete an archive, or follow a replaced
     /// parent. A collision restores under a distinct sibling name.
     pub fn restore_copy(&self, settings: &Settings) -> Result<PathBuf> {
+        self.copy_to(settings, None)
+    }
+
+    /// A local picker may export one version without publishing it in the
+    /// synchronized folder. The archive supplies only the checked basename.
+    pub fn export_copy(&self, settings: &Settings, destination: &Path) -> Result<PathBuf> {
+        let dir = paths::paste_root(destination)?;
+        for grant in [settings.directory(true), settings.directory(false)]
+            .into_iter()
+            .flatten()
+        {
+            let identity = root_id(grant);
+            ensure!(
+                !dir.starts_with(grant)
+                    && !identity.is_some_and(|id| dir.ancestors().any(|p| root_id(p) == Some(id))),
+                "请选择同步目录和共享目录以外的位置"
+            );
+        }
+        self.copy_to(settings, Some(&dir))
+    }
+
+    fn checked_root<'a>(&self, settings: &'a Settings) -> Result<&'a Path> {
         let root = settings
             .sync
             .as_deref()
@@ -420,29 +506,39 @@ impl Version {
         );
         paths::check_root(root)?;
         paths::check_parent(root, &self.directory)?;
+        Ok(root)
+    }
+
+    fn copy_to(&self, settings: &Settings, destination: Option<&Path>) -> Result<PathBuf> {
+        let root = self.checked_root(settings)?;
         let mut input = self.item.open(&self.directory)?;
-        let mut temp = NamedTempFile::new_in(root)?;
+        let output = destination.unwrap_or(root);
+        let identity = root_id(output);
+        paths::check_root(output)?;
+        let mut temp = NamedTempFile::new_in(output)?;
         let bytes = std::io::copy(
             &mut input.by_ref().take(self.item.entry.size + 1),
             &mut temp,
         )?;
         ensure!(bytes == self.item.entry.size, "归档文件已改变");
         temp.as_file().sync_all()?;
+        paths::check_parent(root, &self.directory)?;
         self.item.open(&self.directory)?;
         let rel = paths::relative(&self.item.entry.path).ok_or_else(|| anyhow!("无效归档名称"))?;
-        let mut parent = root.to_owned();
-        for part in rel.parent().unwrap() {
-            parent.push(part);
-            paths::check_parent(root, &parent)?;
-            match fs::create_dir(&parent) {
-                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
-                _ => {}
-            }
-            paths::check_root(&parent)?;
+        let mut parent = output.to_owned();
+        if destination.is_none()
+            && let Some((prefix, _)) = self.item.entry.path.rsplit_once('/')
+        {
+            ensure_folder(root, prefix)?;
+            parent.push(rel.parent().unwrap());
         }
         let name = Path::new(rel.file_name().unwrap());
         let target = paths::Tree::default().target(&parent, name, &Default::default())?;
-        paths::check_parent(root, &target)?;
+        paths::check_parent(output, &target)?;
+        ensure!(
+            identity.is_none() || identity == root_id(output),
+            "恢复位置已改变"
+        );
         temp.persist_noclobber(&target)?;
         Ok(target)
     }
@@ -450,8 +546,10 @@ impl Version {
 
 /// Hash outside the router and check cancellation at each I/O boundary.
 /// A failed walk never publishes a partial inventory.
+type Inventory = (Catalog, Option<Watch>);
+
 pub(super) struct Scan {
-    rx: Option<Receiver<Result<Catalog>>>,
+    rx: Option<Receiver<Result<Inventory>>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -460,12 +558,17 @@ impl Scan {
         root: PathBuf,
         sync: Option<SyncCaps>,
         cache: Option<Arc<Catalog>>,
+        monitor: bool,
     ) -> Result<Self> {
         let (tx, rx) = flume::bounded(1);
         let handle = thread::Builder::new()
             .name("folder-inventory".into())
             .spawn(move || {
-                let result = walk(&root, sync, cache.as_deref(), || !tx.is_disconnected());
+                let mut watch = if monitor { Watch::new(&root) } else { None };
+                let result = walk(&root, sync, cache.as_deref(), &mut watch, || {
+                    !tx.is_disconnected()
+                })
+                .map(|items| (items, watch));
                 let _ = tx.try_send(result);
             })?;
         Ok(Self {
@@ -474,7 +577,7 @@ impl Scan {
         })
     }
 
-    pub fn poll(&self) -> Option<Result<Catalog>> {
+    pub fn poll(&self) -> Option<Result<Inventory>> {
         match self.rx.as_ref()?.try_recv() {
             Ok(result) => Some(result),
             Err(flume::TryRecvError::Disconnected) => Some(Err(anyhow!("目录扫描中止"))),
@@ -496,6 +599,7 @@ fn walk(
     root: &Path,
     caps: Option<SyncCaps>,
     cache: Option<&Catalog>,
+    watch: &mut Option<Watch>,
     active: impl Fn() -> bool,
 ) -> Result<Catalog> {
     let sync = caps.is_some();
@@ -508,6 +612,9 @@ fn walk(
     while let Some(prefix) = stack.pop() {
         let dir = root.join(&prefix);
         paths::check_parent(root, &dir.join("child"))?;
+        if watch.as_mut().is_some_and(|w| !w.visit(&dir)) {
+            *watch = None;
+        }
         let mut children = fs::read_dir(&dir).context("无法读取所选目录")?.peekable();
         if !prefix.is_empty() && caps.is_some_and(|c| c.empty_dirs) && children.peek().is_none() {
             ensure!(catalog.len() < limit, "目录超过 {limit} 项");
@@ -857,6 +964,10 @@ impl Index {
     fn changed(&mut self) {
         self.dirty.get_or_insert_with(Instant::now);
         self.changes += 1;
+    }
+
+    pub fn pending(&self) -> bool {
+        self.dirty.is_some()
     }
 
     pub fn flush_due(&mut self) -> Result<()> {

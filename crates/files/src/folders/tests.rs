@@ -59,7 +59,13 @@ impl Pair {
                     self.chunks += usize::from(frame["t"] == "folder.chunk");
                     self.reused += usize::from(frame["t"] == "folder.reuse");
                     if self.legacy && frame["t"] == "folder.hello" {
-                        for field in ["block_bytes", "max_sync", "empty_dirs", "dir_removals"] {
+                        for field in [
+                            "block_bytes",
+                            "max_sync",
+                            "empty_dirs",
+                            "dir_removals",
+                            "sync_events",
+                        ] {
                             frame.as_object_mut().unwrap().remove(field);
                         }
                     }
@@ -115,6 +121,8 @@ fn empty_directories_are_negotiated_paged_and_never_replace_files() {
         l.sync_status.contains("完成")
             && r.sync_status.contains("完成")
             && !l.empty_dirs
+            && !l.watching
+            && !r.watching
             && r.sync_limit == MAX_ENTRIES
     });
     old.stop();
@@ -279,10 +287,10 @@ fn directory_proposal_checks_both_tokens_and_revalidates_before_removal() {
         dir_removals: true,
         large: false,
     };
-    let scan = Scan::start(root.clone(), Some(caps), None).unwrap();
+    let scan = Scan::start(root.clone(), Some(caps), None, false).unwrap();
     let mut items = loop {
         if let Some(result) = scan.poll() {
-            break result.unwrap();
+            break result.unwrap().0;
         }
         thread::yield_now();
     };
@@ -718,10 +726,10 @@ fn links_neither_advertised_nor_followed_at_publication() {
     fs::write(outside.path().join("secret"), "secret").unwrap();
     fs::hard_link(outside.path().join("secret"), root.join("hard")).unwrap();
     symlink(outside.path(), root.join("escape")).unwrap();
-    let scan = Scan::start(root.clone(), None, None).unwrap();
+    let scan = Scan::start(root.clone(), None, None, false).unwrap();
     loop {
         if let Some(items) = scan.poll() {
-            assert!(items.unwrap().is_empty());
+            assert!(items.unwrap().0.is_empty());
             break;
         }
         thread::yield_now();
@@ -739,4 +747,217 @@ fn links_neither_advertised_nor_followed_at_publication() {
     down.finish(hash).unwrap();
     assert!(down.publish().is_err());
     assert!(!outside.path().join("new").exists());
+}
+
+#[test]
+fn archived_copy_can_be_exported_without_publishing_or_overwriting() {
+    let root = tempdir().unwrap();
+    let sync = root.path().join("sync");
+    let share = root.path().join("share");
+    let local = root.path().join("local");
+    let slot = sync.join(".twindesk-recovery").join(token());
+    fs::create_dir_all(slot.join("nested")).unwrap();
+    fs::create_dir(&share).unwrap();
+    fs::create_dir(&local).unwrap();
+    let file = slot.join("nested/report.txt");
+    fs::write(&file, "archived").unwrap();
+    let mut settings = grant("peer", &sync, true);
+    settings.select("peer", false, share.clone()).unwrap();
+    let version = settings.versions().unwrap().pop().unwrap();
+    assert!(version.export_copy(&settings, &slot).is_err());
+    assert!(version.export_copy(&settings, &share).is_err());
+    let original = local.join("report.txt");
+    fs::write(&original, "existing").unwrap();
+    let exported = version.export_copy(&settings, &local).unwrap();
+    assert_eq!(exported.parent().unwrap(), local.canonicalize().unwrap());
+    assert_eq!(fs::read(&exported).unwrap(), b"archived");
+    assert_eq!(fs::read(&original).unwrap(), b"existing");
+    assert!(!sync.join("nested").exists());
+    let restored = version.restore_copy(&settings).unwrap();
+    assert_eq!(fs::read(restored).unwrap(), b"archived");
+    assert_eq!(fs::read(&file).unwrap(), b"archived");
+    settings.select("peer", true, sync).unwrap();
+    assert!(version.export_copy(&settings, &local).is_err());
+    assert_eq!(fs::read_dir(local).unwrap().count(), 2);
+}
+
+#[test]
+fn idle_folder_worker_respects_deadlines_and_pending_work() {
+    let mut session = Session::default();
+    assert_eq!(session.wait(), Duration::from_secs(1));
+    session.next_scan = Some(Instant::now() + Duration::from_millis(100));
+    assert!(session.wait() <= Duration::from_millis(100));
+    session.next_scan = Some(Instant::now());
+    assert_eq!(session.wait(), Duration::ZERO);
+    session.next_scan = None;
+    session.sync.requested = true;
+    session.snapshot = Some(BTreeMap::new());
+    assert_eq!(session.wait(), Duration::ZERO);
+}
+
+#[test]
+fn scheduled_checks_merge_events_without_losing_manual_refresh() {
+    let now = Instant::now();
+    let mut session = Session {
+        last_scan: Some(now),
+        next_scan: Some(now + WATCH_INTERVAL),
+        ..Default::default()
+    };
+    session.scan_soon(now);
+    session.scan_soon(now + Duration::from_secs(1));
+    assert_eq!(session.next_scan, Some(now + MIN_INTERVAL));
+    session.next_scan = Some(now);
+    session.scan_soon(now + MIN_INTERVAL);
+    assert_eq!(session.next_scan, Some(now));
+}
+
+#[test]
+fn sync_now_and_resume_rediscover_local_changes() {
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (l, r) = (left.path(), right.path());
+    let (a, b) = (grant("right", l, true), grant("left", r, true));
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|x, y| [x, y].iter().all(|v| v.sync_status.contains("完成")));
+    fs::write(l.join("restored"), "one").unwrap();
+    pair.a.send(Command::Act(Action::SyncNow)).unwrap();
+    pair.until(|_, _| r.join("restored").is_file());
+    pair.a.send(Command::Act(Action::Pause(true))).unwrap();
+    pair.until(|x, y| x.paused && !x.watching && y.sync_status.contains("等待"));
+    fs::write(l.join("changed"), "two").unwrap();
+    pair.a.send(Command::Act(Action::Pause(false))).unwrap();
+    pair.until(|_, _| r.join("changed").is_file());
+    pair.stop();
+    assert_eq!(fs::read(r.join("restored")).unwrap(), b"one");
+    assert_eq!(fs::read(r.join("changed")).unwrap(), b"two");
+}
+
+#[test]
+fn watched_nested_changes_trigger_inventory_before_periodic_check() {
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (l, r) = (left.path(), right.path());
+    fs::create_dir(l.join("nested")).unwrap();
+    fs::create_dir(r.join("nested")).unwrap();
+    let (a, b) = (grant("right", l, true), grant("left", r, true));
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|x, y| [x, y].iter().all(|v| v.sync_status.contains("完成")));
+    fs::write(l.join("nested/report"), "updated").unwrap();
+    pair.until(|_, _| r.join("nested/report").is_file());
+    pair.stop();
+    assert_eq!(fs::read(r.join("nested/report")).unwrap(), b"updated");
+}
+
+#[test]
+fn refresh_during_scan_keeps_a_full_check_pending_without_refreshing_share() {
+    let root = tempdir().unwrap();
+    let mut session = Session {
+        settings: grant("right", root.path(), true).effective(true, true),
+        view: View {
+            peer_id: "right".into(),
+            ..Default::default()
+        },
+        remote_sync: Some(token()),
+        ..Default::default()
+    };
+    session.start();
+    session.step().unwrap();
+    assert!(session.sync.scan.is_some());
+    session.view.share = Some("shared".into());
+    session.action(Action::SyncNow).unwrap();
+    assert!(!session.share.requested);
+    let start = Instant::now();
+    while session.sync.scan.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        session.poll_scan(true).unwrap();
+        thread::yield_now();
+    }
+    assert!(session.last_full.is_none());
+    assert!(session.next_scan.is_some_and(|at| at <= Instant::now()));
+    assert!(!session.view.watching);
+    session.wire.clear();
+    session.step().unwrap();
+    while session.sync.scan.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        session.poll_scan(true).unwrap();
+        thread::yield_now();
+    }
+    assert_eq!(session.next_scan, session.last_full.map(|t| t + INTERVAL));
+}
+
+#[test]
+fn cleanup_preserves_the_latest_archive_and_live_files() {
+    let root = tempdir().unwrap();
+    let settings = grant("peer", root.path(), true);
+    let recovery = root.path().join(".twindesk-recovery");
+    let first = recovery.join(token());
+    let latest = recovery.join(token());
+    let relative = "docs/report";
+    for (base, contents) in [
+        (root.path(), "live"),
+        (first.as_path(), "old"),
+        (latest.as_path(), "newer"),
+    ] {
+        fs::create_dir_all(base.join("docs")).unwrap();
+        fs::write(base.join(relative), contents).unwrap();
+    }
+    let mut versions = settings.versions().unwrap();
+    versions.sort_by_key(|v| v.bytes);
+    let mut old = versions.remove(0);
+    let keep = versions.remove(0);
+    old.archived = std::time::UNIX_EPOCH;
+    assert!(keep.prune_older(&settings, &old).is_err());
+    assert!(
+        old.prune_older(&grant("peer", root.path(), true), &keep)
+            .is_err()
+    );
+    fs::write(first.join("note"), "manual").unwrap();
+    assert!(old.prune_older(&settings, &keep).is_err());
+    fs::remove_file(first.join("note")).unwrap();
+    old.prune_older(&settings, &keep).unwrap();
+    assert!(!first.exists());
+    assert_eq!(fs::read(latest.join(relative)).unwrap(), b"newer");
+    assert_eq!(fs::read(root.path().join(relative)).unwrap(), b"live");
+    assert!(old.prune_older(&settings, &keep).is_err());
+}
+
+#[test]
+fn cleanup_rejects_stale_candidates_and_missing_keepers() {
+    let root = tempdir().unwrap();
+    let settings = grant("peer", root.path(), true);
+    let recovery = root.path().join(".twindesk-recovery");
+    let first = recovery.join(token());
+    let last = recovery.join(token());
+    for (slot, data) in [(&first, "old"), (&last, "latest")] {
+        fs::create_dir_all(slot.join("docs")).unwrap();
+        fs::write(slot.join("docs/file"), data).unwrap();
+    }
+    let mut versions = settings.versions().unwrap();
+    versions.sort_by_key(|v| v.bytes);
+    let mut old = versions.remove(0);
+    let keep = versions.remove(0);
+    old.archived = std::time::UNIX_EPOCH;
+    fs::rename(last.join("docs/file"), last.join("docs/stashed")).unwrap();
+    assert!(old.prune_older(&settings, &keep).is_err());
+    assert!(first.join("docs/file").is_file());
+    fs::rename(last.join("docs/stashed"), last.join("docs/file")).unwrap();
+    let keep = settings
+        .versions()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.bytes == 6)
+        .unwrap();
+    fs::remove_file(first.join("docs/file")).unwrap();
+    fs::write(first.join("docs/file"), "new").unwrap();
+    assert!(old.prune_older(&settings, &keep).is_err());
+    assert_eq!(fs::read(first.join("docs/file")).unwrap(), b"new");
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("file"), "outside").unwrap();
+        fs::remove_file(first.join("docs/file")).unwrap();
+        fs::remove_dir(first.join("docs")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), first.join("docs")).unwrap();
+        assert!(old.prune_older(&settings, &keep).is_err());
+        assert_eq!(fs::read(outside.path().join("file")).unwrap(), b"outside");
+        assert_eq!(settings.versions().unwrap().len(), 1);
+    }
 }

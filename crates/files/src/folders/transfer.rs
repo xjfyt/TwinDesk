@@ -23,6 +23,7 @@ pub(super) struct Upload {
     seq: u64,
     acked: u64,
     same: Vec<bool>,
+    scratch: Vec<u8>,
     hash: Sha256,
     remaining: u64,
 }
@@ -39,6 +40,7 @@ impl Upload {
             seq: 0,
             acked: 0,
             same: Vec::new(),
+            scratch: Vec::new(),
             hash: Sha256::new(),
             remaining: item.entry.size,
         })
@@ -88,11 +90,17 @@ impl Upload {
             && self.remaining >= REGION as u64
             && self.same.get(offset as usize / REGION) == Some(&true);
         let len = if same { REGION } else { BLOCK };
-        let mut buf = vec![0; self.remaining.min(len as u64) as usize];
-        self.file.read_exact(&mut buf)?;
-        self.hash.update(&buf);
+        let n = self.remaining.min(len as u64) as usize;
+        // Grow at most to one reuse region, even if the peer alternates
+        // ordinary chunks and references. Never send an old buffer tail.
+        if self.scratch.len() < n {
+            self.scratch.resize(n, 0);
+        }
+        let buf = &mut self.scratch[..n];
+        self.file.read_exact(buf)?;
+        self.hash.update(&*buf);
         self.seq += 1;
-        self.remaining -= buf.len() as u64;
+        self.remaining -= n as u64;
         if same {
             return Ok(Message::Reuse { id, seq });
         }
@@ -121,6 +129,7 @@ pub(super) struct Download {
     pub reused: u64,
     pub keep_versions: bool,
     backup: Option<NamedTempFile>,
+    scratch: Vec<u8>,
 }
 
 impl Download {
@@ -149,6 +158,7 @@ impl Download {
             reused: 0,
             keep_versions: false,
             backup: None,
+            scratch: Vec::new(),
         })
     }
 
@@ -188,21 +198,24 @@ impl Download {
             .basis
             .as_mut()
             .ok_or_else(|| anyhow!("未协商增量同步"))?;
-        let mut buf = vec![0; REGION];
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.resize(REGION, 0);
         basis.seek(SeekFrom::Start(offset))?;
         basis.read_exact(&mut buf)?;
         let actual: [u8; 32] = Sha256::digest(&buf).into();
         ensure!(actual == *expected, "本机基准文件已改变");
         self.append(&buf)?;
+        self.scratch = buf;
         self.reused += REGION as u64;
         Ok(())
     }
 
     pub fn write(&mut self, seq: u64, data: String) -> Result<()> {
         ensure!(!self.finished && self.seq == seq && data.len() <= BLOCK.div_ceil(3) * 4);
-        let bytes = STANDARD.decode_to_vec(data)?;
+        let mut encoded = data.into_bytes();
+        let bytes = STANDARD.decode_inplace(&mut encoded)?;
         ensure!(!bytes.is_empty() && bytes.len() == self.remaining.min(BLOCK as u64) as usize);
-        self.append(&bytes)
+        self.append(bytes)
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
@@ -253,18 +266,19 @@ impl Download {
     pub fn ready(&mut self) -> bool {
         if let Some((file, remaining, hash)) = &mut self.check {
             let n = (*remaining).min(256 * 1024) as usize;
-            let mut buf = vec![0; n];
-            if file.read_exact(&mut buf).is_err()
+            self.scratch.resize(n, 0);
+            let buf = &mut self.scratch;
+            if file.read_exact(buf).is_err()
                 || self
                     .backup
                     .as_mut()
-                    .is_some_and(|backup| backup.write_all(&buf).is_err())
+                    .is_some_and(|backup| backup.write_all(buf).is_err())
             {
                 self.local.as_mut().unwrap().entry.changed = true;
                 self.check = None;
                 return true;
             }
-            hash.update(&buf);
+            hash.update(buf);
             *remaining -= n as u64;
             self.at = Instant::now();
             if *remaining != 0 {
