@@ -27,6 +27,8 @@ pub enum Command {
     /// the system clipboard, like an ordinary copy.
     SetFiles(Vec<PathBuf>, u64, std::sync::Weak<()>),
     Recent(recent::Action),
+    #[cfg(windows)]
+    Recall(u64, u64, Sender<Result<u64, &'static str>>),
 }
 
 pub enum Event {
@@ -65,6 +67,23 @@ pub fn sequence() -> Option<u64> {
     {
         None
     }
+}
+
+/// Publish an explicitly received selection with the same private OS
+/// formats as automatic file copies. Recheck the foreground app and the
+/// original clipboard sequence at the point of publication.
+#[cfg(any(target_os = "macos", windows))]
+pub fn publish_files(
+    paths: Vec<PathBuf>,
+    expected: u64,
+    allowed: impl FnOnce() -> bool,
+) -> Result<Option<u64>, &'static str> {
+    platform::write(Item::Files(paths), true, || {
+        if !allowed() || platform::sequence() != Some(expected) {
+            return Err("前台应用、剪贴板或连接已改变，未自动粘贴");
+        }
+        Ok(())
+    })
 }
 
 pub fn run(

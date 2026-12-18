@@ -97,6 +97,14 @@ struct Pending {
     trigger: Trigger,
 }
 
+struct PendingFiles {
+    paths: Vec<PathBuf>,
+    expected: u64,
+    live: std::sync::Weak<()>,
+    started: Instant,
+    next: Instant,
+}
+
 struct Session {
     settings: Settings,
     commands: Receiver<Command>,
@@ -116,6 +124,7 @@ struct Session {
     echo: Option<(u64, Instant)>,
     incoming: Option<Incoming>,
     outgoing: Option<Pending>,
+    files: Option<PendingFiles>,
 }
 
 impl Session {
@@ -132,6 +141,9 @@ impl Session {
     }
 
     fn restrict(&mut self) {
+        if !self.receives() || !self.settings.receive_files {
+            self.files = None;
+        }
         if !self.receives() {
             self.request_due = false;
         }
@@ -423,6 +435,7 @@ impl Session {
     }
 
     fn private_write(&mut self, signature: u64, sequence: Option<u64>) {
+        self.files = None;
         self.echo = Some((signature, Instant::now()));
         self.local = Local::at(sequence);
         self.local.offered = true;
@@ -524,8 +537,39 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn recall(
+        &mut self,
+        id: u64,
+        expected: u64,
+        reply: &Sender<ClipResult<u64>>,
+    ) -> ClipResult<u64> {
+        let item = self.history.item(id)?;
+        let signature = item.fingerprint(&self.key);
+        let sequence = platform::write(item, true, || {
+            if !self.settings.enabled
+                || self.commands.is_disconnected()
+                || self.tx.is_disconnected()
+                || reply.is_disconnected()
+                || platform::sequence() != Some(expected)
+            {
+                return Err("剪贴板或连接已改变，请重新选择记录");
+            }
+            Ok(())
+        })?;
+        self.latest.copied(now_ms());
+        self.private_write(signature, sequence);
+        self.changed_due = true;
+        sequence.ok_or(WRITE_FAILED)
+    }
+
     fn command(&mut self, command: Command) -> ClipResult<()> {
         match command {
+            #[cfg(windows)]
+            Command::Recall(id, expected, reply) => {
+                let result = self.recall(id, expected, &reply);
+                let _ = reply.try_send(result);
+            }
             Command::Settings(settings) => self.configure(settings),
             Command::Wire(m) => self.wire(m)?,
             Command::Switch => self.switch(),
@@ -549,34 +593,54 @@ impl Session {
                 {
                     return Ok(());
                 }
-                let item = Item::Files(paths);
-                let signature = item.fingerprint(&self.key);
-                // Check the grant again after conversion, under the OS clipboard lock.
-                let result = platform::write(item, true, || {
-                    if self.commands.is_disconnected()
-                        || self.tx.is_disconnected()
-                        || live.upgrade().is_none()
-                        || platform::sequence() != Some(expected)
-                    {
-                        return Err("剪贴板文件已失效");
-                    }
-                    Ok(())
+                let now = Instant::now();
+                self.files = Some(PendingFiles {
+                    paths,
+                    expected,
+                    live,
+                    started: now,
+                    next: now,
                 });
-                let message = match result {
-                    Ok(sequence) => {
-                        self.latest.copied(now_ms());
-                        self.private_write(signature, sequence);
-                        "已接收对方的剪贴板文件，可直接粘贴"
-                    }
-                    Err(error) => error,
-                };
-                let _ = self.events.try_send(Event::FileStatus(message.into()));
             }
         }
         Ok(())
     }
 
+    // Some apps briefly keep the OS clipboard locked after a copy. Retry
+    // publication only, never re-request the batch or issue extra pastes.
+    fn publish_files(&mut self) {
+        let Some(mut pending) = self.files.take_if(|f| f.next <= Instant::now()) else {
+            return;
+        };
+        if self.local.sequence != Some(pending.expected) || pending.live.upgrade().is_none() {
+            return;
+        }
+        let result = crate::publish_files(pending.paths.clone(), pending.expected, || {
+            !self.commands.is_disconnected()
+                && !self.tx.is_disconnected()
+                && pending.live.upgrade().is_some()
+        });
+        let message = match result {
+            Ok(sequence) => {
+                self.latest.copied(now_ms());
+                self.private_write(self.key.hash_one(&pending.paths), sequence);
+                "已接收对方的剪贴板文件，可直接粘贴"
+            }
+            Err(WRITE_FAILED)
+                if pending.started.elapsed() < Duration::from_secs(1)
+                    && platform::sequence() == Some(pending.expected) =>
+            {
+                pending.next = Instant::now() + POLL;
+                self.files = Some(pending);
+                return;
+            }
+            Err(error) => error,
+        };
+        let _ = self.events.try_send(Event::FileStatus(message.into()));
+    }
+
     fn pump(&mut self) {
+        self.publish_files();
         if self.policy_due {
             let accept = self.receives();
             let policy = json!({"t":"clip.policy", "accept":accept, "images":accept && self.settings.pictures, "files":accept && self.settings.receive_files, "queue":false});
@@ -714,6 +778,7 @@ pub fn run(
         echo: None,
         incoming: None,
         outgoing: None,
+        files: None,
     }
     .process();
     Ok(())
@@ -752,6 +817,7 @@ mod tests {
             latest: Latest::new("here".into()),
             recent: VecDeque::new(),
             history: History::default(),
+            files: None,
             key: RandomState::new(),
             echo: None,
             incoming: None,

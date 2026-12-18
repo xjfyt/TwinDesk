@@ -11,7 +11,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(windows)]
-mod windows;
+pub(super) mod windows;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(any(target_os = "macos", windows))]

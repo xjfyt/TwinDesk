@@ -12,7 +12,7 @@ use winreg::{
     enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE},
 };
 
-pub(super) fn hwnd(window: &Window) -> Option<HWND> {
+pub(crate) fn hwnd(window: &Window) -> Option<HWND> {
     // Window::window_handle() is GPUI's own, different handle.
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
@@ -26,7 +26,7 @@ pub(super) fn hide(window: &Window) -> bool {
     hwnd(window).is_some_and(|hwnd| unsafe { ShowWindowAsync(hwnd, SW_HIDE) != 0 })
 }
 
-pub(super) fn show(hwnd: HWND) {
+pub(crate) fn show(hwnd: HWND) {
     // SAFETY: the tray handler calls this on the GUI thread immediately
     // after resolving the live GPUI window, outside GPUI's App borrow.
     unsafe {

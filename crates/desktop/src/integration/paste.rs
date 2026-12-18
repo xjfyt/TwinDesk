@@ -14,7 +14,10 @@ use std::{
 };
 use twindesk_runtime::Action;
 
-const TIMEOUT: Duration = Duration::from_secs(120);
+// A receipt can cover many files. The receiving worker already cancels
+// idle transfers after 120 seconds. Keep checking the foreground grant
+// while an active large transfer needs longer.
+const TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CHANGED: &str = "前台应用、剪贴板或连接已改变，未自动粘贴";
 
 #[derive(PartialEq, Clone, Copy)]
@@ -193,35 +196,79 @@ impl Desktop {
                 let _ = fs::remove_dir(root);
                 return;
             }
-            let paths = tokio::select! {
-                result = rx.recv_async() => result.ok(),
-                _ = cx.background_executor().timer(TIMEOUT.saturating_sub(started.elapsed())) => None,
+            let mut target_unchanged = true;
+            let paths = loop {
+                if started.elapsed() >= TIMEOUT {
+                    break None;
+                }
+                tokio::select! {
+                    result = rx.recv_async() => break result.ok(),
+                    _ = cx.background_executor().timer(Duration::from_millis(400)) => {
+                        // Even if focus returns before the transfer completes,
+                        // a task switch revokes this one-shot automatic paste.
+                        target_unchanged &= platform::target() == Some(target);
+                    }
+                }
             };
             // Let the user release the shortcut before issuing ordinary paste.
             let remaining = Duration::from_millis(300).saturating_sub(started.elapsed());
             cx.background_executor().timer(remaining).await;
-            let paths = cx.background_executor().spawn(async move {
-                paths.filter(|paths| valid_receipt(&root, count, paths))
-            }).await;
-            let _ = this.update(cx, |app, cx| {
-                let Some(paste) = app.integration.paste.take_if(|p| p.started == started) else {
-                    return;
-                };
-                let view = app.runtime.snapshot();
-                if !allowed(&view, paste.session)
-                    || paste.directory != view.settings.directory
-                    || platform::target() != Some(target)
-                {
-                    app.message = CHANGED.into();
-                } else if let Some(paths) = paths && started.elapsed() < TIMEOUT {
-                    if let Err(e) = platform::paste(target, &paths) {
-                        app.message = e.into();
+            let paths = cx
+                .background_executor()
+                .spawn(async move {
+                    let valid = paths.filter(|paths| valid_receipt(&root, count, paths));
+                    if valid.is_none() {
+                        let _ = fs::remove_dir(&root);
                     }
-                } else {
-                    app.message = "未及时确认全部文件，已停止自动粘贴。请检查接收文件夹。".into();
+                    valid
+                })
+                .await;
+            for attempt in 0..=4 {
+                let retry = this.update(cx, |app, cx| {
+                    let Some(paste) = app
+                        .integration
+                        .paste
+                        .as_ref()
+                        .filter(|p| p.started == started)
+                    else {
+                        return false;
+                    };
+                    let view = app.runtime.snapshot();
+                    if !target_unchanged
+                        || !allowed(&view, paste.session)
+                        || paste.directory != view.settings.directory
+                        || platform::target() != Some(target)
+                    {
+                        app.message = CHANGED.into();
+                    } else if let Some(paths) = &paths
+                        && started.elapsed() < TIMEOUT
+                    {
+                        match platform::paste(target, paths.clone()) {
+                            // Only retry before publication. Never repeat a
+                            // synthetic paste, even when a key event failed.
+                            Err("无法写入系统剪贴板")
+                                if attempt < 4 && platform::target() == Some(target) =>
+                            {
+                                return true;
+                            }
+                            Err(e) => app.message = e.into(),
+                            Ok(()) => {}
+                        }
+                    } else {
+                        app.message =
+                            "未及时确认全部文件，已停止自动粘贴。请检查接收文件夹。".into();
+                    }
+                    app.integration.paste = None;
+                    cx.notify();
+                    false
+                });
+                if !matches!(retry, Ok(true)) {
+                    break;
                 }
-                cx.notify();
-            });
+                cx.background_executor()
+                    .timer(Duration::from_millis(125))
+                    .await;
+            }
         })
         .detach();
     }

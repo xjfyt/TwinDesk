@@ -52,36 +52,16 @@ pub(super) fn target() -> Option<Target> {
     })
 }
 
-pub(super) fn paste(expected: Target, paths: &[PathBuf]) -> Result<(), &'static str> {
-    const FAILED: &str = "文件已保存，无法写入系统剪贴板";
+pub(super) fn paste(expected: Target, paths: Vec<PathBuf>) -> Result<(), &'static str> {
     const MANUAL: &str = "文件已复制。请手动粘贴，或在系统设置中允许 TwinDesk 使用辅助功能。";
-    // Construct file URLs directly, never a command, script or text selection.
+    let sequence =
+        twindesk_runtime::publish_files(paths, expected.sequence, || target() == Some(expected))?
+            .ok_or(MANUAL)?;
     autoreleasepool(|_| unsafe {
-        let files: *mut AnyObject = msg_send![class!(NSMutableArray), array];
-        for path in paths {
-            let name = NSString::from_str(path.to_str().ok_or(FAILED)?);
-            let url: *mut AnyObject =
-                msg_send![class!(NSURL), fileURLWithPath: &*name, isDirectory: false];
-            if url.is_null() {
-                return Err(FAILED);
-            }
-            let _: () = msg_send![files, addObject: url];
-        }
-        if target() != Some(expected) {
-            return Err("应用或剪贴板已改变，文件仅保存到本机");
-        }
-        let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
-        // NSPasteboardContentsCurrentHostOnly: don't publish to Universal Clipboard.
-        let _: isize = msg_send![pb, prepareForNewContentsWithOptions: 1usize];
-        let ok: bool = msg_send![pb, writeObjects: files];
-        if !ok {
-            return Err(FAILED);
-        }
-        let sequence: isize = msg_send![pb, changeCount];
         if AXIsProcessTrusted() == 0
             || target()
                 != Some(Target {
-                    sequence: sequence as u64,
+                    sequence,
                     ..expected
                 })
         {

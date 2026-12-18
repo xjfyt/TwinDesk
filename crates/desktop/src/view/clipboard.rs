@@ -44,7 +44,13 @@ fn caption(entry: &Entry) -> String {
     format!("{direction} · {age} · {size}")
 }
 
-fn recent_row(entry: &Entry, dark: bool, window: &mut Window, cx: &mut Context<Desktop>) -> Div {
+fn recent_row(
+    entry: &Entry,
+    quick: bool,
+    dark: bool,
+    window: &mut Window,
+    cx: &mut Context<Desktop>,
+) -> Div {
     let id = entry.id;
     let pinned = entry.pinned;
     let copy = div()
@@ -85,6 +91,15 @@ fn recent_row(entry: &Entry, dark: bool, window: &mut Window, cx: &mut Context<D
     line()
         .gap(px(6.))
         .child(copy)
+        .when(quick && cfg!(windows), |r| {
+            #[cfg(windows)]
+            let r = r.child(
+                button(("recent-return", id as usize), "粘贴回原窗口").on_click(
+                    cx.listener(move |app, _, window, cx| app.paste_history(id, window, cx)),
+                ),
+            );
+            r
+        })
         .child(
             button(("recent-copy", id as usize), "复制")
                 .tooltip(tr("仅复制到本机"))
@@ -180,9 +195,13 @@ impl Desktop {
             .filter(|entry| !only_pins || entry.pinned)
         {
             count += 1;
-            list = list
-                .child(divider(dark))
-                .child(recent_row(entry, dark, window, cx));
+            list = list.child(divider(dark)).child(recent_row(
+                entry,
+                self.quick_history && self.state.mode == Mode::Home,
+                dark,
+                window,
+                cx,
+            ));
         }
         if count == 0 {
             group = group.child(hint(dark, empty).py(px(14.)).text_center());
@@ -294,6 +313,18 @@ impl Desktop {
 
     pub(super) fn clipboard(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = &self.state.settings;
+        if self.quick_history {
+            return stack()
+                .child(line().child(div().flex_1().child(tr("最近"))).child(
+                    button("close-history", "返回剪贴板设置").on_click(cx.listener(
+                        |app, _, _, cx| {
+                            app.quick_history = false;
+                            cx.notify();
+                        },
+                    )),
+                ))
+                .child(self.recent_items(dark, window, cx));
+        }
         let directions = div()
             .h_flex()
             .w_full()
@@ -311,6 +342,7 @@ impl Desktop {
         let options = rows(
             dark,
             [
+                self.toggle("Ctrl+Alt+H 打开最近记录", |p| &mut p.history_shortcut, cx),
                 self.choices(
                     dark,
                     "同步时机",
@@ -351,6 +383,10 @@ impl Desktop {
             })
             .child(directions)
             .child(titled("选项", options))
+            .when_some(
+                self.shortcuts.error.filter(|_| p.history_shortcut),
+                |el, msg| el.child(note(msg, true)),
+            )
             .child(titled("最近", self.recent_items(dark, window, cx)))
             .child(titled("隐私与记录", self.clip_privacy(dark, window, cx)))
             .child(titled("复制文本", editor))

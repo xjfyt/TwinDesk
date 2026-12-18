@@ -3,39 +3,24 @@ use std::{
     env,
     ffi::OsString,
     io,
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        process::CommandExt,
-    },
+    os::windows::{ffi::OsStringExt, process::CommandExt},
     path::PathBuf,
     process::{Command, Stdio},
-    ptr::{self, null_mut},
     thread,
     time::{Duration, Instant},
 };
-use windows_sys::{
-    Win32::{
-        Foundation::GlobalFree,
-        System::{
-            DataExchange::{
-                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
-                SetClipboardData,
-            },
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+use windows_sys::Win32::{
+    System::DataExchange::GetClipboardSequenceNumber,
+    UI::{
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
         },
-        UI::{
-            Input::KeyboardAndMouse::{
-                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-                SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
-            },
-            Shell::DROPFILES,
-            WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, GetClassNameW, GetForegroundWindow,
-                GetWindowThreadProcessId, HWND_MESSAGE,
-            },
+        WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+            SetForegroundWindow,
         },
     },
-    w,
 };
 
 pub(super) fn target() -> Option<Target> {
@@ -63,83 +48,44 @@ pub(super) fn target() -> Option<Target> {
     }
 }
 
-pub(super) fn paste(expected: Target, paths: &[PathBuf]) -> Result<(), &'static str> {
-    const FAILED: &str = "文件已保存，无法写入系统剪贴板";
+pub(super) fn paste(expected: Target, paths: Vec<PathBuf>) -> Result<(), &'static str> {
     const MANUAL: &str = "文件已复制，请在目标窗口手动粘贴";
-    const CF_HDROP: u32 = 15;
-    let mut list = Vec::new();
-    for path in paths {
-        // Canonical paths returned by Rust use the verbatim disk prefix;
-        // shell consumers expect a normal drive path. Never publish UNC.
-        let text = path.to_str().ok_or(FAILED)?;
-        let disk = text.strip_prefix(r"\\?\").unwrap_or(text);
-        if disk.as_bytes().get(1) != Some(&b':') {
-            return Err(FAILED);
-        }
-        list.extend(std::ffi::OsStr::new(disk).encode_wide());
-        list.push(0);
-    }
-    list.push(0);
-    let header = DROPFILES {
-        pFiles: size_of::<DROPFILES>() as u32,
-        fWide: 1,
-        ..Default::default()
-    };
-    // CF_HDROP owns one moveable block containing DROPFILES and a double-NUL
-    // terminated UTF-16 list. Ownership passes only on SetClipboardData success.
+    let sequence =
+        twindesk_runtime::publish_files(paths, expected.sequence, || target() == Some(expected))?
+            .ok_or(MANUAL)?;
+    paste_key(
+        Target {
+            sequence,
+            ..expected
+        },
+        MANUAL,
+    )
+}
+
+pub(super) fn history_ready(original: Target, panel: usize) -> bool {
+    let mut pid = 0;
+    let hwnd = original.hwnd as *mut _;
     unsafe {
-        let block = GlobalAlloc(GMEM_MOVEABLE, size_of::<DROPFILES>() + list.len() * 2);
-        if block.is_null() {
-            return Err(FAILED);
-        }
-        let data = GlobalLock(block).cast::<DROPFILES>();
-        if data.is_null() {
-            GlobalFree(block);
-            return Err(FAILED);
-        }
-        data.write(header);
-        ptr::copy_nonoverlapping(list.as_ptr(), data.add(1).cast(), list.len());
-        GlobalUnlock(block);
-        let owner = CreateWindowExW(
-            0,
-            w!("STATIC"),
-            ptr::null(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            null_mut(),
-            null_mut(),
-            ptr::null(),
-        );
-        let mut written = false;
-        let mut sequence = 0;
-        if !owner.is_null() {
-            if OpenClipboard(owner) != 0 {
-                written = target() == Some(expected)
-                    && EmptyClipboard() != 0
-                    && !SetClipboardData(CF_HDROP, block).is_null();
-                sequence = GetClipboardSequenceNumber();
-                CloseClipboard();
-            }
-            DestroyWindow(owner);
-        }
-        if !written {
-            GlobalFree(block);
-            return Err(FAILED);
-        }
-        if target()
-            != Some(Target {
-                sequence: sequence.into(),
-                ..expected
-            })
+        GetForegroundWindow() as usize == panel
+            && GetClipboardSequenceNumber() as u64 == original.sequence
+            && IsWindowVisible(hwnd) != 0
+            && GetWindowThreadProcessId(hwnd, &mut pid) != 0
+            && pid == original.pid
+    }
+}
+
+pub(super) fn return_focus(original: Target, panel: usize) -> bool {
+    history_ready(original, panel) && unsafe { SetForegroundWindow(original.hwnd as *mut _) != 0 }
+}
+
+pub(super) fn paste_key(expected: Target, manual: &'static str) -> Result<(), &'static str> {
+    unsafe {
+        if target() != Some(expected)
             || [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V]
                 .iter()
                 .any(|key| GetAsyncKeyState(*key as i32) < 0)
         {
-            return Err(MANUAL);
+            return Err(manual);
         }
         let keys = [
             (VK_CONTROL, 0),
@@ -168,7 +114,7 @@ pub(super) fn paste(expected: Target, paths: &[PathBuf]) -> Result<(), &'static 
                     size_of::<INPUT>() as i32,
                 );
             }
-            return Err(MANUAL);
+            return Err(manual);
         }
     }
     Ok(())

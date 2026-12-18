@@ -1,5 +1,7 @@
 //! Shell requests are local selections, never grants to read or send files.
 //! Only an explicit review in the desktop can turn one into Action::Send.
+#[cfg(windows)]
+mod history;
 mod inbox;
 mod paste;
 #[cfg(target_os = "macos")]
@@ -44,7 +46,7 @@ mod platform {
     pub fn target() -> Option<Target> {
         None
     }
-    pub fn paste(_: Target, _: &[PathBuf]) -> Result<(), &'static str> {
+    pub fn paste(_: Target, _: Vec<PathBuf>) -> Result<(), &'static str> {
         Err("本平台不支持系统粘贴")
     }
     pub fn registration(_: Option<bool>) -> std::io::Result<bool> {
@@ -109,6 +111,8 @@ pub(super) struct Integration {
     error: Option<String>,
     pending: Option<Selection>,
     paste: Option<paste::Pending>,
+    #[cfg(windows)]
+    history: Option<history::Origin>,
 }
 
 struct Selection {
@@ -160,6 +164,8 @@ impl Integration {
             error: worker.err().map(|e| e.to_string()),
             pending: None,
             paste: None,
+            #[cfg(windows)]
+            history: None,
         }
     }
 }

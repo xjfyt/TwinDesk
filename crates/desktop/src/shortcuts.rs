@@ -1,4 +1,4 @@
-//! Only register the two explicit file shortcuts while the local desktop
+//! Only register opt-in shortcuts while the local desktop
 //! owns input. The system callback never reads the clipboard or waits on UI.
 use super::{Desktop, foreground};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
@@ -63,9 +63,10 @@ impl Shortcut {
         });
         let value = parts.join("+");
         let new = parse(&value).ok_or("请按至少两个修饰键和一个字母、数字、F1–F12、空格或 Esc")?;
-        if [Self::Copy, Self::Paste, Self::Emergency]
-            .into_iter()
-            .any(|other| self != other && parse(other.value(p)) == Some(new))
+        if (p.history_shortcut && Some(new) == parse("Control+Alt+H"))
+            || [Self::Copy, Self::Paste, Self::Emergency]
+                .into_iter()
+                .any(|other| self != other && parse(other.value(p)) == Some(new))
         {
             return Err("该组合已用于另一项快捷键，请换一个");
         }
@@ -126,6 +127,7 @@ pub(crate) fn file_hint(p: &Preferences) -> String {
 #[derive(Default, Clone, PartialEq)]
 struct Bindings {
     session: u64,
+    history: Option<HotKey>,
     copy: Option<HotKey>,
     paste: Option<(HotKey, String)>,
     invalid: bool,
@@ -134,12 +136,31 @@ struct Bindings {
 impl Bindings {
     fn for_view(view: &View) -> Self {
         let p = &view.settings;
-        if view.peer.is_none() || view.mode != Mode::Home || !p.file_shortcuts || !p.clipboard {
+        if view.peer.is_none() || view.mode != Mode::Home || !p.clipboard {
             return Self::default();
         }
+        if !p.file_shortcuts && !p.history_shortcut {
+            return Self::default();
+        }
+        let history = p.history_shortcut.then(|| parse("Control+Alt+H")).flatten();
         let copy = parse(&p.copy_shortcut);
         let paste = parse(&p.paste_shortcut);
         let emergency = parse(&p.emergency_keys);
+        if history.is_some()
+            && (history == emergency || (p.file_shortcuts && (history == copy || history == paste)))
+        {
+            return Self {
+                invalid: true,
+                ..Self::default()
+            };
+        }
+        if !p.file_shortcuts {
+            return Self {
+                session: view.session,
+                history,
+                ..Self::default()
+            };
+        }
         if copy.is_none()
             || paste.is_none()
             || copy == paste
@@ -153,6 +174,7 @@ impl Bindings {
         }
         Self {
             session: view.session,
+            history,
             copy: copy.filter(|_| p.send_files && p.send_clip),
             paste: view
                 .paste
@@ -180,7 +202,7 @@ pub(super) struct Shortcuts {
 }
 
 impl Shortcuts {
-    pub fn new(cx: &mut Context<Desktop>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let (tx, rx) = flume::bounded(4);
         let callback = Arc::new(Mutex::new(Bindings::default()));
         let active = callback.clone();
@@ -191,8 +213,36 @@ impl Shortcuts {
                 let _ = tx.try_send((event.id, b.clone()));
             }
         }));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Ok((id, pressed)) = rx.recv_async().await {
+                if pressed.history.is_some_and(|key| key.id == id) {
+                    let result = this.update_in(cx, |app, window, cx| {
+                        if pressed.current(app) {
+                            #[cfg(windows)]
+                            app.capture_history_target();
+                            app.quick_history = true;
+                            app.page = super::Page::Clipboard;
+                            app.message.clear();
+                            cx.notify();
+                            #[cfg(windows)]
+                            return super::resident::windows::hwnd(window);
+                            #[cfg(not(windows))]
+                            {
+                                cx.activate(true);
+                                window.activate_window();
+                            }
+                        }
+                        #[cfg(windows)]
+                        None
+                    });
+                    #[cfg(windows)]
+                    if let Ok(Some(hwnd)) = result {
+                        super::resident::windows::show(hwnd);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = result;
+                    continue;
+                }
                 // Never queue a second focus lookup behind a slow OS dialog.
                 let copy = pressed.copy.is_some_and(|key| key.id == id);
                 if pressed.session == 0
@@ -270,6 +320,9 @@ impl Shortcuts {
         self.current = next;
         *self.callback.lock().unwrap() = Bindings::default();
         let mut wanted = Vec::new();
+        if let Some(key) = self.current.history {
+            wanted.push(key);
+        }
         if let Some(key) = self.current.copy {
             wanted.push(key);
         }
@@ -302,7 +355,9 @@ impl Shortcuts {
                     if manager.register(k).is_ok() {
                         self.registered.push(k);
                     } else {
-                        self.error = Some(if self.current.copy == Some(k) {
+                        self.error = Some(if self.current.history == Some(k) {
+                            "Ctrl+Alt+H 已被占用，请使用剪贴板页面。"
+                        } else if self.current.copy == Some(k) {
                             "无法注册「共享所选文件」快捷键，请在「键盘」中更换组合。"
                         } else {
                             "无法注册「粘贴对方文件」快捷键，请在「键盘」中更换组合。"
@@ -418,6 +473,23 @@ mod tests {
         assert_eq!(p.copy_shortcut, "Control+Alt+F9");
         assert!(file_hint(&p).contains("+F9"));
         assert!(Shortcut::Emergency.check(&p, &key).is_err());
+    }
+
+    #[test]
+    fn history_shortcut_never_intercepts_normal_paste_or_driven_input() {
+        let mut view = View {
+            peer: Some("test".into()),
+            session: 8,
+            ..View::default()
+        };
+        assert!(Bindings::for_view(&view).history.is_none());
+        view.settings.history_shortcut = true;
+        view.settings.clipboard = true;
+        let bindings = Bindings::for_view(&view);
+        assert_eq!(bindings.history, parse("Control+Alt+H"));
+        assert!(bindings.copy.is_none() && bindings.paste.is_none());
+        view.mode = Mode::Driven;
+        assert!(Bindings::for_view(&view).history.is_none());
     }
 
     #[test]
