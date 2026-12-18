@@ -156,6 +156,10 @@ impl Helper {
         let retry = self.via_service;
         #[cfg(not(windows))]
         let retry = false;
+        self.ping_agent(retry)
+    }
+
+    pub fn ping_agent(&mut self, retry: bool) -> Result<()> {
         if self.ping.is_none() || retry {
             self.send(json!({"cmd":"ping", "id":PING}))?;
             self.ping.get_or_insert_with(Instant::now);

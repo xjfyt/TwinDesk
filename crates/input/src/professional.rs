@@ -39,7 +39,7 @@ pub fn enable_system(stage: &std::path::Path) -> Status {
 }
 
 #[cfg(windows)]
-pub use windows::{account, machine_authorized, machine_directory, manage_key};
+pub use windows::{account, machine_authorized, machine_directory, manage_key, service_running};
 
 /// Only requests on the authenticated user service. Setup is never a pipe
 /// command. In particular an unlock frame cannot invoke an executable.

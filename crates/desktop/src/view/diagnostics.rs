@@ -118,7 +118,20 @@ impl Desktop {
                 .child(divider(dark))
                 .child(
                     row("登录与 UAC 服务")
-                        .child(status(dark, v.professional.active, "已开启", "已关闭"))
+                        .child(status(
+                            dark,
+                            v.professional.active && !v.professional.busy,
+                            "已开启",
+                            if v.professional.busy {
+                                "正在检查"
+                            } else if !v.professional.available {
+                                "状态未知"
+                            } else if v.professional.enabled {
+                                "已安装，未运行"
+                            } else {
+                                "已关闭"
+                            },
+                        ))
                         .child(
                             button("sign-in", "设置").on_click(cx.listener(|app, _, _, cx| {
                                 app.navigate(Page::Professional, cx);

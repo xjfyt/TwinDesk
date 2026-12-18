@@ -1399,6 +1399,37 @@ fn service_path_needs_a_config_ack_and_disappears_on_stop() {
 
 #[cfg(windows)]
 #[test]
+fn stable_service_gets_a_fresh_retry_budget_and_idle_agent_must_answer() {
+    let mut d = desktop(true);
+    d.worker.service_attempts = 2;
+    d.worker.service_ready_since = Some(Instant::now());
+    d.worker.defer_service(true);
+    assert!(d.worker.retry_service.is_none());
+    d.worker.service_ready_since = Some(Instant::now() - Duration::from_secs(31));
+    d.worker.defer_service(true);
+    assert_eq!(d.worker.service_attempts, 1);
+    assert!(d.worker.retry_service.is_some());
+
+    // Keep the event queue alive; the local helper can still answer displays
+    // when the service agent has stopped processing messages.
+    let (events, messages) = flume::bounded(1);
+    let helper = d.worker.helper.as_mut().unwrap();
+    helper.messages = messages;
+    helper.via_service = true;
+    let (_tx, commands) = flume::bounded(1);
+    d.worker.tick(&commands).unwrap();
+    assert!(d.native.try_iter().any(|m| m["cmd"] == "ping"));
+    let helper = d.worker.helper.as_mut().unwrap();
+    helper.ping = Some(Instant::now() - Duration::from_secs(6));
+    helper.ping_agent(true).unwrap();
+    assert!(helper.check().is_err());
+    helper.reply(&json!({"id": PING, "ok": true})).unwrap();
+    helper.check().unwrap();
+    drop(events);
+}
+
+#[cfg(windows)]
+#[test]
 fn service_retry_is_bounded_and_cannot_interrupt_control_or_emergency() {
     let (mut d, _peer) = driving_pair();
     d.worker.path = Some("mock".into());

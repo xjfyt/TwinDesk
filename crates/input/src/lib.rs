@@ -186,6 +186,8 @@ struct Worker {
     retry_service: Option<Instant>,
     #[cfg(windows)]
     service_attempts: u8,
+    #[cfg(windows)]
+    service_ready_since: Option<Instant>,
     settings: Settings,
     events: Sender<Event>,
     outgoing: Sender<Value>,
@@ -334,6 +336,8 @@ impl Worker {
             retry_service: None,
             #[cfg(windows)]
             service_attempts: 0,
+            #[cfg(windows)]
+            service_ready_since: None,
             settings,
             events,
             outgoing,
@@ -809,6 +813,15 @@ impl Worker {
             }
             #[cfg(windows)]
             {
+                // "displays" is served by the ordinary helper even when the
+                // service owns edge detection. Ping the actual agent as well.
+                if self.route.is_none()
+                    && let Some(helper) = self.helper.as_mut()
+                    && helper.via_service
+                    && helper.ready
+                {
+                    helper.ping_agent(true)?;
+                }
                 // A queued reply to the former owner's poll must never
                 // validate the monitor layout of a new crossing.
                 let id = if self.pending_edge.is_some() {
@@ -908,6 +921,7 @@ impl Worker {
                     #[cfg(windows)]
                     if self.helper.as_ref().is_some_and(|h| h.via_service) {
                         self.controls.service_failure = None;
+                        self.service_ready_since = Some(Instant::now());
                     }
                     self.policy()?;
                     #[cfg(windows)]
@@ -973,6 +987,15 @@ impl Worker {
 
     #[cfg(windows)]
     fn defer_service(&mut self, was_ready: bool) {
+        // Independent outages must not exhaust one another's retry budget.
+        // Keep the cap for an agent that acknowledges config then exits in a loop.
+        if self
+            .service_ready_since
+            .take()
+            .is_some_and(|since| was_ready && since.elapsed() >= Duration::from_secs(30))
+        {
+            self.service_attempts = 0;
+        }
         self.controls.service_failure = Some(if was_ready {
             "上次服务通道在接通后中断"
         } else {

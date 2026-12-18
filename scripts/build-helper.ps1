@@ -107,6 +107,18 @@ try {
     $marker = 'if (command == 128) { cfg = Config.Read();'
     if (!$source.Contains($marker)) { throw 'Unexpected Full KVM service commands.' }
     $source = $source.Replace($marker, 'if (command == 129) { if (unlock != null) unlock.ClientGone(); return; } ' + $marker)
+    # A UAC desktop switch replaces the agent. Keep the latest state and
+    # writes atomic with replay, so a late replay cannot re-arm capture.
+    $remember = 'if (Array.IndexOf(Replayed, cmd) >= 0) kept[cmd] = clean;'
+    $send = 'lock (agentGate) { if (agent != null) agent.Write(clean); }'
+    $replay = 'if (readySent) { Replay(a); continue; }'
+    foreach ($marker in @($remember, $send, $replay)) {
+        if (!$source.Contains($marker)) { throw 'Unexpected Full KVM agent handoff.' }
+    }
+    $source = $source.Replace($remember, '').Replace($send,
+        "lock (agentGate) { $remember if (agent != null) agent.Write(clean); }")
+    $source = $source.Replace($replay,
+        'if (readySent) { lock (agentGate) { if (!done && agent == a) Replay(a); } continue; }')
     [IO.File]::WriteAllText($manager, $source)
     $unlock = Join-Path $serviceSrc 'Unlock.cs'
     $text = [IO.File]::ReadAllText($unlock)

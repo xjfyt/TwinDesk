@@ -39,7 +39,8 @@ use windows_sys::{
             Pipes::PeekNamedPipe,
             Services::{
                 CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
-                QueryServiceConfigW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_QUERY_CONFIG,
+                QueryServiceConfigW, QueryServiceStatus, SC_HANDLE, SC_MANAGER_CONNECT,
+                SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
                 SERVICE_WIN32_OWN_PROCESS,
             },
             SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
@@ -91,6 +92,25 @@ pub(super) fn run(op: Operation, stage: Option<PathBuf>) -> Status {
 }
 
 static GATE: Mutex<()> = Mutex::new(());
+
+/// A cheap change hint only. Never grant input access from a service name.
+/// A change must go through Package::locate and registered again.
+pub fn service_running() -> Option<bool> {
+    // SAFETY: read-only SCM handles and fixed service name. Both handles close on drop.
+    let scm = Service(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) });
+    if scm.0.is_null() {
+        return None;
+    }
+    let service =
+        Service(unsafe { OpenServiceW(scm.0, w!("TwinDeskFullKvm"), SERVICE_QUERY_STATUS) });
+    if service.0.is_null() {
+        return (unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST).then_some(false);
+    }
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: the handle is open for status queries and status is writable.
+    (unsafe { QueryServiceStatus(service.0, &mut status) } != 0)
+        .then_some(status.dwCurrentState == SERVICE_RUNNING)
+}
 
 /// Check the node independently of the user-mode manager. An unavailable
 /// package or a failed --state must not be mistaken for revocation.

@@ -237,6 +237,65 @@ impl State {
         Ok(())
     }
 
+    // --setup can finish while SCM still reports START_PENDING. The initial
+    // session then uses the ordinary helper even after the service starts.
+    // Keep SCM I/O off the session and input threads. Only a full, validated
+    // refresh can wake a connected input worker, just like the Refresh button.
+    #[cfg(windows)]
+    fn watch_service(&self, dir: PathBuf, refreshed: Sender<()>) -> Option<Sender<()>> {
+        use std::time::Duration;
+        let (stop, quitting) = flume::bounded(0);
+        let state = self.clone();
+        thread::Builder::new()
+            .name("login-status".into())
+            .spawn(move || {
+                let mut delay = Duration::from_secs(2);
+                loop {
+                    if quitting.recv_timeout(delay) != Err(flume::RecvTimeoutError::Timeout) {
+                        break;
+                    }
+                    let current = state.view.lock().unwrap().professional.clone();
+                    delay = if !current.available {
+                        Duration::from_secs(60)
+                    } else if !current.enabled || !current.active {
+                        Duration::from_secs(3)
+                    } else {
+                        Duration::from_secs(15)
+                    };
+                    if !current.enabled || current.busy {
+                        continue;
+                    }
+                    let running = professional::service_running();
+                    if quitting.is_disconnected() {
+                        break;
+                    }
+                    // A setup or a manual refresh can race the OS query. Recheck
+                    // the latest snapshot and never overwrite a local operation.
+                    let needed = {
+                        let view = state.view.lock().unwrap();
+                        Self::service_changed(&view.professional, running)
+                    };
+                    if needed {
+                        state.manage_service(
+                            ProOperation::Refresh,
+                            dir.clone(),
+                            None,
+                            refreshed.clone(),
+                        );
+                    }
+                }
+            })
+            .ok()?;
+        Some(stop)
+    }
+
+    #[cfg(windows)]
+    fn service_changed(pro: &ProStatus, running: Option<bool>) -> bool {
+        pro.enabled
+            && !pro.busy
+            && running.is_some_and(|active| active != pro.active || !pro.available)
+    }
+
     fn manage_service(
         &self,
         op: ProOperation,
@@ -559,6 +618,16 @@ fn supervise(
     let mut generation = 0;
     let mut pending_service = None::<(ProOperation, std::time::Instant, Sender<()>)>;
     let (refreshed, refresh_done) = flume::bounded(1);
+    #[cfg(windows)]
+    let _service_watch = if companion
+        || std::env::var_os("TWINDESK_HELPER").is_some()
+        || std::env::var_os("TWINDESK_PROFILE").is_some()
+        || !state.view.lock().unwrap().professional.available
+    {
+        None
+    } else {
+        state.watch_service(dir.clone(), refreshed.clone())
+    };
     let mut code = None;
     let resume = twindesk_files::ResumeStore::load(&dir).unwrap_or_else(|_| {
         state.warn("无法载入上次文件传输，请检查配置目录");
@@ -1182,6 +1251,29 @@ mod tests {
         drop(active);
         assert!(outgoing.is_disconnected());
         assert_eq!(std::fs::read_dir(profile.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_start_after_setup_requires_a_verified_refresh() {
+        let mut pro = ProStatus {
+            available: true,
+            enabled: true,
+            system: true,
+            ..Default::default()
+        };
+        assert!(!State::service_changed(&pro, None));
+        assert!(!State::service_changed(&pro, Some(false)));
+        assert!(State::service_changed(&pro, Some(true)));
+        pro.active = true;
+        assert!(!State::service_changed(&pro, Some(true)));
+        assert!(State::service_changed(&pro, Some(false)));
+        pro.busy = true;
+        assert!(!State::service_changed(&pro, Some(false)));
+        pro.busy = false;
+        pro.active = false;
+        pro.enabled = false;
+        assert!(!State::service_changed(&pro, Some(true)));
     }
 
     #[cfg(windows)]
