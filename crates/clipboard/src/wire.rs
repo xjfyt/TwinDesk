@@ -119,7 +119,14 @@ impl Incoming {
         if part.len() != n {
             return Err(INVALID);
         }
-        self.png.extend_from_slice(&part);
+        if self.png.is_empty() {
+            // Only reserve after validating actual payload. Reuse the decoded
+            // first part, and avoid geometric growth beyond the wire limit.
+            self.png = part;
+            self.png.reserve_exact(self.size - n);
+        } else {
+            self.png.extend_from_slice(&part);
+        }
         Ok(())
     }
 }
@@ -164,6 +171,15 @@ impl Outgoing {
         self.png.is_some()
     }
 
+    // Only skip the retry timer after a successful send with room in
+    // the two-frame window. A failed try_send always keeps its backoff.
+    pub fn ready_for_part(&self, tx: &flume::Sender<Value>) -> bool {
+        self.next.is_none()
+            && self.png.as_ref().is_some_and(|png| self.offset < png.len())
+            && tx.len() < 2
+            && !tx.is_full()
+    }
+
     // At most one part per worker turn. Retain an unsent frame if the
     // transport is full, without ever blocking shutdown or a newer copy.
     pub fn pump(&mut self, tx: &flume::Sender<Value>) -> bool {
@@ -186,6 +202,39 @@ impl Outgoing {
             }
         }
     }
+}
+
+#[test]
+fn image_window_reopens_on_drain_and_reassembles_without_growth() {
+    let bytes = Arc::new(vec![9; PART * 2 + 1]);
+    let mut outgoing = Outgoing::image(
+        (bytes.clone(), 1, 1),
+        Stamp {
+            ts: 1,
+            o: "local".into(),
+        },
+    );
+    let (tx, rx) = flume::bounded(5);
+    assert!(!outgoing.pump(&tx));
+    assert!(outgoing.ready_for_part(&tx));
+    assert!(!outgoing.pump(&tx));
+    assert!(!outgoing.ready_for_part(&tx));
+    assert!(!outgoing.pump(&tx));
+    let header = rx.recv().unwrap();
+    assert!(outgoing.ready_for_part(&tx));
+    let mut incoming = Incoming::header(&header, Origin::parse(&header).unwrap()).unwrap();
+    assert_eq!(incoming.png.capacity(), 0);
+    incoming.part(&rx.recv().unwrap()).unwrap();
+    let capacity = incoming.png.capacity();
+    assert!(!outgoing.pump(&tx));
+    assert!(outgoing.pump(&tx));
+    assert!(!outgoing.ready_for_part(&tx));
+    for _ in 0..2 {
+        incoming.part(&rx.try_recv().unwrap()).unwrap();
+    }
+    assert!(incoming.complete());
+    assert_eq!(incoming.png.capacity(), capacity);
+    assert_eq!(&incoming.png, bytes.as_ref());
 }
 
 #[test]

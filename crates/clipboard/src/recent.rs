@@ -1,5 +1,5 @@
 //! Local-only Recent. Only settings implement serde; neither actions nor the
-//! view are protocol messages. Full-size pictures stay on the clipboard worker.
+//! view are protocol messages. The UI receives only picture thumbnails.
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 
@@ -7,6 +7,8 @@ use std::{path::Path, sync::Arc};
 mod history;
 #[cfg(any(target_os = "macos", windows))]
 mod store;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod writer;
 
 // Until a Linux secret store is available, imported persistence settings
 // must fail closed. Keep the same in-memory history and warning path.

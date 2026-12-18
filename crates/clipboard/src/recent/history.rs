@@ -1,6 +1,6 @@
 // Recent ordering and pin rules: TwinDesk 3.3.5 shared/cliprecent.js
 // (C) 2026 inukaasith, GPL-3.0.
-use super::{Entry, Settings, View, remove_saved, store::Store};
+use super::{Entry, Settings, View, remove_saved, store::Store, writer::Writer};
 use crate::{ClipResult, Item, picture};
 use std::{
     path::PathBuf,
@@ -18,6 +18,7 @@ const FAILED: &str = "无法更新加密记录，磁盘上的内容可能仍是�
 // Never reuse an index after an eviction, reload or reconnect.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone)]
 pub(crate) struct Record {
     pub(super) entry: Entry,
     pub(super) png: Option<Arc<Vec<u8>>>,
@@ -91,7 +92,7 @@ pub(crate) struct History {
     records: Vec<Record>,
     profile: PathBuf,
     local_id: String,
-    store: Option<Store>,
+    writer: Option<Writer>,
     warning: Option<&'static str>,
     notice: Option<&'static str>,
     pub(crate) dirty: bool,
@@ -113,7 +114,9 @@ impl History {
     }
 
     fn storage(&mut self, save: bool, initial: bool) {
-        self.store = None;
+        if let Some(writer) = self.writer.take() {
+            writer.discard();
+        }
         self.warning = None;
         if !save {
             if self.profile.is_absolute() && remove_saved(&self.profile).is_err() {
@@ -122,8 +125,11 @@ impl History {
         } else if let Ok((store, records)) = Store::open(&self.profile, &self.local_id)
             && (initial || records.is_empty())
         {
-            self.store = Some(store);
             self.records.extend(records);
+            match Writer::start(move |snapshot| store.save(snapshot)) {
+                Ok(writer) => self.writer = Some(writer),
+                Err(_) => self.warning = Some(UNAVAILABLE),
+            }
         } else {
             self.warning = Some(UNAVAILABLE);
         }
@@ -160,8 +166,18 @@ impl History {
     fn changed(&mut self, notice: Option<&'static str>) {
         self.notice = notice;
         self.dirty = true;
-        if let Some(store) = &self.store {
-            self.warning = store.save(&self.records).err().map(|_| FAILED);
+        if let Some(writer) = &self.writer {
+            writer.schedule(&self.records);
+        }
+    }
+
+    pub(crate) fn poll_save(&mut self) {
+        if let Some(writer) = &self.writer {
+            let warning = writer.failed().then_some(FAILED);
+            if warning != self.warning {
+                self.warning = warning;
+                self.dirty = true;
+            }
         }
     }
 
@@ -338,6 +354,28 @@ mod tests {
         cfg.size = 0;
         h.configure(&Settings::default(), &cfg);
         assert!(h.view().entries.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encrypted_session_flushes_and_disable_cannot_recreate_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Settings {
+            save: true,
+            ..Default::default()
+        };
+        let open = || History::new(dir.path().to_owned(), "isolated".into(), &cfg);
+        let mut first = open();
+        first.add(Record::text("synthetic", false, 1), &cfg);
+        drop(first);
+        let mut next = open();
+        assert!(
+            matches!(next.item(next.records[0].entry.id), Ok(Item::Text(t)) if t == "synthetic")
+        );
+        next.add(Record::text("queued", false, 2), &cfg);
+        next.configure(&cfg, &Settings::default());
+        drop(next);
+        assert!(!dir.path().join(super::super::FILE).exists());
     }
 
     #[test]

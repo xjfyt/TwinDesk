@@ -15,6 +15,10 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+#[path = "windows/monitor.rs"]
+mod monitor;
+pub(crate) use monitor::Monitor;
+
 const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
 const MAX_FILES: usize = 10_000;
 

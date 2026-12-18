@@ -681,7 +681,9 @@ impl Session {
 
     fn process(&mut self) {
         #[cfg(target_os = "linux")]
-        let changes = platform::changes();
+        let events = platform::changes();
+        #[cfg(windows)]
+        let mut monitor = None;
         while !self.commands.is_disconnected() && !self.tx.is_disconnected() {
             #[cfg(target_os = "linux")]
             if platform::sequence().is_none() {
@@ -727,6 +729,7 @@ impl Session {
             if self.commands.is_empty() {
                 self.pump();
             }
+            self.history.poll_save();
             if self.history.dirty
                 && !self.events.is_full()
                 && self
@@ -736,7 +739,18 @@ impl Session {
             {
                 self.history.dirty = false;
             }
-            let wait = if (self.outgoing.is_some() && self.incoming.is_none())
+            // Check controls and the current local sequence between chunks,
+            // even when a fast transport can immediately accept another part.
+            let wait = if self.incoming.is_none()
+                && !self.policy_due
+                && !self.request_due
+                && self
+                    .outgoing
+                    .as_ref()
+                    .is_some_and(|p| p.offer.ready_for_part(&self.tx))
+            {
+                Duration::ZERO
+            } else if (self.outgoing.is_some() && self.incoming.is_none())
                 || self.policy_due
                 || self.request_due
             {
@@ -752,8 +766,19 @@ impl Session {
             } else {
                 wait
             };
+            #[cfg(windows)]
+            let changes = if self.settings.enabled && (self.settings.send || self.settings.receive)
+            {
+                Some(&monitor.get_or_insert_with(platform::Monitor::start).changes)
+            } else {
+                monitor = None;
+                None
+            };
             #[cfg(target_os = "linux")]
-            let next = if wait == POLL
+            let changes = Some(&events);
+            #[cfg(any(target_os = "linux", windows))]
+            let next = if let Some(changes) = changes.filter(|rx| !rx.is_disconnected())
+                && wait == POLL
                 && self.local.trigger.is_none()
                 && self.incoming.is_none()
                 && self.outgoing.is_none()
@@ -767,13 +792,13 @@ impl Session {
                     .recv(&self.commands, |c| {
                         c.map_err(|_| RecvTimeoutError::Disconnected)
                     })
-                    .recv(&changes, |_| Err(RecvTimeoutError::Timeout))
+                    .recv(changes, |_| Err(RecvTimeoutError::Timeout))
                     .wait_timeout(Duration::from_secs(3))
                     .unwrap_or(Err(RecvTimeoutError::Timeout))
             } else {
                 self.commands.recv_timeout(wait)
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let next = self.commands.recv_timeout(wait);
             match next {
                 Ok(command) => {

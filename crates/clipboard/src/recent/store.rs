@@ -115,8 +115,11 @@ mod tests {
 // A fixed-size header followed by bounded raw UTF-8 or PNG avoids JSON
 // escaping/base64 expansion. IDs and thumbnails are generated afresh.
 fn encode(records: &[Record]) -> Vec<u8> {
-    let mut bytes =
-        Vec::with_capacity(MAGIC.len() + records.iter().map(|r| r.entry.bytes + 13).sum::<usize>());
+    // macOS appends an authentication tag and nonce in place. Leave
+    // room for both rather than reallocating the entire history buffer.
+    let mut bytes = Vec::with_capacity(
+        MAGIC.len() + 28 + records.iter().map(|r| r.entry.bytes + 13).sum::<usize>(),
+    );
     bytes.extend(MAGIC);
     for r in records {
         let e = &r.entry;
