@@ -86,6 +86,15 @@ try {
     # Service.cs: Paths.AppRoot walks up three directories from the service's bin.
     $agent = 'windows-helper\bin\macshare-winhelper-agent.exe'
     $service = 'windows\fullkvm\bin\twindesk-fullkvm.exe'
+    # The pinned service merges its agent's stderr into the JSON stdout
+    # stream. HideCursor logs before "edge", breaking the first crossing.
+    # Silence stderr only for --agent, after .NET sets the console encoding.
+    $agentMain = Join-Path $src 'Program.cs'
+    $source = [IO.File]::ReadAllText($agentMain)
+    $marker = 'Console.OutputEncoding = new UTF8Encoding(false);'
+    if (!$source.Contains($marker)) { throw 'Unexpected Full KVM agent console setup.' }
+    $source = $source.Replace($marker, $marker + ' if (Agent.On) Console.SetError(System.IO.TextWriter.Null);')
+    [IO.File]::WriteAllText($agentMain, $source)
     Build-Executable $agent $src ($references + '/define:MULTI;FULLKVM')
     # Adapt only the temporary checkout. The native setup dialog supplies the
     # account locally; never accept a password in the staged enrollment.

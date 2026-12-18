@@ -54,14 +54,41 @@ async fn write(pipe: &mut Pipe, value: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn read(pipe: &mut Pipe, bytes: &mut Vec<u8>) -> Result<Value> {
-    // read_until preserves partially read bytes if another select branch wins.
-    let remaining = MAX_LINE + 1 - bytes.len();
-    pipe.take(remaining as u64).read_until(b'\n', bytes).await?;
-    ensure!(bytes.last() == Some(&b'\n'), "服务消息中断");
-    let value = serde_json::from_slice(bytes)?;
-    bytes.clear();
-    Ok(value)
+// Older agents shared stdout and stderr. In particular HideCursor writes a
+// diagnostic just before "edge". Never skip unknown lines or a damaged frame
+// containing a JSON object: it could have been a key-up or a release.
+fn legacy_diagnostic(line: &[u8]) -> bool {
+    line.len() <= 1024
+        && (line.starts_with(b"[cursor] ")
+            || line.starts_with(b"[drag] agent: ")
+            || line.starts_with(b"[inject] ")
+            || line.starts_with(b"[caption] ")
+            || line.starts_with(b"Cursor hiding disabled: "))
+        && !line.contains(&b'{')
+        && !line.contains(&b'}')
+}
+
+async fn read(
+    pipe: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    bytes: &mut Vec<u8>,
+) -> Result<Value> {
+    let mut skipped = 0;
+    loop {
+        // read_until preserves partial lines if another select branch wins.
+        let remaining = MAX_LINE + 1 - bytes.len();
+        pipe.take(remaining as u64).read_until(b'\n', bytes).await?;
+        ensure!(bytes.last() == Some(&b'\n'), "服务消息中断");
+        if legacy_diagnostic(bytes) {
+            ensure!(skipped < 16, "服务诊断消息过多");
+            skipped += 1;
+            bytes.clear();
+            continue;
+        }
+        let value: Value = serde_json::from_slice(bytes)?;
+        ensure!(value.is_object(), "服务消息格式无效");
+        bytes.clear();
+        return Ok(value);
+    }
 }
 
 async fn connect() -> Result<Pipe> {
@@ -295,4 +322,42 @@ async fn relay(
 
 fn crossed(strip: &mut Value) {
     strip["cross"] = json!(strip["cross"].as_u64().unwrap_or_default().wrapping_add(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_cursor_output_keeps_the_edge_and_release_in_order() {
+        // As if a command won select! halfway through the diagnostic.
+        let mut bytes = b"[cur".to_vec();
+        let mut pipe = &b"sor] hidden (driving the other computer)\r\n\
+            {\"event\":\"edge\",\"side\":\"right\",\"offset\":0.4}\n\
+            {\"event\":\"ev\",\"ev\":{\"t\":\"k.mm\",\"dx\":5,\"dy\":0}}\n\
+            [cursor] restored\n\
+            {\"event\":\"captureEnded\",\"reason\":\"deadman\"}\n"[..];
+        let edge = read(&mut pipe, &mut bytes).await.unwrap();
+        assert_eq!(edge, json!({"event":"edge","side":"right","offset":0.4}));
+        let motion = read(&mut pipe, &mut bytes).await.unwrap();
+        assert_eq!(motion["ev"]["t"], "k.mm");
+        let end = read(&mut pipe, &mut bytes).await.unwrap();
+        assert_eq!(end["event"], "captureEnded");
+        assert!(bytes.is_empty() && pipe.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unknown_damaged_and_unbounded_service_lines_still_abort() {
+        for line in [
+            "other diagnostic\n".to_owned(),
+            "[cursor] hidden {\"event\":\"local\"}\n".to_owned(),
+            "{\"event\":\"ev\"\n".to_owned(),
+            "[]\n".to_owned(),
+            "[cursor] restored\n".repeat(17),
+            format!("[cursor] {}\n", "x".repeat(MAX_LINE)),
+        ] {
+            let data = line + "{\"event\":\"ready\"}\n";
+            assert!(read(&mut data.as_bytes(), &mut Vec::new()).await.is_err());
+        }
+    }
 }
