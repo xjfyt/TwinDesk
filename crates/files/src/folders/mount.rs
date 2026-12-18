@@ -189,16 +189,23 @@ impl Server {
     fn respond(&mut self, mut stream: TcpStream) -> Result<()> {
         // One bounded request per connection. No persistent HTTP state,
         // request pipelining, XML parsing or request-supplied destinations.
+        // Windows can inherit the listener's nonblocking mode. A partial
+        // HTTP request must wait for the next fragment, bounded by timeouts.
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_millis(500)))?;
         stream.set_write_timeout(Some(Duration::from_millis(500)))?;
         let mut buf = [0; HEADER];
         let mut used = 0;
         let start = Instant::now();
-        while !buf[..used].windows(4).any(|b| b == b"\r\n\r\n") {
+        loop {
             ensure!(!self.stopped() && start.elapsed() < Duration::from_secs(3));
             let n = stream.read(&mut buf[used..])?;
             ensure!(n > 0);
+            let start_at = used.saturating_sub(3);
             used += n;
+            if buf[start_at..used].windows(4).any(|b| b == b"\r\n\r\n") {
+                break;
+            }
         }
         let mut fields = [httparse::EMPTY_HEADER; 48];
         let mut req = httparse::Request::new(&mut fields);
@@ -356,6 +363,29 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_handles_fragmented_headers_and_request_body() {
+        let bridge = Bridge::start(Arc::new(vec![])).unwrap();
+        let mut socket = TcpStream::connect(&bridge.host).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        write!(
+            socket,
+            "PROPFIND /{}/ HTTP/1.1\r\nHost: {}\r\nContent-Length: 4\r\n\r",
+            bridge.token, bridge.host
+        )
+        .unwrap();
+        // Give the nonblocking listener time to accept before the next fragment.
+        thread::sleep(POLL * 3);
+        socket.write_all(b"\n<").unwrap();
+        thread::sleep(POLL);
+        socket.write_all(b"x/>").unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 207"));
+    }
 
     #[test]
     fn loopback_requires_capability_and_serves_only_listed_verified_reads() {
