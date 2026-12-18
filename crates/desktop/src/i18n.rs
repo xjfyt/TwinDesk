@@ -236,9 +236,18 @@ fn english(text: &str) -> Option<&'static str> {
         "安装并退出" => "Install and quit",
         "确认来源后启动安装向导" => "Check the source before launching setup",
         "正在校验…" => "Verifying…",
-        "升级前需关闭登录服务" => "Remove the sign-in service before installing",
-        "请先断开连接并关闭额外设备" => {
-            "Disconnect and close the additional file connection first"
+        "此旧版安装包需要先移除登录服务" => {
+            "Remove the sign-in service before installing this older build"
+        }
+        "请等待登录与 UAC 操作完成" => "Wait for the sign-in and UAC operation to finish",
+        "在安装向导中确认后，向导会暂时停止本机正在运行的登录服务，更新后自动恢复。" => {
+            "With your confirmation, setup will temporarily stop the running sign-in service on this PC and restart it after the update."
+        }
+        "请先结束活动任务、取回键鼠并关闭额外连接，旧版安装包还需断开主连接" => {
+            "Finish active tasks, return input here and close extra connections. Older installers require disconnecting first."
+        }
+        "安装时会暂时断开主连接，两端重新启动后按原设置自动重连。" => {
+            "Setup interrupts the main connection. Reconnection follows your settings once both apps are running."
         }
         "安装包已改变，请重新下载" => "The installer changed. Download it again.",
         "未启动安装向导，已保留下载文件" => {

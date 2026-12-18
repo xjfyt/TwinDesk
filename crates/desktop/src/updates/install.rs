@@ -1,4 +1,4 @@
-use super::{Desktop, Result, transfer};
+use super::{Desktop, Result, release::Beta, transfer};
 use gpui_kit::Context;
 use std::{
     fs::{self, File},
@@ -6,6 +6,55 @@ use std::{
     path::Path,
 };
 use twindesk_core::Mode;
+use twindesk_runtime::View;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Gate {
+    Ready,
+    Managed,
+    LegacyService,
+    ServiceBusy,
+    Connected,
+}
+
+impl Gate {
+    fn check(view: &View, extra: bool, version: Beta) -> Self {
+        let p = &view.professional;
+        if p.busy {
+            return Self::ServiceBusy;
+        }
+        if view.port == 0
+            || (view.peer.is_some() && version < Beta::SERVICE_PAUSE)
+            || view.alternate_input
+            || view.sending
+            || view.paused
+            || view.progress.iter().any(Option::is_some)
+            || view.folders.busy
+            || view.folders.paused
+            || view.media.active
+            || !view.media.streams.is_empty()
+            || view.unlock.request.is_some()
+            || view.code.is_some()
+            || view.mode != Mode::Home
+            || extra
+        {
+            return Self::Connected;
+        }
+        if p.enabled || p.active || p.system || p.node_running {
+            // Setup must independently verify ownership and get local
+            // confirmation. The desktop never changes a service here.
+            if version < Beta::SERVICE_PAUSE {
+                return Self::LegacyService;
+            }
+            return Self::Managed;
+        }
+        Self::Ready
+    }
+
+    fn allowed(self) -> bool {
+        matches!(self, Self::Ready | Self::Managed)
+    }
+}
 
 // Hold a deny-write, deny-delete handle across the final hash check and
 // ShellExecute. The only input is a path created by the release downloader.
@@ -53,27 +102,19 @@ fn launch(path: &Path, _guard: File) -> Result<()> {
 }
 
 impl Desktop {
-    pub(super) fn install_blocked(&self) -> bool {
-        let view = self.runtime.snapshot();
-        let p = &view.professional;
-        view.port == 0
-            || view.peer.is_some()
-            || view.code.is_some()
-            || view.mode != Mode::Home
-            || p.busy
-            || p.enabled
-            || p.active
-            || p.system
-            || p.node_running
-            || self.file_peer.is_some()
+    pub(super) fn install_gate(&self, version: Beta) -> Gate {
+        Gate::check(&self.runtime.snapshot(), self.file_peer.is_some(), version)
     }
     pub(super) fn install_package(&mut self, cx: &mut Context<Self>) {
-        if self.install_blocked() || self.updates.installing || self.updates.running.is_some() {
-            return;
-        }
-        let Some((path, hash)) = self.updates.downloaded.clone() else {
+        let Some((path, hash, version)) = self.updates.downloaded.clone() else {
             return;
         };
+        if !self.install_gate(version).allowed()
+            || self.updates.installing
+            || self.updates.running.is_some()
+        {
+            return;
+        }
         self.updates.installing = true;
         self.updates.message = None;
         let read = cx.background_executor().spawn(async move {
@@ -84,7 +125,7 @@ impl Desktop {
             let (path, result) = read.await;
             let _ = this.update(cx, |app, cx| {
                 app.updates.installing = false;
-                if !app.updates.stopping && !app.install_blocked() {
+                if !app.updates.stopping && app.install_gate(version).allowed() {
                     match result.and_then(|file| launch(&path, file)) {
                         Ok(()) => cx.quit(),
                         Err(message) => app.updates.message = Some((message, None)),
@@ -96,6 +137,44 @@ impl Desktop {
         .detach();
         cx.notify();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn service_upgrade_uses_target_beta_and_still_blocks_busy_desktops() {
+    let mut view = View {
+        port: 47800,
+        ..View::default()
+    };
+    let old = Beta::parse("0.1.0-beta.5").unwrap();
+    let current = Beta::parse("0.1.0-beta.6").unwrap();
+    let next = Beta::parse("0.1.0-beta.10").unwrap();
+    assert_eq!(Gate::check(&view, false, old), Gate::Ready);
+    view.professional.enabled = true;
+    assert_eq!(Gate::check(&view, false, old), Gate::LegacyService);
+    assert_eq!(Gate::check(&view, false, current), Gate::Managed);
+    view.professional.active = true;
+    view.professional.system = true;
+    assert_eq!(Gate::check(&view, false, next), Gate::Managed);
+    assert!(!Gate::check(&view, true, next).allowed());
+    view.professional.busy = true;
+    assert_eq!(Gate::check(&view, false, next), Gate::ServiceBusy);
+    view.professional.busy = false;
+    view.peer = Some("desktop".into());
+    assert!(!Gate::check(&view, false, old).allowed());
+    assert_eq!(Gate::check(&view, false, next), Gate::Managed);
+    view.sending = true;
+    assert!(!Gate::check(&view, false, next).allowed());
+    view.sending = false;
+    view.folders.busy = true;
+    assert!(!Gate::check(&view, false, next).allowed());
+    view.folders.busy = false;
+    view.media.active = true;
+    assert!(!Gate::check(&view, false, next).allowed());
+    view.media.active = false;
+    view.peer = None;
+    view.code = Some(("peer".into(), "123456".into()));
+    assert!(!Gate::check(&view, false, next).allowed());
 }
 
 #[cfg(test)]

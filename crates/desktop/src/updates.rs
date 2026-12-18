@@ -67,7 +67,9 @@ pub(super) struct Updates {
     schedule: Option<Task<()>>,
     running: Option<Running>,
     catalog: Option<Catalog>,
-    downloaded: Option<(PathBuf, String)>,
+    // Keep the version bound to the verified bytes even after a catalog
+    // refresh or a manual download of a previous release.
+    downloaded: Option<(PathBuf, String, release::Beta)>,
     installing: bool,
     background_download: bool,
     message: Option<(&'static str, Option<Job>)>,
@@ -104,7 +106,11 @@ impl Updates {
         };
         match result {
             Ok(Outcome::Checked(catalog)) => self.catalog = Some(catalog),
-            Ok(Outcome::Downloaded(path)) => self.downloaded = Some(path),
+            Ok(Outcome::Downloaded((path, hash))) => {
+                if let Job::Download(package) = task.job {
+                    self.downloaded = Some((path, hash, package.version));
+                }
+            }
             Err(transfer::CANCELLED) => self.message = Some((transfer::CANCELLED, None)),
             Err(message) => self.message = Some((message, Some(task.job))),
         }
@@ -358,7 +364,8 @@ impl Desktop {
             }
             versions = versions.child(notice);
         }
-        if let Some((path, _)) = updates.downloaded.clone() {
+        if let Some(download) = &updates.downloaded {
+            let path = download.0.clone();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             versions = versions.child(
                 row(if english {
@@ -375,10 +382,11 @@ impl Desktop {
             );
             #[cfg(windows)]
             {
-                let pro = &self.state.professional;
-                if pro.enabled || pro.system || pro.active || pro.node_running {
+                use install::Gate;
+                let gate = self.install_gate(download.2);
+                if gate == Gate::LegacyService {
                     versions = versions.child(
-                        row("升级前需关闭登录服务").child(
+                        row("此旧版安装包需要先移除登录服务").child(
                             Button::new("install-service")
                                 .small()
                                 .label(tr("登录与 UAC"))
@@ -388,9 +396,23 @@ impl Desktop {
                                 })),
                         ),
                     );
-                } else if self.install_blocked() {
-                    versions = versions.child(row("请先断开连接并关闭额外设备"));
+                } else if gate == Gate::ServiceBusy {
+                    versions = versions.child(row("请等待登录与 UAC 操作完成"));
+                } else if gate == Gate::Connected {
+                    versions = versions.child(hint(
+                        "请先结束活动任务、取回键鼠并关闭额外连接，旧版安装包还需断开主连接",
+                    ));
                 } else {
+                    if self.state.peer.is_some() {
+                        versions = versions.child(hint(
+                            "安装时会暂时断开主连接，两端重新启动后按原设置自动重连。",
+                        ));
+                    }
+                    if gate == Gate::Managed {
+                        versions = versions.child(hint(
+                            "在安装向导中确认后，向导会暂时停止本机正在运行的登录服务，更新后自动恢复。",
+                        ));
+                    }
                     versions = versions.child(
                         row("确认来源后启动安装向导").child(
                             Button::new("install-package")

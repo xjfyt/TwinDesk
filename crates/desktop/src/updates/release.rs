@@ -23,7 +23,10 @@ pub(super) fn target(os: &str, arch: &str) -> Option<&'static str> {
 pub(super) struct Beta([u32; 4]);
 
 impl Beta {
-    fn parse(version: &str) -> Option<Self> {
+    #[cfg(windows)]
+    pub(super) const SERVICE_PAUSE: Self = Self([0, 1, 0, 6]);
+
+    pub(super) fn parse(version: &str) -> Option<Self> {
         let (base, number) = version.split_once("-beta.")?;
         let mut parts = base.split('.');
         let beta = Self([
