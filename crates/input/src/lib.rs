@@ -206,7 +206,8 @@ struct Worker {
     restart_delay: Duration,
     // Drop the native helper before releasing the process-wide slot.
     extra_edge: Option<(u64, Side)>,
-    pending_edge: Option<Handoff>,
+    pending_edge: Option<(Handoff, Value)>,
+    visiting: bool,
     focus: focus::Focus,
 }
 
@@ -347,6 +348,7 @@ impl Worker {
             restart_delay: RESTART_MIN,
             extra_edge: None,
             pending_edge: None,
+            visiting: false,
             focus: focus::Focus::Independent,
         }
     }
@@ -676,9 +678,7 @@ impl Worker {
 
     fn configure(&mut self) -> Result<()> {
         let mut portals = self.portal_rules();
-        if let Some(target) = self.target_rule() {
-            portals.push(target);
-        }
+        portals.extend(self.target_rules());
         let custom = self.custom_layout();
         let pad = self.using_gamepad() || self.controls.direct.exclusive();
         let keyboard = self.settings.keyboard && self.peer.keyboard;
@@ -688,6 +688,7 @@ impl Worker {
         };
         let layout = self.settings.layout();
         let drive = self.settings.enabled
+            && !self.visiting
             && !pad
             && self.settings.drive
             && !self.app_excluded
@@ -763,7 +764,16 @@ impl Worker {
                 self.display_change(displays)?;
             }
             #[cfg(windows)]
-            self.native(json!({"cmd":"displays", "id":native::DISPLAYS}))?;
+            {
+                // A queued reply to the former owner's poll must never
+                // validate the monitor layout of a new crossing.
+                let id = if self.pending_edge.is_some() {
+                    json!("visit-displays")
+                } else {
+                    json!(native::DISPLAYS)
+                };
+                self.native(json!({"cmd":"displays", "id":id}))?;
+            }
         }
         self.enter_target()?;
         self.tick_route(commands)
@@ -827,16 +837,19 @@ impl Worker {
                 self.notify(Event::Biometric(message));
                 Ok(())
             }
+            None if message["id"] == "visit-displays" || message["id"] == native::DISPLAYS => {
+                if (message["id"] == "visit-displays") == self.pending_edge.is_some()
+                    && message["ok"] == true
+                    && let Some(displays) = geometry::helper_displays(&message["displays"])
+                {
+                    self.display_change(displays)?;
+                }
+                Ok(())
+            }
             None if message["id"].is_string()
                 || (cfg!(target_os = "linux") && message["layout"].is_object()) =>
             {
                 self.keyboard_reply(&message)
-            }
-            None if message["id"] == native::DISPLAYS && message["ok"] == true => {
-                if let Some(displays) = geometry::helper_displays(&message["displays"]) {
-                    self.display_change(displays)?;
-                }
-                Ok(())
             }
             None => {
                 let was_ready = self.ready();
@@ -868,6 +881,7 @@ impl Worker {
 
     fn stop(&mut self) {
         self.pending_edge = None;
+        self.visiting = false;
         let _ = self.close_direct(true);
         if self.controls.bluetooth != Bluetooth::Off {
             let _ = self.end_bluetooth(false);

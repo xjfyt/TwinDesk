@@ -132,11 +132,11 @@ fn english(text: &str) -> Option<&'static str> {
         "本次连接允许从另一侧触边" => "Use a second edge for this session",
         "启用触边" => "Enable edge",
         "关闭触边" => "Disable edge",
-        "从指定一侧移向额外电脑，返回本机后可直接从原来的一侧移向主设备。" => {
-            "Cross the selected edge to reach the additional computer. Return here to cross to the primary peer."
+        "从指定方向的最外侧屏幕边缘进入额外电脑，屏幕接缝不会触发。回到本机后可从原方向进入主设备。" => {
+            "Cross the outermost edge on the selected side to reach the additional computer. Seams between displays do not trigger a switch. Return here to cross to the primary peer."
         }
-        "触边需要本机单屏、普通模式、两个不同方位。请关闭蓝牙、手柄和逐屏映射，确认主设备允许接管。" => {
-            "Use one local display, standard mode and two different edges. Disable Bluetooth, gamepad and custom mappings. The primary peer must allow control."
+        "触边需要普通模式、两个不同方位和主设备的控制权限。请关闭蓝牙、手柄和逐屏映射，也可手动切换键鼠目标。" => {
+            "Use standard mode and two different sides. The primary peer must allow control. Disable Bluetooth, gamepad and custom mappings, or switch the input target manually."
         }
         "触边接管超时，请检查对方是否允许控制" => {
             "Switch timed out. Check the peer's control permissions."

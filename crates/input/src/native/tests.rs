@@ -709,11 +709,16 @@ fn second_edge_reuses_the_same_helper_and_rejects_stale_edges() {
     main.worker.focus = Focus::initial(true);
     main.worker.extra_edge = Some((21, Side::Right));
     main.worker.portal_capable = true;
-    main.worker
-        .display_change(json!([{"id":"1","x":0,"y":0,"w":1280,"h":720}]))
-        .unwrap();
+    let screens = json!([
+        {"x":0,"y":-720,"w":1280,"h":720},
+        {"x":0,"y":0,"w":1280,"h":720}
+    ]);
+    let snapshot = crate::geometry::helper_displays(&screens).unwrap();
+    main.worker.display_change(snapshot.clone()).unwrap();
     let config = main.native.drain().last().unwrap();
     assert_eq!(config["portals"][0]["source"]["side"], "right");
+    assert_eq!(config["portals"][0]["source"]["from"], 0.1);
+    assert_eq!(config["portals"][1]["source"]["to"], 0.9);
     main.worker
         .native_message(json!({"ok":true,"id":config["id"]}))
         .unwrap();
@@ -724,18 +729,50 @@ fn second_edge_reuses_the_same_helper_and_rejects_stale_edges() {
     assert!(main.events.is_empty());
     assert_eq!(main.native.try_recv().unwrap()["on"], false);
     main.worker
-        .native_message(json!({"event":"portal","id":config["portals"][0]["id"],"offset":0.4}))
+        .native_message(json!({"event":"portal","id":config["portals"][1]["id"],"offset":0.4,"crossingFlags":4}))
         .unwrap();
     let Event::Cross(hit) = main.events.try_recv().unwrap() else {
         panic!()
     };
     // A revoke can race the new owner's configuration acknowledgement.
     let canceled = Handoff::new(hit);
-    main.worker.pending_edge = Some(canceled.clone());
+    main.worker.pending_edge = Some((canceled.clone(), snapshot.clone()));
     canceled.revoke();
     main.worker.enter_target().unwrap();
     assert!(main.worker.pending_edge.is_none());
     assert!(main.worker.route.is_none());
+    // The user changed layout after the event but before the router granted it.
+    main.worker.reset_layout().unwrap();
+    assert!(
+        !main
+            .worker
+            .set_focus(FocusChange::Lend, Some(Handoff::new(hit)))
+            .unwrap()
+    );
+    assert!(main.worker.helper.is_some());
+    main.worker.configure().unwrap();
+    let next = main.native.drain().last().unwrap();
+    main.worker
+        .native_message(json!({"ok":true,"id":next["id"]}))
+        .unwrap();
+    main.events.drain().for_each(drop);
+    for (id, offset) in [
+        (&config["portals"][1]["id"], 0.4),
+        (&next["portals"][1]["id"], 0.96),
+    ] {
+        main.worker
+            .native_message(json!({"event":"portal","id":id,"offset":offset}))
+            .unwrap();
+    }
+    assert!(main.events.is_empty());
+    main.worker
+        .native_message(
+            json!({"event":"portal","id":next["portals"][1]["id"],"offset":0.4,"crossingFlags":4}),
+        )
+        .unwrap();
+    let Event::Cross(hit) = main.events.try_recv().unwrap() else {
+        panic!()
+    };
     let transfer = Handoff::new(hit);
     assert!(
         main.worker
@@ -743,12 +780,26 @@ fn second_edge_reuses_the_same_helper_and_rejects_stale_edges() {
             .unwrap()
     );
     assert!(main.worker.helper.is_none());
+    let parked = main.native.drain().last().unwrap();
+    assert_eq!(parked["driveOther"], false);
+    assert_eq!(parked["portals"], json!([]));
     let mut extra = desktop(true);
     extra.worker.path = Some("simulated".into());
     extra.worker.helper = None;
     extra.worker.focus = Focus::Standby;
     extra.worker.settings.driven = false;
+    assert!(
+        !extra
+            .worker
+            .set_focus(FocusChange::Visit, Some(transfer.clone()))
+            .unwrap(),
+        "reject a visit if the target side has changed"
+    );
     extra.worker.settings.side = Side::Right;
+    extra
+        .worker
+        .monitors
+        .update_remote(&json!([{"x":0,"y":0,"w":1280,"h":720}]));
     assert!(
         extra
             .worker
@@ -759,6 +810,25 @@ fn second_edge_reuses_the_same_helper_and_rejects_stale_edges() {
     assert!(extra.worker.route.is_none(), "wait for new configuration");
     let config = main.native.drain().last().unwrap();
     assert_eq!(config["cmd"], "kvmConfig");
+    assert_eq!(config["driveOther"], false);
+    extra
+        .worker
+        .native_message(json!({"ok":true,"id":config["id"]}))
+        .unwrap();
+    extra
+        .worker
+        .native_message(json!({"ok":true,"id":DISPLAYS,"displays":screens}))
+        .unwrap();
+    extra.worker.enter_target().unwrap();
+    assert!(
+        extra.worker.route.is_none(),
+        "ignore the lender's old display poll"
+    );
+    extra
+        .worker
+        .native_message(json!({"ok":true,"id":"visit-displays","displays":screens}))
+        .unwrap();
+    let config = main.native.drain().last().unwrap();
     extra
         .worker
         .native_message(json!({"ok":true,"id":config["id"]}))
@@ -766,7 +836,9 @@ fn second_edge_reuses_the_same_helper_and_rejects_stale_edges() {
     extra.worker.enter_target().unwrap();
     let take = extra.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
     assert_eq!(take["side"], "left");
-    assert_eq!(take["offset"], 0.4);
+    assert!((take["offset"].as_f64().unwrap() - 0.7).abs() < 1e-9);
+    assert_eq!(take["along"], 504);
+    assert_eq!(take["crossingFlags"], 4);
     assert!(!main.wire.drain().any(|m| m["t"] == "kvm.take"));
     assert!(
         main.native
@@ -795,4 +867,52 @@ fn second_edge_reuses_the_same_helper_and_rejects_stale_edges() {
             .any(|m| m["cmd"] == "kvmConfig" && m["side"] == "left")
     );
     assert!(main.worker.helper.is_some());
+}
+
+#[test]
+fn hotplug_during_transfer_cancels_capture_and_releases_active_visit() {
+    let mut d = desktop(true);
+    d.worker.path = Some("simulated".into());
+    d.worker.extra_edge = Some((10, Side::Right));
+    d.worker.portal_capable = true;
+    let before = json!([{"id":"0","x":0,"y":0,"w":1280,"h":720}]);
+    d.worker.display_change(before.clone()).unwrap();
+    let config = d.native.drain().last().unwrap();
+    d.worker.controls.edges[0] = Some((Side::Left, 0));
+    assert!(!d.worker.target_available());
+    assert!(d.worker.target_rules().is_empty());
+    d.worker.controls.edges[0] = None;
+    d.worker
+        .native_message(json!({"ok":true,"id":config["id"]}))
+        .unwrap();
+    d.events.drain().for_each(drop);
+    d.worker
+        .native_message(json!({"event":"portal","id":config["portals"][0]["id"],"offset":0.4}))
+        .unwrap();
+    let Event::Cross(hit) = d.events.try_recv().unwrap() else {
+        panic!()
+    };
+    let grant = crate::Handoff::new(hit);
+    d.worker.visiting = true;
+    d.worker.settings.driven = false;
+    d.worker.settings.side = Side::Right;
+    d.worker.pending_edge = Some((grant.clone(), before.clone()));
+    d.worker
+        .display_change(json!([{"id":"0","x":0,"y":0,"w":1600,"h":900}]))
+        .unwrap();
+    d.worker.enter_target().unwrap();
+    assert!(!grant.valid());
+    assert!(d.worker.pending_edge.is_none());
+    assert!(
+        !d.native
+            .drain()
+            .any(|m| m["cmd"] == "capture" && m["on"] == true)
+    );
+    d.worker
+        .start_drive(true, Some(&json!({"offset":0.5})), None)
+        .unwrap();
+    d.worker.display_change(before).unwrap();
+    assert!(d.worker.route.is_none());
+    assert!(d.native.drain().any(|m| m["cmd"] == "releaseAll"));
+    assert!(d.wire.drain().any(|m| m["t"] == "kvm.release"));
 }

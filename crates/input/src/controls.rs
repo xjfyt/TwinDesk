@@ -76,6 +76,7 @@ impl Worker {
             view.pad_peer = self.peer.direct_pad && self.ordinary_desktop();
             view.pad_feedback = cfg!(windows) && self.peer.pad_feedback;
             view.can_take = self.ready()
+                && !self.visiting
                 && !view.direct.exclusive()
                 && !view.locked
                 && self.settings.drive
@@ -83,10 +84,7 @@ impl Worker {
                 && self.peer.mouse
                 && self.peer.driven
                 && self.peer.linked;
-            view.extra_available = self.portal_capable
-                && self.ordinary_desktop()
-                && self.monitors.local.len() == 1
-                && !self.custom_layout();
+            view.extra_available = self.target_available();
             view.displays_available = self.portal_capable
                 && self.peer.portals
                 && self.controls.remote_epoch > 0
@@ -98,7 +96,11 @@ impl Worker {
 
     pub(super) fn reset_layout(&mut self) -> Result<()> {
         // The same index may now name a different physical display.
-        if self.route.as_ref().is_some_and(|r| r.portal.is_some()) {
+        if self
+            .route
+            .as_ref()
+            .is_some_and(|r| self.visiting || r.portal.is_some())
+        {
             self.home(true, None)?;
         }
         self.controls.generation += 1;
@@ -137,7 +139,7 @@ impl Worker {
     }
 
     pub(super) fn local_action(&mut self, action: InputAction) -> Result<()> {
-        if self.path.is_none() {
+        if self.path.is_none() || (self.visiting && !matches!(action, InputAction::Lock(_))) {
             return Ok(());
         }
         match action {

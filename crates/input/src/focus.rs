@@ -59,10 +59,7 @@ impl Worker {
         let active = change == FocusChange::Acquire || visit;
         if change == FocusChange::Lend
             && let Some(h) = &handoff
-            && (!h.valid()
-                || !self.reusable()
-                || !self.can_drive()
-                || self.extra_edge.map(|e| e.0) != Some(h.hit.token))
+            && (!h.valid() || !self.may_lend(h.hit))
         {
             return Ok(false);
         }
@@ -86,6 +83,8 @@ impl Worker {
         if let Some(h) = handoff {
             if visit
                 && (!h.valid()
+                    || self.settings.side != h.hit.side
+                    || !self.settings.enabled
                     || self.settings.driven
                     || !self.settings.drive
                     || !self.peer.driven

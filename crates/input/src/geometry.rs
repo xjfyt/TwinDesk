@@ -32,13 +32,111 @@ impl Layout {
 pub struct Monitors {
     pub(super) local: Vec<Display>,
     pub(super) remote: Vec<Display>,
-    advertised: Value,
+    pub(super) advertised: Value,
     // The driver's layout determines the return path. A remote message must
     // never overwrite the local preference for outbound crossings.
     pub incoming: Option<Layout>,
 }
 
+/// A half-open stretch of one display, plus its position on the desktop.
+#[derive(Debug)]
+pub(super) struct OuterSpan {
+    pub index: usize,
+    pub from: f64,
+    pub to: f64,
+    origin: f64,
+    scale: f64,
+}
+
+impl OuterSpan {
+    pub fn desktop_offset(&self, offset: f64) -> Option<f64> {
+        // Native portal events round monitor-relative coordinates to 6 places.
+        (offset >= self.from - 0.0000005 && (offset < self.to || self.to == 1.0 && offset == 1.0))
+            .then(|| (self.origin + self.scale * offset).clamp(0., 1.))
+    }
+}
+
+// Project onto the axis running along the edge. Larger depth faces outward.
+fn project(d: &Display, side: Side) -> (i64, i64, i64) {
+    let (x, y, w, h) = (
+        i64::from(d.x),
+        i64::from(d.y),
+        i64::from(d.w),
+        i64::from(d.h),
+    );
+    match side {
+        Side::Left => (y, y + h, -x),
+        Side::Right => (y, y + h, x + w),
+        Side::Top => (x, x + w, -y),
+        Side::Bottom => (x, x + w, y + h),
+    }
+}
+
 impl Monitors {
+    /// At most 2n-1 runs for n <= 32 displays. Keep only the furthest
+    /// display in each strip, even if there is a gap before the next one.
+    pub(super) fn outer_spans(&self, side: Side, corners: u8) -> Vec<OuterSpan> {
+        let screens: Vec<_> = self.local.iter().map(|d| project(d, side)).collect();
+        let mut cuts: Vec<_> = screens.iter().flat_map(|&(a, b, _)| [a, b]).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        if cuts.len() < 2 {
+            return Vec::new();
+        }
+        let lo = cuts[0];
+        let total = (cuts[cuts.len() - 1] - lo) as f64;
+        let margin = total * f64::from(corners.min(20)) / 100.;
+        let mut spans: Vec<OuterSpan> = Vec::new();
+        for pair in cuts.windows(2) {
+            let Some((index, &(start, end, _))) = screens
+                .iter()
+                .enumerate()
+                .filter(|(_, (a, b, _))| *a <= pair[0] && *b >= pair[1])
+                .max_by_key(|(_, (_, _, depth))| *depth)
+            else {
+                continue;
+            };
+            let width = (end - start) as f64;
+            let base = (start - lo) as f64;
+            let from = (((pair[0] - lo) as f64).max(margin) - base) / width;
+            let to = (((pair[1] - lo) as f64).min(total - margin) - base) / width;
+            if from >= to {
+                continue;
+            }
+            if let Some(last) = spans.last_mut()
+                && last.index == index
+                && last.to == from
+            {
+                last.to = to;
+            } else {
+                spans.push(OuterSpan {
+                    index,
+                    from,
+                    to,
+                    origin: base / total,
+                    scale: width / total,
+                });
+            }
+        }
+        spans
+    }
+
+    /// Align the touched position proportionally on the other desktop. The
+    /// route retains the shift for its return, leaving user settings unchanged.
+    pub(super) fn visit_shift(&self, side: Side, offset: f64) -> i32 {
+        let extent = |screens: &[Display]| {
+            let (a, b) = screens
+                .iter()
+                .map(|d| project(d, side))
+                .map(|(a, b, _)| (a, b))
+                .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))?;
+            Some(b - a)
+        };
+        match (extent(&self.local), extent(&self.remote)) {
+            (Some(a), Some(b)) => ((a - b) as f64 * offset).round() as i32,
+            _ => 0,
+        }
+    }
     /// Helpers use different identifiers. Never accept native coordinates,
     /// display IDs or a placement deadline from the network.
     pub fn portal(&self, index: usize, side: Side, margin: u8) -> Option<Value> {
@@ -143,6 +241,52 @@ impl Monitors {
         Crossing::new(&self.remote, &self.local, reverse.side, reverse.along)
             .map_or(offset, |back| back.map_offset(self.to_peer(layout, offset)))
     }
+}
+
+#[test]
+fn outer_spans_skip_seams_and_keep_exposed_shoulders() {
+    let mut monitors = Monitors::default();
+    monitors.update_local(json!([
+        {"id":"left","x":-1000,"y":-250,"w":1000,"h":1000},
+        {"id":"right","x":0,"y":0,"w":500,"h":500}
+    ]));
+    let spans = monitors.outer_spans(Side::Right, 5);
+    assert_eq!(
+        spans
+            .iter()
+            .map(|s| (s.index, s.from, s.to))
+            .collect::<Vec<_>>(),
+        [(0, 0.05, 0.25), (1, 0., 1.), (0, 0.75, 0.95)]
+    );
+    assert_eq!(spans[0].desktop_offset(0.25), None);
+    assert_eq!(spans[1].desktop_offset(0.5), Some(0.5));
+    let left = monitors.outer_spans(Side::Left, 0);
+    assert_eq!(left.len(), 1);
+    assert_eq!((left[0].index, left[0].from, left[0].to), (0, 0., 1.));
+}
+
+#[test]
+fn vertical_edges_ignore_gaps_and_map_from_the_whole_desktop() {
+    let mut m = Monitors::default();
+    m.update_local(json!([
+        {"id":"a","x":-600,"y":-600,"w":500,"h":600},
+        {"id":"b","x":-600,"y":0,"w":500,"h":800},
+        {"id":"c","x":100,"y":0,"w":500,"h":800}
+    ]));
+    let top = m.outer_spans(Side::Top, 0);
+    assert_eq!(top.iter().map(|s| s.index).collect::<Vec<_>>(), [0, 2]);
+    let bottom = m.outer_spans(Side::Bottom, 0);
+    assert_eq!(bottom.iter().map(|s| s.index).collect::<Vec<_>>(), [1, 2]);
+    let pos = bottom[1].desktop_offset(0.4).unwrap();
+    assert!((pos - 0.75).abs() < 1e-9);
+    m.update_remote(&json!([{"x":0,"y":0,"w":600,"h":800}]));
+    let layout = Layout {
+        side: Side::Bottom,
+        along: m.visit_shift(Side::Bottom, pos),
+    };
+    assert_eq!(layout.along, 450);
+    assert!((m.to_peer(layout, pos) - 0.75).abs() < 1e-9);
+    assert!((m.land(layout, pos) - 0.75).abs() < 1e-9);
 }
 
 #[test]

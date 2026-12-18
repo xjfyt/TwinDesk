@@ -624,7 +624,7 @@ impl Worker {
             // A native return can arrive just after a remote release. It must
             // never be interpreted as a new request to leave this desktop.
             "hotkey" if m["local"] != true && m["wasCapturing"] != true => {
-                if self.can_drive() {
+                if !self.visiting && self.can_drive() {
                     match self.settings.hotkey_switch {
                         1 if self.settings.enabled && self.peer.mouse => {
                             self.start_drive(true, None, None)?
@@ -690,7 +690,8 @@ impl Worker {
             None
         };
         let margin = f64::from(self.settings.corner_percent) / 100.;
-        let allowed = self.can_drive()
+        let allowed = !self.visiting
+            && self.can_drive()
             && self.settings.enabled
             && self.peer.mouse
             && !self.excluded()
@@ -736,8 +737,12 @@ impl Worker {
                 take["crossingFlags"] = json!(bits(&m["crossingFlags"]));
             }
         } else if let Some(m) = edge {
+            let position = offset(m).unwrap_or(0.5);
+            if self.visiting {
+                layout.along = self.monitors.visit_shift(layout.side, position);
+            }
             take["side"] = json!(layout.reverse().side);
-            take["offset"] = json!(self.monitors.to_peer(layout, offset(m).unwrap_or(0.5)));
+            take["offset"] = json!(self.monitors.to_peer(layout, position));
             take["along"] = json!(layout.along);
             if modifiers {
                 take["crossingFlags"] = json!(bits(&m["crossingFlags"]));
