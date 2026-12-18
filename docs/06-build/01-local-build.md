@@ -3,11 +3,15 @@
 > **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/inno/`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`mobile/verify.py`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-18（TD-054，核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
+> **最后验证** — 2026-12-18（TD-076、TD-080 文件模块新增直接依赖并核对锁文件。TD-054 核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
 
 ## 一、环境
 
 Rustup 从根目录读取 `1.100.1`。工作区使用 edition 2024、resolver 3，默认包是 `twindesk-desktop`，固定 `gpui-kit = 1.0.0`。自定义文件快捷键使用 [global-hotkey 0.11.0](https://crates.io/crates/global-hotkey/0.11.0)。macOS 安装 Xcode 命令行工具；Windows 安装 MSVC C++ 工具和 Windows SDK。准备 CMake 用于编译 TLS 原生依赖 AWS-LC。数据分片使用 `base64-simd`，按运行时处理器能力选用实现，无需设置 `target-cpu=native`。Node.js 24 用于文档校验、提交说明和 macOS 打包时读取版本，不参与桌面运行。
+
+`twindesk-files` 直接使用锁文件中的 `notify 9.0.0` 接收本机目录变化，无额外服务或驱动。无法监听时继续定时比对，见[共享文件夹](../04-modules/06-folders.md)。
+
+macOS 上 `twindesk-files` 使用锁文件中的 [ring 0.17.14](https://crates.io/crates/ring/0.17.14)、[security-framework 3.7.0](https://crates.io/crates/security-framework/3.7.0) 和 [zeroize 1.9.2](https://crates.io/crates/zeroize/1.9.2) 保护断点缓存。单元测试使用隔离密钥。应用包的自动化用途说明同时覆盖 Finder 和按次读取浏览器当前标签。
 
 ## 二、命令
 
@@ -100,13 +104,15 @@ sh scripts/package-linux.sh
 | `ubuntu-24.04` | `x86_64-unknown-linux-gnu` | `TwinDesk-<version>-Linux-x64.tar.gz` |
 | `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | `TwinDesk-<version>-Linux-arm64.tar.gz` |
 
-同分支工作流串行，不取消正在运行的构建；连续推送时 GitHub 可用最新等待任务替换先前等待任务。每轮六个目标并行，按运行器、目标、工具链、构建配置与依赖隔离缓存。各自执行文档、格式、Clippy 检查和整个工作区的测试，再用 release 配置关闭 LTO 打包。Linux 另在隔离的 Xvfb 中运行剪贴板用例，覆盖长文本分片、图片、文件列表与私有标记。运行命令为 `xvfb-run -a env -u WAYLAND_DISPLAY TWINDESK_TEST_XVFB=1 cargo test --release --locked -p twindesk-clipboard x11_selection_round_trip -- --ignored`。该用例会写入测试显示服务的剪贴板，只能用于独立测试环境。打包后还会解压，在 Xvfb 和独立 D-Bus 会话中运行 [check-linux.py](../../scripts/check-linux.py)，要求助手应答、GPUI 窗口可见。成功任务的 [Actions 产物](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)保留 14 天。
+同分支同通道工作流串行，Beta 和正式版可并行，不取消正在运行的构建；连续推送时 GitHub 可用最新等待任务替换先前等待任务。每轮六个目标并行，按运行器、目标、工具链、构建配置与依赖隔离缓存。各自执行文档、格式、Clippy 检查和整个工作区的测试，再用 release 配置关闭 LTO 打包。Linux 另在隔离的 Xvfb 中运行剪贴板用例，覆盖长文本分片、图片、文件列表与私有标记。运行命令为 `xvfb-run -a env -u WAYLAND_DISPLAY TWINDESK_TEST_XVFB=1 cargo test --release --locked -p twindesk-clipboard x11_selection_round_trip -- --ignored`。该用例会写入测试显示服务的剪贴板，只能用于独立测试环境。打包后还会解压，在 Xvfb 和独立 D-Bus 会话中运行 [check-linux.py](../../scripts/check-linux.py)，要求助手应答、GPUI 窗口可见。成功任务的 [Actions 产物](https://github.com/xjfyt/TwinDesk/actions/workflows/desktop.yml)保留 14 天。
 
 原生 Wayland 用例需要自行创建独立测试会话，确认 `WAYLAND_DISPLAY` 指向隔离且支持数据控制协议的合成器，切勿在日常桌面直接执行。用例会覆盖测试剪贴板。可在该会话内运行 `env -u DISPLAY TWINDESK_TEST_WAYLAND=1 cargo test --locked -p twindesk-clipboard wayland_selection_round_trip -- --ignored`。该用例未列入自动构建。
 
-仅 `xjfyt/TwinDesk-Rust` 的 `rust` 分支自动发布。`desktop-beta.py` 用 Python 3.11+ 和 GitHub CLI 分页读取标签和发布记录。工作区版本指定系列和起始序号，CI 取该系列下一个 Beta 号，用 `TWINDESK_BUILD_VERSION` 统一各端窗口、包名和标签。本地默认使用 Cargo 版本。macOS 的短版本与构建号分别使用数字主版本和 Beta 序号，Windows 安装包数字版本使用四段。
+仅 `xjfyt/TwinDesk` 的 `rust` 分支自动发布。`desktop-beta.py` 用 Python 3.11+ 和 GitHub CLI 分页读取标签和发布记录。工作区使用三段正式版本。推送触发 Beta 时按这一系列选择下一个 Beta 号，已发布正式版后转到下一补丁版本。用 `TWINDESK_BUILD_VERSION` 统一各端窗口、包名和标签。本地默认使用 Cargo 版本。macOS 构建号在 CI 使用工作流运行序号，Windows 正式版安装器和程序资源的第四段为 65535，高于同系列 Beta。
 
-六个任务全部成功后，发布任务检查 EXE 文件头、ZIP 完整性、包内 Mach-O 和 ELF 架构及 Linux 可执行权限，生成 `SHA256SUMS.txt`。六个包和校验清单全部上传草稿后，才公开一条 [TwinDesk Beta 预发布](https://github.com/xjfyt/TwinDesk-Rust/releases)，标签指向构建提交。根据发布说明中的完整构建链接识别 `github.run_id`：已发布则跳过，同一轮同一提交的草稿可重新上传。若只重跑失败任务而旧版本已被其他轮次使用，请检查草稿并重跑全部任务以重新分配版本。安装、启动和双机交互仍需单独验收。
+正式发布需明确授权。从 `rust` 分支手动运行 Desktop build，选择 `stable`，或运行 `gh workflow run desktop.yml -R xjfyt/TwinDesk --ref rust -f channel=stable`。确认草稿对应预期提交、版本、六个安装包和校验清单，核对升级说明后再发布并标为最新正式版。
+
+六个任务全部成功后，发布任务检查 EXE 文件头、ZIP 完整性、包内 Mach-O 和 ELF 架构及 Linux 可执行权限，生成 `SHA256SUMS.txt`。六个包和校验清单全部上传草稿后，Beta 通道才公开一条 [TwinDesk Beta 预发布](https://github.com/xjfyt/TwinDesk/releases)，标签指向构建提交。根据发布说明中的完整构建链接识别 `github.run_id`：已发布则跳过，同一轮同一提交的草稿可重新上传。若只重跑失败任务而旧版本已被其他轮次使用，请检查草稿并重跑全部任务以重新分配版本。安装、启动和双机交互仍需单独验收。
 
 ## 七、维护命令
 
@@ -121,7 +127,7 @@ cargo test --locked --workspace
 
 ## 八、移动端独立构建（TD-051）
 
-[Mobile build](../../.github/workflows/mobile.yml) 可在 [Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/mobile.yml) 手动运行。向 `rust` 推送该工作流或 `mobile/**` 变更也会触发。桌面版与移动端各自发布，互不等待。移动端直接检出 [TwinDesk 3.3.5 固定提交](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，沿用原生客户端、应用标识和更新地址。检出后先核对提交与版本。编译任务只读，只有本仓库 `rust` 分支的发布任务获得写权限。
+[Mobile build](../../.github/workflows/mobile.yml) 可在 [Actions](https://github.com/xjfyt/TwinDesk/actions/workflows/mobile.yml) 手动运行。向 `rust` 推送该工作流或 `mobile/**` 变更也会触发。桌面版与移动端各自发布，互不等待。移动端直接检出 [TwinDesk 3.3.5 固定提交](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，沿用原生客户端、应用标识和更新地址。检出后先核对提交与版本。编译任务只读，只有本仓库 `rust` 分支的发布任务获得写权限。
 
 - Android 在 Ubuntu 24.04 使用 JDK 21、Android SDK 37 和上游 Gradle Wrapper。在源码的 `android/` 执行 `./gradlew --no-daemon assembleStandardRelease assembleFullRelease`。依赖解析失败时切换到 Google 托管的 Maven Central 镜像重试一次。工作流用 apksigner 和 aapt 检查两包签名一致、包名、版本及短信读取权限差异。
 - 两种 APK 都使用 `com.twindesk.android`。标准版适合日常测试，完整版另含通知访问、短信与无障碍服务。使用运行器生成的临时调试签名，不能保证覆盖其他轮次或上游安装，卸载前应保留数据。

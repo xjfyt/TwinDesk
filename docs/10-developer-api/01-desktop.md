@@ -7,13 +7,19 @@
 
 ## 一、进程内命令
 
+`Runtime::snapshot()` 返回的 `View.settings` 为 `Arc<Preferences>`。渲染直接读取，修改时先复制底层偏好再提交 `Save`。概览关闭剪贴板和通知发送仅更改 `send_clip`、`device.send_notifications`。
+
 主窗口的 `Runtime::start()` 使用主配置。可另外启动一个 `Runtime::start_file_peer()`，界面通过独立的命令队列、会话代次和配对码管理它。支持文件发送、暂停、继续、取消和待机键鼠。该连接收到的媒体、设备、输入、剪贴板请求不会进入主会话。
+
+`Command::Phone(epoch, action)` 使用独立的 `View.phone.session`。主窗口可提交 `Invite(id, addr)`、`Confirm(code)`、`Close`、`Forget`、`Send(paths)`、`Pause(on)`、`CancelFiles`、`Gallery(revision, GalleryAction)`、`Browse(revision, BrowseAction)`、`Backup(revision, BackupAction)`。两个浏览器互斥，分别核对 `View.phone.gallery.revision` 和 `View.phone.browser.revision`。`Import(selection)` 使用当前页的 8 个布尔位，所选原件和文件通过普通文件通道接收。开始邀请和结束监听都会变更代次，过期命令无效。仅主运行时接受手机操作，副连接不能发起手机邀请。`View.phone.active` 覆盖等待回拨、配对和在线阶段，应用内安装需要先关闭该连接。
+
+`View.phone.backup.revision` 对应手动相簿任务的 `Albums`、`Previous`、`Next`、`Start(index)` 与 `Stop`。文件线程的 `Event::Done(PathBuf, Option<String>)` 在校验完成后返回本机路径和可选批次，批次仅用于匹配请求。
 
 主连接通过 `select_input_target(session, Some((&peer, peer_session, side)))` 切换，传 `None` 收回。两条连接均检查会话代次。主连接的 `View.alternate_input` 表示已让出助手，目标连接的同名字段表示已获得授权。两者均不代表对端已接受接管。恢复主连接前等待目标释放助手。拒绝、断线或会话变化会使旧授权失效。
 
-`arm_input_edge(session, Some((&peer, peer_session, side)))` 开启当前连接的第二个触边方向，传 `None` 关闭。`View.controls.extra_available` 表示本机助手和屏幕布局支持，`View.edge_enabled` 表示已登记触边方向。目标会话结束时撤销登记。`WatchTarget`、`AcquireTarget` 与 `input::Handoff` 只在本机线程间传递，额外连接不持有主连接的永久授权。
+`arm_input_edge(session, Some((&peer, peer_session, side)))` 开启当前连接的第二个触边方向，传 `None` 关闭。`View.controls.extra_available` 表示本机助手和屏幕布局支持，`View.edge_enabled` 表示已登记触边方向。目标会话结束时撤销登记。`arm_peer_shortcut` 启用快捷键互切，已有同一目标授权时可用 `arm_peer_through` 再启用快速穿屏。对应状态为 `peer_shortcut`、`peer_through`。`WatchTarget`、`AcquireTarget` 与 `input::Handoff` 只在本机线程间传递，额外连接不持有主连接的永久授权。
 
-`View.controls` 显示键鼠锁定、拓扑和可用操作，`View.media` 仅携带本次会话的媒体状态和最新画面。链接接续使用 `Handoff(Some(url))` 主动请求，`Handoff(None)` 清除提示。`device.handoff` 只生成待确认项。
+`View.controls` 显示键鼠锁定、拓扑和可用操作，`View.media` 仅携带本次会话的媒体状态和最新画面。本机可调用 `Browser::current_url()` 按次获取地址、用 `device::video_at` 设置时间。两者只改草稿。链接接续使用 `Action::Handoff(device::Handoff)`，通过 `Send(url)` 主动请求，`Dismiss(id)` 忽略单条，`ClearThrough(id)` 清除截至当前编号的待处理项。`device.handoff` 和兼容的 `rz.offer` 只生成待确认项，窗口从 `View.device.links` 读取。
 
 `Runtime::submit` 只表示命令进入队列。同步失败立即返回错误，实际连接、保存、传输结果由 `View` 反馈。
 
@@ -24,10 +30,21 @@
 | `Disconnect`、`Forget` | 断开当前会话、移除本地保存的配对 |
 | `Save(session, Box<Preferences>)` | 校验会话代次和原授权身份，持久化后通知工作线程。目录和设备授权要求输入归属本机 |
 | `Professional(operation)` | Windows 本地窗口查询、启用已登录模式、授权登录屏幕或关闭服务；更改需本机控制，运行时先断开连接或取消配对，超时撤销本次请求，`professional` 返回服务状态，`via_service` 表示实际输入通道 |
-| `Act(session, action)` | 仅接受当前会话的 `Send`、`Copy`、`CopyFiles`、`PasteFiles`、`PasteTo`、`PasteIntoApp`、`PauseFiles(bool)`、`CancelFiles`、`Home`、`Recent`、`Folders`、`Input`、`Media`、`Handoff`、`Device` 和平台专用 `TouchId` / `DeclineTouchId` / `ManageTouchId` |
+| `Act(session, action)` | 仅接受当前会话的 `Send`、`Copy`、`CopyFiles`、`PasteFiles`、`PasteTo`、`PasteIntoApp`、`PauseFiles(bool)`、`CancelFiles`、`Home`、`Presentation`、`Recent`、`Folders`、`Input`、`Media`、`Handoff`、`Device` 和平台专用 `TouchId` / `DeclineTouchId` / `ManageTouchId` |
+| `Outbox(revision, edit)` | 主配对本机清单。按 `View.outbox.revision` 处理添加、移除、重试和确认清除。编辑完成前 `busy()` 为真。批量移除使用 `RemoveFiles(mask)`，低位对应清单第一项，越界则整批拒绝。发送另走 `Act(session, Send(paths))` |
 | `ClearHistory` | 清空本机完成记录，保留用户文件 |
 
 ## 二、状态通知
+
+文件选择时固定目标。主设备和独立手机各自校验会话，额外电脑还通过更新队列的实例身份识别新建运行时。三条连接都不允许重新路由失效的发送请求。`Folders(SyncNow)` 仅触发同步目录比对，保留只读挂载。`Media(Audio(codec))` 按当前会话能力切换发送编码，默认 PCM。
+
+`Action::Presentation(minutes)` 在主连接接受 15、30 或 60，0 表示提前结束。用 `View.presentation_until` 读取本机单调时钟截止点。不会修改保存的偏好，重连时不继承。
+
+`Recent(SendSelection(ids))` 在当前会话的历史中按顺序重新查找 1 至 20 条不同的非临时文字。按换行合并后走单次发送，过期、超限或重复编号拒绝整批。`View.recent.image_progress` 提供当前图片的收发方向及进度。
+
+`Recent(SendText(text))` 仅向同时声明接收、队列和只入历史的对端发送文字。原版 `clip.queue` 接收受本机开关限制，只产生临时条目。大于 128 KiB 的离线文字队列和手机目录清单在构建完整 JSON 树之前逐项检查字段、条数和长度，无法使用的列表会被丢弃。
+
+`Recent(Merge(ids))` 只合并当前会话历史里的 2 至 20 条不同文本记录，按所给顺序写入带私有标记的本机剪贴板。
 
 Windows 的 `Recall(id, sequence, receipt)` 仅供快捷历史面板请求在本机私有写入后取得新序号。目标窗口由本机界面保存，序号、会话、焦点或输入归属不符时不注入粘贴。
 
@@ -41,4 +58,14 @@ Windows 的 `Recall(id, sequence, receipt)` 仅供快捷历史面板请求在本
 
 `pairing_loaded` 区分配对尚未读取与本机没有配对。`stats` 提供延迟、速率和通道计数。`device`、`folders`、`recent` 分别提供设备与通知、目录操作、剪贴板历史的会话快照。`PasteIntoApp(token, directory, receipt)` 的回执仅供本机使用：整批校验成功后返回一次路径列表，取消或失败直接关闭通道。界面不通过 `last_received` 推断批次完成。
 
-`transport` 展示连接与快速通道协商能力。`progress` 的两个槽位依次表示发送、接收方向的 `Progress` 和完成比例；窗口根据文件名、字节数、总量和速率按当前语言显示进度与剩余时间。`history` 只含确认完成记录。`PasteTo` 的目录来自本机前台查询，绑定本次粘贴令牌。`unlock` 仅向窗口提供操作提示、请求标识及可用性。会话退出后清空挑战状态。
+`transport` 展示连接与快速通道协商能力。`progress` 的两个槽位依次表示发送、接收方向的 `Progress` 和完成比例；窗口根据文件名、字节数、总量和速率按当前语言显示进度与剩余时间。暂停发送或 `Progress::waiting()` 为真时忽略旧速率和预计剩余时间。`history` 只含确认完成记录。`PasteTo` 的目录来自本机前台查询，绑定本次粘贴令牌。`unlock` 仅向窗口提供操作提示、请求标识及可用性。会话退出后清空挑战状态。
+
+## 三、主连接诊断（TD-068、TD-093）
+
+`View.stats` 每秒最多更新一次。心跳按本机单调时间计时，`rtt_p50_ms`、`rtt_p95_ms` 取近 60 秒内至多 60 个有效样本的最近秩分位数。`input_peak` 表示本次采样间隔的键鼠发送队列峰值，`input_peak_60s` 保留近一分钟的最高读数，包含界面繁忙时跳过推送的间隔。断开即重置。心跳只代表连接往返耗时，无法测量按键到画面变化的完整延迟。
+
+`jitter_ms` 是相邻心跳往返耗时差绝对值的平滑结果。`pending_ms` 是最早一条未收到回复的心跳已等待的毫秒数，没有待答心跳时为 `None`。`pressure` 由传输层提供，0 表示未限速或尚未测得，1 表示波动，2 表示拥塞。`pressure_secs` 记录本次会话处于波动或拥塞状态的累计秒数，不能据此推算具体文件的传输时长。
+
+「诊断」顶部按优先级展示一项观察结果。离线时检查监听、配对和发现状态。在线时优先显示当前的波动或拥塞状态。未触发限速时，先看近一分钟队列峰值是否达到 48/64，再看最近心跳有效时的持续延迟（至少 5 个样本，P50 达到 80 ms）和波动（至少 20 个样本，P95 比 P50 高至少 50 ms），最后检查键鼠与文件通道回退。界面中的排查阈值只影响提示，传输层独立决定何时降速和恢复。
+
+「复制诊断摘要」在点击时读取主连接快照，仅包含构建版本、操作系统和架构、诊断分类、布尔状态、地址数量、通道代号与数值指标。不会复制地址、设备名称、文件路径、原始错误、剪贴板正文或凭证。复制后适用本机的剪贴板同步设置。

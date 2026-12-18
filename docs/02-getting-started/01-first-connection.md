@@ -7,7 +7,7 @@
 
 ## 一、配对
 
-在 [Releases](https://github.com/xjfyt/TwinDesk-Rust/releases) 选择同一版 Beta，以实际附件为准。Windows 选 `-x64.exe` 或 `-arm64.exe`（ARM64 需要 Windows 11 和 .NET Framework 4.8.1）。macOS 13+ 的 Apple Silicon 选 `-macOS-arm64.zip`，Intel 选 `-macOS-x64.zip`。解压后将完整的 `TwinDesk.app` 移到「应用程序」。如已有原版同名应用，请放在独立子目录，启动前先退出原版，避免占用 TCP 47800、UDP 47801。
+在 [Releases](https://github.com/xjfyt/TwinDesk/releases) 优先选择相同的桌面正式版，以实际附件为准。Windows 选 `-x64.exe` 或 `-arm64.exe`（ARM64 需要 Windows 11 和 .NET Framework 4.8.1）。macOS 13+ 的 Apple Silicon 选 `-macOS-arm64.zip`，Intel 选 `-macOS-x64.zip`。解压后将完整的 `TwinDesk.app` 移到「应用程序」。如已有原版同名应用，请放在独立子目录，启动前先退出原版，避免占用 TCP 47800、UDP 47801。
 
 Linux 使用 `uname -m` 查看本机架构，`x86_64` 选 `-Linux-x64.tar.gz`，`aarch64` 选 `-Linux-arm64.tar.gz`。解压到空目录，保留 `helpers`，在图形桌面以普通用户运行 `./TwinDesk/TwinDesk`。键鼠共享优先使用 X11；若旧版看不到 Linux 广播，可手工输入地址。
 

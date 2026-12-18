@@ -23,7 +23,17 @@
 
 新配置默认开启双向鼠标控制、键盘跟随、文件收发、跨屏拖放、双向剪贴板与图片同步，以及系统剪贴板文件同步，仅在认证后启动共享。Windows 和 macOS 可通过系统快捷键或右键菜单复制粘贴文件。Linux 支持原生 Wayland 或 X11 剪贴板和文件管理器复制。跨屏拖放仅限 X11，默认关闭，需单独开启。Linux 暂不提供自定义文件快捷键。文件接收位置默认在「下载」目录下的 `TwinDesk`，找不到下载目录时回退到用户主目录的 `TwinDesk`。两者都不可用时，先关闭文件接收，待用户选择绝对路径。
 
+`recent.receiveQueue`、`device.receiveOriginalNotifications`、`device.receiveOriginalPreview` 默认关闭。原版通知允许列表 `device.originalApps` 与 Rust 桌面授权分开。快速穿屏和发送音质只作用于当前会话。Linux 可选择[注册系统分享菜单](../11-hosts/01-desktop/02-integration.md)。
+
 新增 `historyShortcut`、`device.sendPreview`、`device.receivePreview`、`device.quiet`、`device.priorityOnly` 和 `device.receiveLinks`，缺省均关闭。`autoDownload` 默认关闭，仅在 `autoUpdate` 开启后自动下载新版。`companionSide` 保存额外电脑方位，默认右侧。额外连接使用 `file-peer/` 独立身份与配对记录，只在本机点击「添加电脑」时启动，不继承主连接的授权。暂存架只在内存保留本机路径，退出清空。
+
+另行加入[离线待发箱](../04-modules/04-sharing.md)的路径和手动保存的文字草稿共用 `outbox-v1.enc`，只在主配置下创建。macOS 使用独立钥匙串账户保护密钥，Windows 使用当前用户 DPAPI。Linux 仅保留在内存。配对标记随主配对凭据更换，地址或名称改变不影响同一配对。取消设备配对或移除最后一项后清空文件。此清单与最近记录、传输历史和传输断点分别管理。
+
+[手机文件](../04-modules/02-link.md)使用 `phone-peer/` 下独立的配置锁和 `session-v1/profile`。仅主动邀请时临时监听系统分配的 TCP 端口。身份和一个手机配对可跨重启保留，文件收发开关及目录沿用桌面设置，普通手机传输不保存断点和历史。手机文件清单、相册预览和选择仅在内存中保留，重新连接后须重新打开浏览。
+
+手动[相簿增量导入](../04-modules/02-link.md)另存 `phone-peer/photo-import-v1.json`，包含配对绑定、接收目录、照片标识、源文件名和落盘文件名、大小及时间，未加密。最多 8192 项、16 MiB。忘记手机会删除这份记录，保留已收到的照片。
+
+macOS 的[普通文件重启断点](../04-modules/04-sharing.md)使用系统钥匙串中的 `TwinDesk-Rust.Transfer.v2`，按配置目录区分。若钥匙串不可用，无法保证保留断点。接收目录中的传输临时文件仍为明文。
 
 新配置的 `device.shareStatus`（共享本机系统、电源和音量状态）默认开启，对方可在「概览」查看只读状态；`allowAudio`、`allowPower`、`shareWake`、通知发送与接收仍默认关闭，查看状态不会授予操作权限。
 

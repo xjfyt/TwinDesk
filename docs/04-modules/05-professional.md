@@ -46,4 +46,4 @@ Windows x64 和 ARM64 安装包均默认包含上游 [Full KVM](https://github.c
 3. Windows 锁屏后，在 Mac「通用」点击「解锁…」并验证指纹。Windows 服务校验一次性挑战和签名，凭据提供程序完成系统交互。服务确认和实际进入桌面需要分别验收。
 4. 关闭开关暂停使用；撤销时在 Windows 点「移除登记…」。建议在忘记配对前先移除。关闭并移除服务还会清理服务中的登记。
 
-登记绑定配对设备 ID、服务当前账户和 Secure Enclave 密钥。Rust 窗口、网络和临时登记文件均不接收 Windows 密码。管理器只在本机批准后读取当前账户 DPAPI 保护的短期数据并显示系统提示，沿用上游账户验证与加密保管流程。Mac 仅在本机发起操作后请求 Touch ID。[Windows 预发布构建](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50038042037)已编译并打包原生组件，登记、取消、锁屏及真实交接待验证。
+登记绑定配对设备 ID、服务当前账户和 Secure Enclave 密钥。Rust 窗口、网络和临时登记文件均不接收 Windows 密码。管理器只在本机批准后读取当前账户 DPAPI 保护的短期数据并显示系统提示，沿用上游账户验证与加密保管流程。Mac 仅在本机发起操作后请求 Touch ID。[Windows 预发布构建](https://github.com/xjfyt/TwinDesk/actions/runs/50038042037)已编译并打包原生组件，登记、取消、锁屏及真实交接待验证。

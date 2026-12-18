@@ -1,7 +1,7 @@
 # 迭代条目台账
 
 > **维护提示** — 立项、交付范围、验证证据和发布状态变化时同步
-> **最后验证** — 2026-12-18（TD-044 至 TD-054 构建与轻量验证，待多机实测）
+> **最后验证** — 2026-12-18（TD-055 至 TD-111 本机验证与 Beta.7 构建记录，待多机实测）
 
 ## 一、事项
 
@@ -11,11 +11,11 @@
 |---|---|---|---|
 | TD-001 | 双平台一对一桌面共享 | 已有 Beta，开发中 | [实施计划](../09-archive/plans/2026-12-17-desktop.md) · [模块](../04-modules/01-overview.md) · [验收矩阵](../05-maintenance/01-coding-standards.md) |
 | TD-002 | Windows 登录与 UAC | 已登录模式已接线，后续并入 TD-005 | [实施计划](../09-archive/plans/2026-12-17-professional.md) · [通道与权限](../04-modules/05-professional.md) · [安装包](../06-build/01-local-build.md) |
-| TD-003 | 公开构建与开箱共享 | 已公开，首轮两端打包成功 | [首次运行](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50022379682) · [默认配置](../03-config/05-environment-variables.md) |
+| TD-003 | 公开构建与开箱共享 | 已公开，首轮两端打包成功 | [首次运行](https://github.com/xjfyt/TwinDesk/actions/runs/50022379682) · [默认配置](../03-config/05-environment-variables.md) |
 | TD-004 | 一对一共享补齐与稳定性复查 | 开发中，待双机验收 | [连接](../04-modules/02-link.md) · [键鼠与拖放](../04-modules/03-input.md) · [剪贴板与传输](../04-modules/04-sharing.md) |
 | TD-005 | 六项桌面增强与 Windows 统一安装包 | 双端打包通过，待真机验收 | [常驻与界面](../11-hosts/01-desktop/01-overview.md) · [快速通道](../04-modules/02-link.md) · [文件协作](../04-modules/04-sharing.md) · [登录与 UAC](../04-modules/05-professional.md) |
-| TD-006 | 断点撤销复查与双平台 Beta 自动发布 | 已发布并核验下载包 | [构建说明](../06-build/01-local-build.md) · [v0.1.0-beta.1](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.1) |
-| TD-007 | 桌面协作、设置还原与四架构 Beta | 已接入桌面，待四目标构建与双机验收 | [优先级与范围](../09-archive/plans/2026-12-17-desktop-next.md) · [研发摘要](01-changelog.md) · [验收矩阵](../05-maintenance/01-coding-standards.md) |
+| TD-006 | 断点撤销复查与双平台 Beta 自动发布 | 已发布并核验下载包 | [构建说明](../06-build/01-local-build.md) · [v0.1.0-beta.1](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.0-beta.1) |
+| TD-007 | 桌面协作、设置还原与四架构 Beta | 四目标构建通过，待双机验收 | [优先级与范围](../09-archive/plans/2026-12-17-desktop-next.md) · [研发摘要](01-changelog.md) · [验收矩阵](../05-maintenance/01-coding-standards.md) |
 | TD-008 | Linux 双架构构建 | 已接入 x64 与 ARM64 构建，待六目标 CI 和实机验收 | [本地打包](../06-build/01-local-build.md) · [原生助手](../06-build/02-native-helper.md) · [平台范围](../11-hosts/01-desktop/01-overview.md) |
 | TD-009 | 浅色图标、默认共享与 UAC 交互修复 | 已实现并通过本机 Windows 构建与测试，待安装包与双机验收 | [研发摘要](01-changelog.md) · [登录与 UAC](../04-modules/05-professional.md) · [设备](../04-modules/07-device.md) |
 | TD-010 | 安装体验、管理员窗口与系统剪贴板互通 | 已实现并通过本机格式、文档、静态检查与测试，待安装包和双机验收 | [研发摘要](01-changelog.md) · [剪贴板与传输](../04-modules/04-sharing.md) · [键鼠与跨屏拖放](../04-modules/03-input.md) · [本地构建](../06-build/01-local-build.md) |
@@ -63,18 +63,105 @@
 | TD-052 | Windows 保留登录服务升级 | Beta.6 起支持已登记原目录的交互升级。按原运行状态暂停和恢复主服务，保留授权与配对。待实际安装验收 | [安装与回退](../06-build/03-updates.md) · [登录与 UAC](../04-modules/05-professional.md) |
 | TD-053 | 管理员窗口前台穿屏 | 自动复核服务迟启动，空闲时检查助手，串行处理 UAC 桌面切换时的状态重放 | [登录与 UAC](../04-modules/05-professional.md) |
 | TD-054 | Windows 安装中文化 | 默认简体中文，保留英文和命令行选项，适配多个 Inno Setup 6 版本 | [打包](../06-build/01-local-build.md) |
+| TD-055 | 影音停止与解码回执 | 发送队列拥堵时补发停止，回执等待解码完成 | [影音共享](../04-modules/08-media.md) |
+| TD-056 | 大文件传输期间的输入响应 | 分片阻塞时有界预读键鼠，控制消息保持顺序 | [键鼠](../04-modules/03-input.md) |
+| TD-057 | 文件快传缓冲与摘要 | fx 就地解码，fx2 分段增量计算摘要 | [加速协商](../04-modules/02-link.md) |
+| TD-058 | 手机文件独立配对 | 主连接可保留，定向邀请一部手机双向传文件，待真机验收 | [手机连接](../04-modules/02-link.md) · [桌面接口](../10-developer-api/01-desktop.md) |
+| TD-059 | 桌面更新与移动版混排 | 限制总大小、时间和页数，跨页查找桌面更新与回退包 | [更新](../06-build/03-updates.md) |
+| TD-060 | 键鼠撤权与切换 | 撤权消除旧交接，保留紧急停止，支持 Ctrl+Shift+中键 | [输入](../04-modules/03-input.md) |
+| TD-061 | 三机布局 | 拖动换位、解决同侧冲突、标记目标与授权条件 | [桌面](../11-hosts/01-desktop/01-overview.md) |
+| TD-062 | 目录归档与开销 | 按路径查找、容量和排序、另存为副本、缓冲复用与空闲等待 | [目录](../04-modules/06-folders.md) |
+| TD-063 | 手机相册 | 独立连接主动授权，每页 8 项，逐项导入原件 | [手机连接](../04-modules/02-link.md) |
+| TD-064 | 屏幕与窗口画质 | 协商 1080p 或流畅档，接收端统计和拥堵回报 | [影音](../04-modules/08-media.md) |
+| TD-065 | 网页接续 | 原版 ReZume 网页子集、Linux 接续、8 条待处理链接 | [接续](../04-modules/07-device.md) |
+| TD-066 | 大文件恢复 | 协商 2 GiB 断点前缀，超限回退，正常退出缓存维持 512 MiB | [传输](../04-modules/04-sharing.md) |
+| TD-067 | 剪贴板保护与历史 | 排除名单变化时跳过旧内容、图片原位解码、筛选及多条合并 | [剪贴板](../04-modules/04-sharing.md) |
+| TD-068 | 连接诊断 | 心跳中位数、队列峰值、分情况提示与可复制摘要 | [诊断](../10-developer-api/01-desktop.md) |
+| TD-069 | 离线待发箱与草稿 | 绑定主配对，手动发送和载入，Windows 与 macOS 加密保存 | [离线使用](../04-modules/04-sharing.md) |
+| TD-070 | 三机快速穿屏 | 在本次互切授权上单独启用，同轴布局快速跨过返回边中段 | [输入](../04-modules/03-input.md) · [桌面](../11-hosts/01-desktop/01-overview.md) |
+| TD-071 | 手机目录和相册多选 | 只读目录、本页多选、按次导入，不请求远端写入或删除 | [手机文件](../04-modules/02-link.md) |
+| TD-072 | 音频省流 | 新版可协商 IMA ADPCM，原音为默认，按实际载荷显示统计 | [影音](../04-modules/08-media.md) |
+| TD-073 | 通知互通 | 原版通知独立接收与撤回，Linux 可在窗口内接收 | [通知](../04-modules/07-device.md) |
+| TD-074 | 多批次断点 | 保存最多 8 批已清点清单，保留顺序、暂停状态和原到期时间 | [传输](../04-modules/04-sharing.md) |
+| TD-075 | 离线文字接收 | 原版队列可选接收，新版草稿可只发至最近记录，临时内容不落盘 | [剪贴板](../04-modules/04-sharing.md) |
+| TD-076 | 文件变化通知 | 目录变化后提前比对，空闲复查及兼容回退，支持手动触发 | [同步目录](../04-modules/06-folders.md) |
+| TD-077 | 桌面系统分享 | Linux 本机发送菜单，主窗口复核和离线暂存 | [系统分享](../11-hosts/01-desktop/02-integration.md) |
+| TD-078 | 多设备定向投放 | 按设备拖入和选择，原目标断开或重建后失效 | [按设备发送](../04-modules/04-sharing.md) |
+| TD-079 | 待发箱多选 | 每页 8 项、跨页选择、按清单版本批量发送与确认移除 | [离线待发箱](../04-modules/04-sharing.md) |
+| TD-080 | macOS 文件断点保护 | 使用钥匙串和分块加密，接收临时文件仍为明文 | [断点缓存](../04-modules/04-sharing.md) |
+| TD-081 | 手动相簿增量导入 | 本机发起，按配对、目录和已核验的文件记录去重，每次最多请求 32 张照片 | [手机文件](../04-modules/02-link.md) |
+| TD-082 | 静止画面与编码复用 | 解码确认后跳过相同画面，Windows 助手复用相同像素的 JPEG | [画面传输](../04-modules/08-media.md) |
+| TD-083 | 浏览器标签与视频进度 | 按次获取当前网址、手填视频时间、核对后发送 | [任务接续](../04-modules/07-device.md) |
+| TD-084 | 历史版本清理 | 后台筛选并预览，按路径保留最新，确认后每批最多删除 128 份旧归档 | [版本管理](../04-modules/06-folders.md) |
+| TD-085 | 最近记录性能 | 大历史后台搜索、命中片段、图片去重与悬停预览 | [剪贴板](../04-modules/04-sharing.md) |
+| TD-086 | 共享范围 | 概览显示设置及其他设备权限，支持同时关闭剪贴板和通知发送 | [桌面操作](../11-hosts/01-desktop/01-overview.md) |
+| TD-087 | 界面刷新开销 | 偏好快照复用，开关按字段读取，保存时独立复制 | [运行时接口](../10-developer-api/01-desktop.md) |
+| TD-088 | 原版对齐与产品规划 | 草案，首批演示、调速及文字投递已接入，其他候选未排期 | [产品规划](../09-archive/plans/2026-12-18-roadmap.md) |
+| TD-089 | 键鼠抗波动 | 移动积压时给松键留空间，路线心跳补齐尾部位移，过滤过期探测和重复事件 | [键鼠](../04-modules/03-input.md) |
+| TD-090 | 剪贴板图片流量控制 | 新版协商 32 KiB 小片、3 片确认窗口、进度、撤销与超时 | [剪贴板](../04-modules/04-sharing.md) |
+| TD-091 | 文件等待与停滞 | 区分本机排队与对端超时，完成帧前可暂停并继续，保存结果未知时避免重发 | [断点](../04-modules/04-sharing.md) |
+| TD-092 | HTTPS 传输调速 | 按连接控制速率及并发，首段顺序交付，按读写进展计时 | [文件通道](../04-modules/04-sharing.md) |
+| TD-093 | 网络质量反馈 | 概览和诊断增加心跳抖动、最早待答心跳、调速状态和累计受限时间 | [诊断](../10-developer-api/01-desktop.md) |
+| TD-094 | 演示勿扰 | 主连接限时暂停剪贴板自动发送、通知转发和新影音邀请，断开失效 | [演示](../04-modules/07-device.md) |
+| TD-095 | 弱网影音 | 综合两端压力限制画面和延迟，优先交互，恢复后逐档提速 | [影音](../04-modules/08-media.md) |
+| TD-096 | 交互优先调度 | 会话按秒调速，文件与目录分片可让路，保留控制顺序和原失联期限 | [网络调度](../04-modules/02-link.md) |
+| TD-097 | 进度与剩余时间 | 主动暂停及三秒未推进时隐藏旧估算，恢复后重新采样 | [文件进度](../04-modules/04-sharing.md) |
+| TD-098 | 单次投递所选文字 | 1 至 20 条普通文字有序发至主设备临时记录，不修改系统剪贴板 | [最近记录](../04-modules/04-sharing.md) |
+| TD-099 | 连续复制判序 | 已知在途图片或更新通知后产生的本机复制优先，旧图片头不挤占确认 | [剪贴板](../04-modules/04-sharing.md) |
+| TD-100 | 高负载滚动与通道恢复 | 有界合并同向滚动，移动通道失效时回退，连续两次新探测通过后恢复 | [键鼠](../04-modules/03-input.md) |
+| TD-101 | 断线时保留发送结果 | 收尾核对队列中的暂停和回执，区分未发出的结束帧与保存结果未知 | [断点续传](../04-modules/04-sharing.md) |
+| TD-102 | 慢连接与反向回执 | 允许未读取正文的分段上传回退单流，减少反向确认被慢上传阻塞 | [文件通道](../04-modules/04-sharing.md) |
+| TD-103 | 换网后尝试新地址 | 发现未试过的新地址可提前下一次快速重试，保持原配对、次数和冷却限制 | [连接恢复](../04-modules/02-link.md) |
+| TD-104 | 文件操作绑定会话 | 旧界面的暂停、继续、取消指令不能作用于重连后的任务，额外电脑同时核对运行实例 | [文件共享](../04-modules/04-sharing.md) |
+| TD-105 | 桌面正式版评估 | 已核对 Beta.7 和更新路径，候选包、实机互通、升级和回退待验证 | [正式版判断](../09-archive/plans/2026-12-18-desktop.md) |
+| TD-106 | 正式版更新 | 正式更新只选稳定包，Beta 可过渡到同系列正式版，保留手动回退 | [更新](../06-build/03-updates.md) |
+| TD-107 | 正式版分发 | 手动构建六个桌面包，核验后生成草稿，推送仍自动发布 Beta | [构建](../06-build/01-local-build.md) |
+| TD-108 | 相簿补导与自动收新图 | 当前授权下继续翻页或限时检查最新一页，断开即停 | [手机文件](../04-modules/02-link.md) |
+| TD-109 | 影音应急档 | 持续拥塞可降至 240p 每秒两帧，macOS 优先使用 Metal 处理画面并提供软件回退 | [影音](../04-modules/08-media.md) |
+| TD-110 | 多设备发送 | 勾选多个目标后只选一次文件，逐台检查连接与权限并报告结果 | [文件](../04-modules/04-sharing.md) |
+| TD-111 | 仓库更名与全端发布 | 迁移至 xjfyt/TwinDesk，现有配置及应用标识沿用，移动端独立构建 | [下载](../../README.md) |
 
 ## 二、当前证据与差距
+
+TD-106 至 TD-111 在 macOS ARM64 上通过工作区格式、全目标严格 Clippy、桌面 Release 编译检查和工作区测试（335 项通过，跳过手动计时 1 项）。Python 3.12 通过 4 项离线发布脚本测试。macOS 影音助手已编译并检查合成 JPEG 输出。没有使用真实手机或跨机安装验证。构建和发布进度见 [Actions](https://github.com/xjfyt/TwinDesk/actions) 及[版本列表](https://github.com/xjfyt/TwinDesk/releases)。
+
+TD-099 至 TD-104 在 macOS ARM64 上执行 `cargo test -q --locked --workspace`，327 项通过，1 项手动计时跳过。工作区格式、全目标严格 Clippy、31 页文档和差异空白检查通过。macOS 桌面端通过 `cargo check --locked --offline --release -p twindesk-desktop`，文件模块另通过 Windows MSVC、Linux GNU 的 x64 交叉编译检查。新增用例使用模拟时序、临时目录和本机回环。未测真实键鼠、系统剪贴板、Wi-Fi 漫游或跨机性能，暂不报告延迟或吞吐改善幅度。
+
+TD-089 至 TD-098 在 macOS ARM64 上执行 `cargo test -q --locked --workspace`，313 项通过，1 项手动计时默认跳过。工作区格式、全目标严格 Clippy、31 页文档检查和差异空白检查通过。文件模块另通过 Windows MSVC 和 Linux GNU 的 x64 交叉编译检查。
+
+使用临时身份和合成数据验证 WSS 回环中 96 个目录分片、连续文字和键鼠控制帧的完整性与各自顺序，以及双向 HTTPS 文件传输。另以单元测试模拟延迟激增、未回心跳、积压与恢复、末次位移丢失、图片撤销、文件停滞和演示期间复制。没有修改系统网络、读取真实剪贴板或运行跨机弱网基准。实际吞吐、键鼠手感和跨版本互通待[真机验收](../09-archive/plans/2026-12-18-desktop.md)。
+
+TD-080 至 TD-087 在 macOS ARM64 上运行 `cargo test -q --locked --workspace`，280 项通过，1 项手动计时默认跳过。工作区格式、全目标严格 Clippy、差异空白检查、macOS 打包脚本语法检查通过。仅 `twindesk-files` 另通过 Windows MSVC 和 Linux GNU 的 x64 交叉编译检查。断点测试使用隔离密钥，照片使用模拟报文与临时目录，未操作真实钥匙串、浏览器或手机。Windows 影音助手、双机表现及界面待实测。
+
+TD-082 在每秒 10 个相同样本、每个 80000 字节的模拟中，60 秒内原兼容路径发送 30 帧，确认解码的路径发送 1 帧，下一张不同的画面恢复发送。只计图像载荷，不代表网络总量或实际 CPU 降幅。
+
+TD-070 至 TD-079 在 macOS ARM64 使用 Rust 1.100.1 执行 `cargo test -q --locked --workspace`，260 项通过，1 项手动计时默认跳过。工作区格式、全目标严格 Clippy、30 页文档检查和差异空白检查通过。仅 `twindesk-files` 另对 `x86_64-pc-windows-msvc` 和 `x86_64-unknown-linux-gnu` 执行了 `cargo check`。
+
+本轮用模拟助手、原版报文、临时文件和本机回环核对快速穿屏、手机浏览、离线文字、通知和续传。用合成音频与 FFmpeg 比对 IMA 解码结果，在 macOS 临时目录验证变动监听及 Linux 菜单文件生成。另测同代次额外连接重建、接收目标失效和待发箱第 64 项。没有启动真实手机或三机协作，没有安装菜单、运行跨平台图形验收、测量整机性能或发布安装包。
+
+TD-060 至 TD-069 在 macOS ARM64 使用 Rust 1.100.1 执行 `cargo test -q --locked --workspace`，226 项通过，1 项手动计时默认跳过。工作区格式、全目标严格 Clippy、文档及差异空白检查通过。macOS 影音助手完成 Swift 类型检查。本轮只在本机验证源码，未生成安装包或发布。
+
+输入用模拟助手验证撤权和紧急停止。相册和网页接续使用原版报文格式模拟，画质使用模拟队列和解码回执，文件续传用缩小的阈值覆盖前缀回退。离线清单测试覆盖配对凭据轮换、版本失效和容量限制。尚未实测系统密钥访问、Windows 助手编译、实际 2 GiB 传输、手机授权、三机切换及不同网络下的画质。
+
+TD-055 至 TD-059 在 macOS ARM64 使用 Rust 1.100.1 运行工作区测试，197 项通过，1 项手动计时默认跳过。格式、全目标严格 Clippy 与文档检查通过。本轮为源码验证，未发布新包。
+
+TD-058 使用临时配置、回环 WSS 和模拟 Android、iOS 消息，覆盖专属端口、非目标拒绝、双端确认、忘记配对与非文件消息隔离。另以临时目录模拟手机文件收发，核对旧操作失效、邀请发送失败和主设备状态保留。未连接真实手机，待测前后台切换、并发传输、取消与重新邀请。TD-059 通过移动版混排、分页和回退的离线测试，未实测在线分页与 Windows 安装。
+
+TD-056 模拟队列满时松键先交付、控制消息阻止预读。TD-057 双向 HTTPS 回环覆盖非对齐分片，单机临时基准中 4 MiB 数据解码、组段及摘要的 10 轮中位数从 3.619 ms 降至 3.455 ms。未测整机吞吐、跨设备输入延迟及慢盘表现。
+
+TD-055 在 macOS ARM64 执行影音模块测试，13 项通过。模拟 64 条发送队列占满后停止、同编号重邀，以及第二帧排队、第三帧被丢弃和心跳交错。尚未测量双机停止时间和实际帧率。
+
+TD-053、TD-054 随 [Beta.7](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.0-beta.7) 发布，提交 `df3284d3`。[Desktop build #14](https://github.com/xjfyt/TwinDesk/actions/runs/50261373048) 的六个桌面目标和发布任务均已通过。
 
 TD-053 在已安装的 Beta.5 上发现系统服务运行而应用仍显示未运行，手动刷新后从普通模式切换到服务通道。新版在 Windows 通过桌面、输入和运行时 113 项测试及严格 Clippy，固定上游服务的临时副本应用补丁后编译通过。已验证状态变化、空闲响应超时和重试次数，实际 Geek 前台穿屏与 UAC 桌面切换待双机验收。
 
 TD-054 使用 Inno Setup 6.3、6.4、6.5、6.7 的默认语言文件核对消息键、中文编码和 17 组自定义双语提示。本机未运行安装向导。
 
-[Beta.4](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.4) 对应 `ac24100`，包含至 TD-039 的改动。TD-040 至 TD-050 随 [Beta.5](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.5) 发布，提交 `9f21f4a`，[六个目标与发布任务](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50253113618)全部通过。
+[Beta.4](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.0-beta.4) 对应 `ac24100`，包含至 TD-039 的改动。TD-040 至 TD-050 随 [Beta.5](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.0-beta.5) 发布，提交 `9f21f4a`，[六个目标与发布任务](https://github.com/xjfyt/TwinDesk/actions/runs/50253113618)全部通过。
 
-TD-052 随 [Beta.6](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.6) 发布，提交 `15a3565`。在 Windows 通过更新模块 9 项测试、严格 Clippy 和安装助手编译。只读检查识别了原目录的运行中主服务和已停止的节点，拒绝错误路径。模拟主服务暂停、恢复、重复恢复、禁止启动和节点忙等状态。实际停服、覆盖安装、异常恢复及双机重连待验证。
+TD-052 随 [Beta.6](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.0-beta.6) 发布，提交 `15a3565`。在 Windows 通过更新模块 9 项测试、严格 Clippy 和安装助手编译。只读检查识别了原目录的运行中主服务和已停止的节点，拒绝错误路径。模拟主服务暂停、恢复、重复恢复、禁止启动和节点忙等状态。实际停服、覆盖安装、异常恢复及双机重连待验证。
 
-TD-051 的 [Mobile 3.3.5 Build 2](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/mobile-v3.3.5-build.2) 对应 `6e5c13c`。[Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50251097245) 编译并校验 Android 标准版、完整版与 iOS 未签名 IPA，同时发布了移动端源码包和摘要清单。未做真机安装和跨设备验收。
+TD-051 的 [Mobile 3.3.5 Build 2](https://github.com/xjfyt/TwinDesk/releases/tag/mobile-v3.3.5-build.2) 对应 `6e5c13c`。[Actions](https://github.com/xjfyt/TwinDesk/actions/runs/50251097245) 编译并校验 Android 标准版、完整版与 iOS 未签名 IPA，同时发布了移动端源码包和摘要清单。未做真机安装和跨设备验收。
 
 TD-050 在 Windows 已安装的 Beta.4 上核对了网络键鼠可用、服务已运行和本机服务通道未接通可以同时出现，旧版刷新不恢复通道。新版以模拟助手验证状态与文案，未在已安装版本替换程序、切换服务或实际测试管理员窗口穿屏。
 
@@ -84,7 +171,7 @@ TD-044 至 TD-049 在 Windows x64 工作区 209 项测试通过，1 项手动计
 
 TD-040 至 TD-043 在 Windows x64 工作区执行单元测试，195 项通过，1 项手动计时默认跳过。严格 Clippy 和桌面调试构建通过。使用临时目录、合成数据和模拟助手验证单文件提前失败、紧急停止、重复邀请、图片分片、加密保存与关闭清理。Windows 监听器只测启动与退出，未触发真实复制。Linux x64、ARM64 的剪贴板、文件与拖放模块通过交叉目标严格 Clippy。未验证 macOS 构建、实际设备、跨机吞吐和长时间资源占用。
 
-TD-039 在 [Windows ARM64 构建](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50234308808/job/154931720352) 发现重连后发送替换文件的问题。Windows x64 用相同时间戳和长度的替换文件复现，修复前失败，修复后文件模块 37 项测试及严格 Clippy 通过。
+TD-039 在 [Windows ARM64 构建](https://github.com/xjfyt/TwinDesk/actions/runs/50234308808/job/154931720352) 发现重连后发送替换文件的问题。Windows x64 用相同时间戳和长度的替换文件复现，修复前失败，修复后文件模块 37 项测试及严格 Clippy 通过。
 
 TD-035 至 TD-038 在 Windows x64 执行工作区单测，180 项通过，1 项手动计时默认跳过。格式、严格 Clippy 和桌面及安装助手调试构建通过。两种架构的 MttVDD 均已核对 PE 架构及签名目录中的 INF 和 DLL，临时目录测试确认配置保留。已编译和模拟影音助手，未实际安装或启停驱动。手机连接用原版报文和本机回环验证，键盘使用模拟助手，另测 JPEG 方向和图片分片重试。Linux 两个架构的剪贴板、文件和拖放模块通过交叉目标严格 Clippy。构建成功也仍需实机验收。
 
@@ -119,7 +206,7 @@ TD-002 增加 Windows 专属第六页与已登录模式服务通道。TD-003 的
 
 TD-004 在 macOS ARM64 运行 `cargo test --locked -p twindesk-core --test parity`，5 项通过，含多屏偏移与返回、剪贴板时序、分块、取消与路径约束。另运行 `cargo test --locked -p twindesk-files -p twindesk-clipboard --lib --tests`，文件队列的协商暂停与旧版续发回归通过，Windows 位图测试只在 Windows 执行。文件粘贴可用按钮或本机系统快捷键，目标是已选接收目录。
 
-TD-004 的 `c2db0157` 已通过[双平台构建](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50031152009)，其中 Windows 仍为旧包名。此记录不覆盖 TD-005。
+TD-004 的 `c2db0157` 已通过[双平台构建](https://github.com/xjfyt/TwinDesk/actions/runs/50031152009)，其中 Windows 仍为旧包名。此记录不覆盖 TD-005。
 
 TD-005 在 macOS ARM64 通过工作区检查、全目标 Clippy 及 34 项测试（核心 5、文件 9、输入 9、会话 9、运行时 2）。回环测试以临时身份配对，实际经过 TLS 和双向 fx2，核对分段与完整摘要；另用本机 UDP 验证移动与按键顺序及可靠副本去重。生物识别测试覆盖拒绝登记和服务失联时的状态清理，未调用指纹硬件。
 
@@ -127,13 +214,15 @@ TD-005 在 macOS ARM64 通过工作区检查、全目标 Clippy 及 34 项测试
 
 TD-006 在 macOS ARM64 通过格式检查、工作区全目标 Clippy 和 35 项自动测试。文件模块新增连续撤销与恢复后新任务的回归。Windows 四个模块沿用上述交叉静态检查。工作流通过 actionlint 1.7.12，版本分配覆盖空标签与多位序号。
 
-`a6d5498e` 的 [Desktop build #3](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50038042037) 完成版本分配、双平台编译测试、打包和预发布。Windows x64 通过 34 项，Inno Setup 6.7.1 打包桌面、普通助手、Agent、服务与 `TwinDeskUnlock.dll`；上游 `Ble.cs:803` 的异步关闭提示 CS4014，当前桌面未接入蓝牙通道。macOS ARM64 通过 35 项。已从预发布重新下载两个包并核对 `SHA256SUMS.txt`；Mac ZIP 解压后的应用及助手通过 `codesign --verify --deep --strict`。尚未安装或运行预发布包。
+`a6d5498e` 的 [Desktop build #3](https://github.com/xjfyt/TwinDesk/actions/runs/50038042037) 完成版本分配、双平台编译测试、打包和预发布。Windows x64 通过 34 项，Inno Setup 6.7.1 打包桌面、普通助手、Agent、服务与 `TwinDeskUnlock.dll`；上游 `Ble.cs:803` 的异步关闭提示 CS4014，当前桌面未接入蓝牙通道。macOS ARM64 通过 35 项。已从预发布重新下载两个包并核对 `SHA256SUMS.txt`；Mac ZIP 解压后的应用及助手通过 `codesign --verify --deep --strict`。尚未安装或运行预发布包。
 
 TD-007 在 macOS ARM64 通过 `cargo check --locked --workspace`、格式、全目标 Clippy 和 84 项测试（剪贴板 7、核心 5、桌面 12、文件 16、输入 13、运行时 12、会话 19）。覆盖旧配置迁移、重新配对撤销授权、整批文件粘贴回执及单文件损坏时不发回执。工作流通过 actionlint 1.7.12。Windows x64 / ARM64 的五个业务模块用跳过 AWS-LC 原生构建的配置做过交叉静态检查，未验证完整桌面与安装器。
 
 使用临时副本启用 GPUI Kit 驱动，在独立配置中打开 Mac 首次引导和十个页面并截图，核对文件与剪贴板页面；切换英语、简约风格和紫色后回读配置成功。另以 760 × 520 浅色中文复核连接、通用、键盘、鼠标、剪贴板和文件共享。未做已连接状态、Windows 或全尺寸逐项验收。
 
 本机以 `0.1.0-beta.2` 作为打包验证版本，分别构建并解压 Intel 和 Apple Silicon 两个 Mac ZIP。核对 `TwinDesk.app` 的名称、可执行文件和版本，`lipo` 确认桌面与助手的架构一致，临时签名通过 `codesign --verify --deep --strict`。此版本号不代表远端已经发布。
+
+`3c590262` 的 [Desktop build #5](https://github.com/xjfyt/TwinDesk/actions/runs/50049895085) 完成 Windows、macOS 各两种架构的编译、测试和打包。两个 Windows 目标各通过 81 项，包含修正后的粘贴路径回归。发布任务在创建草稿时收到 GitHub HTTP 403，本轮未发布。
 
 TD-008：工作流通过 actionlint 1.7.12。以模拟包验证六份 SHA-256、缺包和错误 ELF 架构拒绝。macOS ARM64 通过全目标 Clippy 和 85 项测试。对两个 Linux 目标做 Rust 交叉静态检查，跳过 AWS-LC 原生编译，不代表链接、运行通过。
 
@@ -151,9 +240,9 @@ Windows 调试版产品名为 TwinDesk。ICO、ICNS、托盘 PNG 与上游固定
 
 | 方向 | 当前边界 | 后续工作 |
 |---|---|---|
-| 文件协作 | 系统分享、应用粘贴、活动断点、块级增量、归档和只读挂载 | 第三方应用与系统客户端实测、断电恢复、其他平台缓存保护 |
-| 日常常驻 | 菜单栏、托盘、登录启动和关窗后台 | 实机权限、签名、升级回退与原版视觉对照 |
+| 文件协作 | 系统分享、分设备投放、离线多选、多批次恢复、变动监听、归档另存与清理、只读挂载 | 第三方应用与系统客户端实测、断电恢复、macOS 钥匙串实测及 Linux 缓存保护 |
+| 日常常驻 | 菜单栏、托盘、登录启动、关窗后台、历史合并、网页接续和连接诊断 | 实机权限、签名、升级回退与原版视觉对照 |
 | 输入与大文件性能 | tdv2、fx/fx2、移动合并、输入法与手势 | 原版互通、双机性能与长稳测量 |
 | Windows 登录 | 统一包、已登录服务、仅键鼠的登录节点、Mac Touch ID 锁屏解锁 | 实机验证注销与交接、取消登记及恢复；手机和多设备另列 |
-| Linux 桌面 | X11 键鼠和可选拖放、Wayland 与 X11 剪贴板、托盘、登录启动、文件与目录共享 | Wayland 桌面兼容性、向指定应用拖入、剪贴板历史加密保存、系统分享、设备与通知 |
-| 扩展共享 | 第三台电脑单向控制、影音与窗口观看、已有虚拟设备输出 | 全互联、外设实测、Windows 驱动实测、原版手机实机互通、移动端独立配对及多设备并发 |
+| Linux 桌面 | X11 键鼠和可选拖放、Wayland 与 X11 剪贴板、托盘、登录启动、分享菜单、文件与目录共享、网页接续、窗口内接收通知 | Wayland 桌面兼容性、向指定应用拖入、剪贴板历史加密保存、系统分享实测、设备操作和通知发送 |
+| 扩展共享 | 三机快速穿屏、手机只读目录、相册多选与手动增量导入、影音与窗口观看、音频省流和已有虚拟设备输出 | 多设备全互联、外设和 Windows 驱动实测、手机跨会话备份与完整性验证、硬件视频编码及音质实测 |

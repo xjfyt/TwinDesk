@@ -16,10 +16,10 @@
 | `crates/input` | [助手进程、手柄直通与输入所有权](03-input.md)、[Windows 登录服务、输入通道和 Touch ID 助手](05-professional.md) |
 | `crates/drag` | [跨屏文件清单、投放和系统拖动](03-input.md) |
 | `crates/clipboard` | [系统剪贴板、同步策略、最近记录与加密存储](04-sharing.md) |
-| `crates/files` | [普通文件、断点恢复、目录批次与粘贴回执](04-sharing.md)、[只读共享、增量同步与归档恢复](06-folders.md) |
-| `crates/runtime` | [会话编排、偏好和传输记录、登录节点与生物识别](../01-overview/02-architecture.md)、[设备与通知](07-device.md)、[影音共享](08-media.md)与额外设备的输入授权 |
+| `crates/files` | [普通文件、断点恢复、目录批次与粘贴回执](04-sharing.md)、[只读共享、变化监听、增量同步、归档恢复和清理](06-folders.md) |
+| `crates/runtime` | [会话编排、偏好和传输记录、登录节点与生物识别](../01-overview/02-architecture.md)、[设备与通知](07-device.md)、[影音共享](08-media.md)、[独立手机文件、目录浏览与相簿增量导入](02-link.md)、[离线待发箱和草稿](04-sharing.md)与额外设备的输入授权 |
 | `crates/display-setup` | [Windows 虚拟显示驱动安装助手](08-media.md)，独立本机确认，无网络和服务入口 |
-| `crates/desktop` | [GPUI 窗口、权限引导、诊断、常驻与启动](../11-hosts/01-desktop/01-overview.md)、[系统分享](../11-hosts/01-desktop/02-integration.md)、[Beta 更新](../06-build/03-updates.md) |
+| `crates/desktop` | [GPUI 窗口、共享范围、权限引导、诊断、常驻与启动](../11-hosts/01-desktop/01-overview.md)、[按目标投放与系统分享](../11-hosts/01-desktop/02-integration.md)、[Beta 更新](../06-build/03-updates.md) |
 
 ## 二、依赖方向
 
