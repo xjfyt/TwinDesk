@@ -1,9 +1,9 @@
 # 本地构建
 
-> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
+> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`mobile/verify.py`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-18（核对 Windows 快捷方式与进程标识，验证本机 x64 可执行文件的七种尺寸图标提取。未安装或验证真实任务栏）
+> **最后验证** — 2026-12-18（核对移动端构建流程、Windows 快捷方式与进程标识，验证本机 x64 可执行文件的七种尺寸图标提取。未安装或验证真实任务栏）
 
 ## 一、环境
 
@@ -110,3 +110,15 @@ cargo fmt --all --check
 cargo clippy --locked --workspace -- -D warnings
 cargo test --locked --workspace
 ```
+
+## 八、移动端独立构建（TD-051）
+
+[Mobile build](../../.github/workflows/mobile.yml) 可在 [Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/mobile.yml) 手动运行。向 `rust` 推送该工作流或 `mobile/**` 变更也会触发。桌面版与移动端各自发布，互不等待。移动端直接检出 [TwinDesk 3.3.5 固定提交](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，沿用原生客户端、应用标识和更新地址。检出后先核对提交与版本。编译任务只读，只有本仓库 `rust` 分支的发布任务获得写权限。
+
+- Android 在 Ubuntu 24.04 使用 JDK 21、Android SDK 37 和上游 Gradle Wrapper。在源码的 `android/` 执行 `./gradlew --no-daemon assembleStandardRelease assembleFullRelease`。依赖解析失败时切换到 Google 托管的 Maven Central 镜像重试一次。工作流用 apksigner 和 aapt 检查两包签名一致、包名、版本及短信读取权限差异。
+- 两种 APK 都使用 `com.twindesk.android`。标准版适合日常测试，完整版另含通知访问、短信与无障碍服务。使用运行器生成的临时调试签名，不能保证覆盖其他轮次或上游安装，卸载前应保留数据。
+- iOS 在 macOS 26 使用 Xcode、XcodeGen。在上游根目录执行 `BUILD_NUMBER=1 bash ios/build.sh` 即可本地编译，CI 将构建号换成工作流运行序号。保留 Android 工程下的共享网页资源，不能只取 `ios/`。所得 `ios/dist/TwinDesk.ipa` 包含 Broadcast 与 Share 两项扩展，需自行签名后安装。
+
+两端均成功后，[校验脚本](../../mobile/verify.py)检查 ZIP 完整性、必要资源、应用与扩展的版本、构建号、标识及可执行文件，核对配套源码归档中的许可与构建入口，再用 Python 3.11+ 生成四个文件的 SHA-256 清单。发布任务将两份 APK、一份未签名 IPA、上游移动端源码包和 `SHA256SUMS.txt` 上传草稿后公开为 `mobile-v3.3.5-build.<运行序号>`。不要使用桌面 Beta 的清单校验移动端文件。
+
+移动端安装与[手机配对](../04-modules/02-link.md)需要真机另行验证。建议在独立配置进行，不要清除在用的电脑配对。

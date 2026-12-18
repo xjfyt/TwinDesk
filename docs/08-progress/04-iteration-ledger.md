@@ -1,7 +1,7 @@
 # 迭代条目台账
 
 > **维护提示** — 立项、交付范围、验证证据和发布状态变化时同步
-> **最后验证** — 2026-12-18（TD-044 至 TD-050 本机代码与轻量验证，待多机实测）
+> **最后验证** — 2026-12-18（TD-044 至 TD-051 构建与轻量验证，待多机实测）
 
 ## 一、事项
 
@@ -59,10 +59,13 @@
 | TD-048 | Windows 任务栏图标 | 统一程序与快捷方式的应用标识，使用内嵌图标并定向通知外壳 | [安装](../06-build/01-local-build.md) |
 | TD-049 | 冲突文件验收 | 同步改名期间重新采样，停止后严格复核两端内容 | [目录](../04-modules/06-folders.md) |
 | TD-050 | Windows 键鼠诊断 | 同屏区分服务进程、助手接通状态与网络传输，提示上次中断阶段 | [登录与 UAC](../04-modules/05-professional.md) |
+| TD-051 | 移动端独立构建 | 从固定上游源码打包 Android 两个变体和 iOS 未签名 IPA，单独发布源码与校验清单 | [构建](../06-build/01-local-build.md) |
 
 ## 二、当前证据与差距
 
-[Beta.4](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.4) 对应 `ac24100`，包含至 TD-039 的改动。TD-040 至 TD-050 为后续本地改动。
+[Beta.4](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/v0.1.0-beta.4) 对应 `ac24100`，包含至 TD-039 的改动。TD-040 至 TD-050 在 [六个桌面目标](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50250849643)完成测试和打包，创建预发布时返回 403。正式下载以 [Releases](https://github.com/xjfyt/TwinDesk-Rust/releases) 为准。
+
+TD-051 的 [Mobile 3.3.5 Build 2](https://github.com/xjfyt/TwinDesk-Rust/releases/tag/mobile-v3.3.5-build.2) 对应 `6e5c13c`。[Actions](https://github.com/xjfyt/TwinDesk-Rust/actions/runs/50251097245) 编译并校验 Android 标准版、完整版与 iOS 未签名 IPA，同时发布了移动端源码包和摘要清单。未做真机安装和跨设备验收。
 
 TD-050 在 Windows 已安装的 Beta.4 上核对了网络键鼠可用、服务已运行和本机服务通道未接通可以同时出现，旧版刷新不恢复通道。新版以模拟助手验证状态与文案，未在已安装版本替换程序、切换服务或实际测试管理员窗口穿屏。
 

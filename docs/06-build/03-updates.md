@@ -31,6 +31,8 @@
 
 ## 三、发布匹配与下载边界
 
+[移动端构建](01-local-build.md)使用独立的 `mobile-v` 标签，桌面端检查更新和回退时都会跳过。
+
 读取 [GitHub Releases 列表](https://api.github.com/repos/xjfyt/TwinDesk-Rust/releases?per_page=30) 的前 30 条，仅接受非草稿的预发布 `v主.次.修订-beta.正整数`。按四段数字比较，当前版本取 `TWINDESK_BUILD_VERSION`，本地构建回退到 Cargo 包版本。只匹配当前应用的编译目标：
 
 | 平台 | 包名 |

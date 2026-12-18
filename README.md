@@ -1,6 +1,6 @@
 # TwinDesk
 
-> **对应代码** — `crates/desktop/`、`crates/runtime/`、`scripts/build-helper.*`、`scripts/package-windows.ps1`、`scripts/package-linux.sh`
+> **对应代码** — `crates/desktop/`、`crates/runtime/`、`scripts/build-helper.*`、`scripts/package-windows.ps1`、`scripts/package-linux.sh`、`.github/workflows/mobile.yml`
 >
 > **维护提示** — 派生来源、默认共享行为、平台范围、构建入口或交付状态变化时更新本文
 > **最后验证** — 2026-12-18（源码与文档核对；默认行为变更待双机验收）
@@ -88,6 +88,8 @@ Windows x64 与 ARM64 安装包均内置 Full KVM 组件：
 
 [![桌面构建](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)
 
+### 1、桌面版
+
 在 [GitHub Releases](https://github.com/xjfyt/TwinDesk-Rust/releases) 选择同一版 Beta，按每台电脑的处理器下载对应的包；实际可下载的架构以各次 Release 附件为准，并可用随附的 `SHA256SUMS.txt` 核对校验值。首版 `v0.1.0-beta.1` 使用旧名称，仅包含 Windows x64 与 Mac Apple Silicon。
 
 | 平台 | 下载文件 |
@@ -106,6 +108,21 @@ Windows 新安装默认使用 `%ProgramFiles%\TwinDesk`，程序名、开始菜�
 Windows 在「通用 → 软件更新」下载并校验后，可在本机选择「安装并退出」。若启用了登录服务，请先在本机移除。可选自动下载，安装仍需确认。Windows 覆盖安装自检失败时会尝试恢复原程序文件，其他情况请手动选择旧版包，详见[安装与回退](docs/06-build/03-updates.md)。
 
 Beta 供开发验收：Windows 安装包未签名，macOS 应用为临时（ad-hoc）签名且未公证。双机互通、登录屏幕交接、Touch ID 与性能实测的进展见[迭代台账](docs/08-progress/04-iteration-ledger.md)。
+
+### 2、移动端测试包
+
+[![移动端构建](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/mobile.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/mobile.yml)
+
+在 [Releases](https://github.com/xjfyt/TwinDesk-Rust/releases) 选择 **TwinDesk Mobile**。移动端单独编译上游 3.3.5 原生客户端，版本号与桌面 Beta 独立。
+
+| 系统 | 选择与安装 |
+| --- | --- |
+| Android 10+ | 推荐 `Android-standard.apk` 结尾的包。需要通知读取、短信或无障碍服务时，选同一轮的 `Android-full.apk`。 |
+| iPhone / iPad 16+ | 下载 `iOS-unsigned.ipa` 结尾的包，自行签名后安装。 |
+
+Android 两包同包名，使用本轮临时签名。其他轮次或上游的安装可能无法覆盖，卸载会清除本地数据。移动端仍指向上游更新渠道，请从本仓库获取测试包。参见[移动端构建说明](docs/06-build/01-local-build.md)。
+
+[手机连接](docs/04-modules/02-link.md)使用主配对。已配对另一台电脑时，建议换用独立测试配置或其他电脑，以免需要重新配对。
 
 ## 五、从源码构建与运行
 
