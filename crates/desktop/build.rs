@@ -98,10 +98,13 @@ fn toolkit_path() -> Option<std::path::PathBuf> {
     })
 }
 
-/// "0.1.0-beta.12" -> 0.1.0.12, "1.2.3.4" -> 1.2.3.4.
+/// Reserve the highest revision for the stable installer of each series.
 #[cfg(windows)]
 fn numeric_version(version: &str) -> u64 {
     let mut parts = [0u16; 4];
+    if version.split('.').count() == 3 && !version.contains(['-', '+']) {
+        parts[3] = u16::MAX;
+    }
     let version = version.replace("-beta.", ".");
     let core = version.split(['-', '+']).next().unwrap_or(&version);
     for (slot, text) in parts.iter_mut().zip(core.split('.')) {

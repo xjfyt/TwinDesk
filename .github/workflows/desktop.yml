@@ -1,6 +1,13 @@
 name: Desktop build
 on:
   workflow_dispatch:
+    inputs:
+      channel:
+        description: 'beta publishes a prerelease, stable prepares a draft for review'
+        type: choice
+        required: true
+        default: beta
+        options: [beta, stable]
   push:
     branches: [rust]
     paths:
@@ -11,25 +18,29 @@ on:
       - '.github/workflows/desktop.yml'
 
 concurrency:
-  group: desktop-${{ github.ref }}
+  group: desktop-${{ github.ref }}-${{ inputs.channel || 'beta' }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
+env:
+  TWINDESK_CHANNEL: ${{ inputs.channel || 'beta' }}
+
 jobs:
   version:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.beta.outputs.version }}
-      published: ${{ steps.beta.outputs.published }}
-      toolchain: ${{ steps.beta.outputs.toolchain }}
+      version: ${{ steps.allocate.outputs.version }}
+      published: ${{ steps.allocate.outputs.published }}
+      toolchain: ${{ steps.allocate.outputs.toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - id: beta
-        name: Allocate one beta for this run
+      - run: python3 -B scripts/test-desktop-release.py
+      - id: allocate
+        name: Allocate one desktop version for this run
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/desktop-beta.py version
@@ -158,7 +169,7 @@ jobs:
 
   release:
     needs: [version, desktop]
-    if: github.ref == 'refs/heads/rust' && github.repository == 'xjfyt/TwinDesk-Rust' && needs.version.outputs.published != 'true'
+    if: github.ref == 'refs/heads/rust' && github.repository == 'xjfyt/TwinDesk' && needs.version.outputs.published != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -172,7 +183,7 @@ jobs:
           pattern: TwinDesk-${{ needs.version.outputs.version }}-*-${{ github.run_id }}
           merge-multiple: true
           path: packages
-      - name: Verify packages and publish one prerelease
+      - name: Verify six packages and publish a beta or prepare a stable draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

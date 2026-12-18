@@ -1,9 +1,10 @@
-"""Allocate a shared desktop version and publish only a complete set of packages."""
+"""Publish desktop betas or stage a complete stable draft for manual review."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 import sys
@@ -18,12 +19,26 @@ def list_items(resource):
     return [item for page in json.loads(pages) for item in page]
 
 
-def next_version(version, tags):
-    base, first = re.fullmatch(r"(\d+\.\d+\.\d+)-beta\.([1-9]\d*)", version).groups()
+def next_version(version, tags, channel="beta"):
+    match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:-beta\.([1-9][0-9]*))?", version)
+    if not match or channel not in ("beta", "stable"):
+        raise ValueError(f"Invalid {channel} version: {version}")
+    base, first = match.groups()
+    if channel == "stable":
+        if first or f"v{base}" in tags:
+            raise ValueError(f"Expected an unused stable workspace version, got {version}")
+        return base
+    # After a stable tag, normal pushes start the next patch series.
+    while f"v{base}" in tags:
+        series, patch = base.rsplit(".", 1)
+        base = f"{series}.{int(patch) + 1}"
+        first = None
     prefix = f"v{base}-beta."
     numbers = [int(tag[len(prefix):]) for tag in tags
                if tag.startswith(prefix) and tag[len(prefix):].isdigit()]
-    number = max(int(first), max(numbers, default=0) + 1)
+    number = max(int(first or 1), max(numbers, default=0) + 1)
+    if number >= 65535:
+        raise ValueError("The Windows revision 65535 is reserved for the stable release")
     return f"{base}-beta.{number}"
 
 
@@ -53,7 +68,10 @@ def verify_packages(version):
         with zipfile.ZipFile(mac) as archive:
             if archive.testzip() is not None:
                 raise ValueError(f"Corrupt archive: {mac}")
-            for binary in ("TwinDesk", "helpers/macshare-helper"):
+            info = plistlib.loads(archive.read("TwinDesk.app/Contents/Info.plist"))
+            if info.get("CFBundleGetInfoString") != f"TwinDesk {version}":
+                raise ValueError(f"Wrong bundle version: {mac}")
+            for binary in ("TwinDesk", "helpers/macshare-helper", "helpers/TwinDesk-media"):
                 with archive.open(f"TwinDesk.app/Contents/MacOS/{binary}") as stream:
                     if stream.read(8) != b"\xcf\xfa\xed\xfe" + cpu.to_bytes(4, "little"):
                         raise ValueError(f"Wrong architecture: {mac} / {binary}")
@@ -68,24 +86,50 @@ def verify_packages(version):
     return [*packages, manifest]
 
 
+def stage(tag, sha, notes, assets, previous, stable):
+    if not previous:
+        flags = [] if stable else ["--prerelease"]
+        subprocess.run(["gh", "release", "create", tag, "--target", sha, "--draft",
+                        *flags, "--title", f"TwinDesk {tag}", "--notes", notes], check=True)
+    # Only retries of this run can replace files in its own unpublished draft.
+    flags = ["--clobber"] if previous else []
+    subprocess.run(["gh", "release", "upload", tag, *assets, *flags], check=True)
+    if stable:
+        print(f"{tag} staged for review at {sha}. Verify the checksums before publishing.")
+        return
+    subprocess.run(["gh", "release", "edit", tag, "--draft=false", "--prerelease",
+                    "--latest=false", "--target", sha], check=True)
+
+
 def main(command):
+    channel = os.environ.get("TWINDESK_CHANNEL", "beta")
+    stable = channel == "stable"
+    if stable and (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                   or os.environ.get("GITHUB_REF") != "refs/heads/rust"):
+        raise ValueError("Stable builds require a manual dispatch on rust")
     repo = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
     run = f"{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
     sha = os.environ["GITHUB_SHA"]
     releases = list_items("releases")
     # Use the exact URL in the notes, not a prefix that also matches longer IDs.
     previous = next((r for r in releases if f"]({run})" in (r["body"] or "")), None)
+    workspace = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]
+    if previous:
+        expected = (f"v{workspace['version']}" if stable else None)
+        if (previous["target_commitish"] != sha or previous["prerelease"] == stable
+                or (stable and previous["tag_name"] != expected)
+                or (not stable and not re.fullmatch(r"v\d+\.\d+\.\d+-beta\.[1-9]\d*", previous["tag_name"]))):
+            raise ValueError(f"Unexpected release linked to {run}")
     published = previous is not None and not previous["draft"]
     if command == "version":
-        workspace = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]
-        channel = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        toolchain = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
         tags = {t["name"] for t in list_items("tags")}
         tags.update(r["tag_name"] for r in releases)
-        version = previous["tag_name"][1:] if previous else next_version(workspace["version"], tags)
+        version = previous["tag_name"][1:] if previous else next_version(workspace["version"], tags, channel)
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             print(f"version={version}", file=out)
             print(f"published={str(published).lower()}", file=out)
-            print(f"toolchain={channel}", file=out)
+            print(f"toolchain={toolchain}", file=out)
         return
     if command != "publish":
         raise ValueError(command)
@@ -94,6 +138,10 @@ def main(command):
         return
 
     version = os.environ["VERSION"]
+    if stable and version != next_version(workspace["version"], set(), "stable"):
+        raise ValueError("Stable version mismatch")
+    if not stable and not re.fullmatch(r"\d+\.\d+\.\d+-beta\.[1-9]\d*", version):
+        raise ValueError("Unexpected beta version")
     tag = f"v{version}"
     if previous and (previous["tag_name"] != tag or previous["target_commitish"] != sha):
         raise ValueError(f"Check the existing draft for {run}")
@@ -104,24 +152,23 @@ def main(command):
         raise ValueError(f"{tag} is already taken. Check for drafts and re-run all jobs.")
     os.chdir("packages")
     assets = verify_packages(version)
-    notes = f"""**Windows**：按系统架构下载 x64 或 ARM64 安装包。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。直接运行新安装包，在本机确认升级即可。正常的同目录交互升级会暂时停止并恢复原本运行的 TwinDesk 登录服务，保留原授权和配对。升级期间远程键鼠会短暂中断。若旧版应用内提示移除服务，请直接运行此页的新版安装包。建议两台电脑升级到同一版本。可在「影音」单独选择安装 MttVDD 虚拟显示驱动，安装后会持续保留设备。已有 VddSwitch 时检查其切换策略。
+    notes = f"""请先核对下载包与本页 SHA256SUMS.txt 的 SHA-256 摘要。仓库已更名为 xjfyt/TwinDesk。Beta.7 及更早版本请从这里手动下载安装一次，后续可在「通用 → 软件更新」检查。
+
+本版加强大文件传输时的键鼠响应、连续复制与断线恢复，支持一次选择文件发给多台设备。手机相簿可补导旧照片或在本次授权内自动收新图。建议两端使用配套的程序与助手。
+
+**Windows**：按系统架构下载 x64 或 ARM64 安装包。安装包未做发行签名。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。直接运行新安装包，在本机确认升级即可。正常的同目录交互升级会暂时停止并恢复原本运行的 TwinDesk 登录服务，保留原授权和配对。升级期间远程键鼠会短暂中断。若旧版应用内提示移除服务，请直接运行此页的新版安装包。建议两台电脑升级到同一版本。可在「影音」单独选择安装 MttVDD 虚拟显示驱动，安装后会持续保留设备。已有 VddSwitch 时检查其切换策略。
 **macOS 13+**：Apple Silicon 选 arm64，Intel 选 x64。解压后将 TwinDesk.app 放入「应用程序」。若已有原版同名应用，请放入单独的子目录，避免覆盖。此包使用临时签名，未公证。
 **Linux（实验性，Ubuntu 24.04）**：x86_64 选 x64，aarch64 选 arm64。解压 tar.gz 后以普通用户运行 `./TwinDesk/TwinDesk`，保留 helpers 目录。建议使用 X11，支持可选跨屏拖放，Wayland 剪贴板需兼容的数据控制协议或 XWayland 桥接。常驻需要桌面托盘支持。
 
 Windows 和 macOS 新配置默认同步剪贴板中的文本、图片和文件。升级保留原有选择。要用系统复制粘贴文件，请在两端开启共享剪贴板和「文件共享 → 设置 → 同步系统剪贴板中的文件」，传输完成后再粘贴。
 
-[移动端测试包]({repo}/releases?q=mobile-v)单独发布，Android 建议先用 standard，iOS 的 IPA 需要自行签名。使用手机时可在电脑「附近的设备」邀请手机回拨。手机占用主配对，已有电脑配对时请使用独立测试配置。
+[移动端测试包]({repo}/releases?q=mobile-v)单独发布，Android 建议先用 standard，iOS 的 IPA 需要自行签名。电脑端可通过「连接 → 手机文件」独立配对手机，保留现有的电脑主连接。
 
 首次使用请在同一局域网内连接并核对配对码。双机、登录屏幕和 Touch ID 仍需实测。
 
 [更新日志]({repo}/blob/{sha}/docs/08-progress/01-changelog.md) · [连接说明]({repo}/blob/{sha}/docs/02-getting-started/01-first-connection.md) · [构建记录]({run})
 """
-    if not previous:
-        subprocess.run(["gh", "release", "create", tag, "--target", sha, "--draft",
-                        "--prerelease", "--title", f"TwinDesk {tag}", "--notes", notes], check=True)
-    subprocess.run(["gh", "release", "upload", tag, *assets, "--clobber"], check=True)
-    subprocess.run(["gh", "release", "edit", tag, "--draft=false", "--prerelease",
-                    "--latest=false", "--target", sha], check=True)
+    stage(tag, sha, notes, assets, previous, stable)
 
 
 if __name__ == "__main__":

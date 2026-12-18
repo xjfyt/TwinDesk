@@ -24,7 +24,8 @@ version=$(cargo metadata --locked --no-deps --format-version 1 |
     if (!/^\d+\.\d+\.\d+(-beta\.[1-9]\d*)?$/.test(version)) throw Error("Invalid desktop version");
     version')
 short=${version%%-*}
-build=${version##*-beta.}
+# Keep CFBundleVersion increasing across beta and stable channels on CI.
+build=${GITHUB_RUN_NUMBER:-${version##*-beta.}}
 cargo build --release --locked --target "$target" --target-dir target -p twindesk-desktop
 set -- --arch "$arch"
 if [ -n "$source_root" ]; then set -- "$@" --source-root "$source_root"; fi
@@ -62,7 +63,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>NSAudioCaptureUsageDescription</key><string>双方同意后向配对电脑分享系统声音。</string>
   <key>NSLocalNetworkUsageDescription</key><string>发现并连接局域网中的已配对电脑，以共享键鼠和文件。</string>
   <key>NSBluetoothAlwaysUsageDescription</key><string>双方选择蓝牙键鼠时，为已配对电脑建立加密的辅助输入通道。</string>
-  <key>NSAppleEventsUsageDescription</key><string>按下文件复制或粘贴快捷键时，读取 Finder 中选中的文件或当前文件夹。</string>
+  <key>NSAppleEventsUsageDescription</key><string>按下文件复制或粘贴快捷键时，读取 Finder 中选中的文件或当前文件夹。在任务接续中按你的选择读取浏览器当前标签的网页地址。</string>
 </dict></plist>
 EOF
 plutil -lint "$app/Contents/Info.plist"

@@ -30,7 +30,8 @@ try {
     $version = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'twindesk-desktop').version
     if ($null -ne $env:TWINDESK_BUILD_VERSION) { $version = $env:TWINDESK_BUILD_VERSION }
     if ($version -cnotmatch '^\d+\.\d+\.\d+(-beta\.[1-9]\d*)?\z') { throw 'Invalid desktop version.' }
-    $numeric = $version -replace '-beta\.', '.'
+    # Reserve the highest revision for the release following this beta series.
+    $numeric = if ($version.Contains('-beta.')) { $version -replace '-beta\.', '.' } else { "$version.65535" }
     $driver = Join-Path $PWD "crates\display-setup\mttvdd\$($tools.Arch)"
     Assert-NativeMachine "$driver\MttVDD.dll" $tools.Arch
     $signTool = Join-Path (Split-Path -Parent $tools.Fxc) 'signtool.exe'
