@@ -31,10 +31,10 @@ namespace MacShare
         const int Block = 3840;
         // A single byte from our parent selects a fixed local encoder profile.
         static volatile int tier = 2;
-        static readonly int[] Delay = { 333, 167, 100 };
-        static readonly int[] Widths = { 640, 960, 1280 };
-        static readonly int[] Heights = { 360, 540, 720 };
-        static readonly long[] Quality = { 42, 55, 68 };
+        static readonly int[] Delay = { 333, 167, 100, 100, 67, 500 };
+        static readonly int[] Widths = { 640, 960, 1280, 1920, 960, 426 };
+        static readonly int[] Heights = { 360, 540, 720, 1080, 540, 240 };
+        static readonly long[] Quality = { 42, 55, 68, 70, 55, 38 };
         static void Packet(byte[] bytes)
         {
             Output.Write(bytes.Length);
@@ -68,7 +68,7 @@ namespace MacShare
                     {
                         var control = Console.OpenStandardInput();
                         int value;
-                        while ((value = control.ReadByte()) >= 0 && value <= 2) tier = value;
+                        while ((value = control.ReadByte()) >= 0 && value < Delay.Length) tier = value;
                     }
                     finally { Environment.Exit(0); }
                 }) { IsBackground = true }.Start();
@@ -456,7 +456,7 @@ namespace MacShare
                     try {
                         var input = Console.OpenStandardInput();
                         int value;
-                        while ((value = input.ReadByte()) >= 0 && value <= 2) tier = value;
+                        while ((value = input.ReadByte()) >= 0 && value < Delay.Length) tier = value;
                     }
                     catch (IOException) { }
                     finally
@@ -621,6 +621,29 @@ namespace MacShare
             Packet(Encoding.UTF8.GetBytes(json.Serialize(new { mtt = status, sources = rows })));
         }
 
+        // TD-082. Compare exact pixels, including the cursor, before JPEG
+        // encoding. No subsampling: even a one-pixel edit invalidates the cache.
+        [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)]
+        static extern int memcmp(IntPtr left, IntPtr right, UIntPtr count);
+
+        static bool SamePixels(Bitmap current, Bitmap previous)
+        {
+            if (previous == null || current.Size != previous.Size) return false;
+            var rect = new Rectangle(Point.Empty, current.Size);
+            var a = current.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                var b = previous.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                try
+                {
+                    return a.Stride == rect.Width * 4 && b.Stride == a.Stride &&
+                        memcmp(a.Scan0, b.Scan0, new UIntPtr((uint)(a.Stride * rect.Height))) == 0;
+                }
+                finally { previous.UnlockBits(b); }
+            }
+            finally { current.UnlockBits(a); }
+        }
+
         // Never fall back to screen coordinates for a window. Another app may cover it.
         static void Desktop(string kind, string key, WaitHandle stopped = null, Display pinned = null)
         {
@@ -640,7 +663,9 @@ namespace MacShare
                     .FirstOrDefault(d => key == "default" ? d.Primary : d.Key == key);
                 if (selected == null || (kind == "extend" && !selected.Virtual)) return;
             }
-            Bitmap bitmap = null;
+            Bitmap bitmap = null, previous = null;
+            int previousProfile = -1;
+            var encoded = default(ArraySegment<byte>);
             try
             {
                 while (true)
@@ -658,7 +683,7 @@ namespace MacShare
                     else bounds = selected.Bounds;
                     if (bounds.Width < 1 || bounds.Height < 1 || (long)bounds.Width * bounds.Height > 34000000) return;
                     // Scale a monitor in the blit itself. Do not allocate an
-                    // entire 4K/8K RGB backing store for a 720p preview.
+                    // entire 4K/8K RGB backing store for a scaled preview.
                     int profile = tier;
                     double scale = window ? 1 : Math.Min(1, Math.Min((double)Widths[profile] / bounds.Width, (double)Heights[profile] / bounds.Height));
                     Size size = new Size(Math.Max(1, (int)(bounds.Width * scale)), Math.Max(1, (int)(bounds.Height * scale)));
@@ -703,18 +728,56 @@ namespace MacShare
                     // A target may have been unplugged, replaced, cloned or
                     // reconfigured during the blit. Discard that frame.
                     if (selected != null && !selected.Unchanged()) return;
-                    Send(bitmap, profile);
+                    // Retain at most one extra 1080p bitmap. PrintWindow can
+                    // require a much larger source, so bypass caching there.
+                    bool cacheable = (long)size.Width * size.Height <= 1920 * 1080;
+                    if (cacheable && previousProfile == profile && encoded.Count != 0 &&
+                        SamePixels(bitmap, previous))
+                    {
+                        // Keep local sample cadence for first-frame retries
+                        // and old peers. The Rust sender knows the remote ACK.
+                        WriteJpeg(encoded);
+                    }
+                    else
+                    {
+                        encoded = Send(bitmap, profile);
+                        if (cacheable && encoded.Count != 0)
+                        {
+                            var spare = previous;
+                            previous = bitmap;
+                            bitmap = spare;
+                            previousProfile = profile;
+                        }
+                        else
+                        {
+                            if (previous != null) previous.Dispose();
+                            previous = null;
+                            previousProfile = -1;
+                            encoded = default(ArraySegment<byte>);
+                        }
+                    }
                     int delay = Math.Max(1, Delay[profile] - (int)timer.ElapsedMilliseconds);
                     if (stopped == null) Thread.Sleep(delay);
                     else if (stopped.WaitOne(delay)) return;
                 }
             }
-            finally { if (bitmap != null) bitmap.Dispose(); }
+            finally
+            {
+                if (bitmap != null) bitmap.Dispose();
+                if (previous != null) previous.Dispose();
+            }
         }
 
         static readonly ImageCodecInfo Jpeg = ImageCodecInfo.GetImageEncoders().First(c => c.MimeType == "image/jpeg");
 
-        static void Send(Bitmap original, int profile)
+        static void WriteJpeg(ArraySegment<byte> packet)
+        {
+            Output.Write(packet.Count);
+            Output.Write(packet.Array, packet.Offset, packet.Count);
+            Output.Flush();
+        }
+
+        static ArraySegment<byte> Send(Bitmap original, int profile)
         {
             double ratio = Math.Min(1, Math.Min((double)Widths[profile] / original.Width, (double)Heights[profile] / original.Height));
             using (var scaled = ratio < 1 ? new Bitmap(Math.Max(1, (int)(original.Width * ratio)),
@@ -737,14 +800,16 @@ namespace MacShare
                         (scaled ?? original).Save(buffer, Jpeg, options);
                         if (buffer.Length <= 360 * 1024)
                         {
-                            Output.Write((int)buffer.Length);
-                            Output.Write(buffer.GetBuffer(), 0, (int)buffer.Length);
-                            Output.Flush();
-                            return;
+                            var packet = new ArraySegment<byte>(buffer.GetBuffer(), 0, (int)buffer.Length);
+                            WriteJpeg(packet);
+                            return packet;
                         }
                     }
                 }
             }
+            // Highly textured 1080p images can exceed the wire ceiling even
+            // at the lowest JPEG quality. Retry once using the 720p profile.
+            return profile == 3 ? Send(original, 2) : default(ArraySegment<byte>);
         }
 
         static void Camera()

@@ -13,6 +13,7 @@ pub(super) struct Worker {
     playback: Option<Sender<Vec<u8>>>,
     video: Option<Sender<Arc<Frame>>>,
     profile: Option<Sender<u8>>,
+    last_profile: Option<u8>,
     restore_on_close: bool,
 }
 
@@ -100,6 +101,7 @@ fn spawn(program: &std::path::Path, args: &[&str]) -> std::io::Result<Worker> {
         playback: None,
         video: None,
         profile: None,
+        last_profile: None,
         restore_on_close: false,
     })
 }
@@ -348,15 +350,19 @@ impl Worker {
         self
     }
 
-    pub(super) fn write(&self, samples: Vec<u8>) {
-        if let Some(tx) = &self.playback {
-            let _ = tx.try_send(samples);
-        }
+    pub(super) fn write(&self, samples: Vec<u8>) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(samples).is_ok())
     }
 
-    pub(super) fn quality(&self, tier: u8) {
-        if let Some(profile) = &self.profile {
-            let _ = profile.try_send(tier);
+    pub(super) fn quality(&mut self, tier: u8) {
+        // Retry a dropped profile change on the next statistics tick.
+        if self.last_profile != Some(tier)
+            && let Some(profile) = &self.profile
+            && profile.try_send(tier).is_ok()
+        {
+            self.last_profile = Some(tier);
         }
     }
 

@@ -1,6 +1,8 @@
 // TwinDesk — GPL-3.0. Dedicated, unprivileged process for one selected media source.
 import Cocoa
 import CoreImage
+import Metal
+import ImageIO
 import AVFoundation
 import AudioToolbox
 import CoreAudio
@@ -29,9 +31,12 @@ func writeSamples(_ bytes: UnsafeRawPointer, _ count: Int) -> Int {
     return count
 }
 
-private func dimensions(_ width: Int, _ height: Int, tier: Int = 2) -> (Int, Int) {
-    let scale = min(1.0, [640.0, 960.0, 1280.0][tier] / Double(max(1, width)),
-                    [360.0, 540.0, 720.0][tier] / Double(max(1, height)))
+// Profile codes are shared with the Rust sender policy and Media.cs.
+private let frameRates = [3, 6, 10, 10, 15, 2]
+
+private func dimensions(_ width: Int, _ height: Int, tier: Int) -> (Int, Int) {
+    let scale = min(1.0, [640.0, 960.0, 1280.0, 1920.0, 960.0, 426.0][tier] / Double(max(1, width)),
+                    [360.0, 540.0, 720.0, 1080.0, 540.0, 240.0][tier] / Double(max(1, height)))
     return (max(2, Int(Double(width) * scale) & ~1), max(2, Int(Double(height) * scale) & ~1))
 }
 
@@ -39,7 +44,14 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
                                 AVCaptureVideoDataOutputSampleBufferDelegate {
     let display = VirtualDisplay()
     let queue = DispatchQueue(label: "org.twindesk.rust.video")
-    let context = CIContext(options: [.cacheIntermediates: false])
+    // Only allocate GPU resources for an actual video stream. List, audio
+    // and playback helpers share this executable.
+    private lazy var gpu = MTLCreateSystemDefaultDevice().map {
+        CIContext(mtlDevice: $0, options: [.cacheIntermediates: false])
+    }
+    private lazy var cpu = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+    private let color = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private let compression = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
     let camera = AVCaptureSession()
     var stream: SCStream?
     var last: TimeInterval = 0
@@ -47,12 +59,21 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
     var tier = 2
     var displayTier = 2 // main queue only, including setup before capture starts
     var config: SCStreamConfiguration?
+    var sourceSize = (0, 0)
+
+    func configure(_ cfg: SCStreamConfiguration) {
+        let size = dimensions(sourceSize.0, sourceSize.1, tier: displayTier)
+        cfg.width = size.0
+        cfg.height = size.1
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRates[displayTier]))
+    }
+
     func adjust(_ next: Int) {
         queue.async { [self] in tier = next }
         DispatchQueue.main.async { [self] in
             displayTier = next
             if let cfg = config, let active = stream {
-                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale([3, 6, 10][next]))
+                configure(cfg)
                 active.updateConfiguration(cfg) { _ in }
             }
         }
@@ -82,21 +103,18 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
             DispatchQueue.main.async { [self] in
                 if kind == "list" { list(content); return }
                 let filter: SCContentFilter
-                let size: (Int, Int)
                 if kind == "window" {
                     guard let window = content.windows.first(where: { self.windowKey($0) == key }) else { exit(1) }
                     filter = SCContentFilter(desktopIndependentWindow: window)
-                    size = dimensions(Int(window.frame.width), Int(window.frame.height))
+                    sourceSize = (Int(window.frame.width), Int(window.frame.height))
                 } else {
                     let id = key == "default" ? CGMainDisplayID() : (UInt32(key) ?? 0)
                     guard let screen = content.displays.first(where: { $0.displayID == id }) else { exit(1) }
                     filter = SCContentFilter(display: screen, excludingWindows: [])
-                    size = dimensions(screen.width, screen.height)
+                    sourceSize = (screen.width, screen.height)
                 }
                 let cfg = SCStreamConfiguration()
-                cfg.width = size.0
-                cfg.height = size.1
-                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale([3, 6, 10][displayTier]))
+                configure(cfg)
                 cfg.queueDepth = 3
                 cfg.showsCursor = true
                 cfg.capturesAudio = false
@@ -150,17 +168,38 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
         guard sample.isValid, let buffer = sample.imageBuffer else { return }
         autoreleasepool {
             let image = CIImage(cvImageBuffer: buffer)
-            let (width, height) = dimensions(Int(image.extent.width), Int(image.extent.height), tier: tier)
-            let transform = CGAffineTransform(scaleX: CGFloat(width) / image.extent.width,
-                                              y: CGFloat(height) / image.extent.height)
-            let scaled = image.transformed(by: transform)
-            guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return }
-            let bitmap = NSBitmapImageRep(cgImage: cg)
-            for quality in [[0.42, 0.55, 0.68][tier], 0.35, 0.16] {
-                if let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: quality]),
-                   data.count <= 360 * 1024 {
-                    packet(data)
-                    return
+            // Retry an oversized Full HD frame at 720p without changing
+            // the stream's negotiated limit or queuing old frames.
+            for profile in (tier == 3 ? [3, 2] : [tier]) {
+                let (width, height) = dimensions(Int(image.extent.width), Int(image.extent.height), tier: profile)
+                let transform = CGAffineTransform(scaleX: CGFloat(width) / image.extent.width,
+                                                  y: CGFloat(height) / image.extent.height)
+                let scaled = image.transformed(by: transform)
+                let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+                let quality = [0.42, 0.55, 0.68, 0.70, 0.55, 0.38][profile]
+                // Avoid routing every normal frame through CGImage and an
+                // AppKit bitmap. Render on CPU if the GPU is unavailable.
+                if let context = gpu {
+                    if let data = context.jpegRepresentation(of: scaled.cropped(to: bounds), colorSpace: color,
+                                                             options: [compression: quality]), !data.isEmpty {
+                        if data.count <= 360 * 1024 {
+                            packet(data)
+                            return
+                        }
+                    } else {
+                        gpu = nil
+                    }
+                }
+                // Reuse a single raster for the bounded lower-quality retries.
+                let context = gpu ?? cpu
+                guard let cg = context.createCGImage(scaled, from: bounds) else { return }
+                let bitmap = NSBitmapImageRep(cgImage: cg)
+                for factor in (gpu == nil ? [quality, 0.35, 0.16] : [0.35, 0.16]) {
+                    if let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: factor]),
+                       !data.isEmpty, data.count <= 360 * 1024 {
+                        packet(data)
+                        return
+                    }
                 }
             }
         }
@@ -180,7 +219,7 @@ private final class MediaVideo: NSObject, SCStreamDelegate, SCStreamOutput,
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         let now = ProcessInfo.processInfo.systemUptime
-        if now - last >= [0.33, 0.165, 0.095][tier] {
+        if now - last >= 1.0 / Double(frameRates[tier]) - 0.005 {
             last = now
             send(sample)
         }
@@ -316,7 +355,7 @@ for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screens
 // Closing the parent's stdin pipe also ends a quiet or stalled capture.
 private let video = MediaVideo()
 DispatchQueue.global().async {
-    while let tier = FileHandle.standardInput.readData(ofLength: 1).first, tier <= 2 {
+    while let tier = FileHandle.standardInput.readData(ofLength: 1).first, Int(tier) < frameRates.count {
         video.adjust(Int(tier))
     }
     exit(0)

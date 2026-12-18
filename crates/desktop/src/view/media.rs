@@ -1,7 +1,7 @@
 use super::*;
 use twindesk_runtime::{
     InputAction,
-    media::{Action as Media, DisplayStatus, Frame, Kind, Notice, Quality, View},
+    media::{Action as Media, AudioCodec, DisplayStatus, Frame, Kind, Notice, Quality, View},
 };
 
 #[derive(Clone, Copy)]
@@ -182,8 +182,26 @@ impl Render for Viewer {
         let mut controls = line().px(px(12.)).child(
             div()
                 .flex_1()
+                .min_w_0()
+                .truncate()
                 .child(app.state.peer.clone().unwrap_or_default()),
         );
+        if window.viewport_size().width >= px(620.)
+            && let Some(frame) = &media.frame
+            && let Some(stats) = media
+                .streams
+                .iter()
+                .find(|s| s.id == self.id)
+                .and_then(|s| s.playback)
+        {
+            let (w, h) = frame.buffer().dimensions();
+            controls = controls.child(
+                div()
+                    .text_size(px(12.))
+                    .opacity(0.8)
+                    .child(format!("{w} × {h} · {} fps", stats.fps)),
+            );
+        }
         if app.state.mode == Mode::Driving {
             controls = controls.child(lang.text("正在控制对方", "Controlling peer"));
         } else if app.state.mode == Mode::Home
@@ -457,6 +475,47 @@ impl Desktop {
                 true,
             ));
         }
+        if media
+            .streams
+            .iter()
+            .any(|s| s.sending && s.live && s.video.is_some_and(|stats| stats.emergency()))
+        {
+            body = body.child(note(
+                lang.text(
+                    "画面持续延迟或丢帧，已临时降至 240p · 2 fps。稳定后逐档恢复。",
+                    "Video is lagging or dropping frames. Temporarily using 240p at 2 fps until conditions improve.",
+                ),
+                true,
+            ));
+        } else if let Some(level) = media
+            .streams
+            .iter()
+            .filter(|s| s.sending && s.live && !s.kind.audio())
+            .map(|s| s.pressure)
+            .max()
+            && level != 0
+        {
+            let help = if level == 2 {
+                lang.text(
+                    "连接拥塞，发送画面暂限 360p · 3 fps，优先处理键鼠和剪贴板。",
+                    "Congested link. Video is capped at 360p at 3 fps to prioritize input and clipboard.",
+                )
+            } else {
+                lang.text(
+                    "连接波动，发送画面暂限 540p · 6 fps。稳定后逐档恢复。",
+                    "Unstable link. Video is capped at 540p at 6 fps and will recover in stages.",
+                )
+            };
+            body = body.child(note(help, true));
+        } else if media.streams.iter().any(|s| s.live && s.pressure != 0) {
+            body = body.child(note(
+                lang.text(
+                    "连接不稳。若共享不流畅，可在发送端切到省流档。",
+                    "Unstable link. If playback stutters, select Saver on the sender.",
+                ),
+                true,
+            ));
+        }
         let mut streams = vec![];
         for (i, s) in media.streams.iter().enumerate() {
             let label = match (s.sending, s.live) {
@@ -599,18 +658,73 @@ impl Desktop {
                     }
                 }
             }
+            if let Some(stats) = s.audio {
+                let codec = match stats.codec {
+                    AudioCodec::Pcm => "PCM",
+                    AudioCodec::Ima => "IMA ADPCM",
+                };
+                let text = if stats.kbps == 0 {
+                    lang.text("等待音频数据", "Waiting for audio").to_owned()
+                } else if stats.saved_percent == 0 {
+                    format!("{codec} · {} kb/s", stats.kbps)
+                } else {
+                    format!(
+                        "{codec} · {} kb/s · {} {}%",
+                        stats.kbps,
+                        lang.text("较 PCM 节省约", "Saved vs PCM ≈"),
+                        stats.saved_percent,
+                    )
+                };
+                streams.push(line().child(literal_hint(
+                    dark,
+                    format!(
+                        "{text} · {} {}",
+                        lang.text("跳过块数", "Skipped blocks"),
+                        stats.skipped
+                    ),
+                )));
+            }
             if let Some(stats) = s.video {
-                let target = ["360p", "540p", "720p"][usize::from(stats.tier)];
+                let target = stats.target();
                 let ack = stats
                     .ack_ms
                     .map_or_else(|| "—".into(), |n| format!("{n} ms"));
+                let text = if stats.repeated > 0
+                    && stats.fps == 0
+                    && stats.dropped == 0
+                    && stats.kbps == 0
+                {
+                    format!(
+                        "{} {target} · {} · {} {} · 0 kb/s",
+                        lang.text("目标", "Target"),
+                        lang.text("画面静止", "Still image"),
+                        lang.text("省去重复帧", "Duplicates skipped"),
+                        stats.repeated,
+                    )
+                } else {
+                    format!(
+                        "{} {target}  ·  {} {} fps · {} kb/s · {} {ack} · {} {}",
+                        lang.text("目标", "Target"),
+                        lang.text("发送", "Sent"),
+                        stats.fps,
+                        stats.kbps,
+                        lang.text("确认", "ACK"),
+                        lang.text("丢帧", "Dropped"),
+                        stats.dropped
+                    )
+                };
+                streams.push(line().child(literal_hint(dark, text)));
+            }
+            if let Some(stats) = s.playback
+                && let Some(frame) = &media.frame
+            {
+                let (w, h) = frame.buffer().dimensions();
                 let text = format!(
-                    "{target} · {} fps · {} kb/s · {} {ack} · {} {}",
+                    "{w} × {h} · {} {} fps · {} {}",
+                    lang.text("解码", "Decoded"),
                     stats.fps,
-                    stats.kbps,
-                    lang.text("确认", "ACK"),
-                    lang.text("丢帧", "Dropped"),
-                    stats.dropped
+                    lang.text("跳过", "Skipped"),
+                    stats.dropped,
                 );
                 streams.push(line().child(literal_hint(dark, text)));
             }
@@ -709,15 +823,20 @@ impl Desktop {
             return body.child(note(lang.text("本机可接收画面。Linux 可将专门授权的邀请输出到已配置的虚拟设备。","This computer can view video. Linux can route app invitations to configured virtual devices."),false));
         }
         let session = state.session;
-        let mut quality = literal_row(lang.text("发送画质", "Send quality"));
+        let mut quality = segments(dark);
         for (index, (value, title)) in [
             (Quality::Auto, lang.text("自动", "Auto")),
             (Quality::Saver, lang.text("省流", "Saver")),
             (Quality::Detail, lang.text("清晰", "Detail")),
+            (Quality::Smooth, lang.text("流畅", "Smooth")),
+            (Quality::FullHd, "1080p"),
         ]
         .into_iter()
         .enumerate()
         {
+            if !media.peer_profiles && matches!(value, Quality::Smooth | Quality::FullHd) {
+                continue;
+            }
             quality = quality.child(
                 segment(
                     ("media-quality", index),
@@ -743,15 +862,81 @@ impl Desktop {
                 "Up to 360p at 3 fps to reduce bandwidth and CPU usage.",
             ),
             Quality::Detail => lang.text(
-                "最高 720p · 10 fps，适合阅读文字。拥堵时会丢帧。",
-                "Up to 720p at 10 fps for text. Drops frames under congestion.",
+                "最高 720p · 10 fps，适合阅读文字。网络不稳或跨机控制时会暂时降档。",
+                "Up to 720p at 10 fps for text. Steps down on unstable links or during remote control.",
+            ),
+            Quality::Smooth => lang.text(
+                "屏幕与窗口最高 540p · 15 fps，适合滚动演示。拥堵或跨机控制时自动降档。摄像头沿用清晰档。",
+                "Up to 540p at 15 fps for scrolling. Adapts to congestion and remote control. Cameras use Detail.",
+            ),
+            Quality::FullHd => lang.text(
+                "屏幕与窗口最高 1080p · 10 fps，适合阅读小字。拥堵或跨机控制时自动降档。摄像头沿用清晰档。",
+                "Up to 1080p at 10 fps for fine text. Adapts to congestion and remote control. Cameras use Detail.",
             ),
         };
         body = body.child(
             card(dark)
-                .child(quality)
-                .child(literal_hint(dark, description).pb(px(10.))),
+                .child(literal_row(lang.text("发送画质", "Send quality")).child(quality))
+                .child(literal_hint(dark, description).pb(px(10.)))
+                .when(!media.peer_profiles, |card| {
+                    card.child(
+                        literal_hint(
+                            dark,
+                            lang.text(
+                                "对方版本暂不支持流畅和 1080p 档。",
+                                "The peer does not support Smooth or 1080p.",
+                            ),
+                        )
+                        .pb(px(10.)),
+                    )
+                }),
         );
+        if media.peer_audio || media.peer_audio_output {
+            let mut codecs = segments(dark);
+            for (index, (codec, title)) in [
+                (AudioCodec::Pcm, lang.text("原音", "Original")),
+                (AudioCodec::Ima, lang.text("省流", "Saver")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                codecs = codecs.child(
+                    segment(
+                        ("media-codec", index),
+                        title,
+                        media.audio_codec == codec,
+                        dark,
+                    )
+                    .disabled(
+                        state.mode != Mode::Home || (codec == AudioCodec::Ima && !media.peer_ima),
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if app.state.session == session && app.state.mode == Mode::Home {
+                            app.action(Action::Media(Media::Audio(codec)), cx);
+                        }
+                    })),
+                );
+            }
+            let help = match media.audio_codec {
+                _ if !media.peer_ima => lang.text(
+                    "对方版本仅支持原音 PCM。",
+                    "The peer only supports original PCM audio.",
+                ),
+                AudioCodec::Pcm => lang.text(
+                    "48 kHz 立体声 PCM，适合音乐。网络较慢时可随时切到省流。",
+                    "48 kHz stereo PCM for music. Switch to Saver at any time on slower links.",
+                ),
+                AudioCodec::Ima => lang.text(
+                    "IMA ADPCM 有损压缩，适合语音。音频数据量约减少 75%，不含传输封装。",
+                    "Lossy IMA ADPCM for speech. About 75% less audio data before transport overhead.",
+                ),
+            };
+            body = body.child(
+                card(dark)
+                    .child(literal_row(lang.text("发送音质", "Audio quality")).child(codecs))
+                    .child(literal_hint(dark, help).pb(px(10.))),
+            );
+        }
         let mut local = vec![];
         for (i, source) in media.sources.iter().enumerate() {
             let kind = source.kind;

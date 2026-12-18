@@ -1,10 +1,13 @@
 //! TD-013. Media is opt-in per stream, per authenticated desktop session.
 //! Keep capture, JPEG decode, playback and helper lifecycle off the GPUI thread.
+mod audio;
+mod ima;
 mod native;
 mod outputs;
 mod rate;
+pub use audio::{AudioCodec, AudioStats};
 pub use native::display_status;
-pub use rate::{Quality, VideoStats};
+pub use rate::{PlaybackStats, Quality, VideoStats};
 
 use anyhow::Result;
 use base64_simd::STANDARD;
@@ -14,6 +17,7 @@ use image::{DynamicImage, ImageDecoder, codecs::jpeg::JpegDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::Cursor,
     sync::Arc,
     time::{Duration, Instant},
@@ -23,6 +27,9 @@ use uuid::Uuid;
 
 const MAX_BYTES: usize = 360 * 1024;
 const BLOCK: usize = 960 * 2 * 2; // 20 ms of signed stereo PCM, 48 kHz LE
+// At most four active streams. Keep room for their stop notifications even
+// when a peer keeps offering streams while the shared outbox is saturated.
+const STOP_CAPACITY: usize = 8;
 const OFFER_TIMEOUT: Duration = Duration::from_secs(45);
 const LIVE_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -91,6 +98,7 @@ impl Source {
 #[derive(Clone, Debug)]
 pub enum Action {
     Quality(Quality),
+    Audio(AudioCodec),
     Refresh,
     Offer(Source),
     OfferToApp(Source),
@@ -111,6 +119,8 @@ pub enum Command {
     Wire(Value),
     Act(Action),
     Mode(Mode),
+    Pressure(u8),
+    Presentation(bool),
 }
 
 #[derive(Clone)]
@@ -122,7 +132,10 @@ pub struct Stream {
     pub sending: bool,
     pub live: bool,
     pub for_app: bool,
+    pub pressure: u8,
     pub video: Option<VideoStats>,
+    pub playback: Option<PlaybackStats>,
+    pub audio: Option<AudioStats>,
     pub moving: bool,
     pub temporary_display: Option<String>,
     pub creates_display: bool,
@@ -162,9 +175,12 @@ impl Stream {
 #[derive(Clone, Default)]
 pub struct View {
     pub quality: Quality,
+    pub audio_codec: AudioCodec,
+    pub peer_ima: bool,
     pub ready: bool,
     pub local_helper: bool,
     pub peer_audio: bool,
+    pub peer_profiles: bool,
     pub peer_camera_output: bool,
     pub peer_audio_output: bool,
     pub active: bool,
@@ -176,6 +192,12 @@ pub struct View {
     pub streams: Vec<Stream>,
     pub frame: Option<Arc<image::Frame>>,
     pub notice: Option<Notice>,
+}
+
+impl View {
+    fn profile_support(&self, kind: Kind) -> bool {
+        self.peer_profiles && matches!(kind, Kind::Screen | Kind::Window | Kind::Extend)
+    }
 }
 
 enum MoveEvent {
@@ -197,7 +219,7 @@ enum Sample {
     Outputs(Uuid, Option<Vec<Source>>),
     Moved(Uuid, MoveEvent),
     Data(Uuid, Vec<u8>, Instant),
-    Decoded(Uuid, Option<Arc<Frame>>),
+    Decoded(Uuid, u64, Option<Arc<Frame>>),
     Failed(Uuid),
 }
 
@@ -211,13 +233,27 @@ struct Channel {
     heartbeat: Instant,
     last_frame: Option<Instant>,
     audio_budget: u8,
+    audio_meter: audio::Meter,
     previous_video: Vec<u8>,
     seq: u64,
     acknowledged: u64,
-    decoder: Option<Sender<Vec<u8>>>,
+    // Unlike the cumulative ACK, this sequence never includes skipped frames.
+    // On the sender it stays None for peers without decoded-frame feedback.
+    decoded: Option<u64>,
+    decoder: Option<Sender<(u64, Vec<u8>)>>,
+    decoding: VecDeque<u64>,
     generation: Uuid,
     sent: Option<Instant>,
     rate: rate::Rate,
+    profiles: bool,
+    peer_pressure: u8,
+}
+
+fn peer_pressure(message: &Value) -> u8 {
+    message["mediaPressure"]
+        .as_u64()
+        .filter(|n| *n <= 2)
+        .unwrap_or(0) as u8
 }
 
 impl Channel {
@@ -231,7 +267,10 @@ impl Channel {
                 sending: local.is_some(),
                 live: false,
                 for_app: false,
+                pressure: 0,
                 video: None,
+                playback: None,
+                audio: None,
                 moving: false,
                 temporary_display: None,
                 creates_display: local.as_ref().is_some_and(Source::requests_display),
@@ -244,64 +283,139 @@ impl Channel {
             heartbeat: Instant::now(),
             last_frame: None,
             audio_budget: 0,
+            audio_meter: audio::Meter::new(Instant::now()),
             previous_video: vec![],
             seq: 0,
             acknowledged: 0,
+            decoded: None,
             decoder: None,
+            decoding: VecDeque::new(),
             generation,
             sent: None,
             rate: rate::Rate::new(),
+            profiles: false,
+            peer_pressure: 0,
         }
     }
 
-    fn ack(&mut self, tx: &Sender<Value>) {
-        let seq = if self.stream.sending { 0 } else { self.seq };
-        if tx
-            .try_send(json!({"t":"media.ack","id":self.wire_id,"seq":seq}))
-            .is_ok()
-        {
+    fn ack(&mut self, tx: &Sender<Value>, pressure: u8) {
+        // A cumulative ACK may skip discarded frames, never an outstanding
+        // decode. This also applies to heartbeats and rate-limited samples.
+        let seq = if self.stream.sending {
+            0
+        } else {
+            self.decoding.front().map_or(self.seq, |first| first - 1)
+        };
+        let mut ack = json!({"t":"media.ack","id":self.wire_id,"seq":seq});
+        if !self.stream.sending && pressure != 0 {
+            ack["mediaPressure"] = pressure.into();
+        }
+        if !self.stream.sending && self.profiles {
+            ack["videoDecoded"] = self.decoded.unwrap_or(0).into();
+            if self.rate.skips() != 0 {
+                ack["videoSkips"] = self.rate.skips().into();
+            }
+        }
+        if tx.try_send(ack).is_ok() {
             self.heartbeat = Instant::now();
         }
     }
 
-    fn adjust_video(&mut self, quality: Quality, control: bool, force: bool) -> bool {
-        if !self.stream.sending || !self.stream.live || self.stream.kind.audio() {
+    fn repeat(&mut self, data: &[u8]) -> bool {
+        if self.stream.for_app || self.previous_video != data || self.seq == 0 {
             return false;
         }
-        let Some(stats) = self.rate.update(Instant::now(), quality, control, force) else {
+        if self.decoded == Some(self.seq) {
+            // The peer retained this exact picture. Heartbeats still flow
+            // independently and a changed image can be sent immediately.
+            self.rate.repeated();
+            return true;
+        }
+        // A skipped sample counts as acknowledged but the peer can still be
+        // showing an earlier image. Probe with fresh content after one gap.
+        let delay = if self.decoded.is_some() && self.acknowledged == self.seq {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(2)
+        };
+        self.last_frame.is_some_and(|at| at.elapsed() < delay)
+    }
+
+    fn start(&mut self) {
+        self.stream.live = true;
+        self.seen = Instant::now();
+        if self.stream.kind.audio() {
+            self.audio_meter = audio::Meter::new(self.seen);
+        } else {
+            self.rate = rate::Rate::new();
+        }
+    }
+
+    fn adjust_video(&mut self, quality: Quality, priority: u8, force: bool) -> bool {
+        if !self.stream.live || self.stream.kind.audio() {
+            return false;
+        }
+        let now = Instant::now();
+        if !self.stream.sending {
+            if let Some(stats) = self.rate.playback(now) {
+                return self.stream.playback.replace(stats) != Some(stats);
+            }
+            return false;
+        }
+        let quality = if quality.extended() && !self.profiles {
+            Quality::Detail
+        } else {
+            quality
+        };
+        let priority = priority.max(self.peer_pressure);
+        let stats = if let Some(stats) = self.rate.update(now, quality, priority, force) {
+            stats
+        } else if let Some(tier) = self.rate.constrain(quality, priority) {
+            VideoStats {
+                tier,
+                ..self.stream.video.unwrap_or_default()
+            }
+        } else {
             return false;
         };
-        if self.stream.video.is_none_or(|old| old.tier != stats.tier)
-            && let Some(helper) = &self.worker
-        {
+        if let Some(helper) = &mut self.worker {
             helper.quality(stats.tier);
         }
-        self.stream.video = Some(stats);
-        true
+        // The capture clock and ACKs keep running even if the visible
+        // statistics have not changed. Avoid a redundant GPUI wakeup.
+        self.stream.video.replace(stats) != Some(stats)
     }
 
     fn enqueue_video(&mut self, data: Vec<u8>, results: &Sender<Sample>) -> bool {
         // JPEG decoding must never hold up control, audio or the session router.
         // One decoding job and one waiting frame at most. Bind results to a
         // locally generated token: a peer can reuse a wire id after a stop.
+        if self.decoding.len() >= 2 {
+            return false;
+        }
         let token = self.generation;
+        let profiles = self.profiles;
         let decoder = self.decoder.get_or_insert_with(|| {
-            let (jobs, input) = flume::bounded::<Vec<u8>>(1);
+            let (jobs, input) = flume::bounded::<(u64, Vec<u8>)>(1);
             let results = results.clone();
             std::thread::spawn(move || {
-                while let Ok(bytes) = input.recv() {
+                while let Ok((seq, bytes)) = input.recv() {
                     if input.is_disconnected() {
                         break;
                     }
-                    let frame = decode(&bytes).map(Arc::new);
-                    if results.send(Sample::Decoded(token, frame)).is_err() {
+                    let frame = decode(&bytes, profiles).map(Arc::new);
+                    if results.send(Sample::Decoded(token, seq, frame)).is_err() {
                         break;
                     }
                 }
             });
             jobs
         });
-        decoder.try_send(data).is_ok()
+        if decoder.try_send((self.seq, data)).is_err() {
+            return false;
+        }
+        self.decoding.push_back(self.seq);
+        true
     }
 }
 
@@ -317,7 +431,10 @@ struct Session {
     view: View,
     dirty: bool,
     channels: Vec<Channel>,
+    pending_stops: VecDeque<String>,
     mode: Mode,
+    pressure: u8,
+    presentation: bool,
     list: Option<Listing>,
     wire: Sender<Value>,
     samples: Sender<Sample>,
@@ -338,11 +455,11 @@ fn defaults() -> Vec<Source> {
         .collect()
 }
 
-fn decode(data: &[u8]) -> Option<image::Frame> {
+fn decode(data: &[u8], profiles: bool) -> Option<image::Frame> {
     let mut decoder = JpegDecoder::new(Cursor::new(data)).ok()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1280);
-    limits.max_image_height = Some(720);
+    limits.max_image_width = Some(if profiles { 1920 } else { 1280 });
+    limits.max_image_height = Some(if profiles { 1080 } else { 720 });
     limits.max_alloc = Some(12 * 1024 * 1024);
     decoder.set_limits(limits).ok()?;
     let mut rgba = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
@@ -363,10 +480,25 @@ impl Session {
             },
             dirty: false,
             channels: vec![],
+            pending_stops: VecDeque::new(),
             mode: Mode::Home,
+            pressure: 0,
+            presentation: false,
             list: None,
             wire,
             samples,
+        }
+    }
+
+    fn set_pressure(&mut self, value: u8) {
+        let pressure = value.min(2);
+        if self.pressure != pressure {
+            self.pressure = pressure;
+            for c in &mut self.channels {
+                if c.stream.live && !c.stream.sending {
+                    c.ack(&self.wire, pressure);
+                }
+            }
         }
     }
 
@@ -406,6 +538,28 @@ impl Session {
         self.dirty = true;
     }
 
+    fn flush_stops(&mut self) {
+        while let Some(id) = self.pending_stops.front() {
+            if self.wire.is_full()
+                || self
+                    .wire
+                    .try_send(json!({"t":"media.stop","id":id}))
+                    .is_err()
+            {
+                break;
+            }
+            self.pending_stops.pop_front();
+        }
+    }
+
+    fn queue_stop(&mut self, id: String) {
+        // Every accepted channel reserves a slot until it is removed.
+        if self.pending_stops.len() + self.channels.len() < STOP_CAPACITY {
+            self.pending_stops.push_back(id);
+            self.flush_stops();
+        }
+    }
+
     fn stop(&mut self, i: usize, notify_peer: bool, why: Option<Notice>) {
         let c = self.channels.remove(i);
         if !c.stream.sending && !c.stream.kind.audio() {
@@ -426,9 +580,7 @@ impl Session {
             self.view.checked_outputs = false;
         }
         if notify_peer {
-            let _ = self
-                .wire
-                .try_send(json!({"t":"media.stop", "id":c.wire_id}));
+            self.queue_stop(c.wire_id);
         }
         self.notice(why);
         // Dropping the channel stops capture. A Windows temporary display
@@ -497,10 +649,14 @@ impl Session {
                     Err(_) => self.notice(Some(Notice::MoveFailed)),
                 }
             }
-            Action::Quality(quality) => {
+            Action::Audio(codec) if codec == AudioCodec::Pcm || self.view.peer_ima => {
+                self.view.audio_codec = codec;
+                self.dirty = true;
+            }
+            Action::Quality(quality) if !quality.extended() || self.view.peer_profiles => {
                 self.view.quality = quality;
                 for channel in &mut self.channels {
-                    channel.adjust_video(quality, false, true);
+                    channel.adjust_video(quality, self.pressure, true);
                 }
                 self.dirty = true;
             }
@@ -535,6 +691,11 @@ impl Session {
                     && self.view.sources.contains(&source)
                     && !self.busy(source.kind, true) =>
             {
+                self.flush_stops();
+                if !self.pending_stops.is_empty() {
+                    self.notice(Some(Notice::Busy));
+                    return;
+                }
                 if for_app && !self.view.can_offer_to_app(source.kind) {
                     return;
                 }
@@ -556,6 +717,7 @@ impl Session {
                     return;
                 }
                 let mut channel = Channel::new(id, source.kind, Some(source));
+                channel.profiles = self.view.profile_support(channel.stream.kind);
                 channel.stream.for_app = for_app;
                 self.channels.push(channel);
                 self.notice(None);
@@ -597,27 +759,29 @@ impl Session {
                     };
                     c.worker = Some(worker);
                 }
-                if self
-                    .wire
-                    .try_send(json!({"t":"media.accept","id":c.wire_id,"forApp":c.stream.for_app}))
-                    .is_err()
-                {
+                let mut accepted =
+                    json!({"t":"media.accept","id":c.wire_id,"forApp":c.stream.for_app});
+                if self.pressure != 0 {
+                    accepted["mediaPressure"] = self.pressure.into();
+                }
+                if self.wire.try_send(accepted).is_err() {
                     self.stop(i, true, Some(Notice::Busy));
                     return;
                 }
-                c.stream.live = true;
-                c.seen = Instant::now();
+                c.start();
                 self.notice(None);
             }
             _ => {}
         }
     }
 
-    fn wire(&mut self, msg: Value) {
+    fn wire(&mut self, mut msg: Value) {
         let Some(t) = msg["t"].as_str() else { return };
         if t == "media.hello" && msg["desktop"] == 1 && !self.view.ready {
             self.view.ready = true;
             self.view.peer_audio = msg["audio"] == true;
+            self.view.peer_ima = msg["imaAdpcm"] == 1;
+            self.view.peer_profiles = msg["videoProfiles"] == 1;
             self.view.peer_camera_output = msg["cameraOutput"] == true;
             self.view.peer_audio_output = msg["micOutput"] == true;
             self.dirty = true;
@@ -636,18 +800,23 @@ impl Session {
             let Ok(kind) = serde_json::from_value::<Kind>(msg["kind"].clone()) else {
                 return;
             };
-            if self.channels.iter().any(|c| c.wire_id == id) {
+            if self.channels.iter().any(|c| c.wire_id == id)
+                || self.pending_stops.iter().any(|stopped| stopped == id)
+            {
                 return;
             }
             let for_app = msg["forApp"] == true;
-            if self.busy(kind, false)
+            if self.presentation
+                || self.busy(kind, false)
+                || self.pending_stops.len() + self.channels.len() >= STOP_CAPACITY
                 || (for_app && !self.view.supports_output(kind))
                 || (!for_app && kind.audio() && !self.view.local_helper)
             {
-                let _ = self.wire.try_send(json!({"t":"media.stop","id":id}));
+                self.queue_stop(id.to_owned());
                 return;
             }
             let mut channel = Channel::new(id.into(), kind, None);
+            channel.profiles = self.view.profile_support(kind);
             channel.stream.for_app = for_app;
             self.channels.push(channel);
             self.dirty = true;
@@ -675,9 +844,9 @@ impl Session {
                     return;
                 };
                 c.worker = Some(worker);
-                c.stream.live = true;
-                c.seen = Instant::now();
-                c.adjust_video(self.view.quality, false, true);
+                c.peer_pressure = peer_pressure(&msg);
+                c.start();
+                c.adjust_video(self.view.quality, self.pressure, true);
                 self.notice(None);
             }
             "media.ack" if c.stream.live => {
@@ -685,8 +854,24 @@ impl Session {
                     return;
                 };
                 c.seen = Instant::now();
+                if c.stream.sending && seq >= c.acknowledged {
+                    // A receiver can only lower the local ceiling for its own
+                    // stream. Never echo remote pressure back to the link.
+                    c.peer_pressure = peer_pressure(&msg);
+                }
                 if seq > c.acknowledged && !c.stream.kind.audio() {
                     c.rate.ack(seq, c.seen);
+                }
+                if c.stream.sending && c.profiles {
+                    if let Some(skips) = msg["videoSkips"].as_u64().filter(|n| *n <= c.seq) {
+                        c.rate.peer_skips(skips);
+                    }
+                    if let Some(decoded) = msg["videoDecoded"].as_u64().filter(|n| *n <= seq) {
+                        c.decoded = Some(c.decoded.unwrap_or(0).max(decoded));
+                        if decoded != 0 && decoded == c.seq {
+                            c.rate.confirm_picture();
+                        }
+                    }
                 }
                 c.acknowledged = seq.max(c.acknowledged);
             }
@@ -709,34 +894,41 @@ impl Session {
                     c.audio_budget = if audio { 8 } else { 1 };
                 }
                 if c.audio_budget == 0 {
-                    c.ack(&self.wire);
+                    if audio {
+                        c.audio_meter.skip();
+                    } else {
+                        c.rate.skipped();
+                    }
+                    c.ack(&self.wire, self.pressure);
                     return;
                 }
                 c.audio_budget -= 1;
-                let max = if audio { BLOCK } else { MAX_BYTES };
-                let Some(data) = msg["data"]
-                    .as_str()
-                    .filter(|s| s.len() <= max.div_ceil(3) * 4)
-                    .and_then(|s| STANDARD.decode_to_vec(s).ok())
-                    .filter(|b| {
-                        if audio {
-                            b.len() == BLOCK
-                        } else {
-                            b.len() <= MAX_BYTES
-                        }
-                    })
-                else {
-                    self.stop(i, true, Some(Notice::Invalid));
-                    return;
-                };
                 if audio {
-                    if let Some(worker) = &c.worker {
-                        worker.write(data);
+                    let Some((codec, pcm)) = AudioCodec::decode(&mut msg, self.view.peer_ima)
+                    else {
+                        self.stop(i, true, Some(Notice::Invalid));
+                        return;
+                    };
+                    c.audio_meter.record(codec);
+                    if !c.worker.as_ref().is_some_and(|worker| worker.write(pcm)) {
+                        c.audio_meter.skip();
                     }
-                } else if c.enqueue_video(data, &self.samples) {
-                    return; // acknowledge when decoding finishes
+                } else {
+                    let Some(data) = msg["data"]
+                        .as_str()
+                        .filter(|s| s.len() <= MAX_BYTES.div_ceil(3) * 4)
+                        .and_then(|s| STANDARD.decode_to_vec(s).ok())
+                        .filter(|b| b.len() <= MAX_BYTES)
+                    else {
+                        self.stop(i, true, Some(Notice::Invalid));
+                        return;
+                    };
+                    if c.enqueue_video(data, &self.samples) {
+                        return; // acknowledge when decoding finishes
+                    }
+                    c.rate.skipped();
                 }
-                c.ack(&self.wire);
+                c.ack(&self.wire, self.pressure);
             }
             _ => {}
         }
@@ -768,10 +960,14 @@ impl Session {
                     _ => None,
                 });
             }
-            Sample::Decoded(token, frame) => {
+            Sample::Decoded(token, seq, frame) => {
                 let Some(i) = self.channels.iter().position(|c| c.generation == token) else {
                     return;
                 };
+                if self.channels[i].decoding.front() != Some(&seq) {
+                    return;
+                }
+                self.channels[i].decoding.pop_front();
                 let Some(frame) = frame else {
                     self.stop(i, true, Some(Notice::Invalid));
                     return;
@@ -780,9 +976,11 @@ impl Session {
                 if let Some(worker) = &c.worker {
                     worker.video(frame.clone());
                 }
+                c.rate.decoded();
+                c.decoded = Some(seq);
                 self.view.frame = Some(frame);
                 self.dirty = true;
-                c.ack(&self.wire);
+                c.ack(&self.wire, self.pressure);
             }
             Sample::Outputs(token, items) => {
                 if !self.finish_listing(token) {
@@ -864,7 +1062,10 @@ impl Session {
                 };
                 let c = &mut self.channels[i];
                 let audio = c.stream.kind.audio();
-                let control = self.mode != Mode::Home;
+                let priority = self
+                    .pressure
+                    .max(c.peer_pressure)
+                    .max(u8::from(self.mode != Mode::Home));
                 // Dropped data or acknowledgements must not stall the stream.
                 // Discard the old credit once and probe with fresh content.
                 if c.seq > c.acknowledged
@@ -879,59 +1080,55 @@ impl Session {
                 }
                 // Reserve headroom for keyboard and clipboard. No retransmission
                 // queue and at most two video frames or six audio blocks in flight.
-                if !c.stream.sending
-                    || !c.stream.live
-                    || (!audio
-                        && !c.stream.for_app
-                        && c.previous_video == data
-                        && c.last_frame
-                            .is_some_and(|at| at.elapsed() < Duration::from_secs(2)))
-                {
+                if !c.stream.sending || !c.stream.live || (!audio && c.repeat(&data)) {
                     return;
                 }
-                if captured.elapsed() > Duration::from_millis(if audio { 80 } else { 150 })
-                    || self.wire.len()
-                        >= if audio {
-                            6
-                        } else if control {
-                            1
-                        } else {
-                            3
-                        }
-                    || c.seq - c.acknowledged
-                        >= if audio {
-                            6
-                        } else if control {
-                            1
-                        } else {
-                            2
-                        }
+                let (max_age_ms, queue, in_flight) = match (audio, priority) {
+                    (false, 0) => (150, 3, 2),
+                    (false, 1) => (100, 1, 1),
+                    (false, _) => (60, 1, 1),
+                    (true, 0) => (80, 6, 6),
+                    (true, 1) => (60, 3, 6),
+                    (true, _) => (40, 1, 6),
+                };
+                if captured.elapsed() > Duration::from_millis(max_age_ms)
+                    || self.wire.len() >= queue
+                    || c.seq - c.acknowledged >= in_flight
                 {
-                    if !audio {
+                    if audio {
+                        c.audio_meter.skip();
+                    } else {
                         c.rate.drop_frame();
                     }
                     return;
                 }
                 let t = if audio { "media.audio" } else { "media.frame" };
                 let seq = c.seq + 1;
-                if self
-                    .wire
-                    .try_send(
-                        json!({"t":t,"id":c.wire_id,"seq":seq,"data":STANDARD.encode_to_string(&data)}),
-                    )
-                    .is_ok()
-                {
+                let mut message = json!({"t":t,"id":c.wire_id,"seq":seq});
+                if audio {
+                    if self.view.audio_codec.encode(&data, &mut message).is_none() {
+                        self.stop(i, true, Some(Notice::Device));
+                        return;
+                    }
+                } else {
+                    message["data"] = STANDARD.encode_to_string(&data).into();
+                }
+                if self.wire.try_send(message).is_ok() {
                     c.seq = seq;
                     let now = Instant::now();
                     c.sent = Some(now);
-                    if !audio {
+                    if audio {
+                        c.audio_meter.record(self.view.audio_codec);
+                    } else {
                         c.rate.sent(seq, data.len(), now);
+                        if !c.stream.for_app {
+                            c.previous_video = data;
+                            c.last_frame = Some(now);
+                        }
                     }
-                    if !audio && !c.stream.for_app {
-                        c.previous_video = data;
-                        c.last_frame = Some(Instant::now());
-                    }
-                } else if !audio {
+                } else if audio {
+                    c.audio_meter.skip();
+                } else {
                     c.rate.drop_frame();
                 }
             }
@@ -939,6 +1136,7 @@ impl Session {
     }
 
     fn tick(&mut self) {
+        self.flush_stops();
         if let Some(list) = &self.list
             && list.started.elapsed() > LIVE_TIMEOUT
         {
@@ -952,7 +1150,19 @@ impl Session {
         }
         for i in (0..self.channels.len()).rev() {
             let c = &mut self.channels[i];
-            self.dirty |= c.adjust_video(self.view.quality, self.mode != Mode::Home, false);
+            let pressure = self.pressure.max(c.peer_pressure);
+            if c.stream.live && c.stream.pressure != pressure {
+                c.stream.pressure = pressure;
+                self.dirty = true;
+            }
+            if c.stream.live && c.stream.kind.audio() {
+                if let Some(stats) = c.audio_meter.update(Instant::now()) {
+                    self.dirty |= c.stream.audio.replace(stats) != Some(stats);
+                }
+            } else {
+                let priority = self.pressure.max(u8::from(self.mode != Mode::Home));
+                self.dirty |= c.adjust_video(self.view.quality, priority, false);
+            }
             if c.movement
                 .as_ref()
                 .and_then(|m| m.waiting)
@@ -976,7 +1186,7 @@ impl Session {
                 let issue = c.stream.helper_error();
                 self.stop(i, true, Some(issue));
             } else if c.stream.live && c.heartbeat.elapsed() >= Duration::from_secs(2) {
-                c.ack(&self.wire);
+                c.ack(&self.wire, self.pressure);
             }
         }
     }
@@ -995,7 +1205,7 @@ pub fn run(
     let mut s = Session::new(outgoing, tx);
     // Linux can view pictures. Offer audio playback only with a packaged helper.
     s.wire.send_timeout(
-        json!({"t":"media.hello","desktop":1,"audio":s.view.local_helper,
+        json!({"t":"media.hello","desktop":1,"audio":s.view.local_helper,"videoProfiles":1,"imaAdpcm":1,
             "cameraOutput":s.view.supports_output(Kind::Camera),"micOutput":s.view.supports_output(Kind::Mic)}),
         Duration::from_millis(250),
     )?;
@@ -1014,7 +1224,13 @@ pub fn run(
         let next = flume::Selector::new()
             .recv(&commands, |r| r.map(Next::Command).unwrap_or(Next::Done))
             .recv(&rx, |r| r.map(Next::Sample).unwrap_or(Next::Done))
-            .wait_timeout(Duration::from_millis(if s.dirty { 10 } else { 200 }));
+            .wait_timeout(Duration::from_millis(
+                if s.dirty || !s.pending_stops.is_empty() {
+                    10
+                } else {
+                    200
+                },
+            ));
         if commands.is_disconnected() {
             break;
         }
@@ -1022,6 +1238,8 @@ pub fn run(
             Ok(Next::Command(Command::Wire(msg))) => s.wire(msg),
             Ok(Next::Command(Command::Act(action))) => s.act(action),
             Ok(Next::Command(Command::Mode(mode))) => s.mode = mode,
+            Ok(Next::Command(Command::Pressure(level))) => s.set_pressure(level),
+            Ok(Next::Command(Command::Presentation(on))) => s.presentation = on,
             Ok(Next::Sample(sample)) => s.sample(sample),
             Ok(Next::Done) => break,
             Err(_) => {}
