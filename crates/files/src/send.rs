@@ -26,6 +26,9 @@ struct Source {
     identity: (u64, u64, i64, i64),
     #[cfg(windows)]
     created: u64,
+    #[cfg(windows)]
+    #[serde(default)]
+    identity: Option<(u32, u64)>,
 }
 
 impl Source {
@@ -35,12 +38,56 @@ impl Source {
         (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
     }
 
+    // File creation and write timestamps can coincide on a rapid replacement.
+    // Bind the offer to the volume and file index, just like a receive checkpoint.
+    #[cfg(windows)]
+    fn identity(file: &fs::File) -> io::Result<(u32, u64)> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file owns a live handle and info is a writable output record.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+        if index == 0 {
+            return Err(io::Error::other("无法确认源文件身份"));
+        }
+        Ok((info.dwVolumeSerialNumber, index))
+    }
+
+    #[cfg(windows)]
+    fn inspect(path: &std::path::Path, original: &fs::Metadata) -> io::Result<(u32, u64)> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        // Metadata only. Never read user content before file.accept.
+        let handle = fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = handle.metadata()?;
+        if paths::linked(&meta)
+            || !meta.is_file()
+            || meta.len() != original.len()
+            || meta.creation_time() != original.creation_time()
+            || meta.last_write_time() != original.last_write_time()
+        {
+            return Err(io::Error::other("源文件已更改"));
+        }
+        Self::identity(&handle)
+    }
+
     fn check_version(&self, file: &fs::File) -> io::Result<()> {
         let meta = file.metadata()?;
         #[cfg(unix)]
         let changed = Self::identity(&meta) != self.identity;
         #[cfg(windows)]
-        let changed = std::os::windows::fs::MetadataExt::creation_time(&meta) != self.created;
+        let changed = std::os::windows::fs::MetadataExt::creation_time(&meta) != self.created
+            || Some(Self::identity(file)?) != self.identity;
         #[cfg(not(any(unix, windows)))]
         let changed = false;
         if changed || meta.len() != self.size || meta.modified().ok() != self.modified {
@@ -119,6 +166,11 @@ impl Plan {
                 self.bytes += size;
                 self.files.push(Source {
                     resume_id: Uuid::new_v4(),
+                    #[cfg(windows)]
+                    identity: Some(
+                        Source::inspect(&path, &meta)
+                            .map_err(|_| "无法确认源文件身份，请重新选择文件")?,
+                    ),
                     path,
                     rel,
                     size,
@@ -207,7 +259,7 @@ pub(super) enum Update {
 }
 
 // One reader per batch, with at most two frames of read-ahead. It never
-// opens a source before accept and never writes directly to the session.
+// reads file contents before accept and never writes directly to the session.
 enum Work {
     Paths(Vec<PathBuf>),
     Resume(Retry),
@@ -237,6 +289,11 @@ impl Retry {
                     || f.modified.is_none()
             })
         {
+            return None;
+        }
+        // Older Windows checkpoints lack file IDs. Do not guess from times.
+        #[cfg(windows)]
+        if files[self.start..].iter().any(|f| f.identity.is_none()) {
             return None;
         }
         // Resending after a restart requires an explicit local Continue.
@@ -946,4 +1003,36 @@ mod tests {
             assert!(queue.source(&mut output).is_none());
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn identical_windows_timestamps_cannot_authorize_a_replacement() {
+    use std::os::windows::fs::FileTimesExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("item");
+    fs::write(&path, b"original").unwrap();
+    let meta = path.metadata().unwrap();
+    let (tx, _rx) = flume::bounded::<()>(1);
+    let plan = Plan::build(vec![path.clone()], &tx).unwrap();
+    let source = &plan.files[0];
+    fs::rename(&path, tmp.path().join("old")).unwrap();
+    fs::write(&path, b"replaced").unwrap();
+    let times = fs::FileTimes::new()
+        .set_created(meta.created().unwrap())
+        .set_modified(meta.modified().unwrap());
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    let replacement = paths::open_source(&source.path, source.size).unwrap();
+    let meta = replacement.metadata().unwrap();
+    assert_eq!(meta.modified().ok(), source.modified);
+    assert_eq!(
+        std::os::windows::fs::MetadataExt::creation_time(&meta),
+        source.created
+    );
+    assert!(source.check_version(&replacement).is_err());
 }
