@@ -50,6 +50,56 @@ fn stale_offer_cannot_reopen_capture_and_titles_stay_private() {
     assert_eq!(wire.recv().unwrap()["t"], "media.stop");
 }
 
+#[cfg(windows)]
+#[test]
+fn existing_extension_requires_a_current_local_selection_and_keeps_device_data_private() {
+    let (mut s, wire) = session();
+    let monitor = Source {
+        kind: Kind::Extend,
+        key: "first-device-identity".into(),
+        name: "Private monitor".into(),
+    };
+    s.act(Action::Offer(monitor.clone()));
+    assert!(wire.is_empty());
+    s.sample(Sample::List(Some(vec![monitor.clone()])));
+    let replacement = Source {
+        key: "replacement-identity".into(),
+        ..monitor.clone()
+    };
+    s.sample(Sample::List(Some(vec![replacement.clone()])));
+    s.act(Action::Offer(monitor));
+    assert!(wire.is_empty());
+    s.act(Action::Offer(replacement.clone()));
+    let invitation = wire.try_recv().unwrap();
+    assert_eq!(invitation["kind"], "extend");
+    assert!(!invitation.to_string().contains(&replacement.key));
+    assert!(!invitation.to_string().contains(&replacement.name));
+}
+
+#[test]
+fn move_requests_cannot_use_a_remote_window_or_replay_old_completion() {
+    let (mut s, _) = session();
+    let id = "123456789abcdef0123456789abcdef0";
+    let display = Source {
+        kind: Kind::Screen,
+        key: "named-monitor".into(),
+        name: "Monitor".into(),
+    };
+    s.sample(Sample::List(Some(vec![display.clone()])));
+    let mut incoming = Channel::new(id.into(), Kind::Window, None);
+    incoming.stream.live = true;
+    s.channels.push(incoming);
+    s.act(Action::MoveWindow {
+        id: id.into(),
+        target: display,
+        temporary: true,
+    });
+    s.sample(Sample::Moved(Uuid::new_v4(), MoveEvent::Held));
+    assert!(s.channels[0].movement.is_none());
+    assert!(s.channels[0].stream.temporary_display.is_none());
+    assert!(s.view.notice.is_none());
+}
+
 #[test]
 fn jpeg_is_bounded_and_in_gpui_channel_order() {
     fn jpeg(w: u32) -> Vec<u8> {

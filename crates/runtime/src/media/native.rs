@@ -13,14 +13,19 @@ pub(super) struct Worker {
     playback: Option<Sender<Vec<u8>>>,
     video: Option<Sender<Arc<Frame>>>,
     profile: Option<Sender<u8>>,
+    restore_on_close: bool,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if self.video.take().is_some() {
+        if self.restore_on_close {
+            self.request_restore();
+        }
+        if self.video.take().is_some() || self.restore_on_close {
             // Give the writer a bounded opportunity to send black and close
             // the OBS mapping on EOF. Never wait indefinitely on a driver.
-            let until = Instant::now() + Duration::from_millis(180);
+            let until = Instant::now()
+                + Duration::from_millis(if self.restore_on_close { 280 } else { 180 });
             while Instant::now() < until {
                 if self.ended() {
                     return;
@@ -67,6 +72,7 @@ fn spawn(program: &std::path::Path, args: &[&str]) -> std::io::Result<Worker> {
         playback: None,
         video: None,
         profile: None,
+        restore_on_close: false,
     })
 }
 
@@ -90,15 +96,36 @@ impl Worker {
     pub(super) fn move_window(
         source: &Source,
         target: &Source,
+        token: Uuid,
+        temporary: bool,
         tx: Sender<Sample>,
     ) -> std::io::Result<Self> {
-        let mut worker = start(&["move", &source.key, &target.key])?;
+        let command = if temporary { "move-temp" } else { "move" };
+        let mut worker = start(&[command, &source.key, &target.key])?;
+        worker.restore_on_close = temporary;
         let mut stdout = worker.child.stdout.take().unwrap();
         thread::spawn(move || {
-            let moved = packet(&mut stdout, false).is_some_and(|data| data == [1]);
-            let _ = tx.send(Sample::Moved(moved));
+            let result = match packet(&mut stdout, false).as_deref() {
+                Some([1]) if temporary => {
+                    if tx.send(Sample::Moved(token, MoveEvent::Held)).is_err() {
+                        return;
+                    }
+                    match packet(&mut stdout, false).as_deref() {
+                        Some([2]) => MoveEvent::Done,
+                        Some([3]) => MoveEvent::Skipped,
+                        _ => MoveEvent::Failed,
+                    }
+                }
+                Some([1]) => MoveEvent::Done,
+                _ => MoveEvent::Failed,
+            };
+            let _ = tx.send(Sample::Moved(token, result));
         });
         Ok(worker)
+    }
+
+    pub(super) fn request_restore(&mut self) {
+        self.child.stdin.take();
     }
 
     pub(super) fn outputs(tx: Sender<Sample>) -> std::io::Result<Option<Self>> {

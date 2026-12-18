@@ -228,6 +228,18 @@ impl Desktop {
             body = body.child(note(
                 match notice {
                     Notice::Busy => lang.text("网络繁忙，请重试。", "Network busy. Try again."),
+                    Notice::DisplayChanged => lang.text(
+                        "屏幕不可用或布局有变化，已停止共享。请检查扩展模式，刷新列表后重新邀请。",
+                        "Display unavailable or layout changed. Check extended mode, refresh and invite again.",
+                    ),
+                    Notice::MoveFailed => lang.text(
+                        "无法移动窗口。请退出最大化，确认窗口和显示器仍可用，再刷新列表。",
+                        "Could not move the window. Restore it, check the display and refresh the list.",
+                    ),
+                    Notice::MoveSkipped => lang.text(
+                        "窗口位置或状态已改变，已保留当前位置。",
+                        "Window position or state changed. Its current placement was preserved.",
+                    ),
                     Notice::Timeout => lang.text(
                         "邀请或连接已超时。",
                         "The invitation or connection timed out.",
@@ -345,24 +357,63 @@ impl Desktop {
                 let displays = media
                     .sources
                     .iter()
-                    .filter(|display| display.kind == Kind::Screen && display.key != "default")
+                    .filter(|display| {
+                        matches!(display.kind, Kind::Screen | Kind::Extend)
+                            && display.key != "default"
+                    })
                     .collect::<Vec<_>>();
-                if displays.len() > 1 {
-                    streams.push(line().child(literal_hint(dark,lang.text(
-                        "移动本机普通窗口，停止共享后保留新位置。请先退出最大化。",
-                        "Move the local window. Restore it first. It stays there after sharing stops."))));
-                    for (index, display) in displays.into_iter().enumerate() {
-                        streams.push(
-                            literal_row(display.name.clone()).child(
+                if let Some(display) = &s.temporary_display {
+                    streams.push(
+                        line()
+                            .child(literal_details(
+                                dark,
+                                display.clone(),
+                                lang.text(
+                                    "临时移入 · 停止共享时尝试归位",
+                                    "Temporary move · returns when sharing stops",
+                                ),
+                            ))
+                            .child(
                                 self.media_button(
-                                    ("media-move-window", index),
-                                    lang.text("移到此屏", "Move here"),
-                                    Media::MoveWindow(s.id.clone(), display.clone()),
+                                    "media-return-window",
+                                    lang.text("立即归位", "Return now"),
+                                    Media::RestoreWindow(s.id.clone()),
                                     cx,
                                 )
-                                .disabled(state.mode != Mode::Home || media.listing),
+                                .disabled(s.moving || state.mode != Mode::Home),
                             ),
-                        );
+                    );
+                } else if displays.len() > 1 {
+                    streams.push(line().child(literal_hint(dark,lang.text(
+                        "请先退出最大化。临时移入会在停止共享时尝试归位，手动移动后保留新位置。",
+                        "Restore the window first. Temporary moves return on stop unless you move it manually."))));
+                    for (index, display) in displays.into_iter().enumerate() {
+                        let label = if display.kind == Kind::Extend {
+                            format!("{} · {}", lang.text("虚拟屏", "Virtual"), display.name)
+                        } else {
+                            display.name.clone()
+                        };
+                        let mut item =
+                            line().child(div().flex_1().min_w_0().truncate().child(label));
+                        for (temporary, title) in [
+                            (true, lang.text("临时移入", "Temporary")),
+                            (false, lang.text("移到此屏", "Move here")),
+                        ] {
+                            item = item.child(
+                                self.media_button(
+                                    ("media-move-window", index * 2 + usize::from(temporary)),
+                                    title,
+                                    Media::MoveWindow {
+                                        id: s.id.clone(),
+                                        target: display.clone(),
+                                        temporary,
+                                    },
+                                    cx,
+                                )
+                                .disabled(state.mode != Mode::Home || media.listing || s.moving),
+                            );
+                        }
+                        streams.push(item);
                     }
                 }
             }
@@ -522,6 +573,10 @@ impl Desktop {
                     "主显示器上的全部内容，包括通知。",
                     "Everything on the primary monitor, including notifications.",
                 ),
+                Kind::Extend if cfg!(windows) => lang.text(
+                    "已启用的虚拟扩展屏。共享整个屏幕，结束后保留显示设置。",
+                    "Active virtual display. Shares the entire screen and keeps the current display settings.",
+                ),
                 Kind::Extend => lang.text(
                     "创建虚拟显示器。把窗口移到该屏幕即可在对方查看。",
                     "Creates a virtual display. Move windows onto it to show them on the peer.",
@@ -588,6 +643,11 @@ impl Desktop {
                     ),
                 ),
             );
+        }
+        if cfg!(windows) {
+            body = body.child(literal_hint(dark,lang.text(
+                "刷新可查找 Windows 已启用的虚拟扩展屏。复制模式的屏幕不单独列出。",
+                "Refresh to find active Windows virtual displays. Mirrored targets are not listed separately.")));
         }
         body.child(line().child(literal_details(dark,lang.text("共享本机内容","Share from this computer"),
             lang.text("可同时发送一路画面和一路声音。刷新可选择单个窗口或其他显示器。","Send one video and one audio source at a time. Refresh to select a window or another display.")))

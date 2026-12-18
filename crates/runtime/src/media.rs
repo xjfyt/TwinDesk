@@ -58,7 +58,12 @@ pub enum Action {
     RefreshOutputs,
     Route(String, Source),
     ExtendWindow(Source),
-    MoveWindow(String, Source),
+    MoveWindow {
+        id: String,
+        target: Source,
+        temporary: bool,
+    },
+    RestoreWindow(String),
     Accept(String, Kind),
     Stop(String),
 }
@@ -77,6 +82,8 @@ pub struct Stream {
     pub live: bool,
     pub for_app: bool,
     pub video: Option<VideoStats>,
+    pub moving: bool,
+    pub temporary_display: Option<String>,
     /// Local selection only. No window titles or process IDs in invitations.
     pub name: String,
 }
@@ -89,6 +96,22 @@ pub enum Notice {
     List,
     Busy,
     Output,
+    DisplayChanged,
+    MoveFailed,
+    MoveSkipped,
+}
+
+impl Stream {
+    fn helper_error(&self) -> Notice {
+        if self.for_app && !self.sending {
+            Notice::Output
+        } else if cfg!(windows) && self.sending && matches!(self.kind, Kind::Screen | Kind::Extend)
+        {
+            Notice::DisplayChanged
+        } else {
+            Notice::Device
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -109,10 +132,24 @@ pub struct View {
     pub notice: Option<Notice>,
 }
 
+enum MoveEvent {
+    Held,
+    Done,
+    Skipped,
+    Failed,
+}
+
+struct Movement {
+    token: Uuid,
+    target: String,
+    worker: native::Worker,
+    waiting: Option<Instant>,
+}
+
 enum Sample {
     List(Option<Vec<Source>>),
     Outputs(Option<Vec<Source>>),
-    Moved(bool),
+    Moved(Uuid, MoveEvent),
     Data(String, Vec<u8>, Instant),
     Decoded(Uuid, Option<Arc<Frame>>),
     Failed(String),
@@ -122,6 +159,7 @@ struct Channel {
     stream: Stream,
     local: Option<Source>,
     worker: Option<native::Worker>,
+    movement: Option<Movement>,
     seen: Instant,
     heartbeat: Instant,
     last_frame: Option<Instant>,
@@ -145,10 +183,13 @@ impl Channel {
                 live: false,
                 for_app: false,
                 video: None,
+                moving: false,
+                temporary_display: None,
                 name: local.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
             },
             local,
             worker: None,
+            movement: None,
             seen: Instant::now(),
             heartbeat: Instant::now(),
             last_frame: None,
@@ -323,29 +364,54 @@ impl Session {
         let extend = matches!(action, Action::ExtendWindow(_));
         let for_app = matches!(action, Action::OfferToApp(_));
         match action {
-            Action::MoveWindow(id, target)
-                if cfg!(windows)
-                    && self.list.is_none()
-                    && target.kind == Kind::Screen
-                    && target.key != "default"
-                    && self.view.sources.contains(&target) =>
+            Action::RestoreWindow(id) => {
+                let Some(i) = self.position(&id) else { return };
+                let channel = &mut self.channels[i];
+                if let Some(movement) = channel.movement.as_mut()
+                    && movement.waiting.is_none()
+                {
+                    movement.worker.request_restore();
+                    movement.waiting = Some(Instant::now());
+                    channel.stream.moving = true;
+                    self.dirty = true;
+                }
+            }
+            Action::MoveWindow {
+                id,
+                target,
+                temporary,
+            } if cfg!(windows)
+                && self.list.is_none()
+                && matches!(target.kind, Kind::Screen | Kind::Extend)
+                && target.key != "default"
+                && self.view.sources.contains(&target) =>
             {
                 let Some(i) = self.position(&id) else { return };
-                let channel = &self.channels[i];
-                let Some(source) = channel
-                    .local
-                    .as_ref()
-                    .filter(|s| s.kind == Kind::Window && channel.stream.live)
-                else {
+                let channel = &mut self.channels[i];
+                let Some(source) = channel.local.as_ref().filter(|s| {
+                    s.kind == Kind::Window && channel.stream.live && channel.movement.is_none()
+                }) else {
                     return;
                 };
-                match native::Worker::move_window(source, &target, self.samples.clone()) {
+                let token = Uuid::new_v4();
+                match native::Worker::move_window(
+                    source,
+                    &target,
+                    token,
+                    temporary,
+                    self.samples.clone(),
+                ) {
                     Ok(worker) => {
-                        self.list = Some((worker, Instant::now()));
-                        self.view.listing = true;
+                        channel.movement = Some(Movement {
+                            token,
+                            target: target.name,
+                            worker,
+                            waiting: Some(Instant::now()),
+                        });
+                        channel.stream.moving = true;
                         self.notice(None);
                     }
-                    Err(_) => self.notice(Some(Notice::Device)),
+                    Err(_) => self.notice(Some(Notice::MoveFailed)),
                 }
             }
             Action::Quality(quality) => {
@@ -596,10 +662,29 @@ impl Session {
 
     fn sample(&mut self, sample: Sample) {
         match sample {
-            Sample::Moved(ok) => {
-                self.list = None;
-                self.view.listing = false;
-                self.notice((!ok).then_some(Notice::Device));
+            Sample::Moved(token, result) => {
+                let Some(channel) = self
+                    .channels
+                    .iter_mut()
+                    .find(|c| c.movement.as_ref().is_some_and(|m| m.token == token))
+                else {
+                    return;
+                };
+                channel.stream.moving = false;
+                if matches!(result, MoveEvent::Held) {
+                    if let Some(movement) = &mut channel.movement {
+                        movement.waiting = None;
+                        channel.stream.temporary_display = Some(movement.target.clone());
+                    }
+                } else {
+                    channel.movement = None;
+                    channel.stream.temporary_display = None;
+                }
+                self.notice(match result {
+                    MoveEvent::Failed => Some(Notice::MoveFailed),
+                    MoveEvent::Skipped => Some(Notice::MoveSkipped),
+                    _ => None,
+                });
             }
             Sample::Decoded(token, frame) => {
                 let Some(i) = self.channels.iter().position(|c| c.generation == token) else {
@@ -658,7 +743,10 @@ impl Session {
                         items
                             .into_iter()
                             .filter(|item| {
-                                matches!(item.kind, Kind::Screen | Kind::Window)
+                                (matches!(item.kind, Kind::Screen | Kind::Window)
+                                    || (cfg!(windows) && item.kind == Kind::Extend))
+                                    && !item.key.is_empty()
+                                    && item.key != "default"
                                     && !item.name.is_empty()
                                     && item.key.len() <= 96
                                     && item.name.len() <= 512
@@ -674,11 +762,7 @@ impl Session {
             Sample::Failed(id) => {
                 if let Some(i) = self.position(&id) {
                     let stream = &self.channels[i].stream;
-                    let issue = if stream.for_app && !stream.sending {
-                        Notice::Output
-                    } else {
-                        Notice::Device
-                    };
+                    let issue = stream.helper_error();
                     self.stop(i, true, Some(issue));
                 }
             }
@@ -773,6 +857,17 @@ impl Session {
         for i in (0..self.channels.len()).rev() {
             let c = &mut self.channels[i];
             self.dirty |= c.adjust_video(self.view.quality, self.mode != Mode::Home, false);
+            if c.movement
+                .as_ref()
+                .and_then(|m| m.waiting)
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                c.movement = None;
+                c.stream.temporary_display = None;
+                c.stream.moving = false;
+                self.view.notice = Some(Notice::MoveFailed);
+                self.dirty = true;
+            }
             if c.seen.elapsed()
                 >= if c.stream.live {
                     LIVE_TIMEOUT
@@ -782,11 +877,7 @@ impl Session {
             {
                 self.stop(i, true, Some(Notice::Timeout));
             } else if c.worker.as_mut().is_some_and(native::Worker::ended) {
-                let issue = if c.stream.for_app && !c.stream.sending {
-                    Notice::Output
-                } else {
-                    Notice::Device
-                };
+                let issue = c.stream.helper_error();
                 self.stop(i, true, Some(issue));
             } else if c.stream.live && c.heartbeat.elapsed() >= Duration::from_secs(2) {
                 c.ack(&self.wire);
