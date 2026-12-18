@@ -322,6 +322,11 @@ impl Desktop {
     fn file_settings(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let p = &state.settings;
+        if cfg!(target_os = "linux") {
+            return stack().child(titled("文件剪贴板", card(dark)
+                .child(self.toggle("同步系统剪贴板中的文件", |p| &mut p.file_clipboard, cx))
+                .child(hint(dark, "X11 下支持 GNOME 或 KDE 文件管理器的复制操作。剪切的文件不会自动发送。").pb(px(10.)))));
+        }
         let instructions = crate::shortcuts::file_hint(p);
         let shortcuts = card(dark)
             .child(self.toggle("同步系统剪贴板中的文件", |p| &mut p.file_clipboard, cx))
@@ -520,9 +525,7 @@ impl Desktop {
             .child(self.send_zone(dark, cx))
             .child(titled("文件暂存架", self.shelf(dark, cx)))
             .child(titled("额外设备", self.companion(dark, cx)))
-            .when(visible_page(Page::Clipboard), |el| {
-                el.child(self.file_clipboard(dark, cx))
-            })
+            .child(self.file_clipboard(dark, cx))
             .child(directions)
             .when(!state.drag.is_empty(), |el| {
                 el.child(note(state.drag.clone(), false))

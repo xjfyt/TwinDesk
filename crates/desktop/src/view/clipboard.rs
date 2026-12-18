@@ -239,7 +239,9 @@ impl Desktop {
                     }
                 }
             }));
-        let description = if cfg!(windows) {
+        let description = if cfg!(target_os = "linux") {
+            "按 X11 窗口类名排除。设置后，无法识别来源的内容也不发送。"
+        } else if cfg!(windows) {
             "按剪贴板所有者的程序名排除，多个名称用逗号分隔。"
         } else {
             "按复制时的前台应用名称或包标识符排除，多个名称用逗号分隔。"
@@ -305,7 +307,11 @@ impl Desktop {
                     .child(details(dark, "暂停记录", "继续同步，暂停期间不添加记录。"))
                     .child(self.switch("暂停记录", |p| &mut p.recent.paused, cx)),
                 self.toggle("重复复制时移至顶部", |p| &mut p.recent.to_top, cx),
-                storage,
+                if cfg!(target_os = "linux") {
+                    line().child(hint(dark, "仅保留在内存中，断开连接后清除。"))
+                } else {
+                    storage
+                },
                 exclusions,
             ],
         )
@@ -342,7 +348,14 @@ impl Desktop {
         let options = rows(
             dark,
             [
-                self.toggle("Ctrl+Alt+H 打开最近记录", |p| &mut p.history_shortcut, cx),
+                if cfg!(target_os = "linux") {
+                    line().child(hint(
+                        dark,
+                        "使用 X11 剪贴板。Wayland 需要桌面提供 XWayland 剪贴板桥接。",
+                    ))
+                } else {
+                    self.toggle("Ctrl+Alt+H 打开最近记录", |p| &mut p.history_shortcut, cx)
+                },
                 self.choices(
                     dark,
                     "同步时机",

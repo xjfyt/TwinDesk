@@ -256,14 +256,10 @@ impl Preferences {
         twindesk_files::Settings {
             send: self.send_files,
             receive: self.receive_files,
-            copy: !cfg!(target_os = "linux") && self.send_files && self.clipboard && self.send_clip,
-            paste: !cfg!(target_os = "linux")
-                && self.receive_files
-                && self.clipboard
-                && self.receive_clip,
+            copy: self.send_files && self.clipboard && self.send_clip,
+            paste: self.receive_files && self.clipboard && self.receive_clip,
             auto_copy: self.file_clipboard,
             auto_paste: self.file_clipboard
-                && !cfg!(target_os = "linux")
                 && self.receive_files
                 && self.clipboard
                 && self.receive_clip,
@@ -399,10 +395,7 @@ mod tests {
         assert!(p.clipboard().files);
         p.send_files = false;
         assert!(!p.clipboard().files);
-        assert_eq!(
-            p.files().auto_paste,
-            p.receive_files && !cfg!(target_os = "linux")
-        );
+        assert_eq!(p.files().auto_paste, p.receive_files);
         p.receive_clip = false;
         assert!(!p.files().auto_paste);
         p.device.share_status = false;

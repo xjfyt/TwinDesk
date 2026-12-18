@@ -1085,8 +1085,8 @@ mod tests {
             receive_files: true,
             mouse: false,
             keyboard: false,
-            // Even imported settings must not advertise unavailable features.
-            clipboard: true,
+            // Never replace the developer's clipboard when DISPLAY is set.
+            clipboard: false,
             edge_drag: true,
             ..Preferences::default()
         };

@@ -173,6 +173,18 @@ fn english(text: &str) -> Option<&'static str> {
         "CPU（单核为 100%）" => "CPU (100% per core)",
         "当前工作集" => "Working set",
         "峰值工作集" => "Peak working set",
+        "使用 X11 剪贴板。Wayland 需要桌面提供 XWayland 剪贴板桥接。" => {
+            "Uses the X11 clipboard. On Wayland, the desktop must bridge the XWayland clipboard."
+        }
+        "X11 下支持 GNOME 或 KDE 文件管理器的复制操作。剪切的文件不会自动发送。" => {
+            "Copy files in a GNOME or KDE file manager on X11. Cut files are never sent automatically."
+        }
+        "按 X11 窗口类名排除。设置后，无法识别来源的内容也不发送。" => {
+            "Exclude X11 window classes. With exclusions set, unknown sources are also skipped."
+        }
+        "未连接 X11 剪贴板，其他共享功能仍可使用" => {
+            "X11 clipboard unavailable. Other sharing features are still available."
+        }
         "Ctrl+Alt+H 打开最近记录" => "Open recent items with Ctrl+Alt+H",
         "粘贴回原窗口" => "Paste back",
         "目标或剪贴板已变化，请重新打开最近记录" => {

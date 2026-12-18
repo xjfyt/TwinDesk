@@ -7401,8 +7401,10 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "percent-encoding",
  "png",
  "ring",
+ "rustix",
  "security-framework",
  "serde",
  "serde_json",
@@ -7410,6 +7412,7 @@ dependencies = [
  "twindesk-core",
  "uuid",
  "windows-sys 0.61.2",
+ "x11rb",
  "zeroize",
 ]
 

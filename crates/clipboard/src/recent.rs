@@ -3,11 +3,27 @@
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod history;
 #[cfg(any(target_os = "macos", windows))]
 mod store;
-#[cfg(any(target_os = "macos", windows))]
+
+// Until a Linux secret store is available, imported persistence settings
+// must fail closed. Keep the same in-memory history and warning path.
+#[cfg(target_os = "linux")]
+mod store {
+    use super::history::Record;
+    pub(super) enum Store {}
+    impl Store {
+        pub(super) fn open(_: &std::path::Path, _: &str) -> anyhow::Result<(Self, Vec<Record>)> {
+            anyhow::bail!("Linux 最近记录仅保留在内存中")
+        }
+        pub(super) fn save(&self, _: &[Record]) -> anyhow::Result<()> {
+            match *self {}
+        }
+    }
+}
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) use history::{History, Record};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +91,7 @@ impl Settings {
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn excludes(&self, name: &str) -> bool {
         let name = name.to_lowercase();
         let ext = if cfg!(windows) { ".exe" } else { ".app" };
@@ -86,7 +102,7 @@ impl Settings {
         })
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(crate) fn recording(&self) -> bool {
         self.size != 0 && !self.paused
     }
@@ -148,7 +164,7 @@ pub fn remove_saved(profile: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", windows)))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 mod tests {
     use super::*;
 

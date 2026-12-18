@@ -41,6 +41,9 @@ pub enum Event {
     Local(Option<u64>),
 }
 
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod platform;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
@@ -48,22 +51,22 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod picture;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod wire;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod worker;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use worker::{ClipResult, Item, MAX_TEXT, READ_FAILED, TOO_LARGE, WRITE_FAILED};
 
 /// A snapshot for a pending file transfer. Never read clipboard contents here.
 pub fn sequence() -> Option<u64> {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         platform::sequence()
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
@@ -72,7 +75,7 @@ pub fn sequence() -> Option<u64> {
 /// Publish an explicitly received selection with the same private OS
 /// formats as automatic file copies. Recheck the foreground app and the
 /// original clipboard sequence at the point of publication.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn publish_files(
     paths: Vec<PathBuf>,
     expected: u64,
@@ -105,16 +108,28 @@ pub fn run_with_profile(
     outgoing: Sender<Value>,
     profile: PathBuf,
 ) -> anyhow::Result<()> {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
+        #[cfg(target_os = "linux")]
+        let Ok(_display) = platform::start() else {
+            // A missing X server must not tear down files, input or the session.
+            let _ = events.try_send(Event::Status(
+                "未连接 X11 剪贴板，其他共享功能仍可使用".into(),
+            ));
+            let _ = outgoing.try_send(
+                serde_json::json!({"t":"clip.policy","accept":false,"files":false,"images":false}),
+            );
+            while commands.recv().is_ok() {}
+            return Ok(());
+        };
         worker::run(id, settings, commands, events, outgoing, profile)
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         // The session router treats a disconnected worker as a fatal error.
         // Keep its event port live and discard unsupported clipboard frames.
         let _ = (id, settings, outgoing, profile);
-        let _ = events.try_send(Event::Status("剪贴板同步仅支持 Windows 和 macOS".into()));
+        let _ = events.try_send(Event::Status("当前平台不支持系统剪贴板同步".into()));
         while commands.recv().is_ok() {}
         Ok(())
     }

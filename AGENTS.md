@@ -16,7 +16,7 @@
 3. 使用独立配置目录。不得把真实设备密钥、剪贴板内容、用户文件、日志或本地产物提交到 Git。
 4. 平台接口发生变化时核对两端协议。不得将本机编译结果记为跨设备通过。
 5. Windows 使用 `scripts/package-windows.ps1` 和 Inno Setup 为 x64、ARM64 各构建一个统一安装包，默认包含[登录与 UAC](docs/04-modules/05-professional.md)组件。管理操作只能由本机窗口发起；安装文件和用户选择启用服务是两个独立步骤。机器节点只读已授权配对，仅允许键鼠。
-6. `rust` 分支代码和构建入口变更会触发 [Desktop build](.github/workflows/desktop.yml)。Windows、macOS、Linux 各自的 x64 和 ARM64 目标全部成功后自动发布一条 Beta 预发布，含六个包与校验清单。Linux 用原生 Ubuntu 24.04 运行器和 `scripts/package-linux.sh` 打包桌面、单设备助手和手柄客户端。应用和包使用 TwinDesk；保留旧配置、应用标识和仓库路径以兼容升级。实际结果以对应提交的 Actions 和 Release 记录为准。
+6. `rust` 分支代码和构建入口变更会触发 [Desktop build](.github/workflows/desktop.yml)。Windows、macOS、Linux 各自的 x64 和 ARM64 目标全部成功后自动发布一条 Beta 预发布，含六个包与校验清单。Linux 使用 X11 剪贴板，剪贴板写入验证只在独立 Xvfb 中运行。Linux 用原生 Ubuntu 24.04 运行器和 `scripts/package-linux.sh` 打包桌面、单设备助手和手柄客户端。应用和包使用 TwinDesk；保留旧配置、应用标识和仓库路径以兼容升级。实际结果以对应提交的 Actions 和 Release 记录为准。
 
 ## 三、文档与提交
 

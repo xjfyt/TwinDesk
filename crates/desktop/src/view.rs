@@ -124,7 +124,6 @@ fn visible_page(page: Page) -> bool {
     match page {
         Page::Professional => cfg!(windows),
         Page::Overview | Page::Notifications => twindesk_runtime::device::SUPPORTED,
-        Page::Clipboard => !cfg!(target_os = "linux"),
         _ => true,
     }
 }
@@ -540,9 +539,7 @@ impl Desktop {
             if !visible_page(page) {
                 continue;
             }
-            if matches!(page, Page::Mouse | Page::Clipboard)
-                || (page == Page::Files && !visible_page(Page::Clipboard))
-            {
+            if matches!(page, Page::Mouse | Page::Clipboard) {
                 nav = nav.child(div().flex_none().h(px(if compact { 6. } else { 10. })));
             } else if page == Page::Professional || (page == Page::Diagnostics && !cfg!(windows)) {
                 nav = nav.child(divider(dark).m(px(8.)));
@@ -942,12 +939,9 @@ impl Desktop {
             Page::Folders => vec![("", self.folders(dark, window, cx))],
             Page::Diagnostics => vec![("", self.diagnostics(dark, window, cx))],
             Page::Files => {
-                if !cfg!(target_os = "linux") {
-                    let tab = window.use_keyed_state("file-settings", cx, |_, _| false);
-                    settings = *tab.read(cx);
-                    content =
-                        content.child(self.file_tabs(dark, tab, cx).mx(px(inset)).mb(px(10.)));
-                }
+                let tab = window.use_keyed_state("file-settings", cx, |_, _| false);
+                settings = *tab.read(cx);
+                content = content.child(self.file_tabs(dark, tab, cx).mx(px(inset)).mb(px(10.)));
                 vec![("", self.files(dark, settings, cx))]
             }
             Page::General => self.general(dark, window, cx),

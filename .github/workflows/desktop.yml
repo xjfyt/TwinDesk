@@ -142,6 +142,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          xvfb-run -a env TWINDESK_TEST_XVFB=1 cargo test --release --locked -p twindesk-clipboard --target ${{ matrix.target }} x11_selection_round_trip -- --ignored
           sh scripts/package-linux.sh --arch ${{ matrix.arch }}
           mkdir -p target/linux-check
           tar -xzf "target/installer/TwinDesk-$TWINDESK_BUILD_VERSION-${{ matrix.suffix }}" -C target/linux-check
