@@ -14,7 +14,7 @@ const PATH: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'~');
 
-pub(super) fn formats(a: &Atoms, paths: &[PathBuf]) -> ClipResult<Contents> {
+pub(super) fn formats(paths: &[PathBuf]) -> ClipResult<Contents> {
     use std::fmt::Write;
     if !(1..=10_000).contains(&paths.len()) {
         return Err(TOO_LARGE);
@@ -39,9 +39,9 @@ pub(super) fn formats(a: &Atoms, paths: &[PathBuf]) -> ClipResult<Contents> {
         }
     }
     Ok(vec![
-        (a.GNOME, list.into_bytes().into()),
-        (a.URIS, uris.into_bytes().into()),
-        (a.KDE, Arc::from(*b"0")),
+        (mime::GNOME, list.into_bytes().into()),
+        (mime::URIS, uris.into_bytes().into()),
+        (mime::KDE, Arc::from(*b"0")),
     ])
 }
 

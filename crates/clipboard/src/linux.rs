@@ -1,5 +1,5 @@
-//! X11 CLIPBOARD only. The paste service owns its X connection. The
-//! session worker converts a selection on demand, never on a timer.
+//! One clipboard for the active desktop session. Prefer native Wayland
+//! data control when offered, otherwise use X11 (including XWayland).
 use crate::{ClipResult, Item, MAX_TEXT, READ_FAILED, TOO_LARGE, WRITE_FAILED, picture, recent};
 use anyhow::{Result, ensure};
 use rustix::event::{PollFd, PollFlags, poll};
@@ -32,18 +32,36 @@ mod owner;
 #[path = "linux/reader.rs"]
 mod reader;
 
-x11rb::atom_manager! {
-    pub Atoms: AtomsCookie {
-        CLIPBOARD, TARGETS, TIMESTAMP, INCR, UTF8_STRING, TEXT,
-        PLAIN: b"text/plain", UTF8: b"text/plain;charset=utf-8",
-        PNG: b"image/png", JPEG: b"image/jpeg",
-        GNOME: b"x-special/gnome-copied-files", URIS: b"text/uri-list",
-        KDE: b"application/x-kde-cutselection",
-        SECRET: b"x-kde-passwordManagerHint",
-        SENSITIVE: b"application/x-kde-passwordManagerHint",
-        PRIVATE: b"application/x-twindesk-private",
-        DATA: b"_TWINDESK_SELECTION", CLOCK: b"_TWINDESK_CLOCK",
+#[path = "linux/wayland.rs"]
+mod wayland;
+
+// Share one format allowlist, size limits and privacy policy across transports.
+macro_rules! formats {
+    ($($field:ident => $name:literal),+ $(,)?) => {
+        x11rb::atom_manager! {
+            pub Atoms: AtomsCookie {
+                CLIPBOARD, TARGETS, TIMESTAMP, INCR,
+                DATA: b"_TWINDESK_SELECTION", CLOCK: b"_TWINDESK_CLOCK",
+                $($field: $name.as_bytes(),)*
+            }
+        }
+        mod mime {
+            $(pub(super) const $field:&str=$name;)*
+            pub(super) fn atom(a:&super::Atoms,name:&str)->super::Atom {
+                match name { $($name=>a.$field,)* _=>super::NONE }
+            }
+            pub(super) fn known(name:&str)->bool {matches!(name, $($name)|*)}
+        }
     }
+}
+formats! {
+    UTF8_STRING=>"UTF8_STRING", TEXT=>"TEXT",
+    PLAIN=>"text/plain", UTF8=>"text/plain;charset=utf-8",
+    PNG=>"image/png", JPEG=>"image/jpeg", JPG=>"image/jpg",
+    UTF8_CAPS=>"text/plain;charset=UTF-8", GNOME=>"x-special/gnome-copied-files",
+    URIS=>"text/uri-list", KDE=>"application/x-kde-cutselection",
+    SECRET=>"x-kde-passwordManagerHint", SENSITIVE=>"application/x-kde-passwordManagerHint",
+    PRIVATE=>"application/x-twindesk-private",
 }
 
 fn window(c: &RustConnection, screen: usize) -> Result<Window> {
@@ -65,7 +83,7 @@ fn window(c: &RustConnection, screen: usize) -> Result<Window> {
     Ok(id)
 }
 
-type Contents = Vec<(Atom, Arc<[u8]>)>;
+type Contents = Vec<(&'static str, Arc<[u8]>)>;
 struct Publish {
     expected: u64,
     private: bool,
@@ -73,11 +91,16 @@ struct Publish {
     result: flume::Sender<u64>,
 }
 
+enum Backend {
+    X11(Atoms),
+    Wayland(wayland::Selection),
+}
 struct Desktop {
-    atoms: Atoms,
+    backend: Backend,
     seq: AtomicU64,
     queue: flume::Sender<Publish>,
     wake: UnixStream,
+    changes: (flume::Sender<()>, flume::Receiver<()>),
 }
 
 // The runtime's file worker also snapshots the sequence. It must not open
@@ -91,6 +114,21 @@ pub fn sequence() -> Option<u64> {
     (n != 0).then_some(n)
 }
 
+impl Desktop {
+    fn changed(&self) -> u64 {
+        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.changes.0.try_send(());
+        seq
+    }
+}
+pub(super) fn changes() -> flume::Receiver<()> {
+    desktop()
+        .expect("clipboard worker must have an active service")
+        .changes
+        .1
+        .clone()
+}
+
 pub(super) struct Service(Arc<Desktop>, Option<thread::JoinHandle<()>>);
 impl Drop for Service {
     fn drop(&mut self) {
@@ -102,42 +140,73 @@ impl Drop for Service {
     }
 }
 
+impl Service {
+    pub(super) fn status(&self) -> &'static str {
+        match self.0.backend {
+            Backend::Wayland(_) => "已连接原生 Wayland 剪贴板",
+            Backend::X11(_) => "已连接 X11 剪贴板",
+        }
+    }
+}
+type ServiceLoop = Box<dyn FnOnce(Arc<Desktop>) -> Result<()> + Send>;
 pub(super) fn start() -> Result<Service> {
     let mut current = CURRENT.lock().unwrap();
     ensure!(current.upgrade().is_none());
-    let (c, screen) = x11rb::connect(None)?;
-    let id = window(&c, screen)?;
-    let atoms = Atoms::new(&c)?.reply()?;
-    ensure!(c.xfixes_query_version(5, 0)?.reply()?.major_version >= 2);
-    c.xfixes_select_selection_input(
-        id,
-        atoms.CLIPBOARD,
-        SelectionEventMask::SET_SELECTION_OWNER
-            | SelectionEventMask::SELECTION_CLIENT_CLOSE
-            | SelectionEventMask::SELECTION_WINDOW_DESTROY,
-    )?
-    .check()?;
     let (queue, rx) = flume::bounded(1);
     let (wake, signal) = UnixStream::pair()?;
+    let (backend, run): (_, ServiceLoop) = if let Ok(native) = wayland::State::connect() {
+        (
+            Backend::Wayland(native.selection()),
+            Box::new(move |display| native.serve(display, signal, rx)),
+        )
+    } else {
+        let (c, screen) = x11rb::connect(None)?;
+        let id = window(&c, screen)?;
+        let atoms = Atoms::new(&c)?.reply()?;
+        ensure!(c.xfixes_query_version(5, 0)?.reply()?.major_version >= 2);
+        c.xfixes_select_selection_input(
+            id,
+            atoms.CLIPBOARD,
+            SelectionEventMask::SET_SELECTION_OWNER
+                | SelectionEventMask::SELECTION_CLIENT_CLOSE
+                | SelectionEventMask::SELECTION_WINDOW_DESTROY,
+        )?
+        .check()?;
+        (
+            Backend::X11(atoms),
+            Box::new(move |display| owner::serve(c, id, &display, signal, rx)),
+        )
+    };
     let display = Arc::new(Desktop {
-        atoms,
+        backend,
         seq: AtomicU64::new(1),
         queue,
         wake,
+        changes: flume::bounded(1),
     });
     let shared = display.clone();
     let handle = thread::Builder::new()
-        .name("clipboard-x11".into())
+        .name("clipboard-linux".into())
         .spawn(move || {
-            let _ = owner::serve(c, id, &shared, signal, rx);
+            let _ = run(shared.clone());
             shared.seq.store(0, Ordering::Release);
+            let _ = shared.changes.0.try_send(());
+            if let Backend::Wayland(selection) = &shared.backend {
+                selection.lock().unwrap().take();
+            }
         })?;
     *current = Arc::downgrade(&display);
     Ok(Service(display, Some(handle)))
 }
 
 pub(super) fn excluded(settings: &recent::Settings) -> bool {
-    reader::excluded(settings).unwrap_or(true)
+    let Some(display) = desktop() else {
+        return true;
+    };
+    match &display.backend {
+        Backend::X11(a) => reader::excluded(a, settings).unwrap_or(true),
+        Backend::Wayland(_) => !settings.skip_apps.is_empty(),
+    }
 }
 
 pub(super) fn read(
@@ -151,7 +220,11 @@ pub(super) fn read(
     if sequence() != Some(expected) {
         return Ok(None);
     }
-    let item = reader::read(&display.atoms, pictures, files, settings).map_err(|_| READ_FAILED)?;
+    let item = match &display.backend {
+        Backend::X11(a) => reader::read(a, pictures, files, settings),
+        Backend::Wayland(s) => wayland::read(s, expected, pictures, files, settings),
+    }
+    .map_err(|_| READ_FAILED)?;
     Ok(item
         .filter(|_| sequence() == Some(expected))
         .map(|i| (i, expected)))
@@ -163,20 +236,19 @@ pub(super) fn write(
     allowed: impl FnOnce() -> ClipResult<()>,
 ) -> ClipResult<Option<u64>> {
     let display = desktop().ok_or(WRITE_FAILED)?;
-    let a = &display.atoms;
     let expected = sequence().ok_or(WRITE_FAILED)?;
     let data = match item {
         Item::Text(text) => {
             let bytes: Arc<[u8]> = text.into_bytes().into();
             vec![
-                (a.UTF8_STRING, bytes.clone()),
-                (a.UTF8, bytes.clone()),
-                (a.TEXT, bytes.clone()),
-                (a.PLAIN, bytes),
+                (mime::UTF8_STRING, bytes.clone()),
+                (mime::UTF8, bytes.clone()),
+                (mime::TEXT, bytes.clone()),
+                (mime::PLAIN, bytes),
             ]
         }
-        Item::Image(image) => vec![(a.PNG, picture::for_system(&image)?.into())],
-        Item::Files(paths) => files::formats(a, &paths)?,
+        Item::Image(image) => vec![(mime::PNG, picture::for_system(&image)?.into())],
+        Item::Files(paths) => files::formats(&paths)?,
     };
     allowed()?;
     let (result, reply) = flume::bounded(1);
@@ -203,7 +275,22 @@ pub(super) fn write(
 #[ignore = "requires an isolated Xvfb display"]
 fn x11_selection_round_trip() {
     assert_eq!(std::env::var("TWINDESK_TEST_XVFB").as_deref(), Ok("1"));
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+    selection_round_trip(false);
+}
+
+#[test]
+#[ignore = "requires an isolated Wayland compositor with data-control"]
+fn wayland_selection_round_trip() {
+    assert_eq!(std::env::var("TWINDESK_TEST_WAYLAND").as_deref(), Ok("1"));
+    assert!(std::env::var_os("DISPLAY").is_none());
+    selection_round_trip(true);
+}
+
+#[cfg(test)]
+fn selection_round_trip(native: bool) {
     let service = start().unwrap();
+    assert_eq!(matches!(service.0.backend, Backend::Wayland(_)), native);
     let settings = recent::Settings::default();
     let fetch = |seq| {
         read(true, true, false, seq, &settings)

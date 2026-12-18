@@ -21,7 +21,10 @@ uuid = { version = "1", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 percent-encoding = "2"
 x11rb = { version = "0.13", features = ["xfixes"] }
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "pipe", "fs"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ring = "0.17"

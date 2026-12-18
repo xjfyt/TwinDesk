@@ -677,7 +677,18 @@ impl Session {
     }
 
     fn process(&mut self) {
+        #[cfg(target_os = "linux")]
+        let changes = platform::changes();
         while !self.commands.is_disconnected() && !self.tx.is_disconnected() {
+            #[cfg(target_os = "linux")]
+            if platform::sequence().is_none() {
+                self.status("系统剪贴板已断开，请重新连接设备");
+                let _ = self.tx.try_send(
+                    json!({"t":"clip.policy","accept":false,"files":false,"images":false}),
+                );
+                while self.commands.recv().is_ok() {}
+                break;
+            }
             self.watch();
             if self
                 .incoming
@@ -734,7 +745,30 @@ impl Session {
             } else {
                 wait
             };
-            match self.commands.recv_timeout(wait) {
+            #[cfg(target_os = "linux")]
+            let next = if wait == POLL
+                && self.local.trigger.is_none()
+                && self.incoming.is_none()
+                && self.outgoing.is_none()
+                && self.files.is_none()
+                && !self.changed_due
+                && !self.history.dirty
+            {
+                // Coalesce native notifications while busy. No 125 ms timer
+                // is needed when neither endpoint has a pending clipboard job.
+                flume::Selector::new()
+                    .recv(&self.commands, |c| {
+                        c.map_err(|_| RecvTimeoutError::Disconnected)
+                    })
+                    .recv(&changes, |_| Err(RecvTimeoutError::Timeout))
+                    .wait_timeout(Duration::from_secs(3))
+                    .unwrap_or(Err(RecvTimeoutError::Timeout))
+            } else {
+                self.commands.recv_timeout(wait)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let next = self.commands.recv_timeout(wait);
+            match next {
                 Ok(command) => {
                     self.watch();
                     if let Err(e) = self.command(command) {

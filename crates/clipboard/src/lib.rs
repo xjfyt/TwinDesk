@@ -111,10 +111,10 @@ pub fn run_with_profile(
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         #[cfg(target_os = "linux")]
-        let Ok(_display) = platform::start() else {
-            // A missing X server must not tear down files, input or the session.
+        let Ok(display) = platform::start() else {
+            // A missing display must not tear down files, input or the session.
             let _ = events.try_send(Event::Status(
-                "未连接 X11 剪贴板，其他共享功能仍可使用".into(),
+                "未连接系统剪贴板，其他共享功能仍可使用".into(),
             ));
             let _ = outgoing.try_send(
                 serde_json::json!({"t":"clip.policy","accept":false,"files":false,"images":false}),
@@ -122,6 +122,8 @@ pub fn run_with_profile(
             while commands.recv().is_ok() {}
             return Ok(());
         };
+        #[cfg(target_os = "linux")]
+        let _ = events.try_send(Event::Status(display.status().into()));
         worker::run(id, settings, commands, events, outgoing, profile)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]

@@ -14,13 +14,9 @@ fn skip(c: &RustConnection, owner: Window, settings: &recent::Settings) -> Resul
         || names.split('\0').any(|name| settings.excludes(name)))
 }
 
-pub(super) fn excluded(settings: &recent::Settings) -> Result<bool> {
-    let display = desktop().ok_or_else(|| anyhow::anyhow!(READ_FAILED))?;
+pub(super) fn excluded(a: &Atoms, settings: &recent::Settings) -> Result<bool> {
     let (c, _) = x11rb::connect(None)?;
-    let owner = c
-        .get_selection_owner(display.atoms.CLIPBOARD)?
-        .reply()?
-        .owner;
+    let owner = c.get_selection_owner(a.CLIPBOARD)?.reply()?.owner;
     skip(&c, owner, settings)
 }
 
@@ -140,40 +136,66 @@ pub(super) fn read(
         .iter()
         .map(|v| u32::from_ne_bytes(*v))
         .collect();
-    let has = |t| targets.contains(&t);
-    if has(a.PRIVATE) || has(a.SECRET) || has(a.SENSITIVE) {
+    let item = decode(
+        pictures,
+        files,
+        settings,
+        |t| targets.contains(&mime::atom(a, t)),
+        |t, n| r.get(mime::atom(a, t), n),
+    )?;
+    if r.c.get_selection_owner(a.CLIPBOARD)?.reply()?.owner != owner {
         return Ok(None);
     }
-    let item = if has(a.GNOME) || has(a.URIS) && has(a.KDE) {
+    Ok(item)
+}
+
+pub(super) fn decode(
+    pictures: bool,
+    files: bool,
+    settings: &recent::Settings,
+    has: impl Fn(&str) -> bool,
+    mut get: impl FnMut(&str, usize) -> Result<Vec<u8>>,
+) -> Result<Option<Item>> {
+    if has(mime::PRIVATE) || has(mime::SECRET) || has(mime::SENSITIVE) {
+        return Ok(None);
+    }
+    let item = if has(mime::GNOME) || has(mime::URIS) && has(mime::KDE) {
         if !files {
             return Ok(None);
         }
-        if has(a.GNOME) {
-            files::parse(&r.get(a.GNOME, files::LIMIT)?, true)
-        } else if r.get(a.KDE, 4)? == b"0" {
-            files::parse(&r.get(a.URIS, files::LIMIT)?, false)
+        if has(mime::GNOME) {
+            files::parse(&get(mime::GNOME, files::LIMIT)?, true)
+        } else if get(mime::KDE, 4)? == b"0" {
+            files::parse(&get(mime::URIS, files::LIMIT)?, false)
         } else {
             None
         }
-    } else if has(a.PNG) || has(a.JPEG) {
+    } else if has(mime::PNG) || has(mime::JPEG) || has(mime::JPG) {
         if !pictures {
             return Ok(None);
         }
-        let image = if has(a.PNG) {
-            picture::decode(&r.get(a.PNG, picture::MAX_PNG * 4)?)
+        let image = if has(mime::PNG) {
+            picture::decode(&get(mime::PNG, picture::MAX_PNG * 4)?)
         } else {
-            let data = r.get(a.JPEG, picture::MAX_PNG * 4)?;
+            let data = get(
+                if has(mime::JPEG) {
+                    mime::JPEG
+                } else {
+                    mime::JPG
+                },
+                picture::MAX_PNG * 4,
+            )?;
             picture::native(image::codecs::jpeg::JpegDecoder::new(Cursor::new(data))?)
         };
         Some(Item::Image(image.map_err(anyhow::Error::msg)?))
-    } else if let Some(t) = [a.UTF8_STRING, a.UTF8, a.PLAIN]
+    } else if let Some(t) = [mime::UTF8_STRING, mime::UTF8, mime::UTF8_CAPS, mime::PLAIN]
         .into_iter()
         .find(|&t| has(t))
     {
-        let text = String::from_utf8(r.get(t, MAX_TEXT.min(settings.max_kb * 1024))?)?;
+        let text = String::from_utf8(get(t, MAX_TEXT.min(settings.max_kb * 1024))?)?;
         // A file manager without a supported copy marker can additionally
         // advertise its selection as text. Do not export those local paths.
-        if has(a.URIS)
+        if has(mime::URIS)
             && (text.trim_start().starts_with('/')
                 || text.lines().any(|l| l.trim_start().starts_with("file:")))
         {
@@ -183,8 +205,57 @@ pub(super) fn read(
     } else {
         None
     };
-    if r.c.get_selection_owner(a.CLIPBOARD)?.reply()?.owner != owner {
-        return Ok(None);
-    }
     Ok(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_and_disabled_formats_never_fetch_payload() {
+        for target in [
+            mime::SECRET,
+            mime::SENSITIVE,
+            mime::PRIVATE,
+            mime::GNOME,
+            mime::PNG,
+        ] {
+            let value = decode(
+                false,
+                false,
+                &recent::Settings::default(),
+                |ty| ty == target || ty == mime::PLAIN,
+                |_, _| panic!("unexpected read of {target}"),
+            )
+            .unwrap();
+            assert!(value.is_none());
+        }
+    }
+
+    #[test]
+    fn kde_cut_does_not_read_paths_and_uppercase_utf8_is_accepted() {
+        let settings = recent::Settings::default();
+        let value = decode(
+            true,
+            true,
+            &settings,
+            |ty| matches!(ty, mime::KDE | mime::URIS),
+            |ty, _| {
+                assert_eq!(ty, mime::KDE);
+                Ok(vec![b'1'])
+            },
+        )
+        .unwrap();
+        assert!(value.is_none());
+        let text = decode(
+            true,
+            true,
+            &settings,
+            |ty| ty == mime::UTF8_CAPS,
+            |_, _| Ok(b"message".to_vec()),
+        )
+        .unwrap();
+        assert!(matches!(text,Some(Item::Text(s)) if s=="message"));
+    }
 }

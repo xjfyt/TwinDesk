@@ -11,7 +11,7 @@ struct Transfer {
 }
 #[derive(Default)]
 struct Owner {
-    data: Contents,
+    data: Vec<(Atom, Arc<[u8]>)>,
     transfers: Vec<Transfer>,
     since: Timestamp,
 }
@@ -124,7 +124,9 @@ pub(super) fn serve(
     mut signal: UnixStream,
     rx: flume::Receiver<Publish>,
 ) -> Result<()> {
-    let a = &display.atoms;
+    let Backend::X11(a) = &display.backend else {
+        unreachable!()
+    };
     let mut owner = Owner::default();
     let mut pending: Option<Publish> = None;
     while display.seq.load(Ordering::Acquire) != 0 {
@@ -140,7 +142,7 @@ pub(super) fn serve(
                 Event::XfixesSelectionNotify(e) if e.selection == a.CLIPBOARD && e.owner != id => {
                     owner.expire(&c, true);
                     owner.data.clear();
-                    display.seq.fetch_add(1, Ordering::AcqRel);
+                    display.changed();
                 }
                 Event::SelectionRequest(e) if e.owner == id && e.requestor != id => {
                     owner.request(&c, a, e)?
@@ -162,14 +164,16 @@ pub(super) fn serve(
                         continue;
                     }
                     if next.private {
-                        next.data.push((a.PRIVATE, Arc::from([1u8])))
+                        next.data.push((mime::PRIVATE, Arc::from([1u8])))
                     }
                     owner.expire(&c, true);
-                    owner.data = next.data;
+                    owner.data = next
+                        .data
+                        .into_iter()
+                        .map(|(ty, data)| (mime::atom(a, ty), data))
+                        .collect();
                     owner.since = e.time;
-                    let _ = next
-                        .result
-                        .try_send(display.seq.fetch_add(1, Ordering::AcqRel) + 1);
+                    let _ = next.result.try_send(display.changed());
                 }
                 _ => {}
             }

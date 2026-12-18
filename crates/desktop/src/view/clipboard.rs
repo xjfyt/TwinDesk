@@ -240,7 +240,7 @@ impl Desktop {
                 }
             }));
         let description = if cfg!(target_os = "linux") {
-            "按 X11 窗口类名排除。设置后，无法识别来源的内容也不发送。"
+            "按 X11 窗口类名排除。原生 Wayland 无法识别来源，有排除项时只接收不发送。"
         } else if cfg!(windows) {
             "按剪贴板所有者的程序名排除，多个名称用逗号分隔。"
         } else {
@@ -351,7 +351,7 @@ impl Desktop {
                 if cfg!(target_os = "linux") {
                     line().child(hint(
                         dark,
-                        "使用 X11 剪贴板。Wayland 需要桌面提供 XWayland 剪贴板桥接。",
+                        "优先使用原生 Wayland 剪贴板，不支持时尝试 X11。",
                     ))
                 } else {
                     self.toggle("Ctrl+Alt+H 打开最近记录", |p| &mut p.history_shortcut, cx)
