@@ -40,7 +40,8 @@ function Build-Executable {
     if ($LASTEXITCODE -ne 0) { throw "csc.exe failed for $RelativePath ($LASTEXITCODE)." }
 }
 
-$target = Join-Path (Split-Path -Parent $PSScriptRoot) 'target'
+$repo = Split-Path -Parent $PSScriptRoot
+$target = Join-Path $repo 'target'
 $work = Join-Path $target "helper.$([guid]::NewGuid().ToString('N'))"
 [void][IO.Directory]::CreateDirectory($work)
 try {
@@ -51,7 +52,7 @@ try {
     } else {
         'https://github.com/InukaAsith/TwinDesk.git'
     }
-    $paths = @('/LICENSE', '/windows-helper/src/', '/windows/fullkvm/service/', '/windows/fullkvm/unlock/', '/windows/installer/icon.ico')
+    $paths = @('/LICENSE', '/windows-helper/src/', '/windows/fullkvm/service/', '/windows/fullkvm/unlock/')
     $SourceRoot = Join-Path $work 'src'
     [void][IO.Directory]::CreateDirectory($SourceRoot)
     Invoke-SourceGit init -q
@@ -124,7 +125,11 @@ try {
         Remove-Item Env:TD_VCVARS, Env:TD_PLATFORM, Env:TD_SDK
     }
     $icon = 'helpers\TwinDesk.ico'
-    Copy-Item -LiteralPath "$SourceRoot\windows\installer\icon.ico" -Destination (Join-Path $work $icon)
+    $iconSource = Join-Path $repo 'crates\desktop\assets\TwinDesk.ico'
+    if (-not (Test-Path -LiteralPath $iconSource -PathType Leaf)) {
+        throw "Missing $iconSource. The light TwinDesk icon ships with this repository."
+    }
+    Copy-Item -LiteralPath $iconSource -Destination (Join-Path $work $icon)
     $artifacts = @($helper, $agent, $service, $provider, $icon)
 
     # Publish only after every requested executable has compiled.

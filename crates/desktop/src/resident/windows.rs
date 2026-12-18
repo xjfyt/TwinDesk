@@ -41,19 +41,29 @@ pub(super) fn show(hwnd: HWND) {
 }
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-// The original Electron client owns its own startup item. Keep using the
-// previous value name on upgrades so Task Manager's disabled state survives.
-const NAME: &str = "xjfyt.TwinDesk";
-const LEGACY_NAME: &str = "TwinDesk Rust";
+// Preserve Task Manager's per-name disabled state on upgrades. A different
+// product may already use the short name, so never edit a foreign command.
+const NAME: &str = "TwinDesk";
 
-fn login_entry() -> io::Result<(&'static str, OsString)> {
+fn login_entry() -> io::Result<&'static str> {
     let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_QUERY_VALUE)?;
-    match key.get_value(NAME) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            key.get_value(LEGACY_NAME).map(|value| (LEGACY_NAME, value))
+    let mut conflict = false;
+    let current = command()?;
+    for name in [NAME, "xjfyt.TwinDesk", "TwinDesk Rust"] {
+        match key.get_value::<OsString, _>(name) {
+            Ok(value) if value == current => return Ok(name),
+            Ok(_) => conflict |= name == NAME,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        result => result.map(|value| (NAME, value)),
     }
+    if conflict {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "TwinDesk 启动项已被其他程序或路径占用",
+        ));
+    }
+    Err(io::Error::from(io::ErrorKind::NotFound))
 }
 
 // Task Manager can block a registered item without deleting the Run value.
@@ -77,11 +87,8 @@ pub(super) fn login() -> Result<(bool, Option<&'static str>), String> {
     match login_entry() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((false, None)),
         Err(e) => Err(format!("无法读取登录启动项：{e}")),
-        Ok((name, value)) => {
-            let current = command().map_err(|e| e.to_string())?;
-            let hint = if value != current {
-                Some("登录项指向其他路径。关闭后重新开启可改用当前程序。")
-            } else if blocked_by_windows(name) {
+        Ok(name) => {
+            let hint = if blocked_by_windows(name) {
                 Some(
                     "已注册，但 Windows 已禁用。请在「任务管理器 → 启动应用」中允许，或关闭此开关撤销。",
                 )
@@ -96,7 +103,7 @@ pub(super) fn login() -> Result<(bool, Option<&'static str>), String> {
 pub(super) fn set_login(enabled: bool) -> Result<(), String> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let name = match login_entry() {
-        Ok((name, _)) => name,
+        Ok(name) => name,
         Err(e) if e.kind() == io::ErrorKind::NotFound && enabled => NAME,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("无法读取登录启动项：{e}")),

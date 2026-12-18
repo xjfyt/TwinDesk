@@ -18,9 +18,10 @@ ArchitecturesInstallIn64BitMode=x64os
   #error Unsupported Windows architecture
 #endif
 PrivilegesRequired=admin
-DefaultDirName={autopf}\xjfyt\TwinDesk
+DefaultDirName={autopf}\TwinDesk
 DisableDirPage=yes
 UsePreviousAppDir=yes
+UninstallDisplayName=TwinDesk
 DisableProgramGroupPage=yes
 SetupIconFile=..\target\helpers\TwinDesk.ico
 UninstallDisplayIcon={app}\TwinDesk.ico
@@ -43,16 +44,22 @@ Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 [InstallDelete]
 Type: files; Name: "{commonprograms}\TwinDesk Rust Professional.lnk"
 Type: files; Name: "{commonprograms}\TwinDesk Rust.lnk"
+Type: files; Name: "{commonprograms}\xjfyt\TwinDesk.lnk"
+Type: dirifempty; Name: "{commonprograms}\xjfyt"
 Type: files; Name: "{app}\twindesk-desktop.exe"
 
 [Icons]
-Name: "{commonprograms}\xjfyt\TwinDesk"; Filename: "{app}\TwinDesk.exe"; IconFilename: "{app}\TwinDesk.ico"; AppUserModelID: "org.twindesk.rust"
+Name: "{commonprograms}\TwinDesk"; Filename: "{app}\TwinDesk.exe"; IconFilename: "{app}\TwinDesk.ico"; AppUserModelID: "org.twindesk.rust"
+
+[Run]
+Filename: "{app}\TwinDesk.exe"; Description: "Launch TwinDesk"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  LoginName = 'TwinDesk';
+  LegacyLogin = 'xjfyt.TwinDesk';
   LegacyName = 'TwinDesk Rust';
-  LoginName = 'xjfyt.TwinDesk';
 
 function UsesManager(const Name: String): Boolean;
 var
@@ -90,6 +97,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
+    UpdateLogin(LegacyLogin, False);
     UpdateLogin(LegacyName, False);
     UpdateLogin(LoginName, False);
   end;
@@ -98,6 +106,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then begin
+    UpdateLogin(LegacyLogin, True);
     UpdateLogin(LegacyName, True);
     UpdateLogin(LoginName, True);
   end;
@@ -116,8 +125,9 @@ begin
   Upgrade := RegQueryStringValue(HKLM64,
     'Software\Microsoft\Windows\CurrentVersion\Uninstall\TwinDesk-Rust-Professional_is1',
     'Inno Setup: App Path', Previous) and (CompareText(Folder, Previous) = 0);
-  if (CompareText(Folder, ExpandConstant('{autopf}\xjfyt\TwinDesk')) <> 0) and
-     not (Upgrade and (CompareText(Folder, ExpandConstant('{autopf}\TwinDesk Rust')) = 0)) then
+  if (CompareText(Folder, ExpandConstant('{autopf}\TwinDesk')) <> 0) and
+     not (Upgrade and ((CompareText(Folder, ExpandConstant('{autopf}\xjfyt\TwinDesk')) = 0) or
+                       (CompareText(Folder, ExpandConstant('{autopf}\TwinDesk Rust')) = 0))) then
     Result := 'Use the default Program Files folder.'
   else if ((not Upgrade) and (FileExists(Folder + '\TwinDesk.exe') or
            FileExists(Folder + '\twindesk-desktop.exe'))) or

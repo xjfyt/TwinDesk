@@ -55,8 +55,7 @@ if [ -z "$source_root" ]; then
         git -C "$source_root" sparse-checkout set --no-cone /LICENSE /linux-helper/src/
     else
         git -C "$source_root" sparse-checkout set --no-cone \
-            /LICENSE /mac-helper/Sources/macshare-helper/ /mac-helper/Sources/VirtualDisplayBridge/include/ \
-            /shared/icon/teindesk.icns
+            /LICENSE /mac-helper/Sources/macshare-helper/ /mac-helper/Sources/VirtualDisplayBridge/include/
     fi
     git -C "$source_root" checkout -q --detach "$revision"
 fi
@@ -96,5 +95,9 @@ xcrun --sdk macosx swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" \
     "$work/swift"/*.swift -o "$work/macshare-helper"
 mv -f "$work/macshare-helper" "$out/macshare-helper"
-cp "$source_root/shared/icon/teindesk.icns" "$out/TwinDesk.icns"
+if [ ! -f "$root/crates/desktop/assets/TwinDesk.icns" ]; then
+    echo "Missing $root/crates/desktop/assets/TwinDesk.icns." >&2
+    exit 1
+fi
+cp "$root/crates/desktop/assets/TwinDesk.icns" "$out/TwinDesk.icns"
 echo "Built $out/macshare-helper ($arch)"

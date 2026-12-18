@@ -30,7 +30,7 @@ pub(super) fn install(window: &Window, cx: &Context<Desktop>) -> Option<TrayIcon
         .with_menu(Box::new(menu))
         .with_tooltip("TwinDesk");
     #[cfg(target_os = "macos")]
-    let builder = builder.with_icon_templated(icon()?);
+    let builder = builder.with_icon(icon()?);
     #[cfg(windows)]
     let builder = builder.with_icon(icon()?).with_menu_on_left_click(false);
 
@@ -97,18 +97,27 @@ pub(super) fn install(window: &Window, cx: &Context<Desktop>) -> Option<TrayIcon
     Some(icon)
 }
 
-// Two staggered displays. macOS recolours the template for the menu bar.
+// Bundled light TwinDesk icon, shown in colour (not tinted as a template).
+const TRAY_ICON: &[u8] = include_bytes!("../../assets/tray.png");
+
 fn icon() -> Option<Icon> {
-    let mut pixels = [0u8; 32 * 32 * 4];
-    for (x, y, color) in [(1, 4, [39, 132, 218, 255]), (11, 12, [24, 181, 157, 255])] {
-        for row in 0..16 {
-            for col in 0..20 {
-                let offset = ((y + row) * 32 + x + col) * 4;
-                let border = !(3..17).contains(&col) || !(3..13).contains(&row);
-                let rgba = if border { color } else { [0; 4] };
-                pixels[offset..offset + 4].copy_from_slice(&rgba);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(TRAY_ICON));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    let pixels = &buffer[..info.buffer_size()];
+    let rgba = match (info.color_type, info.bit_depth) {
+        (png::ColorType::Rgba, png::BitDepth::Eight) => pixels.to_vec(),
+        (png::ColorType::Rgb, png::BitDepth::Eight) => {
+            let (rgb, _) = pixels.as_chunks::<3>();
+            let mut rgba = Vec::with_capacity(rgb.len() * 4);
+            for rgb in rgb {
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 0xff]);
             }
+            rgba
         }
-    }
-    Icon::from_rgba(pixels.to_vec(), 32, 32).ok()
+        _ => return None,
+    };
+    Icon::from_rgba(rgba, info.width, info.height).ok()
 }
