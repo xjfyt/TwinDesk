@@ -1,5 +1,5 @@
 use super::*;
-use twindesk_runtime::folders::Action as FolderAction;
+use twindesk_runtime::folders::{Action as FolderAction, Settings as FolderSettings, Version};
 
 enum Pick {
     Grant(bool),
@@ -12,7 +12,208 @@ struct Browser {
     page: usize,
 }
 
+#[derive(Default)]
+struct Versions {
+    settings: Option<FolderSettings>,
+    items: Vec<Version>,
+    page: usize,
+    busy: bool,
+}
+
+enum ArchiveResult {
+    Listed(Vec<Version>),
+    Restored(std::path::PathBuf),
+}
+
 impl Desktop {
+    fn archive_task(
+        &self,
+        panel: Entity<Versions>,
+        restore: Option<Version>,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.runtime.snapshot();
+        if view.mode != Mode::Home
+            || view.settings.folders != self.state.settings.folders
+            || panel.read(cx).busy
+            || self.saving
+        {
+            return;
+        }
+        panel.update(cx, |p, _| p.busy = true);
+        cx.notify();
+        let folders = view.settings.folders;
+        let task = cx.background_executor().spawn(async move {
+            let result = match restore {
+                Some(item) => item.restore_copy(&folders).map(ArchiveResult::Restored),
+                None => folders.versions().map(ArchiveResult::Listed),
+            };
+            (folders, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (folders, result) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                panel.update(cx, |p, _| {
+                    p.busy = false;
+                    if app.state.settings.folders != folders {
+                        return;
+                    }
+                    match result {
+                        Ok(ArchiveResult::Listed(items)) => {
+                            p.settings = Some(folders);
+                            p.page = 0;
+                            p.items = items;
+                        }
+                        Ok(ArchiveResult::Restored(path)) => {
+                            let prefix = if app.state.settings.language == 1 {
+                                "Restored to "
+                            } else {
+                                "已恢复到 "
+                            };
+                            app.message = format!("{prefix}{}", path.display());
+                        }
+                        Err(error) => app.message = error.to_string(),
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn versions(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        const PAGE: usize = 6;
+        let panel = window.use_keyed_state(
+            ("folder-versions", self.state.session as usize),
+            cx,
+            |_, _| Versions::default(),
+        );
+        let state = panel.read(cx);
+        let p = &self.state.settings;
+        let en = p.language == 1;
+        let disabled =
+            state.busy || self.saving || self.state.mode != Mode::Home || self.state.port == 0;
+        let open = state.settings.as_ref() == Some(&p.folders);
+        let load = panel.clone();
+        let mut body = card(dark).child(
+            line()
+                .child(literal_details(
+                    dark,
+                    if en {
+                        "Keep previous versions"
+                    } else {
+                        "保留被替换的旧版本"
+                    },
+                    if en {
+                        "Uses local storage. Remove old versions manually."
+                    } else {
+                        "保存在本机恢复目录，占用磁盘空间，需手动清理。"
+                    },
+                ))
+                .child(
+                    button(
+                        "folder-versions-load",
+                        if state.busy {
+                            if en { "Working…" } else { "处理中…" }
+                        } else if open {
+                            tr("刷新")
+                        } else if en {
+                            "Versions"
+                        } else {
+                            "版本记录"
+                        },
+                    )
+                    .disabled(disabled)
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| app.archive_task(load.clone(), None, cx)),
+                    ),
+                )
+                .child(
+                    self.switch(
+                        if en {
+                            "Keep previous versions"
+                        } else {
+                            "保留被替换的旧版本"
+                        },
+                        |p| &mut p.folders.keep_versions,
+                        cx,
+                    )
+                    .disabled(disabled),
+                ),
+        );
+        if !open {
+            return body;
+        }
+        let state = panel.read(cx);
+        let pages = state.items.len().div_ceil(PAGE).max(1);
+        let page = state.page.min(pages - 1);
+        for (i, item) in state.items.iter().skip(page * PAGE).take(PAGE).enumerate() {
+            let copy = item.clone();
+            let panel = panel.clone();
+            let age = i18n::age(item.archived.elapsed().unwrap_or_default().as_secs());
+            let size = twindesk_runtime::transfer_size(item.bytes);
+            body = body.child(divider(dark)).child(
+                line()
+                    .child(literal_details(
+                        dark,
+                        item.path.clone(),
+                        format!("{age} · {size}"),
+                    ))
+                    .child(
+                        button(
+                            ("folder-version-restore", i),
+                            if en { "Restore copy" } else { "恢复副本" },
+                        )
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.archive_task(panel.clone(), Some(copy.clone()), cx)
+                        })),
+                    ),
+            );
+        }
+        body = body.child(hint(
+            dark,
+            if state.items.is_empty() {
+                tr("还没有归档文件")
+            } else if en {
+                "Restored files rejoin sync. Existing names get a number."
+            } else {
+                "恢复后会重新参与同步。同名时自动编号，保留现有文件和归档。"
+            },
+        ));
+        let mut footer = line().justify_end();
+        if pages > 1 {
+            footer = footer.child(literal_hint(dark, format!("{} / {pages}", page + 1)));
+            for (label, next, off) in [
+                ("上一页", page.saturating_sub(1), page == 0),
+                ("下一页", page + 1, page + 1 == pages),
+            ] {
+                let panel = panel.clone();
+                footer = footer.child(
+                    button(
+                        ("folder-versions-page", usize::from(label == "下一页")),
+                        label,
+                    )
+                    .disabled(off || disabled)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        panel.update(cx, |p, _| p.page = next);
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+        body.child(
+            footer.child(
+                button("folder-versions-close", if en { "Close" } else { "收起" })
+                    .disabled(state.busy)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        panel.update(cx, |p, _| *p = Versions::default());
+                        cx.notify();
+                    })),
+            ),
+        )
+    }
+
     fn pick_folder(&self, pick: Pick, cx: &mut Context<Self>) {
         if self.runtime.snapshot().mode != Mode::Home {
             return;
@@ -123,6 +324,21 @@ impl Desktop {
             ])))
             .child(hint(dark, "只读共享允许对方浏览和下载。双方都选择同步目录后，文件会自动互传，同名冲突保留两份。默认从另一端恢复单端删除的文件。"));
         if let Some(sync) = p.folders.directory(true) {
+            group = group.child(self.versions(dark, window, cx));
+            if v.reused_bytes > 0 {
+                let prefix = if p.language == 1 {
+                    "Sync reused local data · "
+                } else {
+                    "本轮同步已复用本机数据 · "
+                };
+                group = group.child(literal_hint(
+                    dark,
+                    format!(
+                        "{prefix}{}",
+                        twindesk_runtime::transfer_size(v.reused_bytes)
+                    ),
+                ));
+            }
             let recovery = sync.join(".twindesk-recovery");
             let row = row("跟随重命名和删除")
                 .child(
