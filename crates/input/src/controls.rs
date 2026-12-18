@@ -139,7 +139,10 @@ impl Worker {
     }
 
     pub(super) fn local_action(&mut self, action: InputAction) -> Result<()> {
-        if self.path.is_none() || (self.visiting && !matches!(action, InputAction::Lock(_))) {
+        if self.path.is_none()
+            || ((self.visiting || self.pending_edge.is_some())
+                && !matches!(action, InputAction::Lock(_)))
+        {
             return Ok(());
         }
         match action {

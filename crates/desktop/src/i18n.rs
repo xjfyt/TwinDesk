@@ -132,6 +132,16 @@ fn english(text: &str) -> Option<&'static str> {
         "本次连接允许从另一侧触边" => "Use a second edge for this session",
         "启用触边" => "Enable edge",
         "关闭触边" => "Disable edge",
+        "Ctrl+Shift+F12 互切两台远端" => "Ctrl+Shift+F12 to switch between peers",
+        "关闭互切" => "Disable shortcut",
+        "启用互切" => "Enable shortcut",
+        "启用触边和互切" => "Enable edge and shortcut",
+        "三台电脑都要开启键盘共享。控制任一远端时，按下并松开组合键即可切到另一台。拖放期间不可用。" => {
+            "Enable keyboard sharing on all three computers. While controlling a peer, press and release the shortcut to switch to the other peer. Unavailable during drag and drop."
+        }
+        "按下并松开 Ctrl+Shift+F12 可直接控制主设备。" => {
+            "Press and release Ctrl+Shift+F12 to control the primary peer directly."
+        }
         "从指定方向的最外侧屏幕边缘进入额外电脑，屏幕接缝不会触发。回到本机后可从原方向进入主设备。" => {
             "Cross the outermost edge on the selected side to reach the additional computer. Seams between displays do not trigger a switch. Return here to cross to the primary peer."
         }

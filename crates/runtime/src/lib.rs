@@ -70,6 +70,7 @@ pub struct View {
     /// On companion, the local user selected this session for outgoing input.
     pub alternate_input: bool,
     pub edge_enabled: bool,
+    pub peer_shortcut: bool,
     pub controls: Controls,
     pub input: String,
     pub clipboard: String,
@@ -103,6 +104,7 @@ impl View {
         self.mode = Mode::Home;
         self.alternate_input = false;
         self.edge_enabled = false;
+        self.peer_shortcut = false;
         self.controls = Controls::default();
         self.via_service = false;
         self.can_drag_to_peer = false;
@@ -146,7 +148,7 @@ pub struct InputGrant {
 
 pub enum Action {
     SelectTarget(Option<InputTarget>),
-    ArmTarget(Option<InputTarget>),
+    ArmTarget(Option<InputTarget>, bool),
     WatchTarget(Sender<()>),
     AcquireTarget(InputGrant),
     Input(InputAction),
@@ -373,7 +375,17 @@ impl Runtime {
         session: u64,
         target: Option<(&Runtime, u64, twindesk_core::crossing::Side)>,
     ) -> Result<()> {
-        self.target(session, target, Action::ArmTarget)
+        self.target(session, target, |target| Action::ArmTarget(target, false))
+    }
+
+    pub fn arm_peer_shortcut(
+        &self,
+        session: u64,
+        target: (&Runtime, u64, twindesk_core::crossing::Side),
+    ) -> Result<()> {
+        self.target(session, Some(target), |target| {
+            Action::ArmTarget(target, true)
+        })
     }
 
     fn target(

@@ -128,6 +128,16 @@ impl Keys {
         self.modifiers[..6].contains(&true)
     }
 
+    pub fn ctrl_shift(&self) -> bool {
+        self.modifiers[..2].contains(&true)
+            && !self.modifiers[2..6].contains(&true)
+            && self.modifiers[6..].contains(&true)
+    }
+
+    pub fn modifiers_up(&self) -> bool {
+        !self.modifiers.contains(&true)
+    }
+
     pub fn busy(&self) -> bool {
         !self.held.is_empty()
     }

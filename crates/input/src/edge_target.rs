@@ -18,13 +18,26 @@ pub struct EdgeHit {
     pub(super) side: Side,
     flags: u64,
     offset: f64,
+    shortcut_allowed: bool,
+    shortcut: bool,
     at: Instant,
 }
 
 impl EdgeHit {
     pub fn fresh(self) -> bool {
-        self.at.elapsed() < Duration::from_millis(700)
+        !self.remaining().is_zero()
     }
+
+    pub(super) fn remaining(self) -> Duration {
+        Duration::from_millis(700).saturating_sub(self.at.elapsed())
+    }
+}
+
+struct Parked {
+    helper: Helper,
+    topology: Value,
+    // Only the visiting local helper may request an immediate return.
+    switch_back: Option<Instant>,
 }
 
 /// One in-process slot. The former owner stops consuming events before the
@@ -33,7 +46,7 @@ impl EdgeHit {
 pub struct Handoff {
     pub hit: EdgeHit,
     revoked: Arc<AtomicBool>,
-    slot: Arc<Mutex<Option<(Helper, Value)>>>,
+    slot: Arc<Mutex<Option<Parked>>>,
 }
 
 impl std::fmt::Debug for Handoff {
@@ -64,15 +77,24 @@ impl Handoff {
             let released = worker.bring_home();
             worker.visiting = visiting;
             released?;
-            *self.slot.lock().unwrap() = worker
-                .helper
-                .take()
-                .map(|helper| (helper, worker.monitors.advertised.take()));
+            *self.slot.lock().unwrap() = worker.helper.take().map(|helper| Parked {
+                helper,
+                topology: worker.monitors.advertised.take(),
+                switch_back: worker
+                    .switch_back
+                    .take()
+                    .filter(|_| visiting && worker.switch_enabled),
+            });
         }
         Ok(())
     }
     pub(super) fn resume(&self, worker: &mut Worker, visit: bool) -> Result<bool> {
-        let Some((mut helper, topology)) = self.slot.lock().unwrap().take() else {
+        let Some(Parked {
+            mut helper,
+            topology,
+            switch_back,
+        }) = self.slot.lock().unwrap().take()
+        else {
             return Ok(false);
         };
         // The new config acknowledgement fences pending native events.
@@ -86,7 +108,21 @@ impl Handoff {
         if visit {
             worker.monitors.clear_local();
             worker.visiting = true;
+            worker.switch_enabled = self.hit.shortcut_allowed;
             worker.pending_edge = Some((self.clone(), topology));
+        } else if let Some(at) = switch_back
+            && self.hit.shortcut_allowed
+            && worker.switch_enabled
+            && worker.extra_edge == Some((self.hit.token, self.hit.side))
+        {
+            let mut back = self.clone();
+            back.hit.at = at;
+            back.hit.shortcut = true;
+            back.hit.side = worker.settings.side;
+            if back.valid() {
+                worker.monitors.clear_local();
+                worker.pending_edge = Some((back, topology));
+            }
         }
         Ok(true)
     }
@@ -142,6 +178,9 @@ impl Worker {
 
     pub(super) fn may_lend(&self, hit: EdgeHit) -> bool {
         self.extra_edge == Some((hit.token, hit.side))
+            && self.switch_enabled == hit.shortcut_allowed
+            && (!hit.shortcut
+                || (self.switch_enabled && self.settings.keyboard && self.peer.keyboard))
             && hit.generation == self.controls.generation
             && self.settings.side != hit.side
             && self.target_available()
@@ -183,6 +222,8 @@ impl Worker {
             generation,
             side,
             offset,
+            shortcut_allowed: self.switch_enabled,
+            shortcut: false,
             flags: m["crossingFlags"]
                 .as_u64()
                 .filter(|n| *n <= 15)
@@ -195,12 +236,68 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) fn shortcut_available(&self) -> bool {
+        self.switch_enabled
+            && self.ready()
+            && self.ordinary_desktop()
+            && self.path.is_some()
+            && self.settings.keyboard
+            && self.peer.keyboard
+            && self.settings.drive
+            && self.settings.enabled
+            && self.peer.linked
+            && self.peer.mouse
+            && self.peer.driven
+            && !self.controls.locked
+            && !self.using_gamepad()
+            && self.direct.is_none()
+            && self.controls.bluetooth == Bluetooth::Off
+            && self.incoming_drag.is_none()
+            && self
+                .helper
+                .as_ref()
+                .is_some_and(|h| h.configuring.is_none())
+            && (self.visiting
+                || (self.extra_edge.is_some_and(|e| e.1 != self.settings.side)
+                    && self.target_available()))
+            && !self.excluded()
+    }
+
+    // Invoked exclusively by the local helper's completed shortcut. Sending
+    // Home first puts the old route's release ahead of the new local grant.
+    pub(super) fn switch_remote(&mut self) -> Result<()> {
+        if !self.shortcut_available() {
+            return Ok(());
+        }
+        let at = Instant::now();
+        if self.visiting {
+            self.home(true, None)?;
+            self.switch_back = Some(at);
+        } else if let Some((token, side)) = self.extra_edge {
+            self.home(true, None)?;
+            self.notify(Event::Cross(EdgeHit {
+                token,
+                generation: self.controls.generation,
+                side,
+                flags: 0,
+                offset: 0.5,
+                shortcut_allowed: true,
+                shortcut: true,
+                at,
+            }));
+        }
+        Ok(())
+    }
+
     pub(super) fn enter_target(&mut self) -> Result<()> {
         let Some((transfer, expected)) = &self.pending_edge else {
             return Ok(());
         };
         if !transfer.valid()
             || self.settings.side != transfer.hit.side
+            || (transfer.hit.shortcut
+                && (!self.switch_enabled || !self.settings.keyboard || !self.peer.keyboard))
+            || (!self.visiting && self.extra_edge.map(|e| e.0) != Some(transfer.hit.token))
             || (!self.monitors.advertised.is_null() && self.monitors.advertised != *expected)
         {
             transfer.revoke();
@@ -211,7 +308,7 @@ impl Worker {
             || !self.can_drive()
             || !self.peer.mouse
             || !self.settings.enabled
-            || self.settings.driven
+            || (self.visiting && self.settings.driven)
             || !self.reusable()
             || self.excluded()
         {
@@ -219,6 +316,10 @@ impl Worker {
         }
         let hit = transfer.hit;
         self.pending_edge = None;
+        if hit.shortcut {
+            // Explicit switches follow normal manual Take placement (center).
+            return self.start_drive(true, None, None);
+        }
         self.native(json!({"cmd":"capture","on":true,"mouse":true,"keyboard":self.settings.keyboard && self.peer.keyboard}))?;
         self.start_drive(
             true,

@@ -22,6 +22,42 @@ const REFRESH_LAYOUT: Duration = Duration::from_millis(400);
 // Reserve queue space for releases, clicks and heartbeats during bulk sends.
 const MOVE_BACKLOG: usize = 8;
 
+#[derive(Default)]
+struct SwitchChord {
+    buttons: u8,
+    // None = up, Some(true) = consumed, Some(false) = sent to peer.
+    f12: Option<bool>,
+    requested: bool,
+}
+
+impl SwitchChord {
+    // Only called for checked events read from our local helper. Never use
+    // wire input to arm this chord. Repeats and the matching up stay local.
+    fn update(&mut self, event: &Value, ctrl_shift: bool, allowed: bool) -> bool {
+        match event["t"].as_str() {
+            Some("k.md") => {
+                self.buttons |= 1 << event["b"].as_u64().unwrap();
+                self.requested = false;
+            }
+            Some("k.mu") => self.buttons &= !(1 << event["b"].as_u64().unwrap()),
+            Some("k.kd") if event["code"] == "F12" => {
+                if let Some(consumed) = self.f12 {
+                    return consumed;
+                }
+                self.requested = allowed && self.buttons == 0 && ctrl_shift;
+                self.f12 = Some(self.requested);
+                return self.requested;
+            }
+            Some("k.ku") if event["code"] == "F12" => {
+                return self.f12.take().unwrap_or(false);
+            }
+            Some("k.kd" | "k.wh" | "k.ge") => self.requested = false,
+            _ => {}
+        }
+        false
+    }
+}
+
 // The Linux C helper echoes numeric IDs only. Use a local sequence, never
 // a peer-supplied route ID. Reserve a range away from config and ping IDs.
 #[cfg(target_os = "linux")]
@@ -57,6 +93,7 @@ pub(super) struct Route {
     // Only an edge reported by our own helper can supply these paths.
     held_drag: Option<(String, Vec<PathBuf>)>,
     left_down: bool,
+    switch: SwitchChord,
     drag_escape: bool,
     wheel: [f64; 2],
     wheel_lines: bool,
@@ -93,6 +130,7 @@ impl Route {
             queued: Vec::new(),
             held_drag: None,
             left_down: false,
+            switch: SwitchChord::default(),
             drag_escape: false,
             wheel: [0.; 2],
             wheel_lines: false,
@@ -562,9 +600,42 @@ impl Worker {
                     }
                     return Ok(());
                 }
+                let can_start_chord = self.switch_enabled
+                    && m["ev"]["code"] == "F12"
+                    && m["ev"]["t"] == "k.kd"
+                    && self.shortcut_available();
                 if let Some(r) = &mut self.route
                     && let Some(event) = checked_event(&m["ev"], r)
                 {
+                    if self.switch_enabled {
+                        let allowed = r.mouse
+                            && r.keyboard
+                            && !r.pending
+                            && !r.holding_drag
+                            && !r.bluetooth
+                            && !r.left_down
+                            && r.held_drag.is_none()
+                            && r.portal.is_none()
+                            && self.incoming_drag.is_none();
+                        let consumed = r.switch.update(
+                            &event,
+                            r.keys.ctrl_shift(),
+                            allowed && can_start_chord,
+                        );
+                        if r.switch.requested && r.switch.f12.is_none() && r.keys.modifiers_up() {
+                            r.switch.requested = false;
+                            if !consumed {
+                                self.drive_event(event)?;
+                            }
+                            if allowed {
+                                self.switch_remote()?;
+                            }
+                            return Ok(());
+                        }
+                        if consumed {
+                            return Ok(());
+                        }
+                    }
                     let released = event["t"] == "k.mu" && event["b"] == 0;
                     let escape = event["t"] == "k.kd" && event["code"] == "Escape";
                     // Consume both halves locally. Otherwise drag.cancel can
@@ -624,7 +695,7 @@ impl Worker {
             // A native return can arrive just after a remote release. It must
             // never be interpreted as a new request to leave this desktop.
             "hotkey" if m["local"] != true && m["wasCapturing"] != true => {
-                if !self.visiting && self.can_drive() {
+                if !self.visiting && self.pending_edge.is_none() && self.can_drive() {
                     match self.settings.hotkey_switch {
                         1 if self.settings.enabled && self.peer.mouse => {
                             self.start_drive(true, None, None)?
@@ -691,6 +762,7 @@ impl Worker {
         };
         let margin = f64::from(self.settings.corner_percent) / 100.;
         let allowed = !self.visiting
+            && self.pending_edge.is_none()
             && self.can_drive()
             && self.settings.enabled
             && self.peer.mouse
@@ -841,6 +913,7 @@ impl Worker {
             });
         let keyboard = self.settings.keyboard && self.peer.keyboard && m["keyboard"] != false;
         let permitted = self.ready()
+            && self.pending_edge.is_none()
             && !self.controls.direct.exclusive()
             && (m["bleV1"] != true
                 || (self.controls.bluetooth == super::Bluetooth::Ready && m["heartbeat"] == true))

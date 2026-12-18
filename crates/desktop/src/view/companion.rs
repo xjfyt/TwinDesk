@@ -196,6 +196,38 @@ impl Desktop {
                         "触边需要普通模式、两个不同方位和主设备的控制权限。请关闭蓝牙、手柄和逐屏映射，也可手动切换键鼠目标。"
                     };
                     body = body.child(hint(dark, tip));
+                    let shortcut = self.state.peer_shortcut;
+                    let label = if shortcut {
+                        "关闭互切"
+                    } else if on {
+                        "启用互切"
+                    } else {
+                        "启用触边和互切"
+                    };
+                    let enable_shortcut = available && self.state.settings.keyboard;
+                    body = body.child(
+                        row("Ctrl+Shift+F12 互切两台远端").child(
+                            button("alternate-shortcut", label)
+                                .disabled(disabled || (!shortcut && !enable_shortcut))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(slot) = app.file_peer.as_ref() {
+                                        let target = (slot, epoch, side);
+                                        let result = if shortcut {
+                                            app.runtime.arm_input_edge(session, Some(target))
+                                        } else {
+                                            app.runtime.arm_peer_shortcut(session, target)
+                                        };
+                                        app.message =
+                                            result.err().map(|e| e.to_string()).unwrap_or_default();
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                    );
+                    body = body.child(hint(
+                        dark,
+                        "三台电脑都要开启键盘共享。控制任一远端时，按下并松开组合键即可切到另一台。拖放期间不可用。",
+                    ));
                 }
                 if !can_switch {
                     body = body.child(hint(
@@ -204,6 +236,9 @@ impl Desktop {
                     ));
                 }
             } else if peer.alternate_input {
+                if self.state.peer_shortcut {
+                    body = body.child(hint(dark, "按下并松开 Ctrl+Shift+F12 可直接控制主设备。"));
+                }
                 body = body.child(
                     row("当前键鼠目标").child(
                         button("alternate-take", "立即接管")

@@ -105,7 +105,7 @@ pub enum Command {
     Wire(Value),
     Home,
     DragPolicy(bool),
-    ArmTarget(Option<(u64, Side)>),
+    ArmTarget(Option<(u64, Side)>, bool),
     ArmDrag {
         wire_id: String,
         command: Value,
@@ -206,6 +206,8 @@ struct Worker {
     restart_delay: Duration,
     // Drop the native helper before releasing the process-wide slot.
     extra_edge: Option<(u64, Side)>,
+    switch_enabled: bool,
+    switch_back: Option<Instant>,
     pending_edge: Option<(Handoff, Value)>,
     visiting: bool,
     focus: focus::Focus,
@@ -347,6 +349,8 @@ impl Worker {
             restart_at: None,
             restart_delay: RESTART_MIN,
             extra_edge: None,
+            switch_enabled: false,
+            switch_back: None,
             pending_edge: None,
             visiting: false,
             focus: focus::Focus::Independent,
@@ -383,8 +387,9 @@ impl Worker {
                 Some(Wake::Exited) => Err(anyhow::anyhow!("键鼠助手已退出")),
                 Some(Wake::Native(message)) => self.native_message(message),
                 Some(Wake::Command(command)) => match command {
-                    Command::ArmTarget(edge) => {
+                    Command::ArmTarget(edge, shortcut) => {
                         self.extra_edge = edge;
+                        self.switch_enabled = shortcut && edge.is_some();
                         self.configure()
                     }
                     Command::Focus {
@@ -478,6 +483,9 @@ impl Worker {
     fn next_timeout(&self, helper: &Helper) -> Duration {
         let now = Instant::now();
         let mut timeout = self.route.as_ref().map_or(DISPLAY_INTERVAL, Route::wait);
+        if let Some((handoff, _)) = &self.pending_edge {
+            timeout = timeout.min(handoff.hit.remaining());
+        }
         if self.watch_foreground() {
             timeout = timeout.min(self.next_app_check.saturating_duration_since(now));
         }
@@ -506,6 +514,7 @@ impl Worker {
     }
 
     fn bring_home(&mut self) -> Result<()> {
+        self.pending_edge = None;
         if self.route.is_some() {
             self.home(true, None)?;
             // As in the idle case, fence an edge queued just before Home.
@@ -881,6 +890,10 @@ impl Worker {
 
     fn stop(&mut self) {
         self.pending_edge = None;
+        self.switch_back = None;
+        if self.visiting {
+            self.switch_enabled = false;
+        }
         self.visiting = false;
         let _ = self.close_direct(true);
         if self.controls.bluetooth != Bluetooth::Off {

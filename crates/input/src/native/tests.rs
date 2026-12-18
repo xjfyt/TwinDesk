@@ -150,6 +150,180 @@ fn driving_pair() -> (Desktop, Desktop) {
     (driver, peer)
 }
 
+fn switch_keys(worker: &mut Worker) {
+    for (kind, code) in [
+        ("k.kd", "ControlLeft"),
+        ("k.kd", "ShiftRight"),
+        ("k.kd", "F12"),
+        ("k.kd", "F12"),
+        ("k.ku", "ShiftRight"),
+        ("k.ku", "F12"),
+        ("k.ku", "ControlLeft"),
+    ] {
+        worker
+            .helper_event("ev", &json!({"ev":{"t":kind,"code":code}}))
+            .unwrap();
+    }
+}
+
+fn confirm_config(worker: &mut Worker, native: &Receiver<Value>) {
+    let config = native
+        .drain()
+        .filter(|v| v["cmd"] == "kvmConfig")
+        .last()
+        .unwrap();
+    worker
+        .native_message(json!({"ok":true,"id":config["id"]}))
+        .unwrap();
+}
+
+fn confirm_visit(worker: &mut Worker, native: &Receiver<Value>, screens: &Value) {
+    worker
+        .native_message(json!({"id":"portals","version":3,"ok":true}))
+        .unwrap();
+    worker.display_change(screens.clone()).unwrap();
+    confirm_config(worker, native);
+    worker.enter_target().unwrap();
+}
+
+#[test]
+fn shortcut_releases_each_peer_before_switching_directly_both_ways() {
+    direct_roundtrip(false);
+}
+
+#[test]
+fn revoked_return_restores_helper_without_taking_peer() {
+    direct_roundtrip(true);
+}
+
+fn direct_roundtrip(revoke: bool) {
+    use crate::{
+        FocusChange, Handoff,
+        focus::{Focus, TEST_LEASE},
+    };
+    let _lease = TEST_LEASE.lock().unwrap();
+    let screens = json!([{"id":"screen","x":0,"y":0,"w":1920,"h":1080}]);
+    let (mut main, mut primary) = driving_pair();
+    main.worker.focus = Focus::initial(true);
+    main.worker.path = Some("simulated".into());
+    main.worker.portal_capable = true;
+    main.worker.extra_edge = Some((7, Side::Right));
+    main.worker.switch_enabled = true;
+    main.worker.display_change(screens.clone()).unwrap();
+    confirm_config(&mut main.worker, &main.native);
+    main.events.drain().for_each(drop);
+    switch_keys(&mut main.worker);
+    assert!(matches!(
+        main.events.try_recv(),
+        Ok(Event::Mode(crate::Mode::Home))
+    ));
+    let Event::Cross(hit) = main.events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(main.events.is_empty(), "key repeat must not double-switch");
+    assert!(main.native.drain().any(|m| m["cmd"] == "releaseAll"));
+    for m in main.wire.drain() {
+        assert_ne!(m["code"], "F12");
+        primary.worker.wire(m).unwrap();
+    }
+    assert!(primary.worker.route.is_none());
+    let handoff = Handoff::new(hit);
+    assert!(
+        main.worker
+            .set_focus(FocusChange::Lend, Some(handoff.clone()))
+            .unwrap()
+    );
+    let mut extra = desktop(true);
+    extra.worker.focus = Focus::Standby;
+    extra.worker.helper = None;
+    extra.worker.path = Some("simulated".into());
+    extra.worker.settings.side = Side::Right;
+    extra.worker.settings.driven = false;
+    assert!(
+        extra
+            .worker
+            .set_focus(FocusChange::Visit, Some(handoff.clone()))
+            .unwrap()
+    );
+    assert!(main.worker.helper.is_none());
+    confirm_visit(&mut extra.worker, &main.native, &screens);
+    let take = extra.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
+    assert!(take.get("offset").is_none(), "manual center placement");
+    extra
+        .worker
+        .wire(json!({"t":"kvm.accept","route":take["route"],"keyboard":true}))
+        .unwrap();
+    switch_keys(&mut extra.worker);
+    assert!(extra.wire.drain().any(|m| m["t"] == "kvm.release"));
+    assert!(extra.worker.switch_back.is_some());
+    assert!(
+        extra
+            .worker
+            .set_focus(FocusChange::Release, Some(handoff.clone()))
+            .unwrap()
+    );
+    if revoke {
+        handoff.revoke();
+    }
+    assert!(
+        main.worker
+            .set_focus(FocusChange::Acquire, Some(handoff))
+            .unwrap()
+    );
+    assert!(extra.worker.helper.is_none());
+    assert!(main.worker.route.is_none(), "wait for the primary config");
+    confirm_visit(&mut main.worker, &main.native, &screens);
+    if revoke {
+        assert!(main.worker.helper.is_some());
+        assert!(main.worker.pending_edge.is_none());
+        assert!(!main.wire.drain().any(|m| m["t"] == "kvm.take"));
+        return;
+    }
+    let take = main.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
+    assert!(take.get("side").is_none());
+    assert!(main.worker.pending_edge.is_none());
+    assert!(main.worker.switch_enabled && !main.worker.visiting);
+}
+
+#[test]
+fn shortcut_requires_local_authorization_and_an_idle_mouse() {
+    let (mut main, mut other) = driving_pair();
+    main.worker.path = Some("simulated".into());
+    main.worker.portal_capable = true;
+    main.worker.extra_edge = Some((7, Side::Right));
+    main.worker
+        .monitors
+        .update_local(json!([{"id":"0","x":0,"y":0,"w":900,"h":600}]));
+    switch_keys(&mut main.worker);
+    assert!(
+        main.wire.drain().any(|m| m["code"] == "F12"),
+        "ordinary shortcuts remain available unless enabled"
+    );
+    main.worker.switch_enabled = true;
+    other.worker.switch_enabled = true;
+    other.worker.extra_edge = main.worker.extra_edge;
+    main.worker
+        .helper_event("ev", &json!({"ev":{"t":"k.md","b":0}}))
+        .unwrap();
+    switch_keys(&mut main.worker);
+    main.worker
+        .helper_event("ev", &json!({"ev":{"t":"k.mu","b":0}}))
+        .unwrap();
+    for event in main.wire.drain() {
+        other.worker.wire(event).unwrap();
+    }
+    assert!(
+        other.worker.route.is_some(),
+        "wire keys may never request a handoff"
+    );
+    assert!(other.events.is_empty());
+    assert!(main.worker.route.is_some(), "no switching during drag");
+    main.worker.secure_desktop = true;
+    switch_keys(&mut main.worker);
+    assert!(main.worker.route.is_some());
+    assert!(main.events.is_empty());
+}
+
 #[test]
 fn standby_caches_peer_layout_without_starting_input_or_echoing_policy() {
     let mut standby = desktop(true);

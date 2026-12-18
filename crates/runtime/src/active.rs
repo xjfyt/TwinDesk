@@ -301,12 +301,14 @@ fn arm(
     state: &State,
     target: Option<super::InputTarget>,
     token: u64,
+    shortcut: bool,
 ) -> Result<Option<Armed>> {
     let mut armed = None;
     if let Some(target) = target {
         let (watch, ended) = flume::bounded(0);
         if router.mode == Mode::Home
             && router.settings.mouse
+            && (!shortcut || router.settings.keyboard)
             && router.settings.drive
             && router.settings.side != target.side
             && target.side == router.settings.companion_side
@@ -330,8 +332,12 @@ fn arm(
     }
     router.input.push(input::Command::ArmTarget(
         armed.as_ref().map(|a| (a.token, a.target.side)),
+        shortcut && armed.is_some(),
     ))?;
-    state.edit(|v| v.edge_enabled = armed.is_some());
+    state.edit(|v| {
+        v.edge_enabled = armed.is_some();
+        v.peer_shortcut = shortcut && armed.is_some();
+    });
     Ok(armed)
 }
 
@@ -605,11 +611,20 @@ fn serve(
                     if let Some(loan) = &mut lending {
                         loan.revoke();
                     }
-                    armed = arm(&router, state, None, token)?;
+                    armed = arm(&router, state, None, token, false)?;
                 }
                 Next::Restore => {
                     let mut loan = lending.take().unwrap();
                     let handoff = loan.handoff.take();
+                    // A disconnected companion and its release can wake the
+                    // selector together. Restore the helper, never a stale take.
+                    if let Some(transfer) = &handoff
+                        && armed.as_ref().is_none_or(|a| {
+                            a.token != transfer.hit.token || a.ended.is_disconnected()
+                        })
+                    {
+                        transfer.revoke();
+                    }
                     drop(loan);
                     ensure!(
                         focus(&router.input, FocusChange::Acquire, handoff.as_ref())?,
@@ -623,7 +638,7 @@ fn serve(
                     let changed = p.input() != router.settings.input()
                         || p.companion_side != router.settings.companion_side;
                     if changed && armed.is_some() {
-                        armed = arm(&router, state, None, token)?;
+                        armed = arm(&router, state, None, token, false)?;
                     }
                     if let Some(loan) = &mut lending
                         && changed
@@ -638,7 +653,7 @@ fn serve(
                 Next::Request(Request::Act(action, reset)) => match action {
                     Action::SelectTarget(Some(target)) if lending.is_none() => {
                         if armed.is_some() {
-                            armed = arm(&router, state, None, token)?;
+                            armed = arm(&router, state, None, token, false)?;
                         }
                         lending = lend(&router, state, &target, None)?;
                     }
@@ -647,13 +662,13 @@ fn serve(
                             loan.revoke();
                         }
                     }
-                    Action::ArmTarget(target) if lending.is_none() => {
+                    Action::ArmTarget(target, shortcut) if lending.is_none() => {
                         token = token.wrapping_add(1);
-                        armed = arm(&router, state, target, token)?;
+                        armed = arm(&router, state, target, token, shortcut)?;
                     }
                     Action::SelectTarget(_)
                     | Action::AcquireTarget(_)
-                    | Action::ArmTarget(_)
+                    | Action::ArmTarget(..)
                     | Action::WatchTarget(_) => {}
                     Action::Home | Action::Input(_) if lending.is_some() => {
                         if let Some(loan) = &mut lending {
