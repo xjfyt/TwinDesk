@@ -85,10 +85,13 @@ pub fn read(
         if allowed == Access::Skip || u64::try_from(pb.changeCount()).ok() != Some(expected) {
             return Ok(None);
         }
-        if !settings.skip_apps.is_empty()
-            && let Some(source) = pb.stringForType(ns_string!("org.nspasteboard.source"))
-            && settings.excludes(&source.to_string())
-        {
+        let excluded_source = || {
+            !settings.skip_apps.is_empty()
+                && pb
+                    .stringForType(ns_string!("org.nspasteboard.source"))
+                    .is_some_and(|source| settings.excludes(&source.to_string()))
+        };
+        if excluded_source() {
             return Ok(None);
         }
         let item = if allowed == Access::Files {
@@ -141,10 +144,10 @@ pub fn read(
             Access::Files => matches!(item, Item::Files(_)),
             Access::All => !matches!(item, Item::Files(_)),
         };
-        Ok(
-            (still_allowed && u64::try_from(pb.changeCount()).ok() == Some(expected))
-                .then_some((item, expected)),
-        )
+        Ok((still_allowed
+            && !excluded_source()
+            && u64::try_from(pb.changeCount()).ok() == Some(expected))
+        .then_some((item, expected)))
     })
 }
 

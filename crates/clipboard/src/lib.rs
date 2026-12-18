@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 pub mod recent;
+#[cfg(any(target_os = "macos", windows))]
+pub mod sealed;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -20,6 +22,8 @@ pub struct Settings {
 
 pub enum Command {
     Settings(Settings),
+    /// Pause automatic sharing, retaining explicit sends to Recent.
+    Presentation(bool),
     Wire(Value),
     Switch,
     CopyText(String),

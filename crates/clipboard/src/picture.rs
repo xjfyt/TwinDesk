@@ -46,6 +46,14 @@ pub fn jpeg(bytes: &[u8]) -> ClipResult<RgbaImage> {
     native(decoder)
 }
 
+// Reject an invalid first chunk before reserving the declared payload.
+// The final decode still checks the complete image independently.
+pub fn check_header(prefix: &[u8]) -> ClipResult<()> {
+    let mut decoder = png::Decoder::new(Cursor::new(prefix));
+    let (w, h) = decoder.read_header_info().map_err(|_| INVALID)?.size();
+    check_size(w, h)
+}
+
 // Trust only the actual IHDR, not the dimensions advertised by the peer.
 // Ignore metadata and re-encode the pixels before publishing to another app.
 pub fn decode(data: &[u8]) -> ClipResult<RgbaImage> {

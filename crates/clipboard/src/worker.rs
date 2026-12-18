@@ -1,6 +1,6 @@
 use crate::{
     Command, Event, Settings, picture, platform,
-    recent::{Action, History, Record},
+    recent::{Action, History, ImageProgress, Record},
     wire::{self, Incoming, Origin, Outgoing},
 };
 use flume::{Receiver, RecvTimeoutError, Sender};
@@ -9,15 +9,20 @@ use std::{
     collections::VecDeque,
     hash::{BuildHasher, RandomState},
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use twindesk_core::clipboard::{Latest, Stamp};
 
 pub type ClipResult<T> = Result<T, &'static str>;
-pub const MAX_TEXT: usize = 256 * 1024;
+pub const MAX_TEXT: usize = crate::recent::MAX_TEXT_BYTES;
 pub const READ_FAILED: &str = "无法读取系统剪贴板";
 pub const WRITE_FAILED: &str = "无法写入系统剪贴板";
 pub const TOO_LARGE: &str = "剪贴板内容过大，已跳过";
+// A session can end mid-presentation. Do not offer its last clipboard
+// generation on the first switch of a new primary session.
+static REQUIRE_FRESH_COPY: AtomicBool = AtomicBool::new(false);
+
 const POLL: Duration = Duration::from_millis(125);
 const ECHO_WINDOW: Duration = Duration::from_secs(3);
 
@@ -77,6 +82,14 @@ impl Local {
         Self::at(platform::sequence())
     }
 
+    fn reset(&mut self, sequence: Option<u64>, skip: bool) {
+        // Removing the final exclusion must not release a previously blocked
+        // copy on the next switch, even across a second settings change.
+        let skip = skip || (self.sequence == sequence && self.offered);
+        *self = Self::at(sequence);
+        self.offered = skip;
+    }
+
     fn at(sequence: Option<u64>) -> Self {
         Self {
             sequence,
@@ -105,13 +118,44 @@ struct PendingFiles {
     next: Instant,
 }
 
+#[derive(Default)]
+struct ImageControl {
+    peer_flow: bool,
+    advertised: bool,
+    reply: Option<Value>,
+    cancel: Option<Value>,
+}
+
+impl ImageControl {
+    fn pending(&self) -> bool {
+        self.reply.is_some() || self.cancel.is_some()
+    }
+
+    // The next acknowledgement subsumes the previous one. Never lose a
+    // cancellation just because the shared queue was full for this turn.
+    fn flush(&mut self, tx: &Sender<Value>) {
+        for slot in [&mut self.cancel, &mut self.reply] {
+            if let Some(m) = slot.take()
+                && let Err(e) = tx.try_send(m)
+            {
+                *slot = Some(e.into_inner());
+                break;
+            }
+        }
+    }
+}
+
 struct Session {
+    flow: ImageControl,
+    presenting: bool,
     settings: Settings,
     commands: Receiver<Command>,
     events: Sender<Event>,
     tx: Sender<Value>,
     policy_due: bool,
+    queue_announced: bool,
     request_due: bool,
+    announced: Option<Stamp>,
     peer_accepts: Option<bool>,
     peer_images: bool,
     peer_files: bool,
@@ -132,12 +176,85 @@ impl Session {
         let _ = self.events.try_send(Event::Status(text.into()));
     }
 
+    fn cancel_output(&mut self) {
+        if let Some(m) = self.outgoing.take().and_then(|p| p.offer.cancel()) {
+            self.flow.cancel = Some(m);
+        }
+    }
+
+    fn remember(&mut self, origin: Origin) {
+        if self.recent.len() == 64 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(origin);
+    }
+
+    fn retire_image(&mut self, mut origin: Origin) {
+        // Don't resurrect a discarded image on a delayed header. A fresh
+        // attempt with a different ID can still use the same timestamp.
+        origin.stamp = None;
+        self.remember(origin);
+    }
+
+    fn drop_input(&mut self) {
+        if let Some(image) = self.incoming.take() {
+            if let Some(m) = image.reply(true) {
+                self.flow.reply = Some(m);
+            }
+            self.retire_image(image.origin);
+        }
+    }
+
+    fn local_copy(&mut self) -> Stamp {
+        let now = now_ms();
+        // A local copy after a peer's header or announcement must win
+        // even when the peer's clock runs ahead. Observe bounded stamps
+        // only when issuing our own, never on a failed transfer alone.
+        if let Some(stamp) = self.announced.take() {
+            self.latest.accept(now, Some(stamp), None);
+        }
+        if let Some(stamp) = self.incoming.as_ref().and_then(|i| i.origin.stamp.clone()) {
+            self.latest.accept(now, Some(stamp), None);
+        }
+        self.latest.copied(now)
+    }
+
+    fn reanchor(&mut self, sequence: Option<u64>, skip: bool) {
+        // A local copy may arrive between watch() and the policy update.
+        // Anchoring silently would let an older in-flight image replace it.
+        if sequence != self.local.sequence {
+            if sequence.is_some() && self.local.sequence.is_some() {
+                self.local_copy();
+                self.changed_due = true;
+            }
+            self.drop_input();
+            self.request_due = false;
+        }
+        self.cancel_output();
+        self.local.reset(sequence, skip);
+    }
+
+    fn presentation(&mut self, on: bool, sequence: Option<u64>) {
+        if self.presenting != on {
+            self.presenting = on;
+            REQUIRE_FRESH_COPY.store(true, Ordering::Relaxed);
+            self.reanchor(sequence, true);
+        }
+    }
+
     fn can_schedule(&self) -> bool {
-        self.settings.enabled && self.settings.send && self.peer_accepts != Some(false)
+        !self.presenting
+            && self.settings.enabled
+            && self.settings.send
+            && self.peer_accepts != Some(false)
     }
 
     fn receives(&self) -> bool {
         self.settings.enabled && self.settings.receive
+    }
+
+    fn receives_queue(&self) -> bool {
+        self.receives() && self.settings.recent.receive_queue && self.settings.recent.recording()
     }
 
     fn restrict(&mut self) {
@@ -146,9 +263,11 @@ impl Session {
         }
         if !self.receives() {
             self.request_due = false;
+            self.announced = None;
         }
         if !self.receives() || !self.settings.pictures {
-            self.incoming = None;
+            self.drop_input();
+            self.flow.advertised = false;
         }
         if !self.can_schedule() || !self.settings.instant {
             self.local.instant_copy = false;
@@ -164,7 +283,7 @@ impl Session {
                 || (!self.settings.instant && pending.trigger == Trigger::Change)
                 || (pending.offer.is_image() && (!self.settings.pictures || !self.peer_images))
         }) {
-            self.outgoing = None;
+            self.cancel_output();
         }
     }
 
@@ -172,28 +291,35 @@ impl Session {
         let old = &self.settings;
         self.policy_due |= old.enabled != settings.enabled
             || old.receive != settings.receive
+            || old.recent.receive_queue != settings.recent.receive_queue
+            || old.recent.recording() != settings.recent.recording()
             || old.pictures != settings.pictures
             || old.receive_files != settings.receive_files;
         self.history.configure(&old.recent, &settings.recent);
-        let policy_changed = old.recent.skip_apps != settings.recent.skip_apps
-            || old.recent.max_kb != settings.recent.max_kb;
+        let exclusions_changed = old.recent.skip_apps != settings.recent.skip_apps;
+        let policy_changed = exclusions_changed || old.recent.max_kb != settings.recent.max_kb;
         // watch() already tracks the current sequence in switch mode. Keep
         // its stamp and any in-flight switch when instant mode is selected.
-        if policy_changed || (settings.enabled && (!old.enabled || (!old.send && !old.receive))) {
-            self.local = Local::baseline();
-            // With exclusions we cannot attribute a pre-existing copy.
-            self.local.offered = !settings.recent.skip_apps.is_empty();
-            self.outgoing = None;
+        let resumed = settings.enabled && settings.send && (!old.enabled || !old.send);
+        if policy_changed
+            || resumed
+            || (settings.enabled && (!old.enabled || (!old.send && !old.receive)))
+        {
+            self.reanchor(
+                platform::sequence(),
+                exclusions_changed || resumed || !settings.recent.skip_apps.is_empty(),
+            );
         }
         if !settings.recent.recording()
             && let Some(pending) = &mut self.outgoing
         {
             pending.record = None;
         }
-        if old.pictures && !settings.pictures {
+        if self.settings.pictures && !settings.pictures {
             self.request_due = false;
         }
         self.settings = settings;
+        self.queue_announced &= self.receives_queue();
         self.restrict();
     }
 
@@ -201,24 +327,39 @@ impl Session {
         if !self.settings.enabled || !(self.settings.send || self.settings.receive) {
             return;
         }
-        let seq = platform::sequence();
+        self.observe(platform::sequence());
+    }
+
+    fn observe(&mut self, seq: Option<u64>) {
         if seq == self.local.sequence {
             return;
         }
         // Track the time of the copy even in switch mode. No text or pixels
         // are read until an allowed send. A newer local copy wins over a
         // partially received image even from a legacy, unstamped peer.
-        self.incoming = None;
-        self.outgoing = None;
-        self.request_due = false;
         let fresh = seq.is_some() && self.local.sequence.is_some();
+        let stamp = fresh.then(|| self.local_copy());
+        self.drop_input();
+        self.cancel_output();
+        self.request_due = false;
         self.local = Local::at(seq);
         if fresh {
-            self.local.stamp = Some(self.latest.copied(now_ms()));
+            self.local.stamp = stamp;
             self.changed_due = true;
         }
+        if self.presenting || !self.settings.send {
+            self.local.offered = true;
+            return;
+        }
+        if !fresh && REQUIRE_FRESH_COPY.load(Ordering::Relaxed) {
+            self.local.offered = true;
+            return;
+        }
+        if fresh {
+            REQUIRE_FRESH_COPY.store(false, Ordering::Relaxed);
+        }
         if !self.settings.recent.skip_apps.is_empty()
-            && (!fresh || !self.settings.send || platform::excluded(&self.settings.recent))
+            && (!fresh || platform::excluded(&self.settings.recent))
         {
             self.local.offered = true;
             return;
@@ -320,7 +461,10 @@ impl Session {
                 if image.dimensions() != original {
                     signature = Item::Image(image).fingerprint(&self.key);
                 }
-                (Outgoing::image((png, w, h), stamp), record)
+                (
+                    Outgoing::image((png, w, h), stamp, self.flow.peer_flow),
+                    record,
+                )
             }
             Item::Files(paths) => {
                 // File lists travel through the files worker, never the
@@ -423,10 +567,7 @@ impl Session {
         if origin.identifiable() {
             // Keep the original (unclamped) stamp too: re-clamping a future
             // timestamp on a second arrival can otherwise make it look newer.
-            if self.recent.len() == 64 {
-                self.recent.pop_front();
-            }
-            self.recent.push_back(origin);
+            self.remember(origin);
         }
         self.private_write(signature, sequence);
         self.changed_due = true;
@@ -442,17 +583,43 @@ impl Session {
         self.echo = Some((signature, Instant::now()));
         self.local = Local::at(sequence);
         self.local.offered = true;
-        self.incoming = None;
-        self.outgoing = None;
+        self.drop_input();
+        self.cancel_output();
         self.request_due = false;
     }
 
     fn image(&mut self, image: Incoming) -> ClipResult<()> {
         if !image.complete() {
+            if !image.png.is_empty()
+                && let Some(reply) = image.reply(false)
+            {
+                self.flow.reply = Some(reply);
+            }
             self.incoming = Some(image);
-        } else if let Some(next) = self.candidate(&image.origin) {
-            let pixels = picture::decode(&image.png)?;
-            self.apply(Item::Image(pixels), image.origin, next, Some(image.png))?;
+        } else {
+            // The final credit is returned after publication, not before
+            // a potentially expensive decode or OS write.
+            let success = image.reply(false);
+            if let Some(stop) = image.reply(true) {
+                self.flow.reply = Some(stop);
+            }
+            if let Some(next) = self.candidate(&image.origin) {
+                let result = picture::decode(&image.png).and_then(|pixels| {
+                    self.apply(
+                        Item::Image(pixels),
+                        image.origin.clone(),
+                        next,
+                        Some(image.png),
+                    )
+                });
+                if let Err(error) = result {
+                    self.retire_image(image.origin);
+                    return Err(error);
+                }
+                if success.is_some() {
+                    self.flow.reply = success;
+                }
+            }
         }
         Ok(())
     }
@@ -460,8 +627,20 @@ impl Session {
     fn wire(&mut self, mut m: Value) -> ClipResult<()> {
         match m["t"].as_str() {
             Some("clip.policy") => {
+                self.history.dirty |= self.peer_accepts != Some(m["accept"] == true)
+                    || self.peer_images != (m["images"] == true);
                 self.peer_accepts = Some(m["accept"] == true);
+                // Original clients can put the latest item on the clipboard.
+                // A manual history-only send therefore needs a stronger opt-in.
+                let peer_history_only =
+                    m["accept"] == true && m["queue"] == true && m["queueHistoryOnly"] == true;
+                if self.history.peer_history_only != peer_history_only {
+                    self.history.peer_history_only = peer_history_only;
+                    self.history.send_notice = None;
+                    self.history.dirty = true;
+                }
                 self.peer_images = m["images"] == true;
+                self.flow.peer_flow = self.peer_images && m["imageFlow"] == 1;
                 self.peer_files = m["files"] == true;
                 self.restrict();
             }
@@ -478,13 +657,41 @@ impl Session {
                     self.local.trigger.get_or_insert(Trigger::Change);
                 }
             }
+            Some("clip.image.ack") => {
+                if let Some(p) = &mut self.outgoing
+                    && p.offer.acknowledge(&m)
+                {
+                    self.outgoing = None;
+                    self.local.instant_copy = false;
+                    self.status("对方已停止接收这张图片");
+                }
+            }
+            Some("clip.image.cancel") => {
+                if self
+                    .incoming
+                    .as_ref()
+                    .is_some_and(|image| image.matches(&m) && image.flow)
+                {
+                    self.drop_input();
+                    self.flow.reply = None;
+                }
+            }
             _ if !self.receives() => {}
+            Some("clip.queue") if self.queue_announced && self.receives_queue() => {
+                let items = wire::queued_text(&m, now_ms())?;
+                self.history.receive_queue(items, &self.settings.recent);
+            }
             Some("clip.latest") => {
                 if (m["kind"] == "text" || (m["kind"] == "image" && self.settings.pictures))
                     && let Some(origin) = Origin::parse(&m)
-                    && origin.stamp.is_some()
                     && self.candidate(&origin).is_some()
+                    && let Some(stamp) = origin.stamp
                 {
+                    // Don't commit the announcement as clipboard content:
+                    // its response must still be eligible before a new local copy.
+                    if self.announced.as_ref().is_none_or(|old| stamp.ts >= old.ts) {
+                        self.announced = Some(stamp);
+                    }
                     self.request_due = true;
                 }
             }
@@ -504,13 +711,30 @@ impl Session {
                 let Some(origin) = Origin::parse(&m) else {
                     return Ok(());
                 };
+                if m["flow"] == 1 && !self.flow.advertised {
+                    return Ok(());
+                }
                 if self.candidate(&origin).is_some() {
-                    self.image(Incoming::header(&m, origin)?)?;
+                    let image = Incoming::header(&m, origin)?;
+                    self.drop_input();
+                    self.image(image)?;
+                } else if m["flow"] == 1
+                    && self.flow.reply.is_none()
+                    && !self.incoming.as_ref().is_some_and(|i| i.matches(&m))
+                {
+                    // Never displace an active cumulative ACK or terminal
+                    // receipt to reject a stale header for another ID.
+                    self.flow.reply =
+                        Some(json!({"t":"clip.image.ack","id":m["id"],"stopped":true}));
                 }
             }
             Some("clip.image.part") if self.settings.pictures => {
-                if let Some(mut image) = self.incoming.take() {
-                    image.part(&m)?;
+                if let Some(mut image) = self.incoming.take_if(|i| i.matches(&m)) {
+                    if let Err(error) = image.part(&m) {
+                        self.incoming = Some(image);
+                        self.drop_input();
+                        return Err(error);
+                    }
                     self.image(image)?;
                 }
             }
@@ -519,24 +743,60 @@ impl Session {
         Ok(())
     }
 
-    fn edit_recent(&mut self, action: Action) -> ClipResult<()> {
-        match action {
-            Action::Copy(id) => {
-                let expected = platform::sequence();
-                let item = self.history.item(id)?;
-                let signature = item.fingerprint(&self.key);
-                // Reuse the private OS formats even across a restart. Do not
-                // take CopyText's ordinary synchronization path for history.
-                let sequence = self.write(item, true, expected)?;
-                self.latest.copied(now_ms());
-                self.private_write(signature, sequence);
-                self.changed_due = true;
-                self.history.notify("已复制到本机剪贴板");
-            }
-            Action::Pin(id, on) => self.history.pin(id, on, self.settings.recent.size)?,
-            Action::Remove(id) => self.history.remove(id)?,
-            Action::Clear => self.history.clear(),
+    fn send_to_history(&self, text: String) -> ClipResult<()> {
+        if !self.settings.enabled
+            || !self.settings.send
+            || !self.history.peer_history_only
+            || self.commands.is_disconnected()
+            || self.tx.is_disconnected()
+        {
+            return Err("对方未允许仅接收至最近记录");
         }
+        validate(&text)?;
+        if text.len() > self.settings.recent.max_kb.min(256) * 1024 {
+            return Err(TOO_LARGE);
+        }
+        let mut message = json!({"t":"clip.queue","items":[{"at":now_ms()}]});
+        message["items"][0]["text"] = Value::String(text);
+        self.tx
+            .try_send(message)
+            .map_err(|_| "发送队列繁忙，请稍后重试")
+    }
+
+    fn edit_recent(&mut self, action: Action) -> ClipResult<()> {
+        let (expected, item) = match action {
+            Action::SendText(text) => {
+                self.history.send_notice = Some(match self.send_to_history(text) {
+                    Ok(()) => "文字已加入发送队列，对方可在最近记录中查看",
+                    Err(error) => error,
+                });
+                self.history.dirty = true;
+                return Ok(());
+            }
+            Action::Pin(id, on) => return self.history.pin(id, on, self.settings.recent.size),
+            Action::Remove(id) => return self.history.remove(id),
+            Action::Clear => {
+                self.history.clear();
+                return Ok(());
+            }
+            Action::SendSelection(ids) => {
+                let text = self.history.selection(&ids, true)?;
+                self.send_to_history(text)?;
+                self.history
+                    .notify("所选文字已加入发送队列，双方剪贴板保持不变");
+                return Ok(());
+            }
+            Action::Copy(id) => (platform::sequence(), self.history.item(id)?),
+            Action::Merge(ids) => (platform::sequence(), self.history.merge(&ids)?),
+        };
+        let signature = item.fingerprint(&self.key);
+        // Both paths use private OS formats. Never take CopyText's ordinary
+        // synchronization path for history.
+        let sequence = self.write(item, true, expected)?;
+        self.local_copy();
+        self.private_write(signature, sequence);
+        self.changed_due = true;
+        self.history.notify("已复制到本机剪贴板");
         Ok(())
     }
 
@@ -560,7 +820,7 @@ impl Session {
             }
             Ok(())
         })?;
-        self.latest.copied(now_ms());
+        self.local_copy();
         self.private_write(signature, sequence);
         self.changed_due = true;
         sequence.ok_or(WRITE_FAILED)
@@ -573,6 +833,7 @@ impl Session {
                 let result = self.recall(id, expected, &reply);
                 let _ = reply.try_send(result);
             }
+            Command::Presentation(on) => self.presentation(on, platform::sequence()),
             Command::Settings(settings) => self.configure(settings),
             Command::Wire(m) => self.wire(m)?,
             Command::Switch => self.switch(),
@@ -625,7 +886,7 @@ impl Session {
         });
         let message = match result {
             Ok(sequence) => {
-                self.latest.copied(now_ms());
+                self.local_copy();
                 self.private_write(self.key.hash_one(&pending.paths), sequence);
                 "已接收对方的剪贴板文件，可直接粘贴"
             }
@@ -644,13 +905,20 @@ impl Session {
 
     fn pump(&mut self) {
         self.publish_files();
+        self.flow.flush(&self.tx);
+        if self.flow.pending() {
+            return;
+        }
         if self.policy_due {
             let accept = self.receives();
-            let policy = json!({"t":"clip.policy", "accept":accept, "images":accept && self.settings.pictures, "files":accept && self.settings.receive_files, "queue":false});
+            let queue = self.receives_queue();
+            let policy = json!({"t":"clip.policy", "accept":accept, "images":accept && self.settings.pictures, "files":accept && self.settings.receive_files, "queue":queue,"queueHistoryOnly":queue, "imageFlow":1});
             if self.tx.try_send(policy).is_err() {
                 return;
             }
             self.policy_due = false;
+            self.queue_announced = queue;
+            self.flow.advertised = accept && self.settings.pictures;
         }
         if self.request_due && self.tx.try_send(json!({"t":"clip.request"})).is_ok() {
             self.request_due = false;
@@ -659,8 +927,9 @@ impl Session {
             && let Some(pending) = &mut self.outgoing
         {
             let offer = &mut pending.offer;
-            if offer.started.elapsed() > wire::TIMEOUT {
-                self.outgoing = None;
+            if offer.expired() {
+                self.cancel_output();
+                self.local.instant_copy = false;
                 self.status("剪贴板发送超时");
             } else if offer.pump(&self.tx) {
                 let message = if offer.is_image() {
@@ -679,7 +948,20 @@ impl Session {
         }
     }
 
+    fn image_progress(&self) -> Option<ImageProgress> {
+        if let Some(image) = &self.incoming {
+            return image.percent().map(ImageProgress::Receiving);
+        }
+        self.outgoing
+            .as_ref()?
+            .offer
+            .percent()
+            .map(ImageProgress::Sending)
+    }
+
     fn process(&mut self) {
+        let mut displayed = None;
+        let mut refreshed = Instant::now();
         #[cfg(target_os = "linux")]
         let events = platform::changes();
         #[cfg(windows)]
@@ -699,12 +981,9 @@ impl Session {
                 break;
             }
             self.watch();
-            if self
-                .incoming
-                .as_ref()
-                .is_some_and(|i| i.started.elapsed() > wire::TIMEOUT)
-            {
-                self.incoming = None;
+            if self.incoming.as_ref().is_some_and(Incoming::expired) {
+                self.drop_input();
+                self.status("图片接收中断，请重新复制");
             }
             if self.echo.is_some_and(|(_, at)| at.elapsed() >= ECHO_WINDOW) {
                 self.echo = None;
@@ -730,14 +1009,22 @@ impl Session {
                 self.pump();
             }
             self.history.poll_save();
-            if self.history.dirty
-                && !self.events.is_full()
-                && self
-                    .events
-                    .try_send(Event::Recent(self.history.view()))
-                    .is_ok()
+            let progress = self.image_progress();
+            if displayed != progress
+                && (progress.is_none() || refreshed.elapsed() >= Duration::from_millis(150))
             {
-                self.history.dirty = false;
+                self.history.dirty = true;
+            }
+            if self.history.dirty && !self.events.is_full() {
+                let mut view = self.history.view();
+                view.peer_accepts = self.peer_accepts;
+                view.peer_images = self.peer_images;
+                view.image_progress = progress;
+                self.history.dirty = self.events.try_send(Event::Recent(view)).is_err();
+                if !self.history.dirty {
+                    displayed = progress;
+                    refreshed = Instant::now();
+                }
             }
             // Check controls and the current local sequence between chunks,
             // even when a fast transport can immediately accept another part.
@@ -750,7 +1037,9 @@ impl Session {
                     .is_some_and(|p| p.offer.ready_for_part(&self.tx))
             {
                 Duration::ZERO
-            } else if (self.outgoing.is_some() && self.incoming.is_none())
+            } else if (self.outgoing.as_ref().is_some_and(|p| !p.offer.waiting())
+                && self.incoming.is_none())
+                || self.flow.pending()
                 || self.policy_due
                 || self.request_due
             {
@@ -824,15 +1113,20 @@ pub fn run(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(wire::valid_id(&id), "本机剪贴板设备标识无效");
     let mut local = Local::baseline();
-    local.offered = !settings.recent.skip_apps.is_empty();
+    local.offered =
+        !settings.recent.skip_apps.is_empty() || REQUIRE_FRESH_COPY.load(Ordering::Relaxed);
     Session {
+        flow: ImageControl::default(),
+        presenting: false,
         history: History::new(profile, id.clone(), &settings.recent),
         settings,
         commands,
         events,
         tx: outgoing,
         policy_due: true,
+        queue_announced: false,
         request_due: false,
+        announced: None,
         peer_accepts: None,
         peer_images: false,
         peer_files: false,
@@ -855,11 +1149,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn private_recopy_replaces_pending_offer_and_cannot_be_pulled() {
-        let (_command, commands) = flume::bounded(1);
+    fn clearing_exclusions_keeps_the_current_copy_private() {
+        let mut local = Local::at(Some(10));
+        local.trigger = Some(Trigger::Switch);
+        local.reset(Some(11), true);
+        assert!(local.offered && local.trigger.is_none());
+        local.reset(Some(11), false);
+        assert!(local.offered);
+        local.reset(Some(12), false);
+        assert!(!local.offered);
+    }
+
+    fn session_with_pending_offer() -> (Session, Sender<Command>, Receiver<Value>) {
+        let (command, commands) = flume::bounded(1);
         let (events, _event) = flume::bounded(4);
         let (tx, network) = flume::bounded(4);
-        let mut session = Session {
+        let session = Session {
+            flow: ImageControl::default(),
+            presenting: false,
             settings: Settings {
                 enabled: true,
                 send: true,
@@ -874,7 +1181,9 @@ mod tests {
             events,
             tx,
             policy_due: false,
+            queue_announced: false,
             request_due: true,
+            announced: None,
             peer_accepts: Some(true),
             peer_images: true,
             peer_files: false,
@@ -900,6 +1209,260 @@ mod tests {
                 record: Some(Record::text("old", false, 1)),
             }),
         };
+        (session, command, network)
+    }
+
+    #[test]
+    fn race_delayed_response_to_latest_cannot_replace_a_new_local_copy() {
+        let (mut receiver, _cmd, _wire) = session_with_pending_offer();
+        let timestamp = now_ms() + 5000;
+        receiver
+            .wire(json!({"t":"clip.latest","kind":"text","ts":timestamp,"o":"ahead"}))
+            .unwrap();
+        let response = Origin::parse(&json!({"t":"clip","ts":timestamp,"o":"ahead"})).unwrap();
+        assert!(receiver.candidate(&response).is_some());
+        receiver.observe(Some(2));
+        assert!(receiver.candidate(&response).is_none());
+    }
+
+    #[test]
+    fn race_local_copy_follows_an_in_flight_image_even_with_clock_skew() {
+        let (mut receiver, _cmd, _wire) = session_with_pending_offer();
+        let mut sender = Latest::new("ahead".into());
+        let earlier = sender.copied(now_ms() + 5000);
+        receiver
+            .wire(json!({"t":"clip.image","id":"screenshot","ts":earlier.ts,
+            "o":earlier.o,"bytes":300_000,"parts":2}))
+            .unwrap();
+        receiver.observe(Some(2));
+        let text = receiver.local.stamp.clone();
+        assert!(receiver.incoming.is_none() && receiver.local.instant_copy);
+        assert!(
+            sender.accept(now_ms(), text, None),
+            "sender rejected the later text"
+        );
+    }
+
+    #[test]
+    fn race_failed_last_part_cannot_resurrect_a_bad_image_or_advance_the_clock() {
+        let (mut receiver, _cmd, _wire) = session_with_pending_offer();
+        receiver.flow.advertised = true;
+        let header = json!({"t":"clip.image","id":"failed","ts":5000,"o":"other",
+            "flow":1,"bytes":9,"parts":1});
+        receiver.wire(header.clone()).unwrap();
+        assert!(
+            receiver
+                .wire(json!({"t":"clip.image.part","id":"failed",
+            "i":0,"data":"AAAAAAAAAAAA"}))
+                .is_err()
+        );
+        assert_eq!(receiver.flow.reply.as_ref().unwrap()["stopped"], true);
+        receiver.wire(header).unwrap();
+        assert!(receiver.incoming.is_none());
+        let text = Origin::parse(&json!({"t":"clip","ts":4000,"o":"other"})).unwrap();
+        assert!(receiver.candidate(&text).is_some());
+    }
+
+    #[test]
+    fn race_late_header_cannot_replace_a_pending_ack() {
+        let (mut receiver, _cmd, _wire) = session_with_pending_offer();
+        receiver.flow.advertised = true;
+        let header = |id, ts| {
+            json!({"t":"clip.image","id":id,"ts":ts,"o":"other",
+            "flow":1,"bytes":131072,"parts":4})
+        };
+        receiver.wire(header("active", 200)).unwrap();
+        receiver
+            .wire(json!({"t":"clip.image.part","id":"active","i":0,
+            "data":base64_simd::STANDARD.encode_to_string(wire::test_prefix(32768))}))
+            .unwrap();
+        receiver.wire(header("stale", 100)).unwrap();
+        let reply = receiver.flow.reply.unwrap();
+        assert_eq!(reply["id"], "active");
+        assert_eq!(reply["count"], 1);
+    }
+
+    #[test]
+    fn race_presentation_anchor_cannot_hide_a_newer_local_copy() {
+        let (mut receiver, _cmd, _wire) = session_with_pending_offer();
+        receiver
+            .wire(json!({"t":"clip.image","id":"old","bytes":300_000,"parts":2}))
+            .unwrap();
+        receiver.presentation(true, Some(2));
+        assert!(receiver.incoming.is_none());
+        assert!(receiver.local.offered && receiver.local.trigger.is_none());
+        receiver.presentation(false, Some(2));
+        receiver.observe(Some(3));
+    }
+
+    #[test]
+    fn cancelled_copy_drops_partial_bytes_and_retries_control_under_load() {
+        let (mut sender, _a, wire) = session_with_pending_offer();
+        let (mut receiver, _b, replies) = session_with_pending_offer();
+        sender.request_due = false;
+        receiver.request_due = false;
+        receiver.outgoing = None;
+        receiver.policy_due = true;
+        receiver.pump();
+        sender.wire(replies.try_recv().unwrap()).unwrap();
+        sender.outgoing.as_mut().unwrap().offer = Outgoing::image(
+            (std::sync::Arc::new(wire::test_prefix(160 * 1024)), 10, 10),
+            Stamp {
+                ts: 1,
+                o: "other".into(),
+            },
+            sender.flow.peer_flow,
+        );
+        sender.pump();
+        let header = wire.try_recv().unwrap();
+        assert_eq!(header["flow"], 1);
+        receiver.wire(header).unwrap();
+        sender.pump();
+        receiver.wire(wire.try_recv().unwrap()).unwrap();
+        assert_eq!(receiver.incoming.as_ref().unwrap().png.len(), 32 * 1024);
+        receiver
+            .wire(json!({"t":"clip.image.cancel","id":"another"}))
+            .unwrap();
+        assert!(receiver.incoming.is_some());
+        for _ in 0..4 {
+            sender.tx.try_send(json!({"t":"file.chunk"})).unwrap();
+        }
+        sender.observe(Some(2));
+        sender.pump();
+        assert!(sender.outgoing.is_none() && sender.flow.pending());
+        wire.drain().for_each(drop);
+        sender.pump();
+        let cancel = wire.try_recv().unwrap();
+        assert_eq!(cancel["t"], "clip.image.cancel");
+        receiver.wire(cancel).unwrap();
+        assert!(receiver.incoming.is_none() && !receiver.flow.pending());
+        assert_eq!(receiver.local.sequence, Some(1));
+        assert!(receiver.history.view().entries.is_empty());
+    }
+
+    #[test]
+    fn local_copy_stops_remote_image_without_acking_more_chunks() {
+        let (mut session, _cmd, wire) = session_with_pending_offer();
+        session.flow.advertised = true;
+        session
+            .wire(json!({"t":"clip.image","flow":1,"id":"current","bytes":32769,"parts":2}))
+            .unwrap();
+        assert!(session.incoming.is_some());
+        session.observe(Some(2));
+        session.pump();
+        let ack = wire.try_recv().unwrap();
+        assert_eq!(ack["stopped"], true);
+        assert_eq!(ack["id"], "current");
+        session
+            .wire(json!({"t":"clip.image","flow":1,"id":"current","bytes":32769,"parts":2}))
+            .unwrap();
+        assert!(session.incoming.is_none());
+        session
+            .wire(json!({"t":"clip.image.part","id":"current","i":0,"data":"ignored"}))
+            .unwrap();
+        assert!(session.incoming.is_none());
+        assert_eq!(session.local.sequence, Some(2));
+    }
+
+    #[test]
+    fn presentation_hides_intermediate_copies_and_does_not_replay_after_resume() {
+        let (mut session, _cmd, wire) = session_with_pending_offer();
+        session.history.peer_history_only = true;
+        session.request_due = false;
+        session.presentation(true, Some(1));
+        session.observe(Some(2));
+        session.switch();
+        assert!(session.local.trigger.is_none() && session.outgoing.is_none());
+        session.send_to_history("explicit".into()).unwrap();
+        assert_eq!(wire.try_recv().unwrap()["t"], "clip.queue");
+        session.presentation(false, Some(2));
+        session.wire(json!({"t":"clip.request"})).unwrap();
+        session.switch();
+        assert!(session.local.trigger.is_none() && session.local.offered);
+        session.observe(Some(3));
+        assert!(session.local.instant_copy && session.local.trigger.is_some());
+    }
+
+    #[test]
+    fn selection_is_sent_in_click_order_only_to_a_history_only_recipient() {
+        let (mut session, _cmd, network) = session_with_pending_offer();
+        session
+            .history
+            .add(Record::text("first", false, 1), &session.settings.recent);
+        session
+            .history
+            .add(Record::text("second", false, 2), &session.settings.recent);
+        let entries = session.history.view().entries;
+        let ids = vec![entries[1].id, entries[0].id];
+        assert!(
+            session
+                .edit_recent(Action::SendSelection(ids.clone()))
+                .is_err()
+        );
+        session.history.peer_history_only = true;
+        session
+            .edit_recent(Action::SendSelection(ids.clone()))
+            .unwrap();
+        let message = network.try_recv().unwrap();
+        assert_eq!(message["t"], "clip.queue");
+        assert_eq!(
+            message["items"][0]["text"],
+            ["first", "second"].join(crate::recent::SEPARATOR)
+        );
+        session.history.remove(ids[0]).unwrap();
+        assert!(session.edit_recent(Action::SendSelection(ids)).is_err());
+        assert!(network.is_empty());
+        assert_eq!(session.local.sequence, Some(1));
+    }
+
+    #[test]
+    fn offline_text_requires_consent_and_never_replaces_a_live_copy() {
+        let (mut session, _cmd, network) = session_with_pending_offer();
+        let message =
+            json!({"t":"clip.queue","items":[{"text":"one","at":3},{"text":"two","at":4}]});
+        session.wire(message.clone()).unwrap();
+        assert!(session.history.view().entries.is_empty());
+        let mut cfg = session.settings.clone();
+        cfg.recent.receive_queue = true;
+        session.configure(cfg.clone());
+        session.wire(message.clone()).unwrap();
+        assert!(session.history.view().entries.is_empty());
+        session.pump();
+        let policy = network.try_recv().unwrap();
+        assert_eq!(policy["queue"], true);
+        assert_eq!(policy["queueHistoryOnly"], true);
+        assert_eq!(network.try_recv().unwrap()["t"], "clip.request");
+        assert_eq!(network.try_recv().unwrap()["text"], "old");
+        session.wire(message.clone()).unwrap();
+        let view = session.history.view();
+        assert_eq!(view.entries.len(), 3);
+        assert!(view.entries[0].temporary && view.entries[0].matches("two"));
+        assert!(session.history.pin(view.entries[0].id, true, 20).is_err());
+        assert_eq!(session.local.sequence, Some(1));
+        assert!(network.is_empty());
+        session
+            .wire(json!({"t":"clip.policy","queue":true,"accept":true}))
+            .unwrap();
+        assert!(session.send_to_history("test".into()).is_err());
+        session.wire(policy).unwrap();
+        session.send_to_history("test".into()).unwrap();
+        let sent = network.try_recv().unwrap();
+        assert_eq!(sent["t"], "clip.queue");
+        assert_eq!(sent["items"][0]["text"], "test");
+        cfg.recent.paused = true;
+        session.configure(cfg.clone());
+        session
+            .wire(json!({"t":"clip.queue","items":[{"text":"new"}]}))
+            .unwrap();
+        assert_eq!(session.history.view().entries.len(), 3);
+        cfg.recent.receive_queue = false;
+        session.configure(cfg);
+        assert_eq!(session.history.view().entries.len(), 1);
+    }
+
+    #[test]
+    fn private_recopy_replaces_pending_offer_and_cannot_be_pulled() {
+        let (mut session, _command, network) = session_with_pending_offer();
         session.history.add(
             Record::text("local-only", true, 2),
             &session.settings.recent,
