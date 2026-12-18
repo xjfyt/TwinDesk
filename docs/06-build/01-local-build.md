@@ -86,7 +86,9 @@ sh scripts/package-linux.sh
 | `ubuntu-24.04` | `x86_64-unknown-linux-gnu` | `TwinDesk-<version>-Linux-x64.tar.gz` |
 | `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | `TwinDesk-<version>-Linux-arm64.tar.gz` |
 
-同分支工作流串行，不取消正在运行的构建；连续推送时 GitHub 可用最新等待任务替换先前等待任务。每轮六个目标并行，按运行器、目标、工具链、构建配置与依赖隔离缓存。各自执行文档、格式、Clippy 检查和整个工作区的测试，再用 release 配置关闭 LTO 打包。Linux 另在隔离的 Xvfb 中运行剪贴板用例，覆盖长文本分片、图片、文件列表与私有标记。运行命令为 `xvfb-run -a env TWINDESK_TEST_XVFB=1 cargo test --release --locked -p twindesk-clipboard x11_selection_round_trip -- --ignored`。该用例会写入测试显示服务的剪贴板，只能用于独立测试环境。打包后还会解压，在 Xvfb 和独立 D-Bus 会话中运行 [check-linux.py](../../scripts/check-linux.py)，要求助手应答、GPUI 窗口可见。成功任务的 [Actions 产物](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)保留 14 天。
+同分支工作流串行，不取消正在运行的构建；连续推送时 GitHub 可用最新等待任务替换先前等待任务。每轮六个目标并行，按运行器、目标、工具链、构建配置与依赖隔离缓存。各自执行文档、格式、Clippy 检查和整个工作区的测试，再用 release 配置关闭 LTO 打包。Linux 另在隔离的 Xvfb 中运行剪贴板用例，覆盖长文本分片、图片、文件列表与私有标记。运行命令为 `xvfb-run -a env -u WAYLAND_DISPLAY TWINDESK_TEST_XVFB=1 cargo test --release --locked -p twindesk-clipboard x11_selection_round_trip -- --ignored`。该用例会写入测试显示服务的剪贴板，只能用于独立测试环境。打包后还会解压，在 Xvfb 和独立 D-Bus 会话中运行 [check-linux.py](../../scripts/check-linux.py)，要求助手应答、GPUI 窗口可见。成功任务的 [Actions 产物](https://github.com/xjfyt/TwinDesk-Rust/actions/workflows/desktop.yml)保留 14 天。
+
+原生 Wayland 用例需要自行创建独立测试会话，确认 `WAYLAND_DISPLAY` 指向隔离且支持数据控制协议的合成器，切勿在日常桌面直接执行。用例会覆盖测试剪贴板。可在该会话内运行 `env -u DISPLAY TWINDESK_TEST_WAYLAND=1 cargo test --locked -p twindesk-clipboard wayland_selection_round_trip -- --ignored`。该用例未列入自动构建。
 
 仅 `xjfyt/TwinDesk-Rust` 的 `rust` 分支自动发布。`desktop-beta.py` 用 Python 3.11+ 和 GitHub CLI 分页读取标签和发布记录。工作区版本指定系列和起始序号，CI 取该系列下一个 Beta 号，用 `TWINDESK_BUILD_VERSION` 统一各端窗口、包名和标签。本地默认使用 Cargo 版本。macOS 的短版本与构建号分别使用数字主版本和 Beta 序号，Windows 安装包数字版本使用四段。
 

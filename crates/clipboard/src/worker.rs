@@ -682,6 +682,10 @@ impl Session {
         while !self.commands.is_disconnected() && !self.tx.is_disconnected() {
             #[cfg(target_os = "linux")]
             if platform::sequence().is_none() {
+                // Release buffered image bytes and file references immediately.
+                self.incoming = None;
+                self.outgoing = None;
+                self.files = None;
                 self.status("系统剪贴板已断开，请重新连接设备");
                 let _ = self.tx.try_send(
                     json!({"t":"clip.policy","accept":false,"files":false,"images":false}),
