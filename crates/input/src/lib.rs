@@ -101,6 +101,9 @@ pub enum Command {
     },
     #[cfg(windows)]
     Biometric(professional::Biometric),
+    /// Only the local runtime can request this after verifying service ownership.
+    #[cfg(windows)]
+    RefreshService,
     Settings(Settings),
     Local(InputAction),
     Wire(Value),
@@ -121,8 +124,6 @@ pub enum Event {
     Mode(Mode),
     Controls(Controls),
     Status(String),
-    #[cfg(windows)]
-    Service(bool),
     #[cfg(windows)]
     Biometric(Value),
     DragStart(String, Vec<PathBuf>),
@@ -181,6 +182,10 @@ struct Worker {
     path: Option<PathBuf>,
     #[cfg(windows)]
     professional: bool,
+    #[cfg(windows)]
+    retry_service: Option<Instant>,
+    #[cfg(windows)]
+    service_attempts: u8,
     settings: Settings,
     events: Sender<Event>,
     outgoing: Sender<Value>,
@@ -325,6 +330,10 @@ impl Worker {
             path,
             #[cfg(windows)]
             professional,
+            #[cfg(windows)]
+            retry_service: None,
+            #[cfg(windows)]
+            service_attempts: 0,
             settings,
             events,
             outgoing,
@@ -406,6 +415,14 @@ impl Worker {
                         if !self.focus.active() =>
                     {
                         continue;
+                    }
+                    #[cfg(windows)]
+                    Command::RefreshService => {
+                        if !self.professional && self.path.is_some() {
+                            self.service_attempts = 0;
+                            self.retry_service = Some(Instant::now());
+                        }
+                        self.retry_service_if_idle()
                     }
                     #[cfg(windows)]
                     Command::Biometric(request) => {
@@ -658,12 +675,10 @@ impl Worker {
             {
                 if let Err(error) = helper.attach_service() {
                     self.stop();
-                    self.professional = false;
+                    self.defer_service();
                     self.policy()?;
                     self.apply(self.settings.clone())?;
-                    self.status(format!(
-                        "登录与 UAC 服务不可用，已退回普通模式：{error}。请检查服务后重新连接"
-                    ));
+                    self.status(format!("登录与 UAC 服务不可用，已退回普通模式：{error}"));
                     return Ok(());
                 }
                 self.status("正在连接 Windows 登录与 UAC 服务…");
@@ -747,6 +762,10 @@ impl Worker {
     fn tick(&mut self, commands: &Receiver<Command>) -> Result<()> {
         if !self.focus.active() {
             return Ok(());
+        }
+        #[cfg(windows)]
+        if self.retry_service.is_some() {
+            self.retry_service_if_idle()?;
         }
         self.tick_bluetooth()?;
         if self.direct.is_some() {
@@ -879,17 +898,16 @@ impl Worker {
                 self.keyboard_reply(&message)
             }
             None => {
-                let was_ready = self.ready();
+                let was_ready = self.helper.as_ref().is_some_and(|h| h.ready);
                 if let Some(helper) = &mut self.helper {
                     helper.reply(&message)?;
                 }
-                if !was_ready && self.ready() {
+                if !was_ready && self.helper.as_ref().is_some_and(|h| h.ready) {
                     self.restart_at = None;
                     self.restart_delay = RESTART_MIN;
                     self.policy()?;
                     #[cfg(windows)]
-                    if self.professional {
-                        self.notify(Event::Service(true));
+                    if self.helper.as_ref().is_some_and(|h| h.via_service) {
                         self.status("键鼠共享已就绪 · 登录与 UAC");
                         return Ok(());
                     }
@@ -936,10 +954,6 @@ impl Worker {
         {
             self.gamepad = None;
         }
-        #[cfg(windows)]
-        if self.professional {
-            self.notify(Event::Service(false));
-        }
         if self.route.is_some() {
             let _ = self.home(true, None);
         }
@@ -951,6 +965,45 @@ impl Worker {
         self.monitors.clear_local();
         self.portal_capable = false;
         let _ = self.reset_layout();
+    }
+
+    #[cfg(windows)]
+    fn defer_service(&mut self) {
+        self.professional = false;
+        // A service or its console agent can still be starting after setup.
+        // Limit retries per connection so a broken installation cannot keep
+        // interrupting a usable standard helper.
+        self.retry_service = [5, 20]
+            .get(self.service_attempts as usize)
+            .map(|&secs| Instant::now() + Duration::from_secs(secs));
+        self.service_attempts = self.service_attempts.saturating_add(1);
+    }
+
+    #[cfg(windows)]
+    fn retry_service_if_idle(&mut self) -> Result<()> {
+        if self.retry_service.is_none_or(|at| Instant::now() < at)
+            || self.path.is_none()
+            || !self.focus.active()
+            || !self.settings.active()
+            || self.route.is_some()
+            || self.emergency
+            || self.secure_desktop
+            || self.controls.locked
+            || self.direct.is_some()
+            || self.using_gamepad()
+            || self.controls.bluetooth != Bluetooth::Off
+            || self.incoming_drag.is_some()
+            || self.pending_edge.is_some()
+            || self.visiting
+        {
+            return Ok(());
+        }
+        self.retry_service = None;
+        // Fence any late replies from the previous ordinary helper.
+        self.stop();
+        self.professional = true;
+        self.policy()?;
+        self.apply(self.settings.clone())
     }
 
     fn schedule_restart(&mut self) {
@@ -981,10 +1034,10 @@ impl Worker {
         #[cfg(windows)]
         if fallback {
             // Start a fresh ordinary helper, never carry pending input into it.
-            self.professional = false;
+            self.defer_service();
             self.policy()?;
             self.apply(self.settings.clone())?;
-            self.status("登录与 UAC 服务不可用，已退回普通模式。请检查服务后重新连接");
+            self.status("登录与 UAC 服务不可用，已退回普通模式");
             return Ok(());
         }
         if self.focus.active() && self.path.is_some() && self.settings.active() {

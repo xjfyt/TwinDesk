@@ -7,6 +7,11 @@ use twindesk_core::crossing::Display;
 
 #[derive(Clone, Debug, Default)]
 pub struct Controls {
+    /// Confirmed by the current helper's configuration reply. This is
+    /// independent of service installation and network connectivity.
+    pub helper_ready: bool,
+    pub service_ready: bool,
+    pub emergency: bool,
     pub direct: super::DirectPad,
     pub pad_token: u128,
     pub pad_peer: bool,
@@ -71,6 +76,13 @@ impl Worker {
     pub(super) fn publish_controls(&self) {
         if self.path.is_some() {
             let mut view = self.controls.clone();
+            view.emergency = self.emergency;
+            view.helper_ready = !self.emergency && self.helper.as_ref().is_some_and(|h| h.ready);
+            #[cfg(windows)]
+            {
+                view.service_ready =
+                    view.helper_ready && self.helper.as_ref().is_some_and(|h| h.via_service);
+            }
             view.bluetooth_available =
                 self.can_bluetooth() && self.peer.ble_available && self.peer.linked;
             view.pad_peer = self.peer.direct_pad && self.ordinary_desktop();

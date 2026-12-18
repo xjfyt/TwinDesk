@@ -1015,7 +1015,11 @@ fn english(text: &str) -> Option<&'static str> {
         "静音" => "Mute",
         "音量不可用" => "Volume unavailable",
         "读取本机状态…" => "Reading status…",
-        "已连接 · 对方未开启状态共享" => "Connected · Peer status sharing is off",
+        "连接设置" => "Connection settings",
+        "已连接 · 对方已关闭状态共享" => "Connected · Peer status sharing is off",
+        "已连接 · 暂时无法读取对方状态" => {
+            "Connected · Peer status temporarily unavailable"
+        }
         "等待桌面响应 · 登录节点和旧版不支持" => {
             "Waiting for a compatible desktop"
         }
@@ -1083,7 +1087,30 @@ fn english(text: &str) -> Option<&'static str> {
         "请先选择接收文件夹，再开启文件接收" => "Choose a receive folder first",
         "关闭并移除服务" => "Remove service",
         "启用已登录模式" => "Enable after sign-in",
-        "已连接 Full KVM" => "Full KVM connected",
+        "已连接 · 登录与 UAC" => "Connected · Sign-in & UAC",
+        "已连接 · 普通模式" => "Connected · Standard",
+        "键鼠正由额外设备使用" => "Input is assigned to another device",
+        "已紧急停止，请关闭后重新开启共享" => {
+            "Emergency stop · Turn sharing off and back on"
+        }
+        "未开启键鼠共享或控制方向" => "Enable input sharing and a control direction",
+        "未安装键鼠助手" => "Input helper not installed",
+        "正在连接键鼠助手…" => "Connecting to the input helper…",
+        "启用需在本机批准。获准控制本机的配对电脑也能操作管理员提示。" => {
+            "Approve on this PC. A paired computer with control access can also respond to administrator prompts."
+        }
+        "普通键鼠可用。点击刷新可在键鼠回到本机后重试服务通道。" => {
+            "Standard input is available. Refresh to retry the service when control returns to this PC."
+        }
+        "更改模式会取消正在进行的配对。" => {
+            "Changing modes cancels pairing in progress."
+        }
+        "更改模式会暂时断开，完成后将尝试自动重连。" => {
+            "Changing modes temporarily disconnects the session. TwinDesk will try to reconnect afterwards."
+        }
+        "更改模式会断开连接。自动重连已关闭，请在完成后手动连接。" => {
+            "Changing modes disconnects the session. Auto-reconnect is off, so reconnect manually afterwards."
+        }
         "等待设备连接" => "Waiting for a device",
         "普通模式" => "Standard mode",
         "撤销登录屏幕授权" => "Revoke sign-in access",
@@ -1093,9 +1120,6 @@ fn english(text: &str) -> Option<&'static str> {
         "重启或注销后的登录屏幕" => "Sign-in screen after restart or sign-out",
         "本机配对设备" => "Paired device",
         "登录屏幕节点正在运行。" => "Sign-in node is running.",
-        "更改模式时会先断开当前连接或取消配对，再请求管理员授权；完成后重新连接即可使用所选模式。" => {
-            "Switching modes disconnects the current session or cancels pairing first, then asks for administrator approval. Reconnect afterwards to use the selected mode."
-        }
         "已连接 · 正在读取对方状态…" => "Connected · Reading peer status…",
         "请先刷新登录与 UAC 服务状态" => "Refresh Sign-in & UAC status first.",
         "断开连接超时，未更改服务，请重试" => {

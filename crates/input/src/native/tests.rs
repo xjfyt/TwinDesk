@@ -1354,3 +1354,54 @@ fn hotplug_during_transfer_cancels_capture_and_releases_active_visit() {
     assert!(d.native.drain().any(|m| m["cmd"] == "releaseAll"));
     assert!(d.wire.drain().any(|m| m["t"] == "kvm.release"));
 }
+
+#[cfg(windows)]
+#[test]
+fn service_path_needs_a_config_ack_and_disappears_on_stop() {
+    let mut d = desktop(true);
+    d.worker.path = Some("mock".into());
+    d.worker.professional = true;
+    let helper = d.worker.helper.as_mut().unwrap();
+    helper.ready = false;
+    helper.via_service = true;
+    let snapshot = |d: &Desktop| {
+        d.events
+            .drain()
+            .filter_map(|e| match e {
+                Event::Controls(c) => Some(c),
+                _ => None,
+            })
+            .last()
+            .unwrap()
+    };
+    d.worker.configure().unwrap();
+    d.worker.publish_controls();
+    let pending = snapshot(&d);
+    assert!(!pending.service_ready && !pending.helper_ready);
+    confirm_config(&mut d.worker, &d.native);
+    let active = snapshot(&d);
+    assert!(active.service_ready && active.helper_ready);
+    d.worker.stop();
+    let stopped = snapshot(&d);
+    assert!(!stopped.service_ready && !stopped.helper_ready);
+}
+
+#[cfg(windows)]
+#[test]
+fn service_retry_is_bounded_and_cannot_interrupt_control_or_emergency() {
+    let (mut d, _peer) = driving_pair();
+    d.worker.path = Some("mock".into());
+    for expected in [true, true, false] {
+        d.worker.defer_service();
+        assert_eq!(d.worker.retry_service.is_some(), expected);
+        assert!(!d.worker.professional);
+    }
+    d.worker.retry_service = Some(Instant::now());
+    d.worker.retry_service_if_idle().unwrap();
+    assert!(d.worker.route.is_some() && d.worker.helper.is_some());
+    d.worker
+        .native_message(json!({"event":"emergency"}))
+        .unwrap();
+    d.worker.retry_service_if_idle().unwrap();
+    assert!(d.worker.emergency && d.worker.helper.is_none() && !d.worker.professional);
+}

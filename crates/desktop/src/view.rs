@@ -120,6 +120,27 @@ const TABS: [(Page, &str, u32, u32, &str); 12] = [
     ),
 ];
 
+fn input_path(state: &twindesk_runtime::View) -> &'static str {
+    let p = &state.settings;
+    if state.peer.is_none() {
+        "等待设备连接"
+    } else if state.alternate_input {
+        "键鼠正由额外设备使用"
+    } else if state.controls.emergency {
+        "已紧急停止，请关闭后重新开启共享"
+    } else if !(p.mouse || p.keyboard && p.hotkey_switch == 2) || !(p.drive || p.driven) {
+        "未开启键鼠共享或控制方向"
+    } else if state.via_service {
+        "已连接 · 登录与 UAC"
+    } else if state.controls.helper_ready {
+        "已连接 · 普通模式"
+    } else if !state.helper_installed {
+        "未安装键鼠助手"
+    } else {
+        "正在连接键鼠助手…"
+    }
+}
+
 fn visible_page(page: Page) -> bool {
     match page {
         Page::Professional => cfg!(windows),
@@ -719,17 +740,7 @@ impl Desktop {
         } else {
             (ProOperation::Enable, "启用已登录模式")
         };
-        let route = if state.via_service {
-            "已连接 Full KVM"
-        } else if state.peer.is_none() {
-            "等待设备连接"
-        } else if !state.settings.mouse || !(state.settings.drive || state.settings.driven) {
-            "未开启鼠标共享或控制方向"
-        } else if pro.active {
-            "尚未接通服务，请检查状态后重连"
-        } else {
-            "普通模式"
-        };
+        let route = input_path(state);
         let refresh = button("pro-refresh", "刷新")
             .disabled(pro.busy || state.port == 0)
             .on_click(cx.listener(|app, _, _, cx| {
@@ -761,13 +772,29 @@ impl Desktop {
                 cx.listener(move |app, _, _, cx| app.submit(Command::Professional(node_op), cx)),
             );
         let mut body = stack()
-            .child(tr("使用另一台电脑的键鼠操作管理员窗口、UAC 提示和锁屏，或按 Ctrl+Alt+Del。"))
-            .child(rows(dark, [row(i18n::status(&pro.message)).child(refresh), row("当前键鼠通道").child(tr(route))]))
-            .child(note(tr("开启后，允许控制本机的已配对电脑也能确认管理员提示。启用和关闭都需要在本机获得管理员批准。"), true))
-            .child(rows(dark, [
-                row("登录与 UAC 服务").child(change),
-                row("重启或注销后的登录屏幕").child(node),
-            ]));
+            .child(tr(
+                "使用另一台电脑的键鼠操作管理员窗口、UAC 提示和锁屏，或按 Ctrl+Alt+Del。",
+            ))
+            .child(rows(
+                dark,
+                [
+                    row(i18n::status(&pro.message)).child(refresh),
+                    row("当前键鼠通道").child(tr(route)),
+                ],
+            ))
+            .when(!pro.enabled && pro.available && !pro.busy, |el| {
+                el.child(hint(
+                    dark,
+                    "启用需在本机批准。获准控制本机的配对电脑也能操作管理员提示。",
+                ))
+            })
+            .child(rows(
+                dark,
+                [
+                    row("登录与 UAC 服务").child(change),
+                    row("重启或注销后的登录屏幕").child(node),
+                ],
+            ));
         if pro.system {
             if let Some(peer) = &state.paired {
                 body = body.child(card(dark).child(row("本机配对设备").child(peer.name.clone())));
@@ -788,11 +815,27 @@ impl Desktop {
         } else if connected {
             body = body.child(hint(
                 dark,
-                "更改模式时会先断开当前连接或取消配对，再请求管理员授权；完成后重新连接即可使用所选模式。",
+                if state.code.is_some() {
+                    "更改模式会取消正在进行的配对。"
+                } else if state.settings.auto_reconnect {
+                    "更改模式会暂时断开，完成后将尝试自动重连。"
+                } else {
+                    "更改模式会断开连接。自动重连已关闭，请在完成后手动连接。"
+                },
             ));
         }
-        if !state.input.is_empty() {
-            body = body.child(i18n::status(&state.input));
+        // General input messages belong on the mouse/keyboard pages. A
+        // past blocked window does not describe the current service path.
+        if pro.active
+            && state.controls.helper_ready
+            && !state.via_service
+            && !state.alternate_input
+            && state.peer.is_some()
+        {
+            body = body.child(hint(
+                dark,
+                "普通键鼠可用。点击刷新可在键鼠回到本机后重试服务通道。",
+            ));
         }
         #[cfg(windows)]
         {
@@ -1101,5 +1144,25 @@ impl Render for Desktop {
             })
             .child(self.sidebar(dark, window, cx))
             .child(self.content(dark, window, cx))
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::input_path;
+    #[test]
+    fn input_path_does_not_confuse_a_running_service_with_a_connected_helper() {
+        let mut state = twindesk_runtime::View::default();
+        state.professional.active = true;
+        state.helper_installed = true;
+        assert_eq!(input_path(&state), "等待设备连接");
+        state.peer = Some("peer".into());
+        assert_eq!(input_path(&state), "正在连接键鼠助手…");
+        state.controls.helper_ready = true;
+        assert_eq!(input_path(&state), "已连接 · 普通模式");
+        state.via_service = true;
+        assert_eq!(input_path(&state), "已连接 · 登录与 UAC");
+        state.alternate_input = true;
+        assert_eq!(input_path(&state), "键鼠正由额外设备使用");
     }
 }

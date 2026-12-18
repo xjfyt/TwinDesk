@@ -237,7 +237,13 @@ impl State {
         Ok(())
     }
 
-    fn manage_service(&self, op: ProOperation, dir: PathBuf) {
+    fn manage_service(
+        &self,
+        op: ProOperation,
+        dir: PathBuf,
+        pause: Option<Sender<()>>,
+        refreshed: Sender<()>,
+    ) {
         let mut allowed = false;
         self.edit(|v| {
             if let Err(message) = Self::service_ready(v, op) {
@@ -262,6 +268,8 @@ impl State {
         if allowed {
             let bus = self.clone();
             thread::spawn(move || {
+                // Release the network even on staging failure or UAC dismissal.
+                let _pause = pause;
                 #[cfg(windows)]
                 let result = if matches!(op, ProOperation::EnableSystem) {
                     match link::stage_machine(&dir) {
@@ -293,6 +301,9 @@ impl State {
                     }
                     v.professional = result;
                 });
+                if matches!(op, ProOperation::Refresh) {
+                    let _ = refreshed.try_send(());
+                }
             });
         }
     }
@@ -546,7 +557,8 @@ fn supervise(
     let mut own_id = String::new();
     let mut current_peer: Option<String> = None;
     let mut generation = 0;
-    let mut pending_service = None::<(ProOperation, std::time::Instant)>;
+    let mut pending_service = None::<(ProOperation, std::time::Instant, Sender<()>)>;
+    let (refreshed, refresh_done) = flume::bounded(1);
     let mut code = None;
     let resume = twindesk_files::ResumeStore::load(&dir).unwrap_or_else(|_| {
         state.warn("无法载入上次文件传输，请检查配置目录");
@@ -557,6 +569,7 @@ fn supervise(
     enum Next {
         Ui(Command),
         Link(link::Event),
+        ServiceRefreshed,
         Dirty,
         Stop,
     }
@@ -564,8 +577,12 @@ fn supervise(
         let selector = flume::Selector::new()
             .recv(&commands, |r| r.map(Next::Ui).unwrap_or(Next::Stop))
             .recv(&rx, |r| r.map(Next::Link).unwrap_or(Next::Stop))
+            .recv(&refresh_done, |_| Next::ServiceRefreshed)
             .recv(&dirty, |_| Next::Dirty);
-        if pending_service.is_some_and(|(_, deadline)| std::time::Instant::now() >= deadline) {
+        if pending_service
+            .as_ref()
+            .is_some_and(|(_, deadline, _)| std::time::Instant::now() >= *deadline)
+        {
             pending_service = None;
             state.edit(|v| {
                 v.professional.busy = false;
@@ -574,7 +591,7 @@ fn supervise(
         }
         let deadline = flush
             .into_iter()
-            .chain(pending_service.map(|(_, at)| at))
+            .chain(pending_service.as_ref().map(|(_, at, _)| *at))
             .min();
         let next = if let Some(deadline) = deadline {
             if flush.is_some_and(|at| std::time::Instant::now() >= at) {
@@ -598,6 +615,13 @@ fn supervise(
         };
         match next {
             Next::Stop => break,
+            Next::ServiceRefreshed =>
+            {
+                #[cfg(windows)]
+                if let Some(a) = &active {
+                    let _ = a.send(active::Request::RefreshInput);
+                }
+            }
             Next::Dirty => {
                 flush.get_or_insert_with(|| {
                     std::time::Instant::now() + std::time::Duration::from_millis(650)
@@ -608,40 +632,29 @@ fn supervise(
                     state.warn("请在主连接修改设置或管理登录服务");
                 }
                 Command::Professional(op) => {
-                    let connected = {
-                        let v = state.view.lock().unwrap();
-                        v.peer.is_some() || v.code.is_some()
-                    };
-                    if !matches!(op, ProOperation::Refresh) && connected {
-                        // Switching service modes would disrupt a live input
-                        // channel. Close the session first, then continue with
-                        // the approved local setup once the link is idle.
+                    if !matches!(op, ProOperation::Refresh) {
+                        // The UI can be idle while a login is already in
+                        // progress. Wait for the actual worker to quiesce.
                         let ready = {
                             let v = state.view.lock().unwrap();
-                            State::service_ready(&v, op).map(|()| v.code.is_some())
+                            State::service_ready(&v, op)
                         };
-                        let cancel = match ready {
-                            Ok(cancel) => cancel,
-                            Err(message) => {
-                                if !message.is_empty() {
-                                    state.warn(message);
-                                }
-                                continue;
+                        if let Err(message) = ready {
+                            if !message.is_empty() {
+                                state.warn(message);
                             }
-                        };
+                            continue;
+                        }
                         state.edit(|v| {
                             v.professional.busy = true;
                             v.professional.message = "正在断开当前连接…".into();
                         });
-                        let closed = send(if cancel {
-                            link::Command::Cancel
-                        } else {
-                            link::Command::Disconnect
-                        });
-                        if closed {
+                        let (pause, until) = flume::bounded(0);
+                        if send(link::Command::Maintenance(until)) {
                             pending_service = Some((
                                 op,
                                 std::time::Instant::now() + std::time::Duration::from_secs(10),
+                                pause,
                             ));
                         } else {
                             state.edit(|v| {
@@ -650,7 +663,7 @@ fn supervise(
                             });
                         }
                     } else {
-                        state.manage_service(op, dir.clone());
+                        state.manage_service(op, dir.clone(), None, refreshed.clone());
                     }
                 }
                 Command::ClearHistory => {
@@ -903,9 +916,9 @@ fn supervise(
                     outgoing,
                     incoming,
                 } => {
-                    if state.view.lock().unwrap().professional.busy {
-                        send(link::Command::Disconnect);
-                        state.warn("正在管理登录与 UAC 服务，请稍后重新连接");
+                    if pending_service.is_some() {
+                        // Maintenance is already queued. Sending Disconnect
+                        // here would cancel the subsequent automatic recovery.
                         continue;
                     }
                     active.take();
@@ -973,15 +986,25 @@ fn supervise(
                         v.reset_session();
                         v.connection = text;
                     });
-                    if let Some((op, _)) = pending_service.take() {
+                }
+                link::Event::MaintenanceReady(until) => {
+                    if !until.is_disconnected()
+                        && let Some((op, _, pause)) = pending_service.take()
+                    {
                         state.edit(|v| v.professional.busy = false);
-                        state.manage_service(op, dir.clone());
+                        state.manage_service(op, dir.clone(), Some(pause), refreshed.clone());
                     }
                 }
             },
         }
     }
     drop(rx);
+    // Discovery still holds another command sender during shutdown. Signal
+    // the network before dropping business channels so a host can send 1012.
+    let _ = control.send_timeout(
+        link::Command::Shutdown,
+        std::time::Duration::from_millis(100),
+    );
     drop(control);
     drop(refresh);
     drop(active);

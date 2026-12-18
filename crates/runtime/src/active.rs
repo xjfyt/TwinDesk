@@ -32,6 +32,8 @@ pub(super) struct Session {
 }
 
 pub(super) enum Request {
+    #[cfg(windows)]
+    RefreshInput,
     Save(Box<Preferences>, Option<files::ResumeEpoch>),
     Act(Action, Option<files::ResumeEpoch>),
 }
@@ -122,6 +124,18 @@ struct Router {
     drag_ids: HashMap<String, HashSet<String>>,
     settings: Preferences,
     mode: Mode,
+}
+
+#[cfg(windows)]
+fn service_allowed(state: &State) -> bool {
+    let view = state.view.lock().unwrap();
+    let pro = &view.professional;
+    pro.available
+        && pro.enabled
+        && pro.active
+        && !pro.busy
+        && std::env::var_os("TWINDESK_HELPER").is_none()
+        && std::env::var_os("TWINDESK_PROFILE").is_none()
 }
 
 impl Router {
@@ -260,15 +274,31 @@ impl Router {
                     self.mode = mode;
                     self.drag.push(drag::Command::Mode(mode))?;
                     self.media.push(media::Command::Mode(mode))?;
-                    state.edit(|v| v.mode = mode);
+                    state.edit(|v| {
+                        v.mode = mode;
+                        if mode != Mode::Home {
+                            v.input.clear();
+                        }
+                    });
                 }
             }
             input::Event::Status(text) => state.edit(|v| v.input = text),
-            input::Event::Controls(controls) => state.edit(|v| v.controls = controls),
-            #[cfg(windows)]
-            input::Event::Service(on) => {
-                state.edit(|v| v.via_service = on);
-                if let Some(tx) = &self.unlock {
+            input::Event::Controls(controls) => {
+                // Publish the path and control capabilities in one snapshot.
+                #[cfg(windows)]
+                let on = controls.service_ready;
+                #[cfg(windows)]
+                let mut changed = false;
+                state.edit(|v| {
+                    #[cfg(windows)]
+                    {
+                        changed = v.via_service != on;
+                        v.via_service = on;
+                    }
+                    v.controls = controls;
+                });
+                #[cfg(windows)]
+                if changed && let Some(tx) = &self.unlock {
                     let _ = tx.try_send(unlock::Request::Service(on));
                 }
             }
@@ -476,16 +506,7 @@ fn serve(
     thread::scope(|scope| {
         let input = worker(scope, 256, |cmd, e| {
             #[cfg(windows)]
-            let professional = {
-                let view = state.view.lock().unwrap();
-                let pro = &view.professional;
-                pro.available
-                    && pro.enabled
-                    && pro.active
-                    && !pro.busy
-                    && std::env::var_os("TWINDESK_HELPER").is_none()
-                    && std::env::var_os("TWINDESK_PROFILE").is_none()
-            };
+            let professional = service_allowed(state);
             input::run_with_focus(
                 settings::helper(),
                 #[cfg(windows)]
@@ -634,6 +655,18 @@ fn serve(
                 }
                 Next::Failed => anyhow::bail!("共享服务退出"),
                 Next::Wire(m) => router.wire(m)?,
+                #[cfg(windows)]
+                Next::Request(Request::RefreshInput) => {
+                    if service_allowed(state)
+                        && router
+                            .input
+                            .cmd
+                            .try_send(input::Command::RefreshService)
+                            .is_err()
+                    {
+                        state.warn("键鼠通道繁忙，请稍后刷新");
+                    }
+                }
                 Next::Request(Request::Save(p, epoch)) => {
                     let changed = p.input() != router.settings.input()
                         || p.companion_side != router.settings.companion_side;
