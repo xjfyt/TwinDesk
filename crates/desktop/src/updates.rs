@@ -1,4 +1,6 @@
-//! Local Beta checks and opt-in downloads. No install or launch operation.
+//! Local Beta checks, verified downloads and explicit Windows installer handoff.
+#[cfg(windows)]
+mod install;
 mod release;
 mod transfer;
 
@@ -35,7 +37,7 @@ enum Job {
 
 enum Outcome {
     Checked(Catalog),
-    Downloaded(PathBuf),
+    Downloaded((PathBuf, String)),
 }
 
 enum Event {
@@ -63,7 +65,8 @@ pub(super) struct Updates {
     schedule: Option<Task<()>>,
     running: Option<Running>,
     catalog: Option<Catalog>,
-    downloaded: Option<PathBuf>,
+    downloaded: Option<(PathBuf, String)>,
+    installing: bool,
     message: Option<(&'static str, Option<Job>)>,
     stopping: bool,
 }
@@ -138,11 +141,15 @@ impl Desktop {
     }
 
     fn start_update(&mut self, job: Job, cx: &mut Context<Self>) {
-        if self.updates.stopping || self.updates.running.is_some() {
+        if self.updates.stopping || self.updates.installing || self.updates.running.is_some() {
             return;
         }
         if matches!(job, Job::Check { .. }) {
             self.updates.catalog = None;
+        } else {
+            // A failed replacement download must not leave an older package
+            // wired to the install button.
+            self.updates.downloaded = None;
         }
         self.updates.message = None;
         let (stop, cancel) = oneshot::channel();
@@ -201,7 +208,7 @@ impl Desktop {
     pub(super) fn updates(&self, dark: bool, _window: &mut Window, cx: &mut Context<Self>) -> Div {
         let updates = &self.updates;
         let english = self.state.settings.language == 1;
-        let busy = updates.running.is_some();
+        let busy = updates.running.is_some() || updates.installing;
         let hint = |label: &'static str| {
             div()
                 .text_size(px(12.))
@@ -316,7 +323,7 @@ impl Desktop {
             }
             versions = versions.child(notice);
         }
-        if let Some(path) = updates.downloaded.clone() {
+        if let Some((path, _)) = updates.downloaded.clone() {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             versions = versions.child(
                 row(if english {
@@ -331,9 +338,42 @@ impl Desktop {
                         .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path))),
                 ),
             );
+            #[cfg(windows)]
+            {
+                let pro = &self.state.professional;
+                if pro.enabled || pro.system || pro.active || pro.node_running {
+                    versions = versions.child(
+                        row("升级前需关闭登录服务").child(
+                            Button::new("install-service")
+                                .small()
+                                .label(tr("登录与 UAC"))
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.page = super::Page::Professional;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+                } else if self.install_blocked() {
+                    versions = versions.child(row("请先断开连接并关闭额外文件连接"));
+                } else {
+                    versions = versions.child(
+                        row("确认来源后启动安装向导").child(
+                            Button::new("install-package")
+                                .small()
+                                .disabled(busy)
+                                .label(tr(if updates.installing {
+                                    "正在校验…"
+                                } else {
+                                    "安装并退出"
+                                }))
+                                .on_click(cx.listener(|app, _, _, cx| app.install_package(cx))),
+                        ),
+                    );
+                }
+            }
         }
         let install = if cfg!(windows) {
-            "升级或回退前，先在「登录与 UAC」关闭并移除已启用的服务，再退出 TwinDesk，手动运行所选版本的安装包。"
+            "安装向导启动后 TwinDesk 将退出。安装结束时可重新启动。需要回退时请下载上一个版本并安装。"
         } else if cfg!(target_os = "linux") {
             "退出 TwinDesk，将所选版本的 tar.gz 解压到新目录，运行其中的 TwinDesk/TwinDesk。请保留 helpers 子目录。"
         } else {
@@ -347,7 +387,7 @@ impl Desktop {
                 Button::new("beta-releases").small().label(tr("查看 GitHub 发布记录"))
                     .on_click(cx.listener(|_, _, _, cx| cx.open_url(RELEASES))),
             )))
-            .child(hint("当前安装包未经发行签名和公证。SHA-256 仅核对文件完整性，请确认来源后手动安装。"))
+            .child(hint("当前安装包未经发行签名和公证。SHA-256 仅核对文件完整性，请确认来源后再安装。"))
             .child(hint(install))
     }
 }

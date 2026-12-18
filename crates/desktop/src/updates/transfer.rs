@@ -174,19 +174,21 @@ async fn download(
     tls: &TlsConnector,
     package: &Package,
     events: &flume::Sender<Event>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, String)> {
     let dir = dirs::download_dir()
         .filter(|p| p.is_absolute())
         .ok_or(DISK)?
         .join("TwinDesk");
     fs::create_dir_all(&dir).map_err(|_| DISK)?;
     let path = dir.join(&package.name);
-    if path.try_exists().map_err(|_| DISK)? {
-        return Err(EXISTS);
-    }
     let base = format!("{RELEASES}/download/v{}", package.version);
     let sums = metadata(tls, &format!("{base}/{SUMS}"), MAX_SUMS).await?;
     let expected = package.checksum(&sums)?;
+    if path.try_exists().map_err(|_| DISK)? {
+        let mut file = fs::File::open(&path).map_err(|_| EXISTS)?;
+        verify(&mut file, package.size, &expected).map_err(|_| EXISTS)?;
+        return Ok((path, expected));
+    }
     let mut pending = Pending::new(&dir)?;
     let mut last = Instant::now();
     fetch(
@@ -205,7 +207,22 @@ async fn download(
     .await?;
     // Let a pending cancellation win before publishing a verified file.
     tokio::task::yield_now().await;
-    pending.finish(path, package.size, &expected)
+    Ok((pending.finish(path, package.size, &expected)?, expected))
+}
+
+pub(super) fn verify(file: &mut fs::File, size: u64, expected: &str) -> Result<()> {
+    let fail = "安装包已改变，请重新下载";
+    let meta = file.metadata().map_err(|_| fail)?;
+    if !meta.is_file() || meta.len() != size {
+        return Err(fail);
+    }
+    let mut sha = Sha256::new();
+    if std::io::copy(file, &mut sha).map_err(|_| fail)? != size
+        || format!("{:x}", sha.finalize()) != expected
+    {
+        return Err(fail);
+    }
+    Ok(())
 }
 
 async fn execute(job: Job, events: &flume::Sender<Event>) -> Result<Outcome> {

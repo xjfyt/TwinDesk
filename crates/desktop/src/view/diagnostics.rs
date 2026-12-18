@@ -16,7 +16,12 @@ fn system_settings(id: &'static str, url: &'static str) -> Button {
 }
 
 impl Desktop {
-    pub(super) fn diagnostics(&self, dark: bool, _: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn diagnostics(
+        &self,
+        dark: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let v = &self.state;
         let english = v.settings.language == 1;
         let mut body = stack();
@@ -168,6 +173,10 @@ impl Desktop {
         if let Some(error) = &v.discovery_error {
             network = network.child(note(error.clone(), true).mb(px(12.)));
         }
+        #[cfg(windows)]
+        if let Some(process) = process_metrics(dark, _window, cx) {
+            body = body.child(titled("桌面进程", process));
+        }
         let mut metrics = card(dark);
         if v.peer.is_none() {
             metrics = metrics.child(row("连接后显示"));
@@ -248,4 +257,94 @@ impl Desktop {
         body.child(titled("网络", network))
             .child(titled("连接诊断", metrics))
     }
+}
+
+#[cfg(windows)]
+fn process_metrics(dark: bool, window: &mut Window, cx: &mut Context<Desktop>) -> Option<Div> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+    // Collect only while this page is in the foreground. Cache the readings
+    // across redraws and report CPU as a percentage of one logical core.
+    struct Sample {
+        at: Instant,
+        ticks: u64,
+        cpu: String,
+        memory: usize,
+        peak: usize,
+    }
+    if !window.is_window_active() {
+        return None;
+    }
+    let cache = window.use_keyed_state("process-sample", cx, |_, _| None::<Sample>);
+    if cache
+        .read(cx)
+        .as_ref()
+        .is_none_or(|s| s.at.elapsed() >= Duration::from_secs(1))
+    {
+        let (mut created, mut end, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let mut mem = PROCESS_MEMORY_COUNTERS::default();
+        let at = Instant::now();
+        // SAFETY: pseudo-handle for this process only, fixed-size output buffers.
+        unsafe {
+            let handle = GetCurrentProcess();
+            if GetProcessTimes(handle, &mut created, &mut end, &mut kernel, &mut user) == 0
+                || K32GetProcessMemoryInfo(
+                    handle,
+                    &mut mem,
+                    size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ) == 0
+            {
+                return None;
+            }
+        }
+        let ticks = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
+        let ticks = ticks(kernel) + ticks(user);
+        let cpu = cache.read(cx).as_ref().map_or_else(
+            || "—".to_string(),
+            |s| {
+                let rate = ticks.saturating_sub(s.ticks) as f64
+                    / (at.duration_since(s.at).as_secs_f64() * 100_000.);
+                format!("{rate:.1}%")
+            },
+        );
+        cache.update(cx, |s, _| {
+            *s = Some(Sample {
+                at,
+                ticks,
+                cpu,
+                memory: mem.WorkingSetSize,
+                peak: mem.PeakWorkingSetSize,
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1010))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.page == Page::Diagnostics {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    let s = cache.read(cx).as_ref()?;
+    Some(rows(
+        dark,
+        [
+            row("CPU（单核为 100%）").child(s.cpu.clone()),
+            row("当前工作集").child(transfer_size(s.memory as u64)),
+            row("峰值工作集").child(transfer_size(s.peak as u64)),
+        ],
+    ))
 }
