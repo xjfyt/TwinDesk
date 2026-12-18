@@ -46,7 +46,24 @@ jobs:
           set -euo pipefail
           export JAVA_HOME="$JAVA_HOME_21_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
-          ./gradlew --no-daemon assembleStandardRelease assembleFullRelease
+          tasks=(assembleStandardRelease assembleFullRelease)
+          if ! ./gradlew --no-daemon "${tasks[@]}" 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then
+            # Retry only dependency resolution, never mask a compiler or packaging failure.
+            grep -Eq 'Plugin .* was not found|Could not (resolve|download|GET|HEAD|find)' "$RUNNER_TEMP/gradle.log" || exit 1
+            echo "::warning::Retrying dependency resolution with Google's Maven Central mirror"
+            cat > "$RUNNER_TEMP/mirror.gradle" <<'EOF'
+          settingsEvaluated { s ->
+              [s.pluginManagement.repositories, s.dependencyResolutionManagement.repositories].each { repos ->
+                  repos.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                      if (repo.url.host == 'repo.maven.apache.org') {
+                          repo.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+                      }
+                  }
+              }
+          }
+          EOF
+            ./gradlew --no-daemon --info --init-script "$RUNNER_TEMP/mirror.gradle" "${tasks[@]}"
+          fi
           tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           for flavor in standard full; do
             apk="app/build/outputs/apk/$flavor/release/app-$flavor-release.apk"
