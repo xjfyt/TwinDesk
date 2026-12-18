@@ -4,29 +4,53 @@ use std::{
     sync::Weak,
     time::{SystemTime, UNIX_EPOCH},
 };
-use twindesk_runtime::recent::{Action as Recent, Entry, Settings};
+use twindesk_runtime::recent::{
+    Action as Recent, Entry, ImageProgress, MAX_SELECTION, MAX_TEXT_BYTES, SEPARATOR, Settings,
+};
 
-// Cursor blinks and transfer progress also repaint this view. Only scan the
-// full text again when the query or the worker's immutable snapshot changes.
-struct Matches {
-    source: Weak<[Entry]>,
-    query: String,
-    indices: Vec<usize>,
+mod search;
+use search::Matches;
+
+#[derive(Clone, Copy, Default)]
+struct Filters {
+    pictures: Option<bool>,
+    received: Option<bool>,
+    pinned: bool,
 }
 
-impl Matches {
-    fn new(entries: &Arc<[Entry]>, query: String) -> Self {
-        let indices = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| entry.matches(&query).then_some(i))
-            .collect();
-        Self {
-            source: Arc::downgrade(entries),
-            query,
-            indices,
-        }
+impl Filters {
+    fn accepts(self, entry: &Entry) -> bool {
+        (!self.pinned || entry.pinned)
+            && self.pictures.is_none_or(|v| v == entry.thumbnail.is_some())
+            && self.received.is_none_or(|v| v == entry.received)
     }
+}
+
+type Selection = Entity<Option<Vec<u64>>>;
+
+fn filter_group(
+    id: &'static str,
+    labels: [&'static str; 3],
+    field: fn(&mut Filters) -> &mut Option<bool>,
+    filters: &Entity<Filters>,
+    dark: bool,
+    cx: &App,
+) -> Div {
+    let mut current = *filters.read(cx);
+    let active = *field(&mut current);
+    let mut group = segments(dark);
+    for (i, value) in [None, Some(false), Some(true)].into_iter().enumerate() {
+        let filters = filters.clone();
+        group = group.child(segment((id, i), labels[i], active == value, dark).on_click(
+            move |_, _, cx| {
+                filters.update(cx, |f, cx| {
+                    *field(f) = value;
+                    cx.notify();
+                });
+            },
+        ));
+    }
+    group
 }
 
 fn caption(entry: &Entry) -> String {
@@ -35,7 +59,13 @@ fn caption(entry: &Entry) -> String {
         .unwrap_or_default();
     let minutes = now.as_secs().saturating_sub(entry.at_ms / 1000) / 60;
     let age = i18n::age(minutes * 60);
-    let direction = tr(if entry.received { "接收" } else { "发送" });
+    let direction = tr(if entry.temporary {
+        "临时接收"
+    } else if entry.received {
+        "接收"
+    } else {
+        "发送"
+    });
     let size = match entry.bytes {
         n @ 0..1024 => format!("{n} B"),
         n @ 1024..1_048_576 => format!("{} KB", n.div_ceil(1024)),
@@ -44,9 +74,30 @@ fn caption(entry: &Entry) -> String {
     format!("{direction} · {age} · {size}")
 }
 
+// Reuse the small, sanitized thumbnail. Hovering must never fetch the full
+// clipboard image, trigger a copy, or keep an evicted item alive.
+struct PicturePreview {
+    image: Weak<Image>,
+    dark: bool,
+}
+
+impl Render for PicturePreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().when_some(self.image.upgrade(), |el, image| {
+            el.p(px(6.))
+                .rounded(px(10.))
+                .shadow_md()
+                .bg(rgb(if self.dark { 0x27272a } else { 0xffffff }))
+                .child(img(image).size(px(96.)).object_fit(ObjectFit::Contain))
+        })
+    }
+}
+
 fn recent_row(
     entry: &Entry,
+    offset: usize,
     quick: bool,
+    selecting: Option<Selection>,
     dark: bool,
     window: &mut Window,
     cx: &mut Context<Desktop>,
@@ -62,18 +113,27 @@ fn recent_row(
         .rounded(px(6.))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0x80808019)))
-        .on_click(
-            cx.listener(move |app, _, _, cx| app.action(Action::Recent(Recent::Copy(id)), cx)),
-        )
         .when_some(entry.thumbnail.as_ref(), |el, png| {
             let image = window.use_keyed_state(("recent-thumbnail", id as usize), cx, |_, _| {
                 Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()))
             });
+            let preview = Arc::downgrade(image.read(cx));
             el.child(
-                img(image.read(cx).clone())
-                    .size(px(42.))
+                div()
+                    .id(("recent-picture", id as usize))
                     .flex_none()
-                    .object_fit(ObjectFit::Contain),
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| PicturePreview {
+                            image: preview.clone(),
+                            dark,
+                        })
+                        .into()
+                    })
+                    .child(
+                        img(image.read(cx).clone())
+                            .size(px(42.))
+                            .object_fit(ObjectFit::Contain),
+                    ),
             )
         })
         .child(
@@ -84,13 +144,46 @@ fn recent_row(
                 .child(div().truncate().child(if entry.thumbnail.is_some() {
                     entry.preview.replacen("图片 · ", tr("图片 · "), 1)
                 } else {
-                    entry.preview.to_string()
+                    entry.excerpt(offset)
                 }))
                 .child(hint(dark, caption(entry)).truncate()),
         );
+    if let Some(selection) = selecting {
+        let ids = selection.read(cx).as_deref().unwrap_or_default();
+        let position = ids.iter().position(|&v| v == id);
+        let full = ids.len() == MAX_SELECTION && position.is_none();
+        let rank = position.map_or_else(|| "+".to_owned(), |i| (i + 1).to_string());
+        return line().child(
+            copy.when(full, |row| row.opacity(0.45).cursor_default())
+                .child(
+                    div()
+                        .w(px(28.))
+                        .text_center()
+                        .rounded(px(6.))
+                        .when(position.is_some(), |n| {
+                            n.bg(rgb(ACCENT)).text_color(rgb(0xffffff))
+                        })
+                        .child(rank),
+                )
+                .on_click(move |_, _, cx| {
+                    selection.update(cx, |selected, cx| {
+                        if let Some(ids) = selected {
+                            if let Some(index) = ids.iter().position(|&v| v == id) {
+                                ids.remove(index);
+                            } else if ids.len() < MAX_SELECTION {
+                                ids.push(id);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }),
+        );
+    }
     line()
         .gap(px(6.))
-        .child(copy)
+        .child(copy.on_click(
+            cx.listener(move |app, _, _, cx| app.action(Action::Recent(Recent::Copy(id)), cx)),
+        ))
         .when(quick && cfg!(windows), |r| {
             #[cfg(windows)]
             let r = r.child(
@@ -112,6 +205,9 @@ fn recent_row(
                 ("recent-pin", id as usize),
                 if pinned { "取消收藏" } else { "收藏" },
             )
+            .when(entry.temporary, |b| {
+                b.disabled(true).tooltip(tr("临时接收的文字不能收藏"))
+            })
             .when(pinned, |b| b.text_color(rgb(ACCENT)))
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.action(Action::Recent(Recent::Pin(id, !pinned)), cx)
@@ -134,42 +230,206 @@ impl Desktop {
         let search = window.use_keyed_state(("recent-search", session), cx, |window, cx| {
             InputState::new(window, cx).placeholder(tr("搜索最近记录"))
         });
-        let pinned = window.use_keyed_state(("recent-pins", session), cx, |_, _| false);
-        let only_pins = *pinned.read(cx);
+        let filters =
+            window.use_keyed_state(("recent-filters", session), cx, |_, _| Filters::default());
+        let selection: Selection =
+            window.use_keyed_state(("recent-selection", session), cx, |_, _| None);
+        let active = *filters.read(cx);
         let query = search.read(cx).value().trim().to_lowercase();
-        let matches = window.use_keyed_state(("recent-hits", session), cx, |_, _| {
-            Matches::new(&recent.entries, query.clone())
-        });
-        let indices = matches.update(cx, |hits, _| {
-            if hits.query != query || !hits.source.ptr_eq(&Arc::downgrade(&recent.entries)) {
-                *hits = Matches::new(&recent.entries, query);
-            }
-            hits.indices.clone()
-        });
-        let filter = segment("only-pins", "仅收藏", only_pins, dark).on_click(move |_, _, cx| {
-            pinned.update(cx, |value, cx| {
-                *value = !*value;
-                cx.notify();
-            })
-        });
-        let clear = button("recent-clear", "清空")
-            .disabled(recent.entries.iter().all(|r| r.pinned))
-            .tooltip(tr("清空所有未收藏的记录"))
-            .on_click(cx.listener(|app, _, _, cx| app.action(Action::Recent(Recent::Clear), cx)));
-        let mut group = card(dark)
-            .child(
-                line()
-                    .child(
-                        div().min_w_0().flex_1().child(
-                            Input::new(&search)
-                                .small()
-                                .cleanable(true)
-                                .aria_label(tr("搜索最近记录")),
+        let matches =
+            window.use_keyed_state(("recent-hits", session), cx, |_, _| Matches::default());
+        let (indices, searching) =
+            matches.update(cx, |hits, cx| hits.lookup(&recent.entries, query, cx));
+        let choosing = selection.read(cx).is_some();
+        let can_send = self.state.peer.is_some()
+            && self.state.settings.clipboard
+            && self.state.settings.send_clip
+            && recent.peer_history_only;
+        let visible = indices
+            .iter()
+            .map(|&(i, offset)| (&recent.entries[i], offset))
+            .filter(|(entry, _)| active.accepts(entry) && (!choosing || entry.thumbnail.is_none()));
+        let mut group = card(dark);
+        if let Some(ids) = selection.read(cx) {
+            // Keep the current search and filters fixed until the selection
+            // is closed. Never merge an entry the user can no longer see.
+            let selected = visible.clone().filter(|(e, _)| ids.contains(&e.id));
+            let temporary = selected.clone().any(|(e, _)| e.temporary);
+            let bytes = selected.clone().map(|(e, _)| e.bytes).sum::<usize>()
+                + ids.len().saturating_sub(1) * SEPARATOR.len();
+            let error = if searching {
+                None
+            } else if selected.count() != ids.len() {
+                Some("所选记录已变化，请取消后重新选择")
+            } else if bytes > MAX_TEXT_BYTES {
+                Some("合并后超过 256 KiB，请减少所选文本")
+            } else {
+                None
+            };
+            let ids = ids.clone();
+            let send_ids = ids.clone();
+            let cancel = selection.clone();
+            group = group
+                .child(
+                    line()
+                        .flex_wrap()
+                        .child(div().flex_1().child(format!(
+                            "{} {}/{}",
+                            tr("已选"),
+                            ids.len(),
+                            MAX_SELECTION
+                        )))
+                        .child(
+                            button("recent-merge-cancel", "取消").on_click(move |_, _, cx| {
+                                cancel.update(cx, |v, cx| {
+                                    *v = None;
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            primary("recent-merge", "合并复制")
+                                .disabled(searching || ids.len() < 2 || error.is_some())
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.action(Action::Recent(Recent::Merge(ids.clone())), cx);
+                                })),
                         ),
+                )
+                .child(if let Some(message) = error {
+                    note(message, true).mb(px(8.))
+                } else {
+                    hint(dark, "合并复制按点选顺序换行，仅复制到本机。").pb(px(8.))
+                });
+            if let Some(name) = &self.state.peer
+                && can_send
+            {
+                let epoch = self.state.session;
+                let current_selection = selection.clone();
+                let disabled = searching
+                    || error.is_some()
+                    || temporary
+                    || send_ids.is_empty()
+                    || self.saving
+                    || self.state.mode != Mode::Home
+                    || self.state.alternate_input
+                    || bytes > p.max_kb.min(256) * 1024;
+                let detail = if temporary {
+                    "临时接收的文字不能转发"
+                } else if bytes > p.max_kb.min(256) * 1024 {
+                    "所选文字超过发送上限，请减少选择"
+                } else {
+                    "按点选顺序发至对方最近记录，不改写双方剪贴板。"
+                };
+                group = group.child(divider(dark)).child(
+                    line()
+                        .child(literal_details(dark, name.clone(), tr(detail)))
+                        .child(
+                            button("recent-send-selection", "发送所选文字")
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    let current = app.runtime.snapshot();
+                                    if current.session == epoch
+                                        && app.state.session == epoch
+                                        && current.peer.is_some()
+                                        && current.recent.peer_history_only
+                                        && current.mode == Mode::Home
+                                        && !current.alternate_input
+                                        && current_selection.read(cx).as_ref() == Some(&send_ids)
+                                        && !app.saving
+                                        && !disabled
+                                    {
+                                        app.action(
+                                            Action::Recent(Recent::SendSelection(send_ids.clone())),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        ),
+                );
+            }
+        } else {
+            let pins = filters.clone();
+            let pinned =
+                segment("only-pins", "仅收藏", active.pinned, dark).on_click(move |_, _, cx| {
+                    pins.update(cx, |value, cx| {
+                        value.pinned = !value.pinned;
+                        cx.notify();
+                    })
+                });
+            let clear = button("recent-clear", "清空")
+                .disabled(searching || recent.entries.iter().all(|r| r.pinned))
+                .tooltip(tr("清空所有未收藏的记录"))
+                .on_click(
+                    cx.listener(|app, _, _, cx| app.action(Action::Recent(Recent::Clear), cx)),
+                );
+            let select = selection.clone();
+            let can_select = visible
+                .clone()
+                .filter(|(e, _)| e.thumbnail.is_none())
+                .nth(if can_send { 0 } else { 1 })
+                .is_some();
+            group = group
+                .child(
+                    line()
+                        .child(
+                            div().min_w_0().flex_1().child(
+                                Input::new(&search)
+                                    .small()
+                                    .cleanable(true)
+                                    .aria_label(tr("搜索最近记录")),
+                            ),
+                        )
+                        .when(!searching && !recent.entries.is_empty(), |line| {
+                            line.child(hint(
+                                dark,
+                                format!("{} / {}", visible.clone().count(), recent.entries.len()),
+                            ))
+                        })
+                        .child(pinned)
+                        .child(clear),
+                )
+                .when(!recent.entries.is_empty(), |group| {
+                    group.child(
+                        line()
+                            .pt(px(0.))
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .child(filter_group(
+                                "recent-kind",
+                                ["全部", "文本", "图片"],
+                                |f| &mut f.pictures,
+                                &filters,
+                                dark,
+                                cx,
+                            ))
+                            .child(filter_group(
+                                "recent-direction",
+                                ["双向", "已发送", "已接收"],
+                                |f| &mut f.received,
+                                &filters,
+                                dark,
+                                cx,
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                button("recent-select", "多选文本")
+                                    .disabled(!can_select || searching)
+                                    .tooltip(tr(if can_send {
+                                        "选择 1 至 20 条发送，或 2 至 20 条合并复制"
+                                    } else {
+                                        "请选择 2 至 20 条文本"
+                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        select.update(cx, |v, cx| {
+                                            *v = Some(Vec::new());
+                                            cx.notify();
+                                        })
+                                    }),
+                            ),
                     )
-                    .child(filter)
-                    .child(clear),
-            )
+                });
+        }
+        group = group
             .when_some(recent.warning, |el, warning| {
                 el.child(note(warning, true).mb(px(8.)))
             })
@@ -178,6 +438,8 @@ impl Desktop {
             });
         let empty = if self.state.peer.is_none() {
             "连接后可查看最近记录。"
+        } else if searching {
+            "正在搜索最近记录…"
         } else if !recent.entries.is_empty() {
             "没有匹配的记录。"
         } else if p.size == 0 {
@@ -189,15 +451,13 @@ impl Desktop {
         };
         let mut list = div().v_flex().w_full().max_h(px(302.));
         let mut count = 0;
-        for entry in indices
-            .into_iter()
-            .map(|i| &recent.entries[i])
-            .filter(|entry| !only_pins || entry.pinned)
-        {
+        for (entry, offset) in visible {
             count += 1;
             list = list.child(divider(dark)).child(recent_row(
                 entry,
+                offset,
                 self.quick_history && self.state.mode == Mode::Home,
+                choosing.then(|| selection.clone()),
                 dark,
                 window,
                 cx,
@@ -208,13 +468,36 @@ impl Desktop {
         } else {
             group = group
                 .child(list.overflow_y_scrollbar().id(("recent-list", session)))
-                .child(hint(dark, "点按记录仅复制到本机。清空时保留收藏。").py(px(8.)));
+                .when(!choosing, |group| {
+                    group.child(hint(dark, "点按记录仅复制到本机。清空时保留收藏。").py(px(8.)))
+                });
         }
         group
     }
 
     fn clip_privacy(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = &self.state.settings.recent;
+        let epoch = self.state.session;
+        let receive_queue = Switch::new("receive-queue")
+            .accessibility_label(tr("接收离线文字"))
+            .color(rgb(ACCENT))
+            .checked(p.receive_queue)
+            .disabled(
+                self.saving
+                    || self.state.port == 0
+                    || self.state.mode != Mode::Home
+                    || self.state.alternate_input,
+            )
+            .on_click(cx.listener(move |app, on: &bool, _, cx| {
+                let current = app.runtime.snapshot();
+                if current.session == epoch
+                    && app.state.session == epoch
+                    && current.mode == Mode::Home
+                    && !current.alternate_input
+                {
+                    app.save(|p| p.recent.receive_queue = *on, cx);
+                }
+            }));
         let apps = window.use_keyed_state("clip-skip-apps", cx, |window, cx| {
             InputState::new(window, cx)
                 .default_value(p.skip_apps.join(", "))
@@ -277,7 +560,7 @@ impl Desktop {
                     "仅保留在内存中，断开连接后清除。"
                 },
             ))
-            .child(self.switch("加密保存最近记录", |p| &mut p.recent.save, cx));
+            .child(self.switch("加密保存最近记录", flag!(recent.save), cx));
         rows(
             dark,
             [
@@ -305,8 +588,23 @@ impl Desktop {
                 ),
                 line()
                     .child(details(dark, "暂停记录", "继续同步，暂停期间不添加记录。"))
-                    .child(self.switch("暂停记录", |p| &mut p.recent.paused, cx)),
-                self.toggle("重复复制时移至顶部", |p| &mut p.recent.to_top, cx),
+                    .child(self.switch("暂停记录", flag!(recent.paused), cx)),
+                line()
+                    .child(details(
+                        dark,
+                        "接收离线文字",
+                        if !self.state.settings.clipboard
+                            || !self.state.settings.receive_clip
+                            || p.paused
+                            || p.size == 0
+                        {
+                            "需开启剪贴板接收和最近记录，并取消暂停。"
+                        } else {
+                            "仅加到本次连接的最近记录，不写入剪贴板。关闭后清除临时记录。"
+                        },
+                    ))
+                    .child(receive_queue),
+                self.toggle("重复复制时移至顶部", flag!(recent.to_top), cx),
                 if cfg!(target_os = "linux") {
                     line().child(hint(dark, "仅保留在内存中，断开连接后清除。"))
                 } else {
@@ -338,12 +636,12 @@ impl Desktop {
             .child(self.sharing_direction(
                 dark,
                 true,
-                self.toggle("共享本机剪贴板", |p| &mut p.send_clip, cx),
+                self.toggle("共享本机剪贴板", flag!(send_clip), cx),
             ))
             .child(self.sharing_direction(
                 dark,
                 false,
-                self.toggle("接收对方的剪贴板", |p| &mut p.receive_clip, cx),
+                self.toggle("接收对方的剪贴板", flag!(receive_clip), cx),
             ));
         let options = rows(
             dark,
@@ -354,7 +652,7 @@ impl Desktop {
                         "优先使用原生 Wayland 剪贴板，不支持时尝试 X11。",
                     ))
                 } else {
-                    self.toggle("Ctrl+Alt+H 打开最近记录", |p| &mut p.history_shortcut, cx)
+                    self.toggle("Ctrl+Alt+H 打开最近记录", flag!(history_shortcut), cx)
                 },
                 self.choices(
                     dark,
@@ -366,22 +664,75 @@ impl Desktop {
                 ),
                 line()
                     .child(details(dark, "同步图片", "包括截图，单张最多 10 MB。"))
-                    .child(self.switch("同步图片", |p| &mut p.pictures, cx)),
+                    .child(self.switch("同步图片", flag!(pictures), cx)),
             ],
         );
-        let status = if !p.clipboard {
+        let transfer;
+        let status: &str = if !p.clipboard {
             "请先开启右上角的共享剪贴板。"
         } else if self.state.peer.is_none() {
             "连接后即可共享剪贴板。"
+        } else if let Some(progress) = self.state.recent.image_progress {
+            let (label, percent) = match progress {
+                ImageProgress::Sending(n) => ("正在发送图片", n),
+                ImageProgress::Receiving(n) => ("正在接收图片", n),
+            };
+            transfer = format!("{} · {percent}%", tr(label));
+            &transfer
         } else {
             &self.state.clipboard
         };
+        let peer_note = if p.clipboard && p.send_clip && self.state.peer.is_some() {
+            match self.state.recent.peer_accepts {
+                None => Some("等待对方确认剪贴板接收设置。"),
+                Some(false) => Some("对方未开启剪贴板接收。请在对方设备开启接收。"),
+                Some(true) if p.pictures && !self.state.recent.peer_images => {
+                    Some("对方暂不接收图片，仍可发送文字。")
+                }
+                Some(true) => None,
+            }
+        } else {
+            None
+        };
+        let epoch = self.state.session;
+        let editable = self.state.peer.is_some()
+            && p.clipboard
+            && self.state.mode == Mode::Home
+            && !self.state.alternate_input;
+        let submit = |history_only: bool| {
+            cx.listener(move |app, _: &ClickEvent, _, cx| {
+                let current = app.runtime.snapshot();
+                if epoch != app.state.session
+                    || current.session != epoch
+                    || current.peer.is_none()
+                    || !current.settings.clipboard
+                    || current.mode != Mode::Home
+                    || current.alternate_input
+                    || (history_only
+                        && (!current.settings.send_clip || !current.recent.peer_history_only))
+                {
+                    return;
+                }
+                let text = app.draft.read(cx).value();
+                if text.is_empty() || text.len() > MAX_TEXT_BYTES || text.contains('\0') {
+                    app.message = "请输入有效文字，最多 256 KiB".into();
+                    cx.notify();
+                    return;
+                }
+                let action = if history_only {
+                    Action::Recent(Recent::SendText(text.to_string()))
+                } else {
+                    Action::Copy(text.to_string())
+                };
+                app.action(action, cx);
+            })
+        };
         let copy = primary("copy", "写入本机剪贴板")
-            .disabled(self.state.peer.is_none() || !p.clipboard)
-            .on_click(cx.listener(|app, _, _, cx| {
-                let text = app.draft.read(cx).value().to_string();
-                app.action(Action::Copy(text), cx);
-            }));
+            .disabled(!editable)
+            .on_click(submit(false));
+        let send = button("recent-send", "发送至对方最近记录")
+            .disabled(!editable || !p.send_clip || !self.state.recent.peer_history_only)
+            .on_click(submit(true));
         let editor = card(dark)
             .pt(px(12.))
             .child(
@@ -389,12 +740,50 @@ impl Desktop {
                     .aria_label(tr("要复制的文本"))
                     .h(px(80.)),
             )
-            .child(line().justify_end().child(copy));
+            .child(
+                line()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(hint(dark, "写入后将按剪贴板设置同步。")),
+                    )
+                    .child(button("clear-editor", "清空输入").on_click(cx.listener(
+                        |app, _, window, cx| {
+                            app.draft
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        },
+                    )))
+                    .child(copy),
+            )
+            .child(divider(dark))
+            .child(
+                line()
+                    .flex_wrap()
+                    .child(details(
+                        dark,
+                        "发送上方文字",
+                        if !p.send_clip {
+                            "请先开启共享本机剪贴板。"
+                        } else if self.state.recent.peer_history_only {
+                            "仅供本次连接查看，不写入双方剪贴板。"
+                        } else {
+                            "需对方使用支持临时记录的版本并开启「接收离线文字」。"
+                        },
+                    ))
+                    .child(send),
+            )
+            .when_some(self.state.recent.send_notice, |el, msg| {
+                el.child(hint(dark, msg).pb(px(8.)))
+            });
+
         stack()
             .when(!status.is_empty(), |el| {
                 el.child(note(i18n::label(status.to_owned()), !p.clipboard))
             })
             .child(directions)
+            .when_some(peer_note, |el, message| el.child(note(message, false)))
             .child(titled("选项", options))
             .when_some(
                 self.shortcuts.error.filter(|_| p.history_shortcut),
@@ -403,5 +792,6 @@ impl Desktop {
             .child(titled("最近", self.recent_items(dark, window, cx)))
             .child(titled("隐私与记录", self.clip_privacy(dark, window, cx)))
             .child(titled("复制文本", editor))
+            .child(self.text_outbox(dark, cx))
     }
 }

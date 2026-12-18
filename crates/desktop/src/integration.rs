@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod history;
 mod inbox;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+mod linux;
 mod paste;
 #[cfg(target_os = "macos")]
 #[path = "integration/macos.rs"]
@@ -49,6 +51,9 @@ mod platform {
     pub fn paste(_: Target, _: Vec<PathBuf>) -> Result<(), &'static str> {
         Err("本平台不支持系统粘贴")
     }
+    #[cfg(target_os = "linux")]
+    pub(super) use super::linux::registration;
+    #[cfg(not(target_os = "linux"))]
     pub fn registration(_: Option<bool>) -> std::io::Result<bool> {
         Err(std::io::Error::other("本平台不支持系统分享"))
     }
@@ -121,7 +126,8 @@ struct Selection {
 }
 
 impl Integration {
-    pub(super) fn new(cx: &mut Context<Desktop>) -> Self {
+    pub(super) fn new(window: &Window, cx: &mut Context<Desktop>) -> Self {
+        let main_window = window.window_handle();
         let (tx, rx) = flume::bounded(1);
         let (events, updates) = flume::bounded(2);
         let worker = std::thread::Builder::new()
@@ -143,7 +149,7 @@ impl Integration {
                                 if integration.pending.is_some() {
                                     app.message = "请先处理上一次系统分享，再重新选择文件".into();
                                 } else {
-                                    app.review_selection(paths, cx);
+                                    app.review_selection(main_window, paths, cx);
                                 }
                             }
                             _ => return,
@@ -170,11 +176,24 @@ impl Integration {
     }
 }
 
+fn local(view: &View) -> bool {
+    view.mode == Mode::Home && !view.alternate_input && view.code.is_none() && view.port != 0
+}
+
 fn ready(view: &View) -> bool {
-    view.mode == Mode::Home
-        && view.peer.is_some()
-        && view.settings.send_files
-        && view.code.is_none()
+    local(view) && view.peer.is_some() && view.settings.send_files
+}
+
+fn fits_shelf(shelf: &[PathBuf], paths: &[PathBuf]) -> bool {
+    if paths.len() > 64 {
+        return false;
+    }
+    shelf
+        .iter()
+        .chain(paths)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        <= 64
 }
 
 impl Desktop {
@@ -186,33 +205,42 @@ impl Desktop {
     ) -> Div {
         let integration = &self.integration;
         let english = self.state.settings.language == 1;
-        let (label, help) = match (cfg!(windows), english) {
-            (true, false) => (
-                "资源管理器右键和「发送到」",
-                "右键单个项目，或多选后使用「发送到 → TwinDesk」。Windows 11 请先点「显示更多选项」。",
-            ),
-            (true, true) => (
-                "Explorer and Send to",
-                "Right-click one item, or use Send to → TwinDesk for multiple items. On Windows 11 choose Show more options first.",
-            ),
-            (false, false) => (
-                "Finder 快速操作与系统服务",
-                "选中文件或文件夹，在「快速操作」或「服务」中点「使用 TwinDesk 发送」。每次发送前需在本机确认。",
-            ),
-            (false, true) => (
-                "Finder Quick Actions and Services",
-                "Choose 使用 TwinDesk 发送 in Quick Actions or Services. Review each selection on this Mac before sending.",
-            ),
+        let (label, help) = if cfg!(target_os = "linux") {
+            (
+                tr("文件管理器发送菜单"),
+                tr(
+                    "在 Nautilus 的「脚本」中选 Send with TwinDesk，或在 Thunar 中使用「发送到」。只处理本机路径，发送前需确认。",
+                ),
+            )
+        } else {
+            match (cfg!(windows), english) {
+                (true, false) => (
+                    "资源管理器右键和「发送到」",
+                    "右键单个项目，或多选后使用「发送到 → TwinDesk」。Windows 11 请先点「显示更多选项」。",
+                ),
+                (true, true) => (
+                    "Explorer and Send to",
+                    "Right-click one item, or use Send to → TwinDesk for multiple items. On Windows 11 choose Show more options first.",
+                ),
+                (false, false) => (
+                    "Finder 快速操作与系统服务",
+                    "选中文件或文件夹，在「快速操作」或「服务」中点「使用 TwinDesk 发送」。每次发送前需在本机确认。",
+                ),
+                (false, true) => (
+                    "Finder Quick Actions and Services",
+                    "Choose 使用 TwinDesk 发送 in Quick Actions or Services. Review each selection on this Mac before sending.",
+                ),
+            }
         };
         let toggle = Switch::new("shell-integration")
             .accessibility_label(label)
             .color(rgb(0x0a84ff))
             .checked(integration.enabled)
-            .disabled(integration.busy || self.state.mode != Mode::Home || self.state.port == 0)
+            .disabled(integration.busy || !local(&self.state))
             .on_click(cx.listener(|app, enabled: &bool, _, cx| {
                 let integration = &mut app.integration;
                 if !integration.busy
-                    && app.runtime.snapshot().mode == Mode::Home
+                    && local(&app.runtime.snapshot())
                     && integration.changes.try_send(*enabled).is_ok()
                 {
                     integration.busy = true;
@@ -224,15 +252,21 @@ impl Desktop {
             .child(row(label).child(toggle))
             .child(div().text_size(px(12.)).pb(px(10.)).child(help));
         if let Some(error) = &integration.error {
-            body = body.child(div().pb(px(10.)).child(error.clone()));
+            body = body.child(div().pb(px(10.)).child(crate::i18n::label(error.clone())));
         }
-        self.app_paste_row(body, cx)
+        if cfg!(target_os = "linux") {
+            body
+        } else {
+            self.app_paste_row(body, cx)
+        }
     }
 
-    fn review_selection(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(handle) = cx.windows().first().copied() else {
-            return;
-        };
+    fn review_selection(
+        &mut self,
+        handle: AnyWindowHandle,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let received = Instant::now();
         self.integration.pending = Some(Selection { paths, received });
         self.page = Page::Files;
@@ -288,14 +322,24 @@ impl Desktop {
             cx.notify();
             return false;
         }
-        if !ready(&self.state) {
+        if !local(&self.state) {
+            return true;
+        }
+        // Offline selections can be reviewed immediately without binding them
+        // to a future connection. Large batches still wait for a live peer.
+        let stage = !ready(&self.state);
+        if stage && !fits_shelf(&self.shelf, &request.paths) {
             return true;
         }
         let epoch = self.state.session;
-        let peer = self.state.peer.as_deref().unwrap();
+        let peer = self.state.peer.as_deref().unwrap_or_default();
         let count = request.paths.len();
         let en = self.state.settings.language == 1;
-        let title = if en {
+        let title = if stage && en {
+            format!("Add {count} item(s) to the file shelf?")
+        } else if stage {
+            format!("将 {count} 项加入文件暂存架？")
+        } else if en {
             format!("Send {count} item(s) to {peer}?")
         } else {
             format!("向「{peer}」发送 {count} 项？")
@@ -313,7 +357,9 @@ impl Desktop {
                     .confirm()
                     .title(title.clone())
                     .keyboard(false)
-                    .description(if en {
+                    .description(if stage {
+                        tr("当前无法直接发送。仅在本机暂存路径，连接后请在「文件共享」选择设备并手动发送。")
+                    } else if en {
                         "Check the full paths. Folders include their contents."
                     } else {
                         "请核对完整路径。选择文件夹将发送其中的文件。"
@@ -344,7 +390,7 @@ impl Desktop {
                         })
                         .h(px(30. * count.min(6) as f32)),
                     )
-                    .ok_text(tr("发送"))
+                    .ok_text(tr(if stage { "加入文件暂存架" } else { "发送" }))
                     .cancel_text(tr("取消"))
                     .on_close(move |_, _, cx| {
                         let _ = cancel.update(cx, |app, cx| {
@@ -354,7 +400,7 @@ impl Desktop {
                     })
                     .on_ok(move |_, _, cx| {
                         let _ =
-                            send.update(cx, |app, cx| app.confirm_selection(received, epoch, cx));
+                            send.update(cx, |app, cx| app.confirm_selection(received, (!stage).then_some(epoch), cx));
                         true
                     })
             }))
@@ -385,22 +431,40 @@ impl Desktop {
         false
     }
 
-    fn confirm_selection(&mut self, received: Instant, epoch: u64, cx: &mut Context<Self>) {
+    fn confirm_selection(
+        &mut self,
+        received: Instant,
+        send_epoch: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(request) = self.integration.pending.take_if(|s| s.received == received) else {
             return;
         };
         let current = self.runtime.snapshot();
         if received.elapsed() >= REVIEW_TIME
             || !self.integration.enabled
-            || !ready(&self.state)
-            || !ready(&current)
-            || self.state.session != epoch
-            || current.session != epoch
+            || !local(&self.state)
+            || !local(&current)
+            || send_epoch.is_some_and(|epoch| {
+                !ready(&self.state)
+                    || !ready(&current)
+                    || self.state.session != epoch
+                    || current.session != epoch
+            })
         {
             self.message = "请求过期或连接已改变，请重新选择文件".into();
             cx.notify();
             return;
         }
-        self.send(request.paths, cx);
+        if send_epoch.is_some() {
+            self.send(request.paths, cx);
+        } else if fits_shelf(&self.shelf, &request.paths) {
+            self.add_shelf(request.paths, cx);
+            self.message = "已放入本机暂存架，尚未发送".into();
+            cx.notify();
+        } else {
+            self.message = "暂存架最多放入 64 项".into();
+            cx.notify();
+        }
     }
 }

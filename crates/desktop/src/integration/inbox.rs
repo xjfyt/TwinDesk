@@ -115,9 +115,35 @@ pub(super) fn arguments() -> Option<Vec<u8>> {
     if args.next()? != "--send-files" {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    let mut args = args.peekable();
+    #[cfg(target_os = "linux")]
+    if args.next_if(|arg| arg == "--from-folder").is_some() {
+        // Nautilus supplies relative names. Resolve them in the launching
+        // process before forwarding to an instance with a different cwd.
+        return encode(args, Some(&env::current_dir().ok()?));
+    }
+    encode(args, None)
+}
+
+fn encode(paths: impl Iterator<Item = std::ffi::OsString>, base: Option<&Path>) -> Option<Vec<u8>> {
     let mut data = Vec::new();
-    for path in args {
-        data.extend_from_slice(path.to_str()?.as_bytes());
+    for path in paths {
+        if path.is_empty() {
+            return None;
+        }
+        let path = match base {
+            Some(dir) if Path::new(&path).is_relative() => {
+                Path::new(&path).file_name()?;
+                dir.join(path)
+            }
+            _ => PathBuf::from(path),
+        };
+        let bytes = path.to_str()?.as_bytes();
+        if data.len() + bytes.len() >= MAX_BYTES {
+            return None;
+        }
+        data.extend_from_slice(bytes);
         data.push(0);
     }
     decode(&data)?;
@@ -247,6 +273,21 @@ pub(super) fn initial() -> Option<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_only_explicit_file_manager_selections() {
+        let folder = Path::new("/home/test");
+        let names = || ["-a ' b", "/other"].into_iter().map(Into::into);
+        assert!(encode(names(), None).is_none());
+        assert_eq!(
+            decode(&encode(names(), Some(folder)).unwrap()).unwrap(),
+            [folder.join("-a ' b"), PathBuf::from("/other")]
+        );
+        for name in ["../bad", ".", "", "//remote/share", "a\nb"] {
+            assert!(encode(std::iter::once(name.into()), Some(folder)).is_none());
+        }
+    }
 
     #[test]
     fn cold_start_replay_and_busy_slot() {

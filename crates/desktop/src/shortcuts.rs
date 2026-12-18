@@ -483,8 +483,8 @@ mod tests {
             ..View::default()
         };
         assert!(Bindings::for_view(&view).history.is_none());
-        view.settings.history_shortcut = true;
-        view.settings.clipboard = true;
+        std::sync::Arc::make_mut(&mut view.settings).history_shortcut = true;
+        std::sync::Arc::make_mut(&mut view.settings).clipboard = true;
         let bindings = Bindings::for_view(&view);
         assert_eq!(bindings.history, parse("Control+Alt+H"));
         assert!(bindings.copy.is_none() && bindings.paste.is_none());
@@ -499,7 +499,7 @@ mod tests {
             session: 7,
             ..View::default()
         };
-        let p = &mut view.settings;
+        let p = std::sync::Arc::make_mut(&mut view.settings);
         p.file_shortcuts = true;
         p.clipboard = true;
         p.receive_files = true;
@@ -513,14 +513,14 @@ mod tests {
             with_offer.paste.as_ref().unwrap().0,
             parse("Control+Alt+V").unwrap()
         );
-        view.settings.paste_shortcut = "Shift+Command+K".into();
+        std::sync::Arc::make_mut(&mut view.settings).paste_shortcut = "Shift+Command+K".into();
         assert!(Bindings::for_view(&view) != with_offer);
-        view.settings.send_clip = false;
+        std::sync::Arc::make_mut(&mut view.settings).send_clip = false;
         assert!(Bindings::for_view(&view).copy.is_none());
         view.mode = Mode::Driving;
         assert!(Bindings::for_view(&view) == Bindings::default());
         view.mode = Mode::Home;
-        view.settings.paste_shortcut = "Shift+Alt+B".into();
+        std::sync::Arc::make_mut(&mut view.settings).paste_shortcut = "Shift+Alt+B".into();
         assert!(Bindings::for_view(&view).invalid);
     }
 }

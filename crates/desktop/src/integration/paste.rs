@@ -152,7 +152,7 @@ impl Desktop {
             cx.notify();
             return;
         };
-        let directory = view.settings.directory;
+        let directory = view.settings.directory.clone();
         let task = cx.background_executor().spawn(async move {
             let root = destination(&directory);
             (root, directory)
