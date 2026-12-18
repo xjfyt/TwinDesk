@@ -7464,7 +7464,9 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "flume 0.11.1",
+ "httparse",
  "libc",
+ "percent-encoding",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7479,6 +7481,8 @@ name = "twindesk-input"
 version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "core-graphics 0.25.0",
  "flume 0.11.1",
  "hex",
@@ -7503,6 +7507,7 @@ dependencies = [
  "dirs 7.0.0",
  "flume 0.11.1",
  "hostname",
+ "image",
  "serde",
  "serde_json",
  "tempfile",
@@ -7512,6 +7517,8 @@ dependencies = [
  "twindesk-files",
  "twindesk-input",
  "twindesk-session",
+ "url",
+ "uuid",
  "zeroize",
 ]
 
