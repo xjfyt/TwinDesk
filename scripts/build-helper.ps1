@@ -52,7 +52,7 @@ try {
     } else {
         'https://github.com/InukaAsith/TwinDesk.git'
     }
-    $paths = @('/LICENSE', '/windows-helper/src/', '/windows/fullkvm/service/', '/windows/fullkvm/unlock/')
+    $paths = @('/LICENSE', '/windows-helper/src/', '/windows-helper/pad/', '/windows/fullkvm/service/', '/windows/fullkvm/unlock/')
     $SourceRoot = Join-Path $work 'src'
     [void][IO.Directory]::CreateDirectory($SourceRoot)
     Invoke-SourceGit init -q
@@ -118,9 +118,29 @@ try {
         '/r:System.ServiceProcess.dll', '/r:System.Web.Extensions.dll', '/r:System.Core.dll', '/r:System.Security.dll'
     )
     $provider = 'windows\fullkvm\bin\TwinDeskUnlock.dll'
+    $pad = 'helpers\twindesk-pad.exe'
+    $padLicense = 'helpers\ViGEmClient-LICENSE.txt'
+    $padSrc = Join-Path $SourceRoot 'windows-helper\pad'
+    Copy-Item -LiteralPath "$padSrc\vigem\LICENSE" -Destination (Join-Path $work $padLicense)
+    # Signal readiness only after ViGEmBus creates the local virtual device.
+    # Build the client from the pinned sources. Never fetch or install a driver.
+    $padCpp = Join-Path $padSrc 'pad.cpp'
+    $source = [IO.File]::ReadAllText($padCpp)
+    $marker = 'HANDLE in = GetStdHandle(STD_INPUT_HANDLE);'
+    if (!$source.Contains($marker)) { throw 'Unexpected gamepad client source.' }
+    [IO.File]::WriteAllText($padCpp, $source.Replace($marker, 'puts("ready"); fflush(stdout); ' + $marker))
     $env:TD_VCVARS = $tools.VcVars
     $env:TD_PLATFORM = $tools.Platform
     $env:TD_SDK = $tools.SdkVersion
+    Push-Location $padSrc
+    try {
+        & cmd.exe /d /c 'call "%TD_VCVARS%" %TD_PLATFORM% %TD_SDK% && cl /nologo /O2 /EHsc /MT /W3 /std:c++17 /DUNICODE /D_UNICODE /Ivigem\include pad.cpp vigem\src\ViGEmClient.cpp /link /OUT:twindesk-pad.exe setupapi.lib'
+        if ($LASTEXITCODE -ne 0) { throw "Cannot build the $($tools.Arch) gamepad client." }
+        Assert-NativeMachine (Resolve-Path 'twindesk-pad.exe').ProviderPath $tools.Arch
+        Move-Item -LiteralPath 'twindesk-pad.exe' -Destination (Join-Path $work $pad)
+    } finally {
+        Pop-Location
+    }
     Push-Location (Join-Path $SourceRoot 'windows\fullkvm\unlock')
     try {
         & cmd.exe /d /c 'call "%TD_VCVARS%" %TD_PLATFORM% %TD_SDK% && cl /nologo /LD /MT /O2 /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE TwinDeskUnlock.cpp /Fe:TwinDeskUnlock.dll /link /DEF:TwinDeskUnlock.def'
@@ -137,7 +157,7 @@ try {
         throw "Missing $iconSource. The light TwinDesk icon ships with this repository."
     }
     Copy-Item -LiteralPath $iconSource -Destination (Join-Path $work $icon)
-    $artifacts = @($helper, $media, $agent, $service, $provider, $icon)
+    $artifacts = @($helper, $media, $pad, $padLicense, $agent, $service, $provider, $icon)
 
     # Publish only after every requested executable has compiled.
     foreach ($artifact in $artifacts) {

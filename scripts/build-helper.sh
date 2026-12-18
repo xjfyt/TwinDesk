@@ -52,7 +52,7 @@ if [ -z "$source_root" ]; then
     git -C "$source_root" remote add origin https://github.com/InukaAsith/TwinDesk.git
     git -C "$source_root" fetch --depth=1 --no-tags --filter=blob:none origin "$revision"
     if [ "$(uname -s)" = Linux ]; then
-        git -C "$source_root" sparse-checkout set --no-cone /LICENSE /linux-helper/src/
+        git -C "$source_root" sparse-checkout set --no-cone /LICENSE /linux-helper/src/ /linux-helper/pad/
     else
         git -C "$source_root" sparse-checkout set --no-cone \
             /LICENSE /mac-helper/Sources/macshare-helper/ /mac-helper/Sources/VirtualDisplayBridge/include/
@@ -64,6 +64,11 @@ if [ "$(uname -s)" = Linux ]; then
     # Only the ordinary user-session helper. Rust handles the network lane.
     "${CC:-cc}" -O2 -Wall -Wextra -std=gnu11 "$source_root"/linux-helper/src/*.c \
         -o "$work/macshare-linuxhelper" -lX11 -lXi -lXtst -lXext -lXrandr -lXfixes -lm -pthread
+    # Signal readiness after UI_DEV_CREATE succeeds. No device permissions change.
+    sed '/^  uint8_t b\[12\];/i\  puts("ready"); fflush(stdout);' "$source_root/linux-helper/pad/pad.c" > "$work/pad.c"
+    grep -q 'puts("ready")' "$work/pad.c"
+    "${CC:-cc}" -O2 -Wall -Wextra -std=gnu11 "$work/pad.c" -o "$work/twindesk-pad"
+    mv -f "$work/twindesk-pad" "$out/twindesk-pad"
     mv -f "$work/macshare-linuxhelper" "$out/macshare-linuxhelper"
     echo "Built $out/macshare-linuxhelper ($arch)"
     exit 0
@@ -109,6 +114,7 @@ plutil -insert NSCameraUsageDescription -string "Share camera video with the pai
 xcrun --sdk macosx swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
     -I "$bridge" -framework CoreGraphics -framework AppKit -framework ScreenCaptureKit \
     -framework CoreMedia -framework AVFoundation -framework CoreImage -framework ApplicationServices \
+    -framework AudioToolbox -framework CoreAudio \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" \
     "$work/media"/*.swift -o "$work/TwinDesk-media"
 mv -f "$work/TwinDesk-media" "$out/TwinDesk-media"

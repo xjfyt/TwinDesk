@@ -39,6 +39,7 @@ app="$work/TwinDesk"
 install -d "$app/helpers"
 install -m 755 "target/$target/release/twindesk-desktop" "$app/TwinDesk"
 install -m 755 target/helpers/macshare-linuxhelper "$app/helpers/"
+install -m 755 target/helpers/twindesk-pad "$app/helpers/"
 install -m 644 LICENSE NOTICE "$app/"
 archive="TwinDesk-$version-Linux-$arch.tar.gz"
 tar -czf "$work/$archive" -C "$work" TwinDesk

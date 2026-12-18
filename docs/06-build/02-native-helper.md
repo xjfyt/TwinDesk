@@ -9,7 +9,7 @@
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径、图标来源或标准流协议变化时更新本文档
 > **最后验证** — 2026-12-18（图标改为本仓库 `crates/desktop/assets/` 浅色资源并新增 Windows 资源嵌入脚本；已核对图标字节、ICO 目录与 PNG 头，未重新构建安装包）
 
-在目标平台上运行对应脚本。键鼠助手通过标准输入、标准输出交换 JSONL。Windows 和 macOS 另生成 `helpers/TwinDesk-media`（Windows 带 `.exe`），通过独立管道传输 JPEG 或 PCM。以下命令均从本仓库根目录执行。
+在目标平台上运行对应脚本。键鼠助手通过标准输入、标准输出交换 JSONL。Windows 和 macOS 另生成 `helpers/TwinDesk-media`（Windows 带 `.exe`），通过独立管道传输 JPEG 或 PCM。macOS 影音助手链接 CoreAudio 和 AudioToolbox。Windows 和 Linux 还从固定版本的 `windows-helper/pad` 和 `linux-helper/pad` 构建 `helpers/twindesk-pad`（Windows 带 `.exe`），增加设备就绪回报。Windows 同包提供 `ViGEmClient-LICENSE.txt`。只在用户授权直通时启动，不随包安装驱动。以下命令均从本仓库根目录执行。
 
 ## 一、选择源码
 
@@ -74,7 +74,7 @@
 
 ### 3、Linux
 
-安装[构建依赖](01-local-build.md)，在本机架构运行 `sh scripts/build-helper.sh`，或指定 `--source-root ../TwinDesk`。用 `cc` 编译 `linux-helper/src/*.c`，链接 X11、Xi、Xtst、Xext、Xrandr 和 Xfixes。输出 `target/helpers/macshare-linuxhelper`；压缩包中为 `TwinDesk/helpers/macshare-linuxhelper`。不启用蓝牙、原生快速通道或多设备模式，不安装系统服务。
+安装[构建依赖](01-local-build.md)，在本机架构运行 `sh scripts/build-helper.sh`，或指定 `--source-root ../TwinDesk`。用 `cc` 编译 `linux-helper/src/*.c`，链接 X11、Xi、Xtst、Xext、Xrandr 和 Xfixes。输出 `target/helpers/macshare-linuxhelper`；压缩包中为 `TwinDesk/helpers/macshare-linuxhelper`。上游键鼠助手不启用蓝牙、原生快速通道或多设备模式，不安装系统服务。
 
 助手按桌面会话选择后端。建议先在 X11 上验证。Wayland 后端依赖输入设备访问权限，打包脚本不修改用户组或设备权限。CI 在虚拟 X11 显示中发送 `ping` 并检查桌面窗口。Linux 的 `keyLayout` 回复只回显数字 ID，宿主按本机序号匹配当前路由的布局请求；不向该助手请求 `displays` 或 `caps`。
 

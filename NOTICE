@@ -10,5 +10,8 @@ The light colored TwinDesk application, installer and tray icon artwork in
 crates/desktop/assets/ (TwinDesk.ico, TwinDesk.icns and tray.png) is taken
 from upstream TwinDesk shared/icon (teindesk.ico, teindesk.icns and
 teindesk-32.png), Copyright (C) 2026 inukaasith, GPL-3.0-only.
-Rust desktop implementation and adaptations: 2026-12-17.
+Windows and Linux gamepad clients are built from the pinned TwinDesk
+sources with a local device-readiness signal. The Windows client includes
+ViGEmClient. See helpers/ViGEmClient-LICENSE.txt in the Windows package.
+Rust desktop implementation and adaptations through 2026-12-18.
 See LICENSE for the GNU General Public License, version 3.

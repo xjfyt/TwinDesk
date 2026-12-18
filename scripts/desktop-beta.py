@@ -30,7 +30,7 @@ def next_version(version, tags):
 def verify_linux(path, arch):
     machine = {"x64": 62, "arm64": 183}[arch]  # EM_X86_64, EM_AARCH64
     with tarfile.open(path, "r:gz") as archive:
-        for binary in ("TwinDesk/TwinDesk", "TwinDesk/helpers/macshare-linuxhelper"):
+        for binary in ("TwinDesk/TwinDesk", "TwinDesk/helpers/macshare-linuxhelper", "TwinDesk/helpers/twindesk-pad"):
             member = archive.getmember(binary)
             if not member.isfile() or member.mode != 0o755:
                 raise ValueError(f"Invalid executable: {path} / {binary}")
