@@ -4,7 +4,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenuItem},
     slider::{Slider, SliderEvent, SliderState},
 };
-use twindesk_runtime::{Bluetooth, InputAction};
+use twindesk_runtime::{Bluetooth, DirectPad, InputAction};
 
 #[derive(Clone)]
 struct PeerScreen;
@@ -252,6 +252,8 @@ impl Desktop {
         let p = &state.settings;
         let (family, side) = p.return_key().unwrap_or_default();
         let mode = match state.mode {
+            _ if state.alternate_input && p.language == 1 => "Input assigned to another connection",
+            _ if state.alternate_input => "键鼠已切换到其他连接",
             Mode::Home => "键鼠在本机",
             Mode::Driving => "正在控制对方",
             Mode::Driven => "由对方控制",
@@ -290,7 +292,7 @@ impl Desktop {
         card(dark).child(
             line().child(status).child(
                 button("local-lock", lock_label)
-                    .disabled(state.peer.is_none())
+                    .disabled(state.peer.is_none() || state.alternate_input)
                     .on_click(cx.listener(move |app, _, _, cx| app.action(Action::Input(InputAction::Lock(!locked)), cx))),
             ).child(
                 button("home", "返回本机")
@@ -302,6 +304,93 @@ impl Desktop {
         } else {
             "已暂停双向键鼠切换，文件和剪贴板仍可共享。解除锁定或断开连接后恢复。"
         }).pb(px(8.))))
+    }
+
+    fn direct_pad(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let controls = &self.state.controls;
+        let english = self.state.settings.language == 1;
+        let title = if english {
+            "Gamepad forwarding"
+        } else {
+            "手柄直通"
+        };
+        let help = match (controls.direct, english) {
+            (DirectPad::Idle, false) if cfg!(windows) => {
+                "发送 XInput 手柄。对方要在本页同意接收。Windows 接收端需已有 ViGEmBus，Linux 需有 uinput 权限。"
+            }
+            (DirectPad::Idle, true) if cfg!(windows) => {
+                "Forward XInput after approval on this page. Receiving requires ViGEmBus on Windows or uinput access on Linux."
+            }
+            (DirectPad::Idle, false) => "等待 Windows 端发起直通。接收时需有 /dev/uinput 权限。",
+            (DirectPad::Idle, true) => {
+                "Waiting for a Windows controller. Receiving requires /dev/uinput access."
+            }
+            (DirectPad::Waiting, false) => "已请求直通，等待对方确认。25 秒内未确认将自动取消。",
+            (DirectPad::Waiting, true) => {
+                "Waiting for peer approval. This request expires in 25 seconds."
+            }
+            (DirectPad::Incoming, false) => {
+                "对方申请使用本机虚拟手柄。选择模拟的设备，仅允许本次连接。"
+            }
+            (DirectPad::Incoming, true) => {
+                "The peer wants to control a virtual gamepad here. Choose a device to allow once."
+            }
+            (DirectPad::Starting, false) => "正在等待本机虚拟手柄就绪…",
+            (DirectPad::Starting, true) => "Waiting for the local virtual gamepad…",
+            (DirectPad::Sending, false) => "正在发送按键、摇杆和扳机状态。键鼠留在本机。",
+            (DirectPad::Sending, true) => {
+                "Sending buttons, sticks and triggers. Mouse and keyboard stay here."
+            }
+            (DirectPad::Receiving, false) => "正在接收对方的手柄输入。停止时会移除虚拟设备。",
+            (DirectPad::Receiving, true) => {
+                "Receiving gamepad input. Stop to remove the virtual device."
+            }
+        };
+        let mut item = line().child(details(dark, title, help));
+        let token = controls.pad_token;
+        if controls.direct == DirectPad::Idle {
+            if cfg!(windows) {
+                item = item.child(
+                    button(
+                        "pad-forward",
+                        if english {
+                            "Send gamepad"
+                        } else {
+                            "发送手柄"
+                        },
+                    )
+                    .disabled(
+                        !controls.pad_peer || !controls.can_take || self.state.mode != Mode::Home,
+                    )
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.action(Action::Input(InputAction::SendPad), cx)
+                    })),
+                );
+            }
+            return item;
+        }
+        if controls.direct == DirectPad::Incoming {
+            for (id, label, ds4) in [("pad-xbox", "Xbox 360", false), ("pad-ds4", "DS4", true)] {
+                item = item.child(
+                    button(id, label)
+                        .disabled(self.state.mode != Mode::Home)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.action(Action::Input(InputAction::ApprovePad { token, ds4 }), cx)
+                        })),
+                );
+            }
+        }
+        let stop = match (controls.direct, english) {
+            (DirectPad::Incoming, false) => "拒绝",
+            (DirectPad::Incoming, true) => "Decline",
+            (_, false) => "停止",
+            (_, true) => "Stop",
+        };
+        item.child(
+            button("pad-stop", stop).on_click(cx.listener(move |app, _, _, cx| {
+                app.action(Action::Input(InputAction::StopPad(token)), cx)
+            })),
+        )
     }
 
     fn display_routes(&self, dark: bool, cx: &mut Context<Self>) -> Div {
@@ -331,6 +420,9 @@ impl Desktop {
             .child(button("gamepad-control", if english { "Use gamepad" } else { "用手柄控制" })
                 .disabled(!can_take || self.state.via_service)
                 .on_click(cx.listener(|app, _, _, cx| app.action(Action::Input(InputAction::Gamepad), cx)))));
+        if cfg!(any(windows, target_os = "linux")) {
+            items.push(self.direct_pad(dark, cx));
+        }
         if !cfg!(target_os = "linux") {
             let active = !matches!(controls.bluetooth, Bluetooth::Off | Bluetooth::Failed);
             let help = match (controls.bluetooth, english) {
@@ -386,6 +478,7 @@ impl Desktop {
                                         || self.state.peer.is_none()
                                         || self.state.via_service
                                         || !self.state.settings.mouse
+                                        || !controls.bluetooth_available
                                         || controls.locked),
                             )
                             .on_click(cx.listener(move |app, _, _, cx| {

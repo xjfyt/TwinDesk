@@ -136,7 +136,7 @@ struct Bindings {
 impl Bindings {
     fn for_view(view: &View) -> Self {
         let p = &view.settings;
-        if view.peer.is_none() || view.mode != Mode::Home || !p.clipboard {
+        if view.peer.is_none() || view.mode != Mode::Home || view.alternate_input || !p.clipboard {
             return Self::default();
         }
         if !p.file_shortcuts && !p.history_shortcut {

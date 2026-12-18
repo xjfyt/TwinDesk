@@ -21,6 +21,7 @@ impl Origin {
         self.opened.elapsed() < Duration::from_secs(60)
             && view.session == self.session
             && view.mode == Mode::Home
+            && !view.alternate_input
             && view.peer.is_some()
             && view.settings.clipboard
             && view.settings.history_shortcut

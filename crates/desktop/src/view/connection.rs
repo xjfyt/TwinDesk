@@ -691,7 +691,7 @@ impl Desktop {
                 "未安装 · 键鼠与跨屏拖放不可用"
             },
         ));
-        sections.push(("额外文件连接", self.companion(dark, cx)));
+        sections.push(("额外设备", self.companion(dark, cx)));
         sections.push(("设置", rows(dark, [sharing, helper])));
         sections
     }

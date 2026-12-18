@@ -519,7 +519,7 @@ impl Desktop {
         stack()
             .child(self.send_zone(dark, cx))
             .child(titled("文件暂存架", self.shelf(dark, cx)))
-            .child(titled("额外文件连接", self.companion(dark, cx)))
+            .child(titled("额外设备", self.companion(dark, cx)))
             .when(visible_page(Page::Clipboard), |el| {
                 el.child(self.file_clipboard(dark, cx))
             })

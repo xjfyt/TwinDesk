@@ -1,4 +1,4 @@
-//! An extra, independently paired, send-only file session.
+//! Independently paired file session with an optional outgoing input target.
 use super::*;
 use gpui_kit::component::input::Input;
 use twindesk_runtime::Runtime;
@@ -42,7 +42,9 @@ impl Desktop {
                 let _ = updates.try_recv();
                 if this
                     .update(cx, |app, cx| {
-                        if matches!(app.page, Page::Connection | Page::Files) {
+                        if app.state.alternate_input
+                            || matches!(app.page, Page::Connection | Page::Files)
+                        {
                             cx.notify();
                         }
                     })
@@ -61,13 +63,13 @@ impl Desktop {
             self.state.mode != Mode::Home || self.state.port == 0 || self.state.professional.busy;
         let mut body = card(dark).child(hint(
             dark,
-            "独立配对另一台电脑，只发送暂存架中的文件。键鼠和剪贴板仍由主连接使用。",
+            "独立配对第三台电脑，可发送暂存文件或切换键鼠控制目标。剪贴板仍与主连接同步。",
         ));
         let Some(runtime) = &self.file_peer else {
             return body.child(
                 line().child(
                     button("start-file-peer", "添加电脑")
-                        .disabled(disabled || !self.state.settings.send_files)
+                        .disabled(disabled)
                         .on_click(cx.listener(|app, _, _, cx| app.start_companion(cx))),
                 ),
             );
@@ -120,6 +122,73 @@ impl Desktop {
             );
         } else if let Some(name) = peer.peer {
             let paused = peer.paused;
+            let session = self.state.session;
+            if !self.state.alternate_input {
+                let side = self.state.settings.companion_side;
+                let can_switch = !disabled
+                    && self.state.peer.is_some()
+                    && self.state.settings.mouse
+                    && self.state.settings.drive
+                    && !self.state.controls.locked
+                    && !self.state.controls.direct.exclusive()
+                    && !self.saving;
+                body = body
+                    .child(self.choices(
+                        dark,
+                        "额外电脑的位置",
+                        side,
+                        [
+                            ("左侧", Side::Left),
+                            ("右侧", Side::Right),
+                            ("上方", Side::Top),
+                            ("下方", Side::Bottom),
+                        ],
+                        |p, s| p.companion_side = s,
+                        cx,
+                    ))
+                    .child(
+                        row("仅允许从本机控制额外电脑").child(
+                            button("alternate-input", "切换键鼠目标")
+                                .disabled(!can_switch)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(slot) = app.file_peer.as_ref() {
+                                        app.message = app
+                                            .runtime
+                                            .select_input_target(session, Some((slot, epoch, side)))
+                                            .err()
+                                            .map(|e| e.to_string())
+                                            .unwrap_or_default();
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                    );
+                if !can_switch {
+                    body = body.child(hint(
+                        dark,
+                        "请连接主设备，开启鼠标和控制对方，停止手柄直通、解除锁定后再切换。",
+                    ));
+                }
+            } else if peer.alternate_input {
+                body = body.child(
+                    row("当前键鼠目标").child(
+                        button("alternate-take", "立即接管")
+                            .disabled(!peer.controls.can_take || peer.mode != Mode::Home)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.file_command(
+                                    Command::Act(
+                                        epoch,
+                                        Action::Input(twindesk_runtime::InputAction::Take),
+                                    ),
+                                    cx,
+                                )
+                            })),
+                    ),
+                );
+                if !peer.input.is_empty() {
+                    body = body.child(literal_hint(dark, peer.input));
+                }
+            }
             body = body.child(
                 line()
                     .child(div().flex_1().min_w_0().truncate().child(name))

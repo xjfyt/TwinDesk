@@ -863,6 +863,34 @@ impl Desktop {
                     .flex_none()
                     .h(px(if cfg!(windows) { 26. } else { 30. })),
             );
+        if self.state.alternate_input {
+            let epoch = self.state.session;
+            let target = self
+                .file_peer
+                .as_ref()
+                .and_then(|peer| peer.snapshot().peer)
+                .unwrap_or_default();
+            content = content.child(
+                line()
+                    .mx(px(inset))
+                    .child(dot(rgb(ACCENT), 7.))
+                    .child(tr("键鼠目标"))
+                    .child(div().flex_1().min_w_0().truncate().child(target))
+                    .child(
+                        button("restore-primary", "切回主连接").on_click(cx.listener(
+                            move |app, _, _, cx| {
+                                app.message = app
+                                    .runtime
+                                    .select_input_target(epoch, None)
+                                    .err()
+                                    .map(|e| e.to_string())
+                                    .unwrap_or_default();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        }
         if let Some((name, code)) = &self.state.code {
             content = content.child(
                 self.pairing(dark, name, code, cx)

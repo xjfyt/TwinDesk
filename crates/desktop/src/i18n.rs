@@ -129,15 +129,31 @@ fn english(text: &str) -> Option<&'static str> {
         "添加文件夹" => "Add folder",
         "全部发送" => "Send all",
         "暂存架最多放入 64 项" => "The shelf holds up to 64 items",
-        "额外文件连接" => "Additional file connection",
+        "额外设备" => "Additional device",
+        "自动下载并校验新版，安装前询问" => {
+            "Download and verify updates automatically. Ask before installing."
+        }
+        "切回主连接" => "Return to primary",
+        "键鼠目标" => "Input target",
+        "额外电脑的位置" => "Additional computer position",
+        "当前键鼠目标" => "Current input target",
+        "立即接管" => "Take control",
+        "仅允许从本机控制额外电脑" => "Control the additional computer from here only",
+        "切换键鼠目标" => "Switch input target",
+        "请连接主设备，开启鼠标和控制对方，停止手柄直通、解除锁定后再切换。" => {
+            "Connect the primary peer, enable mouse control, stop gamepad sharing, and unlock switching."
+        }
         "添加电脑" => "Add computer",
-        "独立配对另一台电脑，只发送暂存架中的文件。键鼠和剪贴板仍由主连接使用。" => {
-            "Pair a second computer to send items from the shelf. Input and clipboard stay on the main connection."
+        "独立配对第三台电脑，可发送暂存文件或切换键鼠控制目标。剪贴板仍与主连接同步。" => {
+            "Send shelf items or switch input to an independently paired computer. Clipboard stays on the main connection."
         }
         "关闭连接" => "Close connection",
         "配对码一致" => "Codes match",
         "发送暂存架" => "Send shelf",
-        "此连接只支持发送文件" => "This connection only sends files",
+        "额外连接仅支持发送文件和切换键鼠目标" => {
+            "This connection supports file sending and input switching only"
+        }
+        "键鼠已切换到其他连接" => "Input is assigned to another connection",
         "桌面进程" => "Desktop process",
         "CPU（单核为 100%）" => "CPU (100% per core)",
         "当前工作集" => "Working set",
@@ -167,7 +183,7 @@ fn english(text: &str) -> Option<&'static str> {
         "确认来源后启动安装向导" => "Check the source before launching setup",
         "正在校验…" => "Verifying…",
         "升级前需关闭登录服务" => "Remove the sign-in service before installing",
-        "请先断开连接并关闭额外文件连接" => {
+        "请先断开连接并关闭额外设备" => {
             "Disconnect and close the additional file connection first"
         }
         "安装包已改变，请重新下载" => "The installer changed. Download it again.",
@@ -422,8 +438,8 @@ fn english(text: &str) -> Option<&'static str> {
         "启动时和每 12 小时检查 Beta 更新" => {
             "Check for Beta updates at startup and every 12 hours"
         }
-        "自动检查只读取 GitHub 发布信息。选择下载后，安装包保存到本机下载目录下的 TwinDesk 文件夹。" => {
-            "Checks read GitHub release information only. Downloads are saved to Downloads/TwinDesk."
+        "自动下载默认关闭。安装包保存在下载目录的 TwinDesk 文件夹中，仍需本机确认安装。" => {
+            "Automatic downloads are off by default. Packages in Downloads/TwinDesk require local installation approval."
         }
         "安装与回退" => "Install & roll back",
         "更多版本和发布说明" => "Versions and release notes",

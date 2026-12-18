@@ -39,6 +39,7 @@ fn allowed(view: &View, session: u64) -> bool {
     view.session == session
         && view.peer.is_some()
         && view.mode == Mode::Home
+        && !view.alternate_input
         && p.clipboard
         && p.receive_clip
         && p.receive_files
