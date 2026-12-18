@@ -1,5 +1,5 @@
 use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64_simd::STANDARD;
 use disk::Item;
 use sha2::{Digest, Sha256};
 use std::{
@@ -48,7 +48,7 @@ impl Upload {
         if !self.sync || encoded.is_empty() || encoded.len() > MAX_DIGESTS.div_ceil(3) * 4 {
             return;
         }
-        let Ok(raw) = STANDARD.decode(encoded) else {
+        let Ok(raw) = STANDARD.decode_to_vec(encoded) else {
             return;
         };
         if raw.len() > MAX_DIGESTS || !raw.len().is_multiple_of(32) {
@@ -99,7 +99,7 @@ impl Upload {
         Ok(Message::Chunk {
             id,
             seq,
-            data: STANDARD.encode(buf),
+            data: STANDARD.encode_to_string(buf),
         })
     }
 }
@@ -159,7 +159,7 @@ impl Download {
             return None;
         }
         self.basis = Some(old.open(&self.root).ok()?);
-        Some(STANDARD.encode(old.blocks[..count].as_flattened()))
+        Some(STANDARD.encode_to_string(old.blocks[..count].as_flattened()))
     }
 
     pub fn incremental(&self) -> bool {
@@ -200,7 +200,7 @@ impl Download {
 
     pub fn write(&mut self, seq: u64, data: String) -> Result<()> {
         ensure!(!self.finished && self.seq == seq && data.len() <= BLOCK.div_ceil(3) * 4);
-        let bytes = STANDARD.decode(data)?;
+        let bytes = STANDARD.decode_to_vec(data)?;
         ensure!(!bytes.is_empty() && bytes.len() == self.remaining.min(BLOCK as u64) as usize);
         self.append(&bytes)
     }

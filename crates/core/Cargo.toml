@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
-base64 = "0.22"
+base64-simd.workspace = true
 sha2 = "0.10"
 tempfile.workspace = true
 

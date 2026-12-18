@@ -1,5 +1,5 @@
 use crate::{ClipResult, picture::MAX_PNG};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64_simd::STANDARD;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use twindesk_core::clipboard::Stamp;
@@ -61,7 +61,7 @@ fn decode(v: &Value, limit: usize) -> ClipResult<Vec<u8>> {
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= limit.div_ceil(3) * 4)
         .ok_or(INVALID)?;
-    let bytes = STANDARD.decode(s).map_err(|_| INVALID)?;
+    let bytes = STANDARD.decode_to_vec(s).map_err(|_| INVALID)?;
     if bytes.len() > limit {
         return Err(INVALID);
     }
@@ -170,7 +170,7 @@ impl Outgoing {
         let msg = self.next.take().unwrap_or_else(|| {
             let end = (self.offset + PART).min(self.png.len());
             let mut part = json!({"t":"clip.image.part", "id":self.id, "i":self.offset / PART});
-            part["data"] = Value::String(STANDARD.encode(&self.png[self.offset..end]));
+            part["data"] = Value::String(STANDARD.encode_to_string(&self.png[self.offset..end]));
             self.offset = end;
             part
         });

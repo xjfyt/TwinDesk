@@ -4,7 +4,7 @@
 //! retains route, fences, sequence, offsets and future extension fields.
 use super::wire::kind;
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64_simd::STANDARD;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +94,7 @@ pub(super) fn encode(msg: &Value, format: Format) -> Option<Vec<u8>> {
             if data.is_empty() || data.len() > max.div_ceil(3) * 4 {
                 return None;
             }
-            STANDARD.decode_vec(data, &mut bytes).ok()?;
+            STANDARD.decode_append(data, &mut bytes).ok()?;
             if bytes.len() - 6 - n > max {
                 return None;
             }
@@ -136,7 +136,7 @@ pub(super) fn decode(bytes: &[u8], format: Format) -> Result<Value> {
                 (1..=max).contains(&body.len()) && msg.get("data").is_none(),
                 "二进制分块无效"
             );
-            msg["data"] = STANDARD.encode(body).into();
+            msg["data"] = STANDARD.encode_to_string(body).into();
         }
         1 => {
             ensure!(body.len() == 16, "移动消息长度无效");
@@ -154,7 +154,25 @@ pub(super) fn decode(bytes: &[u8], format: Format) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD as REFERENCE};
     use serde_json::json;
+
+    #[test]
+    fn chunks_match_standard_base64_and_reject_bad_padding() {
+        for n in [1, 2, 3, 31, 32, 33, 63, 64, 65, CHUNK - 1, CHUNK] {
+            let bytes: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let msg = json!({"t":"file.chunk","data":REFERENCE.encode(&bytes)});
+            let raw = encode(&msg, Format::Basic).unwrap();
+            assert!(raw.ends_with(&bytes));
+            assert_eq!(decode(&raw, Format::Basic).unwrap(), msg);
+        }
+        for data in ["", "YQ", "YQ=", "YQ===", "YW=J", "YR==", " YQ==", "YQ==\n"] {
+            assert!(
+                encode(&json!({"t":"file.chunk","data":data}), Format::Basic).is_none(),
+                "{data:?}"
+            );
+        }
+    }
     #[test]
     fn bulk_needs_explicit_desktop_agreement_and_rejects_oversize() {
         assert_eq!(
@@ -170,7 +188,7 @@ mod tests {
         );
         for (op, t) in TYPES.iter().enumerate().skip(9) {
             let n = payload_limit(op).unwrap();
-            let msg = json!({"t":t,"id":"123456789abcdef0123456789abcdef0","seq":42,"data":STANDARD.encode(vec![0x55;n])});
+            let msg = json!({"t":t,"id":"123456789abcdef0123456789abcdef0","seq":42,"data":STANDARD.encode_to_string(vec![0x55;n])});
             assert!(encode(&msg, Format::Basic).is_none());
             let mut raw = encode(&msg, Format::Bulk).unwrap();
             assert!(decode(&raw, Format::Basic).is_err());
@@ -182,10 +200,54 @@ mod tests {
             assert!(decode(&raw, Format::Bulk).is_err());
         }
     }
+    // Compare the same business messages in memory. No sockets, TLS or
+    // capture/decoding of images. Avoid timing assertions on shared CI hosts.
+    #[test]
+    #[ignore = "manual release-mode codec measurement"]
+    fn measure_bulk_codec() {
+        use std::{hint::black_box, time::Instant};
+        for (ty, size) in [
+            ("clip.image.part", 256 * 1024),
+            ("media.frame", 128 * 1024),
+            ("folder.chunk", 64 * 1024),
+            ("media.audio", 3840),
+        ] {
+            let data = REFERENCE.encode(vec![0x55; size]);
+            let msg = json!({"t":ty,"id":"123456789abcdef0123456789abcdef0","seq":42,"data":data});
+            let count = 8 * 1024 * 1024 / size;
+            let mut times = [[0.0; 8]; 2];
+            for round in 0..=8 {
+                // Warm up once and alternate which codec runs first.
+                for method in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..count {
+                        let decoded: Value = if method == 0 {
+                            let text = serde_json::to_string(black_box(&msg)).unwrap();
+                            serde_json::from_slice(text.as_bytes()).unwrap()
+                        } else {
+                            let raw = encode(black_box(&msg), Format::Bulk).unwrap();
+                            decode(&raw, Format::Bulk).unwrap()
+                        };
+                        black_box(decoded);
+                    }
+                    if round > 0 {
+                        times[method][round - 1] =
+                            start.elapsed().as_secs_f64() * 1e6 / count as f64;
+                    }
+                }
+            }
+            let [json, bulk] = times.map(|mut batch| {
+                batch.sort_by(f64::total_cmp);
+                (batch[3] + batch[4]) / 2.0
+            });
+            eprintln!("{ty}: JSON {json:.2} us, binary {bulk:.2} us");
+        }
+    }
+
     #[test]
     fn preserve_offsets_fences_and_extensions() {
         for msg in [
-            json!({"t":"file.chunk","id":"id","offset":65536,"seq":3,"data":STANDARD.encode([5;CHUNK]),"future":{"v":2}}),
+            json!({"t":"file.chunk","id":"id","offset":65536,"seq":3,"data":STANDARD.encode_to_string([5;CHUNK]),"future":{"v":2}}),
             json!({"t":"k.mm","route":8,"dx":1.5,"dy":-2.0,"mn":11,"mc":[11,22]}),
             json!({"t":"k.kd","route":8,"es":1,"code":"KeyA","flags":2}),
         ] {

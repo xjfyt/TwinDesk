@@ -1,6 +1,6 @@
 use super::*;
 use aws_lc_rs::digest::{Context as Hash, SHA256};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64_simd::STANDARD;
 use futures_util::future::try_join_all;
 use serde_json::json;
 use tokio::{io::AsyncReadExt, sync::oneshot, task::JoinSet};
@@ -258,7 +258,7 @@ impl<'a> Sink<'a> {
             self.hash.update(buf);
         }
         let mut msg = json!({"t":"file.chunk","seq":self.seq,"id":self.id});
-        msg["data"] = STANDARD.encode(buf).into();
+        msg["data"] = STANDARD.encode_to_string(buf).into();
         gated(self.hold.clone(), self.inbox.send_async(msg)).await??;
         self.seq += 1;
         Ok(())

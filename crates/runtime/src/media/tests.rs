@@ -138,7 +138,7 @@ fn control_reserves_queue_and_lost_credit_recovers_without_retransmission() {
     s.sample(sample(21));
     let resumed = wire.try_recv().unwrap();
     assert_eq!(resumed["seq"], 2);
-    assert_eq!(resumed["data"], STANDARD.encode([21]));
+    assert_eq!(resumed["data"], STANDARD.encode_to_string([21]));
 }
 
 #[test]

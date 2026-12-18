@@ -6,7 +6,7 @@ mod rate;
 pub use rate::{Quality, VideoStats};
 
 use anyhow::Result;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64_simd::STANDARD;
 use flume::{Receiver, Sender};
 pub use image::Frame;
 use image::{DynamicImage, ImageDecoder, codecs::jpeg::JpegDecoder};
@@ -569,7 +569,7 @@ impl Session {
                 let Some(data) = msg["data"]
                     .as_str()
                     .filter(|s| s.len() <= max.div_ceil(3) * 4)
-                    .and_then(|s| STANDARD.decode(s).ok())
+                    .and_then(|s| STANDARD.decode_to_vec(s).ok())
                     .filter(|b| {
                         if audio {
                             b.len() == BLOCK
@@ -738,7 +738,9 @@ impl Session {
                 let seq = c.seq + 1;
                 if self
                     .wire
-                    .try_send(json!({"t":t,"id":id,"seq":seq,"data":STANDARD.encode(&data)}))
+                    .try_send(
+                        json!({"t":t,"id":id,"seq":seq,"data":STANDARD.encode_to_string(&data)}),
+                    )
                     .is_ok()
                 {
                     c.seq = seq;

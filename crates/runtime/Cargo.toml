@@ -22,6 +22,7 @@ twindesk-drag.workspace = true
 twindesk-session.workspace = true
 
 base64 = "0.22"
+base64-simd.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 uuid = { version = "1", features = ["v4"] }
 

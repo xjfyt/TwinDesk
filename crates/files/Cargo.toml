@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-base64 = "0.22"
+base64-simd.workspace = true
 flume.workspace = true
 httparse = "1"
 percent-encoding = "2"

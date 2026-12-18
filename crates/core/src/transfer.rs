@@ -1,6 +1,6 @@
 //! The v1 file.chunk fallback used after file.accept. The session owns
 //! authorization and selects the destination; a wire ID is never a path.
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64_simd::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -70,7 +70,7 @@ pub fn stream_from(
         emit(Frame::Chunk {
             id: id.to_owned(),
             seq,
-            data: STANDARD.encode(&buf[..n]),
+            data: STANDARD.encode_to_string(&buf[..n]),
         })?;
         seq += 1;
         remaining -= n as u64;
@@ -261,7 +261,7 @@ impl Incoming {
                     return Err(invalid("unexpected chunk"));
                 }
                 let bytes = STANDARD
-                    .decode(data)
+                    .decode_to_vec(data)
                     .map_err(|_| invalid("invalid base64"))?;
                 if bytes.is_empty() || bytes.len() > CHUNK || bytes.len() as u64 > self.remaining {
                     return Err(invalid("invalid chunk size"));

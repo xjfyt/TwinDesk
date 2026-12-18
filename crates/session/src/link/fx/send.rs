@@ -1,7 +1,7 @@
 use super::super::store::sha256;
 use super::*;
 use aws_lc_rs::digest::{Context as Hash, SHA256};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64_simd::STANDARD;
 use futures_util::future::try_join_all;
 use serde_json::json;
 use tokio::{io::AsyncWriteExt, task::JoinSet, time::Instant};
@@ -237,7 +237,7 @@ impl Upload {
         ensure!(msg["seq"] == self.seq, "文件分块顺序无效");
         let raw = msg["data"].as_str().context("缺少文件数据")?;
         ensure!(raw.len() <= CHUNK.div_ceil(3) * 4, "文件分块过大");
-        let bytes = STANDARD.decode(raw)?;
+        let bytes = STANDARD.decode_to_vec(raw)?;
         ensure!(
             (1..=CHUNK).contains(&bytes.len()) && bytes.len() as u64 <= self.remaining,
             "文件分块大小无效"

@@ -14,7 +14,7 @@ serde_json.workspace = true
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 tempfile.workspace = true
 twindesk-core.workspace = true
-base64 = "0.22"
+base64-simd.workspace = true
 png = "0.18"
 uuid = { version = "1", features = ["v4"] }
 
