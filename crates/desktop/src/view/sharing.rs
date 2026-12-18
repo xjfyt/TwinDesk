@@ -1,7 +1,7 @@
 use super::*;
 use twindesk_runtime::{Progress, transfer_size as size};
 
-fn progress_text(p: &Progress, received: bool) -> String {
+pub(super) fn progress_text(p: &Progress, received: bool) -> String {
     let direction = tr(if received {
         "正在接收"
     } else {
@@ -364,6 +364,107 @@ impl Desktop {
             .child(titled("传输", card(dark).child(edge)))
     }
 
+    fn shelf(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let local = self.state.mode == Mode::Home;
+        let session = self.state.session;
+        let disabled = !local
+            || self.state.peer.is_none()
+            || !self.state.settings.send_files
+            || self.state.sending;
+        let mut body =
+            card(dark)
+                .child(
+                    div()
+                        .id("shelf-drop")
+                        .py(px(10.))
+                        .w_full()
+                        .rounded(px(6.))
+                        .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgba(0x0a84ff22)))
+                        .on_drop(cx.listener(|app, paths: &ExternalPaths, _, cx| {
+                            app.add_shelf(paths.paths().to_vec(), cx)
+                        }))
+                        .child(hint(
+                            dark,
+                            "拖到这里暂存，发送时读取原文件。退出后清空列表。",
+                        )),
+                )
+                .child(
+                    line()
+                        .child(button("shelf-files", "添加文件").disabled(!local).on_click(
+                            cx.listener(|app, _, _, cx| app.choose(Choose::ShelfFiles, cx)),
+                        ))
+                        .child(
+                            button("shelf-dirs", "添加文件夹")
+                                .disabled(!local)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.choose(Choose::ShelfFolders, cx)
+                                })),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            button("clear-shelf", "清空")
+                                .disabled(!local || self.shelf.is_empty())
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.shelf.clear();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button("send-shelf", "全部发送")
+                                .disabled(disabled || self.shelf.is_empty())
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if app.state.session == session
+                                        && app.runtime.snapshot().mode == Mode::Home
+                                    {
+                                        app.send(app.shelf.clone(), cx);
+                                    }
+                                })),
+                        ),
+                );
+        for (index, path) in self.shelf.iter().enumerate() {
+            let source = path.clone();
+            let remove = source.clone();
+            body = body.child(divider(dark)).child(
+                line()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div().truncate().child(
+                                    path.file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                ),
+                            )
+                            .child(literal_hint(dark, path.display().to_string()).truncate()),
+                    )
+                    .child(
+                        button(("send-staged", index), "发送")
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if app.state.session == session
+                                    && app.runtime.snapshot().mode == Mode::Home
+                                    && app.shelf.contains(&source)
+                                {
+                                    app.send(vec![source.clone()], cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        button(("remove-staged", index), "移除")
+                            .disabled(!local)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.shelf.retain(|p| p != &remove);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        body
+    }
+
     pub(super) fn files(&self, dark: bool, settings: bool, cx: &mut Context<Self>) -> Div {
         if settings {
             return self.file_settings(dark, cx);
@@ -417,6 +518,8 @@ impl Desktop {
             .child(self.sharing_direction(dark, false, incoming));
         stack()
             .child(self.send_zone(dark, cx))
+            .child(titled("文件暂存架", self.shelf(dark, cx)))
+            .child(titled("额外文件连接", self.companion(dark, cx)))
             .when(visible_page(Page::Clipboard), |el| {
                 el.child(self.file_clipboard(dark, cx))
             })

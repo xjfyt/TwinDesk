@@ -1,9 +1,11 @@
 mod appearance;
 mod clipboard;
+mod companion;
 mod connection;
 mod control;
 mod diagnostics;
 mod folders;
+mod media;
 mod notifications;
 mod overview;
 mod sharing;
@@ -31,7 +33,7 @@ use twindesk_session::discovery::Platform;
 
 // TwinDesk 3.3.5 (C) 2026 inukaasith, GPL-3.0: mac/control.js, windows/ui-kit.js
 // and the tab definitions in ui-*.js. The last group sits below a rule.
-const TABS: [(Page, &str, u32, u32, &str); 11] = [
+const TABS: [(Page, &str, u32, u32, &str); 12] = [
     (
         Page::Overview,
         "概览",
@@ -66,6 +68,13 @@ const TABS: [(Page, &str, u32, u32, &str); 11] = [
         0x64d2ff,
         0x30b0c7,
         "M6 4h8v13H6z M8 3h4v2.5H8z M8 9h4 M8 12h4",
+    ),
+    (
+        Page::Media,
+        "影音共享",
+        0x64d2ff,
+        0x007aff,
+        "M2 4h16v10H2z M10 14v3 M6 17h8 M8 7l4 2-4 2z",
     ),
     (
         Page::Notifications,
@@ -439,6 +448,7 @@ impl Desktop {
 
     fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
+            self.quick_history = false;
             self.page = page;
             self.forget = false;
             self.message.clear();
@@ -538,6 +548,8 @@ impl Desktop {
                 nav = nav.child(divider(dark).m(px(8.)));
             }
             let enabled = match page {
+                Page::Overview => state.device.link.is_some(),
+                Page::Media => state.media.active || !state.media.streams.is_empty(),
                 Page::Mouse => p.mouse,
                 Page::Keyboard => p.keyboard,
                 Page::Clipboard => p.clipboard,
@@ -582,7 +594,9 @@ impl Desktop {
                     .child(div().flex_1().min_w_0().truncate().child(tr(label)))
                     .when(enabled, |el| {
                         el.child(dot(
-                            if active && appearance::SIMPLE.get() {
+                            if page == Page::Media && state.media.active {
+                                rgb(0xff453a)
+                            } else if active && appearance::SIMPLE.get() {
                                 rgb(0xffffff)
                             } else {
                                 good(dark)
@@ -894,6 +908,7 @@ impl Desktop {
             Page::Mouse => self.mouse(dark, window, cx),
             Page::Keyboard => vec![("", self.keyboard(dark, cx))],
             Page::Professional => vec![("", self.professional(dark, cx))],
+            Page::Media => vec![("", self.media(dark, window, cx))],
             Page::Clipboard => vec![("", self.clipboard(dark, window, cx))],
             Page::Notifications => vec![("", self.notifications(dark, window, cx))],
             Page::Folders => vec![("", self.folders(dark, window, cx))],

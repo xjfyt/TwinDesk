@@ -24,6 +24,7 @@ use twindesk_runtime::{Action, Command, Preferences, Runtime, View};
 enum Page {
     Connection,
     Overview,
+    Media,
     Folders,
     Notifications,
     Diagnostics,
@@ -39,11 +40,15 @@ enum Page {
 enum Choose {
     Files,
     Folders,
+    ShelfFiles,
+    ShelfFolders,
     Destination,
 }
 
 struct Desktop {
     runtime: Runtime,
+    file_peer: Option<Runtime>,
+    file_address: Entity<InputState>,
     resident: Option<resident::Resident>,
     updates: updates::Updates,
     integration: integration::Integration,
@@ -58,6 +63,8 @@ struct Desktop {
     saving: bool,
     forget: bool,
     history_expanded: bool,
+    shelf: Vec<PathBuf>,
+    quick_history: bool,
 }
 
 impl Desktop {
@@ -73,8 +80,12 @@ impl Desktop {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runtime = Runtime::start();
         cx.on_app_quit(|app, cx| {
+            let peer = app.file_peer.as_mut().and_then(Runtime::shutdown);
             let worker = app.runtime.shutdown();
             cx.background_executor().spawn(async move {
+                if let Some(worker) = peer {
+                    let _ = worker.join();
+                }
                 if let Some(worker) = worker {
                     let _ = worker.join();
                 }
@@ -89,7 +100,7 @@ impl Desktop {
         } else {
             Page::Connection
         };
-        let mut shortcuts = shortcuts::Shortcuts::new(cx);
+        let mut shortcuts = shortcuts::Shortcuts::new(window, cx);
         let handle = window.window_handle();
         shortcuts.sync(&state);
         cx.observe_window_activation(window, |app, window, cx| {
@@ -104,6 +115,11 @@ impl Desktop {
         .detach();
         cx.spawn(async move |this, cx| {
             while updates.recv_async().await.is_ok() {
+                // Coalesce progress, frame and status bursts before cloning the shared view.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(12))
+                    .await;
+                let _ = updates.try_recv();
                 if this
                     .update(cx, |app, cx| {
                         let view = app.runtime.snapshot();
@@ -156,11 +172,18 @@ impl Desktop {
                             app.page = Page::General;
                         }
                         if view.session != app.state.session || view.peer != app.state.peer {
+                            app.quick_history = false;
                             app.message.clear();
                             app.forget = false;
                         }
                         if view.save_revision != app.state.save_revision || view.port == 0 {
                             app.saving = false;
+                        }
+                        if app.state.settings.send_files
+                            && !view.settings.send_files
+                            && let Some(peer) = &app.file_peer
+                        {
+                            let _ = peer.submit(Command::Disconnect);
                         }
                         app.shortcuts.sync(&view);
                         app.state = view;
@@ -175,6 +198,10 @@ impl Desktop {
         .detach();
         Self {
             runtime,
+            file_peer: None,
+            file_address: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(i18n::tr("输入 IP 地址或 IP:端口"))
+            }),
             updates: updates::Updates::new(cx),
             integration: integration::Integration::new(cx),
             access: permissions::Access::start(cx),
@@ -196,6 +223,8 @@ impl Desktop {
             saving: false,
             forget: false,
             history_expanded: false,
+            shelf: vec![],
+            quick_history: false,
         }
     }
     fn submit(&mut self, cmd: Command, cx: &mut Context<Self>) {
@@ -218,8 +247,7 @@ impl Desktop {
             self.submit(Command::Save(self.state.session, Box::new(settings)), cx);
         }
     }
-    fn connect(&mut self, cx: &mut Context<Self>) {
-        let input = self.address.read(cx).value();
+    fn parse_address(input: &str) -> Option<SocketAddrV4> {
         let s = input.trim();
         let addr = s.parse::<SocketAddrV4>().ok().or_else(|| {
             s.parse::<Ipv4Addr>()
@@ -232,6 +260,13 @@ impl Desktop {
             && !a.ip().is_broadcast()
             && !a.ip().is_unspecified()
         {
+            Some(a)
+        } else {
+            None
+        }
+    }
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        if let Some(a) = Self::parse_address(&self.address.read(cx).value()) {
             self.submit(Command::Connect(a), cx);
         } else {
             self.message = "请输入有效的 IPv4 地址，例如 192.168.1.8".into();
@@ -276,20 +311,46 @@ impl Desktop {
             cx.notify();
         }
     }
+    fn add_shelf(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.runtime.snapshot().mode != twindesk_core::Mode::Home {
+            return;
+        }
+        self.message.clear();
+        for path in paths {
+            if !path.is_absolute() || self.shelf.contains(&path) {
+                continue;
+            }
+            if self.shelf.len() >= 64 {
+                self.message = "暂存架最多放入 64 项".into();
+                break;
+            }
+            self.shelf.push(path);
+        }
+        cx.notify();
+    }
     fn choose(&self, kind: Choose, cx: &mut Context<Self>) {
         let epoch = self.state.session;
         let destination = matches!(kind, Choose::Destination);
+        let shelf = matches!(kind, Choose::ShelfFiles | Choose::ShelfFolders);
         let picker = cx.prompt_for_paths(PathPromptOptions {
-            directories: !matches!(kind, Choose::Files),
-            files: matches!(kind, Choose::Files),
+            directories: !matches!(kind, Choose::Files | Choose::ShelfFiles),
+            files: matches!(kind, Choose::Files | Choose::ShelfFiles),
             multiple: !destination,
-            prompt: Some(i18n::tr(if destination { "选择" } else { "发送" }).into()),
+            prompt: Some(
+                i18n::tr(if destination || shelf {
+                    "选择"
+                } else {
+                    "发送"
+                })
+                .into(),
+            ),
         });
         cx.spawn(async move |this, cx| {
             let result = picker.await;
             let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(Ok(None)) => return,
+                    Ok(Ok(Some(paths))) if shelf => app.add_shelf(paths, cx),
                     Ok(Ok(Some(paths))) if destination => {
                         if let Some(dir) = paths.into_iter().next() {
                             app.save(|p| p.directory = dir, cx);

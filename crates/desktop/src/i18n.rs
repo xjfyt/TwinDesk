@@ -65,6 +65,18 @@ pub fn status(text: &str) -> String {
     if let Some(path) = text.strip_prefix("已保存到 ") {
         return format!("Saved to {path}");
     }
+    if let Some(path) = text.strip_prefix("已移入恢复目录：") {
+        return format!("Moved to recovery folder: {path}");
+    }
+    if let Some(path) = text.strip_prefix("上次发送已暂停，等待继续：") {
+        return format!("Paused transfer. Resume to send {path}");
+    }
+    if let Some(n) = text
+        .strip_prefix("正在同步 · 待移入恢复目录 ")
+        .and_then(|s| s.strip_suffix(" 个文件"))
+    {
+        return format!("Syncing · Files to archive: {n}");
+    }
     if let Some(path) = text
         .strip_prefix("已为 ")
         .and_then(|s| s.strip_suffix(" 保留冲突副本"))
@@ -88,6 +100,80 @@ pub fn status(text: &str) -> String {
 
 fn english(text: &str) -> Option<&'static str> {
     Some(match text {
+        "影音共享" => "Media sharing",
+        "优先应用" => "Priority apps",
+        "发送通知预览" => "Send notification previews",
+        "显示对方的通知预览" => "Show incoming notification previews",
+        "只接收优先应用" => "Receive priority apps only",
+        "勿扰 · 仅在这里显示" => "Do not disturb · Show only in TwinDesk",
+        "设为优先" => "Mark as priority",
+        "取消优先" => "Remove priority",
+        "允许接收链接" => "Allow incoming links",
+        "任务接续" => "Continue on another device",
+        "发送链接" => "Send link",
+        "链接已发送" => "Link sent",
+        "粘贴网页、在线文档或带进度的视频链接" => {
+            "Paste a link to a page, document or video with a timestamp"
+        }
+        "请让对方开启「允许接收链接」。" => {
+            "Ask the other computer to enable incoming links."
+        }
+        "请使用有效的 HTTP 或 HTTPS 链接" => "Enter a valid HTTP or HTTPS link",
+        "在浏览器打开" => "Open in browser",
+        "忽略" => "Dismiss",
+        "文件暂存架" => "File shelf",
+        "拖到这里暂存，发送时读取原文件。退出后清空列表。" => {
+            "Drop files here to stage them. Files are read when sent. The list clears on quit."
+        }
+        "添加文件" => "Add files",
+        "添加文件夹" => "Add folder",
+        "全部发送" => "Send all",
+        "暂存架最多放入 64 项" => "The shelf holds up to 64 items",
+        "额外文件连接" => "Additional file connection",
+        "添加电脑" => "Add computer",
+        "独立配对另一台电脑，只发送暂存架中的文件。键鼠和剪贴板仍由主连接使用。" => {
+            "Pair a second computer to send items from the shelf. Input and clipboard stay on the main connection."
+        }
+        "关闭连接" => "Close connection",
+        "配对码一致" => "Codes match",
+        "发送暂存架" => "Send shelf",
+        "此连接只支持发送文件" => "This connection only sends files",
+        "桌面进程" => "Desktop process",
+        "CPU（单核为 100%）" => "CPU (100% per core)",
+        "当前工作集" => "Working set",
+        "峰值工作集" => "Peak working set",
+        "Ctrl+Alt+H 打开最近记录" => "Open recent items with Ctrl+Alt+H",
+        "粘贴回原窗口" => "Paste back",
+        "目标或剪贴板已变化，请重新打开最近记录" => {
+            "The destination or clipboard changed. Reopen recent items."
+        }
+        "已停止自动粘贴，请核对剪贴板后手动粘贴" => {
+            "Automatic paste stopped. Check the clipboard and paste manually."
+        }
+        "剪贴板或连接已改变，请重新选择记录" => {
+            "Clipboard or connection changed. Select the item again."
+        }
+        "当前传输结束后将发送剪贴板文件" => {
+            "Clipboard files will be sent after the current transfer."
+        }
+        "剪贴板文件排队超时，请重新复制" => {
+            "Clipboard files timed out in the queue. Copy them again."
+        }
+        "返回剪贴板设置" => "Back to Clipboard",
+        "Ctrl+Alt+H 已被占用，请使用剪贴板页面。" => {
+            "Ctrl+Alt+H is in use. Open Clipboard from the sidebar."
+        }
+        "安装并退出" => "Install and quit",
+        "确认来源后启动安装向导" => "Check the source before launching setup",
+        "正在校验…" => "Verifying…",
+        "升级前需关闭登录服务" => "Remove the sign-in service before installing",
+        "请先断开连接并关闭额外文件连接" => {
+            "Disconnect and close the additional file connection first"
+        }
+        "安装包已改变，请重新下载" => "The installer changed. Download it again.",
+        "未启动安装向导，已保留下载文件" => {
+            "Setup did not start. Your download is still available."
+        }
         " · 等待确认" => " · Waiting for confirmation",
         " 秒" => "s",
         " 分" => "m",
@@ -126,6 +212,24 @@ fn english(text: &str) -> Option<&'static str> {
             "The shared list has changed. Refresh it to continue."
         }
         "正在下载到所选目录…" => "Downloading to the selected folder…",
+        "已停止本机只读访问" => "Local read-only access stopped.",
+        "请先刷新共享目录" => "Refresh the shared folder first.",
+        "已启动本机只读访问，正在请求系统打开共享目录" => {
+            "Read-only access is ready. Asking the system to open the shared folder."
+        }
+        "已向系统提供只读文件" => "Read-only file provided to the system.",
+        "正在校验系统请求的共享文件…" => {
+            "Verifying the file requested by the system…"
+        }
+        "无法启动系统 WebDAV 客户端，请改用下载" => {
+            "Could not open the WebDAV client. Try Download."
+        }
+        "无法载入上次文件传输，请检查配置目录" => {
+            "Could not restore the previous transfer. Check the profile folder."
+        }
+        "无法保存文件传输断点，请检查配置目录空间" => {
+            "Could not save transfer progress. Check available space."
+        }
         "对方暂时无法读取同步目录" => "The peer cannot read its sync folder.",
         "对方暂时无法读取共享目录，或目录超过限制" => {
             "The shared folder is unreadable or exceeds the limits."
@@ -309,7 +413,7 @@ fn english(text: &str) -> Option<&'static str> {
         "连接时让对方共享网卡地址，在这里保存。断开后可向本地网络广播唤醒包。需对方硬件和系统已开启网络唤醒。" => {
             "Save the peer’s adapter addresses while connected. Wake-on-LAN must be enabled on the other computer."
         }
-        "只读共享允许对方浏览和下载。双方都选择同步目录后，目录内的文件会自动互传；同名冲突保留两份，单端删除会从另一端恢复。" => {
+        "只读共享允许对方浏览和下载。双方都选择同步目录后，文件会自动互传，同名冲突保留两份。默认从另一端恢复单端删除的文件。" => {
             "Read-only sharing permits browsing and downloads. Choosing sync folders on both computers merges files, keeps both conflicting versions and restores one-sided deletions."
         }
         "请在「文件共享」设置中开启发送以共享目录、开启接收以下载。双向同步需要同时开启两项。" => {
@@ -324,11 +428,11 @@ fn english(text: &str) -> Option<&'static str> {
         "安装与回退" => "Install & roll back",
         "更多版本和发布说明" => "Versions and release notes",
         "查看 GitHub 发布记录" => "GitHub releases",
-        "当前安装包未经发行签名和公证。SHA-256 仅核对文件完整性，请确认来源后手动安装。" => {
+        "当前安装包未经发行签名和公证。SHA-256 仅核对文件完整性，请确认来源后再安装。" => {
             "These packages lack distribution signing and notarization. SHA-256 verifies integrity only. Check the source before installing."
         }
-        "升级或回退前，先在「登录与 UAC」关闭并移除已启用的服务，再退出 TwinDesk，手动运行所选版本的安装包。" => {
-            "Remove any enabled service in Sign-in & UAC, quit TwinDesk and run the selected installer."
+        "安装向导启动后 TwinDesk 将退出。安装结束时可重新启动。需要回退时请下载上一个版本并安装。" => {
+            "TwinDesk quits when setup starts. You can relaunch after installation. To roll back, download and install the previous release."
         }
         "升级或回退前，请退出 TwinDesk，解压所选版本的 ZIP，将应用拖入「应用程序」并替换原版本。" => {
             "Quit TwinDesk, unzip the chosen version and replace the previous app in Applications."
@@ -762,6 +866,22 @@ fn english(text: &str) -> Option<&'static str> {
         "无法打开系统选择器" => "Cannot open the file picker",
         "双向同步" => "Two-way sync",
         "只读共享" => "Read-only sharing",
+        "跟随重命名和删除" => "Sync renames and deletions",
+        "查看恢复目录" => "Show recovery folder",
+        "还没有归档文件" => "No archived files yet.",
+        "两端已开启。旧名和已删除文件会移入恢复目录，本地修改优先保留。" => {
+            "Enabled on both devices. Old names and deleted files move to recovery. Local edits take priority."
+        }
+        "两端都开启才生效。旧文件移入恢复目录，可手动移回来。" => {
+            "Enable on both devices. You can restore archived files from the recovery folder."
+        }
+        "系统只读访问" => "Read-only system access",
+        "需要系统支持 WebDAV，刷新或断开后停止。" => {
+            "Requires WebDAV. Refreshing or disconnecting ends access."
+        }
+        "停止访问" => "Stop access",
+        "重新打开" => "Reopen",
+        "在系统中打开" => "Open in file manager",
         "未选择目录" => "No folder selected",
         "停止同步" => "Stop syncing",
         "取消共享" => "Stop sharing",
@@ -783,8 +903,8 @@ fn english(text: &str) -> Option<&'static str> {
         "对方共享的目录" => "Shared with you",
         "发送本机的新通知" => "Send new notifications",
         "接收对方的新通知" => "Receive new notifications",
-        "双方都选中同一应用后才同步。只发送应用标识和新通知序号，隐藏标题、正文与验证码。" => {
-            "Select the same app on both computers. Only the app ID and sequence number are shared; titles, messages and codes stay private."
+        "双方都选中同一应用后才同步。双方开启预览后，标题和正文可能含验证码，最多显示 180 个字符。" => {
+            "Select the same app on both devices. If both enable previews, up to 180 characters of notification text may include verification codes."
         }
         "连接要授权的电脑后即可开启同步。" => {
             "Connect to the computer you want to authorize."
