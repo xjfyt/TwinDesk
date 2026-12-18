@@ -549,7 +549,12 @@ impl Queue {
         batch: Option<&str>,
         grant: Option<paste::Manifest>,
     ) -> Result<File, &'static str> {
-        if !settings.receive || !(is_batch || m.get("drop").is_none() || m["drop"] == "point") {
+        // Android mesh offers with a destination are intended for another
+        // device. This endpoint cannot route them and must not save locally.
+        if !settings.receive
+            || m.get("to").is_some_and(|to| to != "")
+            || !(is_batch || m.get("drop").is_none() || m["drop"] == "point")
+        {
             return Err("not_allowed");
         }
         let size = m["size"]

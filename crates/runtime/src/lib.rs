@@ -179,6 +179,7 @@ pub enum Action {
 pub enum Command {
     Professional(ProOperation),
     Refresh,
+    InviteMobile(String, SocketAddrV4),
     ClearHistory,
     Connect(SocketAddrV4),
     Confirm(String),
@@ -657,7 +658,24 @@ fn supervise(
                     save_history();
                 }
                 Command::Refresh => {
-                    let _ = refresh.try_send(());
+                    let _ = refresh.try_send(discovery::Request::Refresh);
+                }
+                Command::InviteMobile(id, address) => {
+                    let idle = {
+                        let v = state.view.lock().unwrap();
+                        !companion
+                            && !v.professional.busy
+                            && v.peer.is_none()
+                            && v.code.is_none()
+                            && v.paired.as_ref().is_none_or(|p| p.id == id)
+                    };
+                    if idle
+                        && refresh
+                            .try_send(discovery::Request::InviteMobile(id, address))
+                            .is_err()
+                    {
+                        state.warn("发现服务繁忙，请稍后重试");
+                    }
                 }
                 Command::Connect(a) => {
                     if state.view.lock().unwrap().professional.busy {

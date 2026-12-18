@@ -387,6 +387,48 @@ fn grant(b: &Worker, id: &str, folder: &Path) {
 }
 
 #[test]
+fn android_flat_clipboard_waits_for_user_and_matches_exact_files() {
+    let root = tempdir().unwrap();
+    let destination = root.path().join("chosen");
+    fs::create_dir(&destination).unwrap();
+    let worker = Worker::start(
+        &root.path().join("default"),
+        &ResumeStore::default(),
+        "phone",
+    );
+    let offer = json!({"t":"fclip.offer","id":"phone-batch","items":[
+        {"name":"item.txt","dir":false,"size":3},{"name":"item.txt","dir":false,"size":3}
+    ],"files":2,"bytes":6});
+    worker.deliver(offer);
+    let Event::Paste(Some((token, 2))) = worker.wait_for(|e| matches!(e, Event::Paste(Some(_))))
+    else {
+        unreachable!()
+    };
+    assert!(worker.wire.is_empty());
+    worker.command(Command::PasteTo(token, destination.clone()));
+    assert_eq!(worker.next("fclip.paste")["id"], "phone-batch");
+    for (index, name) in ["item.txt", "item 2.txt"].iter().enumerate() {
+        let id = format!("phone-{index}");
+        worker.deliver(json!({"t":"file.offer","id":id,"name":name,"rel":name,
+            "size":3,"drop":"paste","batch":"phone-batch","count":2,"index":index,"bytes":6}));
+        assert_eq!(worker.next("file.accept")["id"], id);
+        worker.deliver(json!({"t":"file.chunk","id":id,"seq":0,"data":"YWJj"}));
+        worker.deliver(json!({"t":"file.end","id":id,
+            "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}));
+        assert_eq!(worker.next("file.done")["ok"], true);
+        assert_eq!(fs::read(destination.join(name)).unwrap(), b"abc");
+    }
+    assert_eq!(worker.next("files.done")["ok"], true);
+    worker.deliver(
+        json!({"t":"file.offer","id":"relay","name":"forward","rel":"forward",
+        "size":3,"drop":"send","batch":"mesh","count":1,"index":0,"to":"other"}),
+    );
+    assert_eq!(worker.next("file.refuse")["why"], "not_allowed");
+    worker.stop();
+    assert!(!root.path().join("default").exists());
+}
+
+#[test]
 fn out_of_order_grants_cancel_independently() {
     let root = tempdir().unwrap();
     let dst = root.path().join("default");

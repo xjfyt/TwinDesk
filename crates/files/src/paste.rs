@@ -4,6 +4,7 @@ use crate::{Event, IDLE, MAX_FILES, MAX_SIZE, Output, Settings, identifier, path
 use flume::{Receiver, RecvError};
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -15,6 +16,33 @@ use uuid::Uuid;
 pub type Prepared = Result<(send::Plan, bool), &'static str>;
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 const MAX_GRANTS: usize = 8;
+
+#[test]
+fn flat_summary_never_substitutes_for_a_directory_or_automatic_grant() {
+    let item = json!({"t":"fclip.offer","id":"phone","items":[
+        {"name":"item","dir":false,"size":3}
+    ],"files":1,"bytes":3});
+    let manifest = Manifest::parse(&item).unwrap();
+    assert!(
+        !manifest.matches(&json!({"batch":"phone","count":1,"index":0,"rel":"other","size":3}))
+    );
+    for patch in [
+        json!({"auto":true}),
+        json!({"list":null}),
+        json!({"dirs":["sub"]}),
+        json!({"files":2}),
+        json!({"bytes":99}),
+        json!({"items":[{"name":"dir","dir":true,"size":3}]}),
+        json!({"items":[{"name":"sub/item","dir":false,"size":3}]}),
+        json!({"items":[{"name":"../item","dir":false,"size":3}]}),
+    ] {
+        let mut bad = item.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert!(Manifest::parse(&bad).is_none());
+    }
+}
 
 pub(super) struct Manifest {
     id: String,
@@ -37,19 +65,54 @@ impl Manifest {
 
     fn parse(m: &Value) -> Option<Self> {
         let id = identifier(&m["id"])?;
-        let list = m["list"].as_array()?;
+        // Android FileClip.copy sends only a flat items array. Never fall
+        // back from a malformed detailed manifest, or grant automatic paste
+        // using a summary (a desktop summary can represent whole folders).
+        let flat = m.get("list").is_none();
+        if flat && (m.get("auto").is_some() || m.get("dirs").is_some()) {
+            return None;
+        }
+        let list = m[if flat { "items" } else { "list" }].as_array()?;
         if !(1..=MAX_FILES).contains(&list.len()) || m["files"].as_u64() != Some(list.len() as u64)
         {
             return None;
         }
         let mut entries = Vec::with_capacity(list.len());
+        let mut names = HashSet::new();
+        let mut next = HashMap::new();
         let mut total = 0u64;
         for entry in list {
-            let rel = entry["rel"].as_str()?;
-            paths::relative(rel)?;
+            let rel = if flat {
+                let name = entry["name"].as_str()?;
+                if entry["dir"] != false
+                    || entry.get("rel").is_some()
+                    || name.contains(['/', '\\'])
+                    || name.len() > 255
+                {
+                    return None;
+                }
+                // Files.kt numbers duplicate basenames when it sends the
+                // actual offers. Derive this exact path before user consent.
+                let mut unique = name.to_owned();
+                while !names.insert(unique.clone()) {
+                    let number = next.entry(name).or_insert(2usize);
+                    unique = match name.rsplit_once('.') {
+                        Some((stem, ext)) => format!("{stem} {number}.{ext}"),
+                        None => format!("{name} {number}"),
+                    };
+                    *number += 1;
+                }
+                if unique.len() > 255 {
+                    return None;
+                }
+                unique
+            } else {
+                entry["rel"].as_str()?.to_owned()
+            };
+            paths::relative(&rel)?;
             let size = entry["size"].as_u64().filter(|n| *n <= MAX_SIZE)?;
             total = total.checked_add(size)?;
-            entries.push((rel.to_owned(), size));
+            entries.push((rel, size));
         }
         if m["bytes"].as_u64() != Some(total) {
             return None;

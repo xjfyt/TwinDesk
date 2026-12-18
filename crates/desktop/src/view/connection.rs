@@ -401,6 +401,7 @@ impl Desktop {
     }
 
     fn nearby(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let english = self.state.settings.language == 1;
         let state = &self.state;
         let busy = window.use_keyed_state("refreshing", cx, |_, _| false);
         let looking = *busy.read(cx);
@@ -430,8 +431,16 @@ impl Desktop {
         } else if state.nearby.is_empty() {
             panel = panel.child(line().child(details(
                 dark,
-                "正在查找电脑…",
-                "请在同一网络中的另一台电脑上打开 TwinDesk。",
+                if english {
+                    "Looking for devices…"
+                } else {
+                    "正在查找设备…"
+                },
+                if english {
+                    "Open TwinDesk on a computer or phone on the same network."
+                } else {
+                    "请在同一网络中的另一台电脑或手机上打开 TwinDesk。"
+                },
             )));
         }
         let mut index = 0usize;
@@ -440,9 +449,22 @@ impl Desktop {
                 Platform::Mac => ("macOS", true),
                 Platform::Windows => ("Windows", false),
                 Platform::Linux => ("Linux", false),
+                Platform::Android => ("Android", false),
+                Platform::Ios => ("iOS", false),
             };
+            let mobile = d.platform.mobile();
+            let busy = mobile && state.paired.as_ref().is_some_and(|p| p.id != d.id);
             for &addr in &d.addresses {
-                let connect = if d.invited {
+                let id = d.id.clone();
+                let connect = if mobile {
+                    let title = match (d.invitation_sent, english) {
+                        (false, false) => "邀请连接",
+                        (false, true) => "Invite",
+                        (true, false) => "已邀请",
+                        (true, true) => "Invited",
+                    };
+                    button(("connect", index), title)
+                } else if d.invited {
                     primary(("connect", index), "接受邀请")
                 } else {
                     button(("connect", index), "连接")
@@ -453,15 +475,58 @@ impl Desktop {
                     })
                     .child(
                         line()
-                            .child(device(dark, mac, false))
+                            .child(if mobile {
+                                div()
+                                    .w(px(28.))
+                                    .flex_none()
+                                    .h_flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(px(13.))
+                                            .h(px(21.))
+                                            .rounded(px(3.))
+                                            .border(px(2.))
+                                            .border_color(muted(dark)),
+                                    )
+                            } else {
+                                device(dark, mac, false)
+                            })
                             .child(literal_details(
                                 dark,
                                 d.name.clone(),
-                                format!("{os} · {addr}"),
+                                if busy {
+                                    if english {
+                                        "Forget the current pairing before switching devices."
+                                    } else {
+                                        "更换设备前请先忘记当前配对"
+                                    }
+                                    .to_owned()
+                                } else if mobile {
+                                    let tip = if english {
+                                        "Connect on the phone"
+                                    } else {
+                                        "请在手机端连接"
+                                    };
+                                    format!("{os} · {} · {tip}", addr.ip())
+                                } else {
+                                    format!("{os} · {addr}")
+                                },
                             ))
-                            .child(connect.disabled(state.port == 0).on_click(cx.listener(
-                                move |app, _, _, cx| app.submit(Command::Connect(addr), cx),
-                            ))),
+                            .child(
+                                connect
+                                    .disabled(state.port == 0 || busy || d.invitation_sent)
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.submit(
+                                            if mobile {
+                                                Command::InviteMobile(id.clone(), addr)
+                                            } else {
+                                                Command::Connect(addr)
+                                            },
+                                            cx,
+                                        )
+                                    })),
+                            ),
                     );
                 index += 1;
             }

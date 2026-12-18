@@ -56,6 +56,7 @@ pub enum Command {
 
 #[derive(Clone)]
 pub struct Paired {
+    pub id: String,
     pub name: String,
     pub address: Option<SocketAddrV4>,
 }
@@ -199,6 +200,7 @@ async fn emit(events: &Sender<Event>, event: Event) -> Result<()> {
 impl Worker {
     async fn report_pair(&self) -> Result<()> {
         let saved = self.store.peer().map(|peer| Paired {
+            id: peer.id.clone(),
             name: crate::display_name(&peer.name, "已配对设备"),
             address: peer.pin.as_ref().and_then(|pin| pin.address),
         });
@@ -377,6 +379,7 @@ impl Worker {
                 emit(
                     control.events,
                     Event::Paired(Some(Paired {
+                        id: remote.id.clone(),
                         name: remote.name.clone(),
                         address: self.store.peer().and_then(|p| p.pin.as_ref()?.address),
                     })),

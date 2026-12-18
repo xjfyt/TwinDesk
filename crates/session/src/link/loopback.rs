@@ -200,6 +200,100 @@ fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
     guest.stop();
 }
 
+// Reproduce Android Link.kt / iOS Link.swift directly, without letting the
+// Rust dialer add its own binary and input capabilities to the handshake.
+#[tokio::test(flavor = "current_thread")]
+async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
+    for os in ["android", "ios"] {
+        let host = EndPoint::start("Desktop");
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port);
+        let (mut socket, fp) = wire::dial(address, None).await.unwrap();
+        let id = "a2".repeat(16);
+        let nw = [7u8; 16];
+        wire::send(
+            &mut socket,
+            &json!({
+                "t":"pair.start","v":1,"id":id,"name":"Phone","os":os,
+                "commit":hex::encode(store::sha256(&nw))
+            }),
+        )
+        .await
+        .unwrap();
+        let reply = wire::recv(&mut socket, false).await.unwrap();
+        assert_eq!(reply["t"], "pair.nonce");
+        let nm = hex::decode(reply["nonce"].as_str().unwrap()).unwrap();
+        wire::send(
+            &mut socket,
+            &json!({"t":"pair.reveal","nonce":hex::encode(nw)}),
+        )
+        .await
+        .unwrap();
+        let proof = [b"macshare-sas-v1".as_slice(), &fp, &nw, &nm].concat();
+        let n = u32::from_be_bytes(store::sha256(&proof)[..4].try_into().unwrap());
+        let code = host.code();
+        assert_eq!(code, format!("{:06}", n % 1_000_000));
+        wire::send(&mut socket, &json!({"t":"pair.confirm"}))
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(30), wire::recv(&mut socket, false))
+                .await
+                .is_err()
+        );
+        host.cmd.send(Command::Confirm(code)).unwrap();
+        let ok = wire::recv(&mut socket, false).await.unwrap();
+        assert_eq!(ok["t"], "pair.ok");
+        let mut hello = json!({
+            "t":"hello","v":1,"id":id,"name":"Phone","os":os,
+            "token":ok["token"],"fx":1,"fx2":1
+        });
+        if os == "android" {
+            hello["fxPlain"] = 1.into();
+        }
+        wire::send(&mut socket, &hello).await.unwrap();
+        let welcome = wire::recv(&mut socket, false).await.unwrap();
+        assert_eq!(welcome["t"], "welcome");
+        assert_eq!(welcome["macId"], ok["macId"]);
+        assert!(welcome.get("fxPlain").is_none() && welcome.get("rustBin").is_none());
+        let session = loop {
+            match host.events.recv_timeout(WAIT).unwrap() {
+                Event::Connected {
+                    binary,
+                    input_lane,
+                    fast_files,
+                    outgoing,
+                    incoming,
+                    input_outgoing,
+                    ..
+                } => {
+                    assert!(!binary && !input_lane);
+                    assert_eq!(fast_files, Some("fx2"));
+                    break Session(outgoing, incoming, input_outgoing);
+                }
+                Event::Disconnected(reason) => panic!("{reason}"),
+                _ => {}
+            }
+        };
+        for message in [
+            json!({"t":"clip.policy","accept":true,"images":false}),
+            json!({"t":"clip","text":"手机文本"}),
+            json!({"t":"file.offer","id":"abc","name":"item","size":3,"drop":"send","batch":"batch","rel":"item","index":0,"count":1,"bytes":3}),
+        ] {
+            wire::send(&mut socket, &message).await.unwrap();
+            assert_eq!(session.next(kind(&message)), message);
+        }
+        session.send(json!({"t":"clip","text":"桌面文本"}));
+        loop {
+            let response = wire::recv(&mut socket, true).await.unwrap();
+            if response["t"] != "ping" {
+                assert_eq!(response["text"], "桌面文本");
+                break;
+            }
+        }
+        host.stop();
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn candidate_must_prove_both_certificate_and_welcome_before_address_changes() {
     let host_dir = tempfile::tempdir().unwrap();

@@ -79,7 +79,9 @@ impl Recovery {
     }
 
     pub fn discovered(&mut self, id: Option<&str>, devices: Vec<Nearby>) {
-        let device = devices.into_iter().find(|d| Some(d.id.as_str()) == id);
+        let device = devices
+            .into_iter()
+            .find(|d| !d.platform.mobile() && Some(d.id.as_str()) == id);
         let invited = device.as_ref().is_some_and(|d| d.invited);
         let mut routes: Vec<_> = device
             .into_iter()
@@ -224,6 +226,7 @@ mod tests {
             id: id.into(),
             name: "untrusted".into(),
             platform: Platform::Mac,
+            invitation_sent: false,
             invited,
             addresses: [address].into(),
         }

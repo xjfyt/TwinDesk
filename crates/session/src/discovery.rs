@@ -24,6 +24,21 @@ pub enum Platform {
     Windows,
     #[serde(rename = "linux")]
     Linux,
+    #[serde(rename = "android")]
+    Android,
+    #[serde(rename = "ios")]
+    Ios,
+}
+
+impl Platform {
+    pub fn mobile(&self) -> bool {
+        matches!(self, Self::Android | Self::Ios)
+    }
+}
+
+pub enum Request {
+    Refresh,
+    InviteMobile(String, SocketAddrV4),
 }
 
 /// Untrusted discovery metadata; never use it to authorize a connection.
@@ -33,6 +48,7 @@ pub struct Nearby {
     pub name: String,
     pub platform: Platform,
     pub invited: bool,
+    pub invitation_sent: bool,
     pub addresses: BTreeSet<SocketAddrV4>,
 }
 
@@ -43,6 +59,7 @@ struct Beacon {
     id: String,
     name: Option<String>,
     os: Option<Platform>,
+    role: Option<String>,
     port: Option<u16>,
 }
 
@@ -50,6 +67,7 @@ struct Sighting {
     name: String,
     platform: Platform,
     invited: Option<Instant>,
+    sent: Option<Instant>,
     routes: BTreeMap<Ipv4Addr, (u16, Instant)>,
 }
 
@@ -60,6 +78,20 @@ fn record(
     now: Instant,
 ) -> bool {
     let old = seen.get(&msg.id);
+    let platform = msg.os.unwrap_or(Platform::Mac);
+    if platform.mobile()
+        && (msg.t != "beacon"
+            || msg.role.as_deref() != Some("guest")
+            || msg.id.len() != 32
+            || !msg.id.bytes().all(|c| c.is_ascii_hexdigit())
+            || !(source.is_private() || source.is_link_local()))
+    {
+        return false;
+    }
+    // Never reuse a guest sighting as a dialable host (or vice versa).
+    if old.is_some_and(|s| s.platform.mobile() != platform.mobile()) {
+        return false;
+    }
     if old.is_none() && seen.len() >= MAX_DEVICES {
         return false;
     }
@@ -70,11 +102,12 @@ fn record(
     {
         return false;
     }
-    let platform = msg.os.unwrap_or(Platform::Mac);
     let fallback = match platform {
         Platform::Mac => "Mac",
         Platform::Windows => "PC",
         Platform::Linux => "Linux",
+        Platform::Android => "Android",
+        Platform::Ios => "iPhone / iPad",
     };
     let name = crate::display_name(msg.name.as_deref().unwrap_or_default(), fallback);
     let port = msg.port.filter(|p| *p != 0).unwrap_or(SESSION_PORT);
@@ -89,6 +122,7 @@ fn record(
         name: String::new(),
         platform: platform.clone(),
         invited: None,
+        sent: None,
         routes: BTreeMap::new(),
     });
     device.name = name;
@@ -98,6 +132,30 @@ fn record(
     }
     device.routes.insert(source, (port, now));
     changed
+}
+
+fn invite_mobile(
+    seen: &mut HashMap<String, Sighting>,
+    id: &str,
+    address: SocketAddrV4,
+    now: Instant,
+    send: impl FnOnce(Ipv4Addr) -> io::Result<usize>,
+) -> bool {
+    let Some(s) = seen.get_mut(id) else {
+        return false;
+    };
+    if !s.platform.mobile()
+        || s.sent.is_some_and(|at| now.duration_since(at) < INTERVAL)
+        || !s
+            .routes
+            .get(address.ip())
+            .is_some_and(|&(port, at)| address.port() == port && now.duration_since(at) <= STALE)
+        || send(*address.ip()).is_err()
+    {
+        return false;
+    }
+    s.sent = Some(now);
+    true
 }
 
 fn interfaces() -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>) {
@@ -117,6 +175,66 @@ fn interfaces() -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>) {
         }
     }
     (broadcasts, local)
+}
+
+#[test]
+fn mobile_beacons_are_invitation_only_and_expire() {
+    let ip = Ipv4Addr::new(192, 168, 1, 88);
+    let now = Instant::now();
+    for os in ["android", "ios"] {
+        let id = "94".repeat(16);
+        let addr = SocketAddrV4::new(ip, SESSION_PORT);
+        let mut seen = HashMap::new();
+        let frame = |kind: &str, role: &str| {
+            serde_json::from_value(serde_json::json!({
+                "t":kind,"v":1,"role":role,"os":os,"id":id,"name":"Phone","fp":"",
+                "port":SESSION_PORT,"ap":1,"phost":12345
+            }))
+            .unwrap()
+        };
+        assert!(!record(&mut seen, ip, frame("invite", "guest"), now));
+        assert!(!record(&mut seen, ip, frame("beacon", "host"), now));
+        assert!(!record(
+            &mut seen,
+            Ipv4Addr::BROADCAST,
+            frame("beacon", "guest"),
+            now
+        ));
+        assert!(record(&mut seen, ip, frame("beacon", "guest"), now));
+        assert!(seen[&id].platform.mobile());
+        assert!(!invite_mobile(
+            &mut seen,
+            &id,
+            SocketAddrV4::new(ip, 12345),
+            now,
+            |_| unreachable!()
+        ));
+        assert!(!invite_mobile(
+            &mut seen,
+            "other",
+            addr,
+            now,
+            |_| unreachable!()
+        ));
+        assert!(invite_mobile(&mut seen, &id, addr, now, |target| {
+            assert_eq!(target, ip);
+            Ok(10)
+        }));
+        assert!(!invite_mobile(
+            &mut seen,
+            &id,
+            addr,
+            now,
+            |_| unreachable!()
+        ));
+        assert!(!invite_mobile(
+            &mut seen,
+            &id,
+            addr,
+            now + STALE + INTERVAL,
+            |_| unreachable!()
+        ));
+    }
 }
 
 #[test]
@@ -143,7 +261,7 @@ pub fn watch(
     name: String,
     fp: String,
     session_port: u16,
-    refresh: flume::Receiver<()>,
+    refresh: flume::Receiver<Request>,
     mut changed: impl FnMut(Vec<Nearby>, Vec<Ipv4Addr>),
 ) -> io::Result<()> {
     let port = std::env::var("TWINDESK_DISCOVERY_PORT")
@@ -155,10 +273,13 @@ pub fn watch(
     socket.set_broadcast(true)?;
     socket.set_read_timeout(Some(Duration::from_millis(300)))?;
     let probe = serde_json::to_vec(&serde_json::json!({"t":"probe","v":1,"id":id}))?;
-    let beacon = serde_json::to_vec(&serde_json::json!({
+    let mut announcement_data = serde_json::json!({
         "t":"beacon","role":"host","v":1,"id":id,"name":crate::display_name(&name, "TwinDesk"),"fp":fp,
         "port":session_port,"os":crate::OS
-    }))?;
+    });
+    let beacon = serde_json::to_vec(&announcement_data)?;
+    announcement_data["t"] = "invite".into();
+    let invite = serde_json::to_vec(&announcement_data)?;
     let mut seen = HashMap::<String, Sighting>::new();
     let mut previous = Vec::new();
     let mut addresses = BTreeSet::new();
@@ -168,7 +289,8 @@ pub fn watch(
     let mut buf = [0; 65536];
     let mut replies = 0;
     while !refresh.is_disconnected() {
-        let requested = refresh.try_recv().is_ok();
+        let request = refresh.try_recv().ok();
+        let requested = matches!(request, Some(Request::Refresh));
         let mut network_changed = false;
         let now = Instant::now();
         if requested || now >= next {
@@ -205,6 +327,13 @@ pub fn watch(
             }
         }
         let mut dirty = requested || network_changed;
+        if let Some(Request::InviteMobile(id, addr)) = request {
+            // Phones initiate WSS. The invitation always goes to the fixed
+            // discovery port, never a guest-supplied service or phone port.
+            dirty |= invite_mobile(&mut seen, &id, addr, now, |ip| {
+                socket.send_to(&invite, (ip, port))
+            });
+        }
         let packet = socket.recv_from(&mut buf);
         let now = Instant::now();
         match packet {
@@ -255,6 +384,10 @@ pub fn watch(
             Err(e) => return Err(e),
         }
         seen.retain(|_, s| {
+            if s.sent.is_some_and(|t| now.duration_since(t) > STALE) {
+                s.sent = None;
+                dirty = true;
+            }
             if s.invited.is_some_and(|t| now.duration_since(t) > STALE) {
                 s.invited = None;
                 dirty = true;
@@ -275,6 +408,7 @@ pub fn watch(
                 name: d.name.clone(),
                 platform: d.platform.clone(),
                 invited: d.invited.is_some(),
+                invitation_sent: d.sent.is_some(),
                 addresses: d
                     .routes
                     .iter()
