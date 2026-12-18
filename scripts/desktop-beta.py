@@ -104,11 +104,13 @@ def main(command):
         raise ValueError(f"{tag} is already taken. Check for drafts and re-run all jobs.")
     os.chdir("packages")
     assets = verify_packages(version)
-    notes = f"""**Windows**：按系统架构下载 x64 或 ARM64 安装包。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。升级前请在应用内关闭并移除已启用的登录与 UAC 服务，再退出应用。
+    notes = f"""**Windows**：按系统架构下载 x64 或 ARM64 安装包。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。升级前请在应用内关闭并移除已启用的登录与 UAC 服务，再退出应用。可在「影音」单独选择安装 MttVDD 虚拟显示驱动，安装后会持续保留设备。已有 VddSwitch 时检查其切换策略。
 **macOS 13+**：Apple Silicon 选 arm64，Intel 选 x64。解压后将 TwinDesk.app 放入「应用程序」。若已有原版同名应用，请放入单独的子目录，避免覆盖。此包使用临时签名，未公证。
-**Linux（实验性，Ubuntu 24.04）**：x86_64 选 x64，aarch64 选 arm64。解压 tar.gz 后以普通用户运行 `./TwinDesk/TwinDesk`，保留 helpers 目录。键鼠共享建议使用 X11；剪贴板、跨屏拖放、通知和托盘暂未接入。
+**Linux（实验性，Ubuntu 24.04）**：x86_64 选 x64，aarch64 选 arm64。解压 tar.gz 后以普通用户运行 `./TwinDesk/TwinDesk`，保留 helpers 目录。建议使用 X11，支持可选跨屏拖放，Wayland 剪贴板需兼容的数据控制协议或 XWayland 桥接。常驻需要桌面托盘支持。
 
 Windows 和 macOS 新配置默认同步剪贴板中的文本、图片和文件。升级保留原有选择。要用系统复制粘贴文件，请在两端开启共享剪贴板和「文件共享 → 设置 → 同步系统剪贴板中的文件」，传输完成后再粘贴。
+
+使用原版 Android 或 iOS 时，可在电脑「附近的设备」邀请手机回拨。手机占用主配对，当前不支持同时保留电脑和手机两份主配对。
 
 首次使用请在同一局域网内连接并核对配对码。建议两端安装同一版本。双机、登录屏幕和 Touch ID 仍需实测。
 
