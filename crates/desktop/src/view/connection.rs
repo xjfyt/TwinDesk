@@ -453,15 +453,17 @@ impl Desktop {
                 Platform::Ios => ("iOS", false),
             };
             let mobile = d.platform.mobile();
-            let busy = mobile && state.paired.as_ref().is_some_and(|p| p.id != d.id);
+            let busy = mobile
+                && (state.paired.as_ref().is_some_and(|p| p.id != d.id)
+                    || state.phone.active
+                    || state.phone.paired.as_ref().is_some_and(|p| p.id == d.id));
             for &addr in &d.addresses {
                 let id = d.id.clone();
                 let connect = if mobile {
-                    let title = match (d.invitation_sent, english) {
-                        (false, false) => "邀请连接",
-                        (false, true) => "Invite",
-                        (true, false) => "已邀请",
-                        (true, true) => "Invited",
+                    let title = if d.invitation_sent && !busy {
+                        "已邀请"
+                    } else {
+                        "用作主连接"
                     };
                     button(("connect", index), title)
                 } else if d.invited {
@@ -496,18 +498,9 @@ impl Desktop {
                                 dark,
                                 d.name.clone(),
                                 if busy {
-                                    if english {
-                                        "Forget the current pairing before switching devices."
-                                    } else {
-                                        "更换设备前请先忘记当前配对"
-                                    }
-                                    .to_owned()
+                                    tr("请在「手机文件」中连接，保留主配对。").to_owned()
                                 } else if mobile {
-                                    let tip = if english {
-                                        "Connect on the phone"
-                                    } else {
-                                        "请在手机端连接"
-                                    };
+                                    let tip = tr("仅传文件可用下方「手机文件」");
                                     format!("{os} · {} · {tip}", addr.ip())
                                 } else {
                                     format!("{os} · {addr}")
@@ -515,7 +508,15 @@ impl Desktop {
                             ))
                             .child(
                                 connect
-                                    .disabled(state.port == 0 || busy || d.invitation_sent)
+                                    .disabled(
+                                        state.port == 0
+                                            || busy
+                                            || d.invitation_sent
+                                            || (mobile
+                                                && (state.professional.busy
+                                                    || state.mode != Mode::Home
+                                                    || state.alternate_input)),
+                                    )
                                     .on_click(cx.listener(move |app, _, _, cx| {
                                         app.submit(
                                             if mobile {
@@ -664,6 +665,9 @@ impl Desktop {
             },
             first,
         )];
+        if state.port != 0 && (state.code.is_none() || state.phone.active) {
+            sections.push(("手机文件", self.phone_files(dark, window, cx)));
+        }
         if state.port == 0 || state.code.is_some() {
             return sections;
         }
@@ -712,7 +716,16 @@ impl Desktop {
                     cx.notify();
                 })),
             );
-            sections.push(("已配对", card(dark).child(forget)));
+            let paired = card(dark).child(forget).when(self.forget, |el| {
+                el.child(
+                    hint(
+                        dark,
+                        "移除配对也会清除离线待发箱和文字草稿，原文件不受影响。",
+                    )
+                    .pb(px(10.)),
+                )
+            });
+            sections.push(("已配对", paired));
         } else {
             sections.push((
                 "已配对",
