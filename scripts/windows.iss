@@ -34,6 +34,7 @@ SolidCompression=yes
 [Files]
 Source: "..\target\{#RustTarget}\release\twindesk-desktop.exe"; DestDir: "{app}"; DestName: "TwinDesk.exe"; Flags: ignoreversion
 Source: "..\target\helpers\macshare-winhelper.exe"; DestDir: "{app}\helpers"; Flags: ignoreversion
+Source: "..\target\helpers\TwinDesk-media.exe"; DestDir: "{app}\helpers"; Flags: ignoreversion
 Source: "..\target\helpers\TwinDesk.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\windows-helper\bin\macshare-winhelper-agent.exe"; DestDir: "{app}\windows-helper\bin"; Flags: ignoreversion
 Source: "..\target\windows\fullkvm\bin\twindesk-fullkvm.exe"; DestDir: "{app}\windows\fullkvm\bin"; Flags: ignoreversion

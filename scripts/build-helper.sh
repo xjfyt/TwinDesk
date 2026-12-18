@@ -95,6 +95,23 @@ xcrun --sdk macosx swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" \
     "$work/swift"/*.swift -o "$work/macshare-helper"
 mv -f "$work/macshare-helper" "$out/macshare-helper"
+mkdir "$work/media"
+cp "$root/scripts/Media.swift" "$work/media/main.swift"
+cp "$helper/VirtualDisplay.swift" "$helper/Apps.swift" "$work/media/"
+# The upstream helper writes float32 stereo to fd 3. Convert it locally to
+# the same signed 16-bit PCM sent by the Windows helper, on stdout.
+sed 's/Darwin.write(3, p + off, n - off)/writeSamples(p + off, n - off)/' \
+    "$helper/Audio.swift" > "$work/media/Audio.swift"
+grep -q 'writeSamples(p + off' "$work/media/Audio.swift"
+plutil -replace CFBundleIdentifier -string org.twindesk.rust.media "$work/Info.plist"
+plutil -replace CFBundleName -string "TwinDesk Media" "$work/Info.plist"
+plutil -insert NSCameraUsageDescription -string "Share camera video with the paired computer after both users agree." "$work/Info.plist"
+xcrun --sdk macosx swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
+    -I "$bridge" -framework CoreGraphics -framework AppKit -framework ScreenCaptureKit \
+    -framework CoreMedia -framework AVFoundation -framework CoreImage -framework ApplicationServices \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$work/Info.plist" \
+    "$work/media"/*.swift -o "$work/TwinDesk-media"
+mv -f "$work/TwinDesk-media" "$out/TwinDesk-media"
 if [ ! -f "$root/crates/desktop/assets/TwinDesk.icns" ]; then
     echo "Missing $root/crates/desktop/assets/TwinDesk.icns." >&2
     exit 1

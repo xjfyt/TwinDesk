@@ -76,6 +76,13 @@ try {
 
     $helper = 'helpers\macshare-winhelper.exe'
     Build-Executable $helper $src $references
+    # Media has no command dispatcher or privileged entry point. Reuse only
+    # the pinned process-loopback implementation and its settings reader.
+    $media = 'helpers\TwinDesk-media.exe'
+    $mediaSrc = Join-Path $work 'media'
+    [void][IO.Directory]::CreateDirectory($mediaSrc)
+    Copy-Item -LiteralPath "$PSScriptRoot\Media.cs", "$src\SoundCapture.cs", "$src\Json.cs" -Destination $mediaSrc
+    Build-Executable $media $mediaSrc $references
     # Service.cs: Paths.AppRoot walks up three directories from the service's bin.
     $agent = 'windows-helper\bin\macshare-winhelper-agent.exe'
     $service = 'windows\fullkvm\bin\twindesk-fullkvm.exe'
@@ -130,7 +137,7 @@ try {
         throw "Missing $iconSource. The light TwinDesk icon ships with this repository."
     }
     Copy-Item -LiteralPath $iconSource -Destination (Join-Path $work $icon)
-    $artifacts = @($helper, $agent, $service, $provider, $icon)
+    $artifacts = @($helper, $media, $agent, $service, $provider, $icon)
 
     # Publish only after every requested executable has compiled.
     foreach ($artifact in $artifacts) {

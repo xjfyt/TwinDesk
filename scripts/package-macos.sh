@@ -36,8 +36,8 @@ bin="$app/Contents/MacOS"
 mkdir -p "$bin/helpers" "$app/Contents/Resources" target/installer
 cp LICENSE NOTICE target/helpers/TwinDesk.icns "$app/Contents/Resources/"
 cp "target/$target/release/twindesk-desktop" "$bin/TwinDesk"
-cp target/helpers/macshare-helper "$bin/helpers/"
-for file in "$bin/TwinDesk" "$bin/helpers/macshare-helper"; do
+cp target/helpers/macshare-helper target/helpers/TwinDesk-media "$bin/helpers/"
+for file in "$bin/TwinDesk" "$bin/helpers/macshare-helper" "$bin/helpers/TwinDesk-media"; do
     if [ "$(lipo -archs "$file")" != "$cpu" ]; then
         echo "Expected $cpu in $file" >&2
         exit 1
@@ -57,12 +57,17 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>CFBundleGetInfoString</key><string>TwinDesk $version</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSCameraUsageDescription</key><string>双方同意后向配对电脑分享摄像头画面。</string>
+  <key>NSMicrophoneUsageDescription</key><string>双方同意后向配对电脑分享麦克风声音。</string>
+  <key>NSAudioCaptureUsageDescription</key><string>双方同意后向配对电脑分享系统声音。</string>
   <key>NSLocalNetworkUsageDescription</key><string>发现并连接局域网中的已配对电脑，以共享键鼠和文件。</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>双方选择蓝牙键鼠时，为已配对电脑建立加密的辅助输入通道。</string>
   <key>NSAppleEventsUsageDescription</key><string>按下文件复制或粘贴快捷键时，读取 Finder 中选中的文件或当前文件夹。</string>
 </dict></plist>
 EOF
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$bin/helpers/macshare-helper"
+codesign --force --sign - "$bin/helpers/TwinDesk-media"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" "$work/package.zip"
