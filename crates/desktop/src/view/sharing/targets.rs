@@ -42,21 +42,18 @@ pub(super) fn selected(targets: &[Target], selection: &[Recipient]) -> Option<Ve
 }
 
 impl Desktop {
-    pub(super) fn transfer_targets(&self) -> Vec<Target> {
+    pub(super) fn transfer_targets(&self, extra: Option<&twindesk_runtime::View>) -> Vec<Target> {
         let state = &self.state;
-        let extra = self.file_peer.as_ref().map(|r| r.snapshot());
         let mut targets = Vec::with_capacity(3);
         let mut add = |name: &str, to: Recipient, sending: bool| {
             targets.push(Target {
-                role: if matches!(to, Recipient::Extra(..))
-                    && extra.as_ref().is_some_and(|v| v.tablet)
-                {
+                role: if matches!(to, Recipient::Extra(..)) && extra.is_some_and(|v| v.tablet) {
                     "平板"
                 } else {
                     to.role()
                 },
                 name: name.to_owned(),
-                disabled: to.disabled(self, extra.as_ref()),
+                disabled: to.disabled(self, extra),
                 sending,
                 to,
             });
@@ -64,7 +61,7 @@ impl Desktop {
         if let Some(name) = &state.peer {
             add(name, Recipient::Primary(state.session), state.sending);
         }
-        if let (Some(runtime), Some(v)) = (&self.file_peer, &extra)
+        if let (Some(runtime), Some(v)) = (&self.file_peer, extra)
             && let Some(name) = &v.peer
         {
             add(

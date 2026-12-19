@@ -1,5 +1,6 @@
 mod receipts;
 mod targets;
+mod transfers;
 
 use super::*;
 use crate::delivery::Recipient;
@@ -424,130 +425,6 @@ impl Desktop {
             .child(paste)
     }
 
-    fn transfers(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let state = &self.state;
-        // A click can be delivered after a reconnect and a state refresh.
-        let epoch = state.session;
-        let status = if state.paused {
-            "发送已暂停"
-        } else if state.progress[1].is_some() && (state.sending || state.progress[0].is_some()) {
-            "正在双向传输"
-        } else if state.progress[1].is_some() {
-            "正在接收"
-        } else if state.sending || state.progress[0].is_some() {
-            "正在发送"
-        } else if state.files.is_empty() {
-            "暂无传输"
-        } else {
-            "传输状态"
-        };
-        let mut transfer = line().child(
-            div()
-                .v_flex()
-                .min_w_0()
-                .flex_1()
-                .child(tr(status))
-                .when_some(state.peer.as_ref(), |el, name| {
-                    el.child(literal_hint(dark, format!("{} · {name}", tr("主设备"))).truncate())
-                }),
-        );
-        if state.sending {
-            let pause = !state.paused;
-            transfer = transfer.child(
-                button(
-                    "pause-files",
-                    if pause {
-                        "暂停发送"
-                    } else {
-                        "继续发送"
-                    },
-                )
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.submit(Command::Act(epoch, Action::PauseFiles(pause)), cx)
-                })),
-            );
-        }
-        transfer = transfer.child(
-            button("cancel-files", "取消全部传输")
-                .disabled(state.peer.is_none())
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.submit(Command::Act(epoch, Action::CancelFiles), cx)
-                })),
-        );
-        card(dark)
-            .child(transfer)
-            .when_some(transfer_advice(state), |card, advice| {
-                card.child(
-                    line().child(hint(dark, advice).min_w_0().flex_1()).child(
-                        button("transfer-diagnostics", "连接诊断").ghost().on_click(
-                            cx.listener(|app, _, _, cx| app.navigate(Page::Diagnostics, cx)),
-                        ),
-                    ),
-                )
-            })
-            .children(
-                state
-                    .progress
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, progress)| {
-                        let (item, fraction) = progress.as_ref()?;
-                        let color = if i == 1 {
-                            good(dark)
-                        } else if state.paused {
-                            muted(dark)
-                        } else {
-                            rgb(ACCENT)
-                        };
-                        Some(
-                            div()
-                                .v_flex()
-                                .gap(px(5.))
-                                .pb(px(12.))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .gap(px(8.))
-                                        .min_w_0()
-                                        .child(dot(color, 6.))
-                                        .child(hint(dark, progress_direction(i == 1, state.paused)))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .truncate()
-                                                .child(item.title.clone()),
-                                        ),
-                                )
-                                .child(literal_hint(
-                                    dark,
-                                    progress_detail(item, i == 1, state.paused),
-                                ))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(4.))
-                                        .rounded_full()
-                                        .bg(rgba(0x80808032))
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(*fraction))
-                                                .rounded_full()
-                                                .bg(color),
-                                        ),
-                                ),
-                        )
-                    }),
-            )
-            .when(!state.files.is_empty(), |card| {
-                card.child(hint(dark, i18n::status(&state.files)).pb(px(10.)))
-            })
-            .when_some(self.receipts(dark, window, cx), |card, items| {
-                card.child(divider(dark)).child(items)
-            })
-    }
-
     fn file_settings(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         let p = &state.settings;
@@ -749,9 +626,12 @@ impl Desktop {
                 return note("请先配对主设备，再使用离线待发箱。", false);
             }
             Tab::Outbox => {
-                return stack()
-                    .child(self.file_outbox(dark, cx))
-                    .child(titled("传输", self.transfers(dark, window, cx)));
+                let mut targets = self.transfer_targets(None);
+                targets.retain(|t| matches!(t.to, Recipient::Primary(_)));
+                return stack().child(self.file_outbox(dark, cx)).child(titled(
+                    "传输",
+                    self.transfers(dark, &targets, None, window, cx),
+                ));
             }
             Tab::Transfer => (),
         }
@@ -802,22 +682,37 @@ impl Desktop {
             .gap(px(14.))
             .child(self.sharing_direction(dark, true, outgoing))
             .child(self.sharing_direction(dark, false, incoming));
-        let targets = self.transfer_targets();
-        stack()
-            .child(self.send_zone(dark, &targets, cx))
-            .when(
-                state.sending || state.progress.iter().any(Option::is_some),
-                |el| el.child(titled("传输", self.transfers(dark, window, cx))),
+        let extra = self.file_peer.as_ref().map(|r| r.snapshot());
+        let targets = self.transfer_targets(extra.as_ref());
+        let managing = line()
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("传输")),
             )
-            .child(titled("文件暂存架", self.shelf(dark, &targets, window, cx)))
-            .when(state.phone.peer.is_some(), |el| {
-                el.child(titled(
-                    "手机文件",
-                    card(dark).child(self.phone_transfer(dark, cx)),
-                ))
+            .child(
+                button("manage-transfer-devices", "管理设备")
+                    .ghost()
+                    .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Devices, cx))),
+            );
+        stack()
+            .when(!targets.is_empty(), |el| {
+                el.child(
+                    div()
+                        .v_flex()
+                        .flex_none()
+                        .child(managing)
+                        .child(self.transfers(dark, &targets, extra.as_ref(), window, cx)),
+                )
             })
+            .child(self.send_zone(dark, &targets, cx))
+            .child(titled("文件暂存架", self.shelf(dark, &targets, window, cx)))
+            // Retain pairing and invitation controls until the extra peer
+            // connects. The live transfer controls are already shown above.
             .when(
-                state.settings.multi_device || self.file_peer.is_some(),
+                (state.settings.multi_device || extra.is_some())
+                    && extra.as_ref().is_none_or(|v| v.peer.is_none()),
                 |el| el.child(titled("额外设备", self.companion(dark, cx))),
             )
             .child(self.file_clipboard(dark, cx))
@@ -825,10 +720,6 @@ impl Desktop {
             .when(!state.drag.is_empty(), |el| {
                 el.child(note(state.drag.clone(), false))
             })
-            .when(
-                !state.sending && state.progress.iter().all(Option::is_none),
-                |el| el.child(titled("传输", self.transfers(dark, window, cx))),
-            )
             .child(self.history(dark, cx))
     }
 }

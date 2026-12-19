@@ -188,12 +188,11 @@ impl Desktop {
         let panel = window.use_keyed_state(("received", epoch), cx, |_, _| Panel::default());
         let expanded = panel.read(cx).expanded;
         let checking = panel.read(cx).checking;
-        let mut title = line().child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(format!("{} · {count}", tr("本次最近接收"))),
-        );
+        let mut title = line().child(div().flex_1().min_w_0().child(format!(
+            "{} · {} · {count}",
+            tr("主设备"),
+            tr("本次最近接收")
+        )));
         if count > 1 {
             let more = panel.clone();
             title = title.child(
