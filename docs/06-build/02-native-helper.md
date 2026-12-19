@@ -7,7 +7,11 @@
 > - `crates/desktop/assets/TwinDesk.icns`、`crates/desktop/assets/TwinDesk.ico`、`crates/desktop/build.rs` — macOS 应用图标、Windows 安装器与桌面可执行文件图标（浅色彩色版）
 >
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径、图标来源或标准流协议变化时更新本文档
-> **最后验证** — 2026-12-18（图标改为本仓库 `crates/desktop/assets/` 浅色资源并新增 Windows 资源嵌入脚本；已核对图标字节、ICO 目录与 PNG 头，未重新构建安装包）
+> **最后验证** — 2026-12-19（TD-112、TD-116、TD-118 对照固定源码核对图标与拖放适配，未在 Windows 编译）
+
+TD-116　macOS 包将仓库浅色 ICNS 作为 `TwinDeskLight.icns` 写入 Resources，并以 `CFBundleIconFile` 指定。桌面启动后在 AppKit 主线程直接读取该资源，将图像设为非模板并设置运行中的 Dock 图标。未修改菜单栏模板图标、系统外观或用户的 Dock 偏好。
+
+TD-118　构建时仅在临时副本应用 `scripts/mac-drag.patch`，并在 Windows 两种捕获实现中适配左键拖回时机。更换上游版本时同步核对 `Capture.swift`、`Drag.swift`、`main.swift`、`Capture.cs` 和 `CaptureMulti.cs`。
 
 在目标平台上运行对应脚本。键鼠助手通过标准输入、标准输出交换 JSONL。Windows 和 macOS 另生成 `helpers/TwinDesk-media`（Windows 带 `.exe`），通过独立管道传输 JPEG 或 PCM。macOS 影音助手链接 CoreAudio 和 AudioToolbox。Windows 和 Linux 还从固定版本的 `windows-helper/pad` 和 `linux-helper/pad` 构建 `helpers/twindesk-pad`（Windows 带 `.exe`），增加设备就绪回报。Windows 同包提供 `ViGEmClient-LICENSE.txt`。只在用户授权直通时启动，不随包安装驱动。以下命令均从本仓库根目录执行。
 
@@ -41,6 +45,8 @@
 产物为 `target/helpers/macshare-helper`。Intel 架构可指定 `--arch x64`。每次只生成一个架构，两个架构共用同一路径。仅在临时源码副本中将 Touch ID 密钥目录改为 `TwinDesk-Rust/unlock`，与原版隔离。
 
 ### 2、Windows
+
+TD-112　构建脚本仅改写临时检出的 `Inject.cs` 和 `Screens.cs` 中的指针定位与屏幕查找逻辑。普通助手和登录节点助手都使用这份源码。屏幕查找直接遍历当前屏幕，避免每次构造矩形数组。更换上游版本时需核对替换位置，并验证普通桌面拖窗、多屏边界和锁屏定位回退。
 
 使用 64 位 Windows、PowerShell 5.1 或更新版本、.NET Framework 4.8 或以上（含 `Framework64\v4.0.30319\csc.exe` 和 WPF）、Visual Studio MSVC C++ 目标工具和 Windows 10/11 SDK。ARM64 原生运行要求 Windows 11 和 [.NET Framework 4.8.1](https://learn.microsoft.com/dotnet/framework/whats-new/#introducing-net-framework-481)。构建前先退出正在占用目标文件的助手进程。
 
