@@ -547,7 +547,7 @@ fn dib(mut image: RgbaImage) -> Vec<u8> {
 
 // Explorer expects ordinary drive paths, even though canonicalize() on Windows
 // returns verbatim paths. Device namespaces and network shares stay local.
-fn disk_path(path: &std::path::Path) -> Option<&str> {
+pub(super) fn disk_path(path: &std::path::Path) -> Option<&str> {
     let text = path.to_str()?;
     let text = text.strip_prefix(r"\\?\").unwrap_or(text);
     (path.is_absolute()

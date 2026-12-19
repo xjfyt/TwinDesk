@@ -35,18 +35,32 @@ const ECHO_WINDOW: Duration = Duration::from_secs(3);
 // managers republish a copy without it. Share only a short list of keyed
 // fingerprints of private writes, never user data or ordinary local sends.
 static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-static PRIVATE_WRITES: Mutex<VecDeque<(bool, u64, Instant)>> = Mutex::new(VecDeque::new());
+static PRIVATE_WRITES: Mutex<VecDeque<(u64, Instant)>> = Mutex::new(VecDeque::new());
 
-fn private_echo(tablet: bool, signature: u64, changed: Instant) -> bool {
-    PRIVATE_WRITES
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|&(origin, hash, at)| {
-            origin != tablet
-                && hash == signature
-                && changed.saturating_duration_since(at) < ECHO_WINDOW
-        })
+fn private_echo(signature: u64, changed: Instant) -> bool {
+    // Measure at the copy, not at a potentially much later switch. Managers
+    // may strip private formats on the same desktop as well as on a tablet.
+    PRIVATE_WRITES.lock().unwrap().iter().any(|&(hash, at)| {
+        hash == signature && changed.max(at).duration_since(changed.min(at)) < ECHO_WINDOW
+    })
+}
+
+fn file_fingerprint(paths: &[PathBuf]) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::hash::{Hash, Hasher};
+
+        // Canonical stage paths have a verbatim prefix that DROPFILES strips
+        // for Explorer. Hash the actual form written to the OS, without
+        // touching the filesystem or allocating another list of paths.
+        let mut hash = KEY.build_hasher();
+        for path in paths {
+            platform::disk_path(path).hash(&mut hash);
+        }
+        hash.finish()
+    }
+    #[cfg(not(windows))]
+    KEY.hash_one(paths)
 }
 
 fn now_ms() -> u64 {
@@ -68,7 +82,7 @@ impl Item {
         match self {
             Self::Text(text) => key.hash_one(text),
             Self::Image(image) => key.hash_one((image.dimensions(), image.as_raw())),
-            Self::Files(paths) => key.hash_one(paths),
+            Self::Files(paths) => file_fingerprint(paths),
         }
     }
 }
@@ -95,6 +109,8 @@ struct Local {
     stamp: Option<Stamp>,
     trigger: Option<Trigger>,
     instant_copy: bool,
+    // File sharing is granted per local copy, including in switch mode.
+    files_allowed: bool,
     read_after: Instant,
     retry_since: Option<Instant>,
     offered: bool,
@@ -124,6 +140,7 @@ impl Local {
             stamp: None,
             trigger: None,
             instant_copy: false,
+            files_allowed: false,
             retry_since: None,
             offered: false,
         }
@@ -132,19 +149,25 @@ impl Local {
     // Unrelated commands and duplicate native notifications must not turn a
     // transient failure into a tight loop of reads or image decodes.
     fn retry_read(&mut self, error: &'static str, now: Instant) -> bool {
-        let first = self.retry_since.is_none();
-        let deadline = *self.retry_since.get_or_insert(now) + Duration::from_secs(1);
-        if now >= deadline {
+        let Some(next) = retry_at(&mut self.retry_since, now, error == READ_FAILED) else {
             return false;
-        }
-        let delay = if first && error == READ_FAILED {
-            Duration::from_millis(25)
-        } else {
-            POLL
         };
-        self.read_after = (now + delay).min(deadline);
+        self.read_after = next;
         true
     }
+}
+
+// A busy clipboard often clears within a frame or two. Give the first
+// lock retry a short delay, then space out attempts until a fixed deadline.
+fn retry_at(since: &mut Option<Instant>, now: Instant, busy: bool) -> Option<Instant> {
+    let first = since.is_none();
+    let deadline = *since.get_or_insert(now) + Duration::from_secs(1);
+    let delay = if first && busy {
+        Duration::from_millis(25)
+    } else {
+        POLL
+    };
+    (now < deadline).then(|| (now + delay).min(deadline))
 }
 
 struct Pending {
@@ -158,8 +181,18 @@ struct PendingFiles {
     paths: Vec<PathBuf>,
     expected: u64,
     live: std::sync::Weak<()>,
-    started: Instant,
+    retry_since: Option<Instant>,
     next: Instant,
+}
+
+impl PendingFiles {
+    fn retry_write(&mut self, now: Instant) -> bool {
+        let Some(next) = retry_at(&mut self.retry_since, now, true) else {
+            return false;
+        };
+        self.next = next;
+        true
+    }
 }
 
 #[derive(Default)]
@@ -314,6 +347,14 @@ impl Session {
             && self.peer_accepts != Some(false)
     }
 
+    fn can_share_files(&self) -> bool {
+        // Retain a fresh copy while waiting for the very first policy.
+        // offer() still requires both explicit peer grants before any read.
+        self.can_schedule()
+            && self.settings.files
+            && (self.peer_accepts.is_none() || self.peer_files)
+    }
+
     fn receives(&self) -> bool {
         self.settings.enabled && self.settings.receive
     }
@@ -334,6 +375,9 @@ impl Session {
             self.drop_input();
             self.flow.advertised = false;
         }
+        // A policy change can revoke an existing generation. Re-enabling
+        // either end must not let a later switch or clip.request pull it.
+        self.local.files_allowed &= self.can_share_files();
         if !self.can_schedule() || !self.settings.instant {
             self.local.instant_copy = false;
         }
@@ -434,6 +478,7 @@ impl Session {
             self.local.offered = true;
             return;
         }
+        self.local.files_allowed = fresh && self.can_share_files();
         if fresh && self.can_schedule() && self.settings.instant {
             self.local.instant_copy = true;
             self.local.trigger = Some(Trigger::Change);
@@ -479,7 +524,7 @@ impl Session {
         let pictures = self.settings.pictures && self.peer_images;
         let read = platform::read(
             pictures,
-            self.settings.files && self.peer_files && self.local.stamp.is_some(),
+            self.settings.files && self.peer_files && self.local.files_allowed,
             trigger == Trigger::Switch && !self.tablet,
             expected,
             &self.settings.recent,
@@ -502,7 +547,7 @@ impl Session {
         // Clipboard managers can republish our write without its private
         // format. Compare before re-encoding, which can resize the image.
         let mut signature = item.fingerprint();
-        if self.is_echo(signature) || private_echo(self.tablet, signature, self.local.changed) {
+        if self.is_echo(signature) || private_echo(signature, self.local.changed) {
             self.local.offered = true;
             return Ok(());
         }
@@ -670,7 +715,7 @@ impl Session {
             if writes.len() >= 16 {
                 writes.pop_front();
             }
-            writes.push_back((self.tablet, signature, Instant::now()));
+            writes.push_back((signature, Instant::now()));
         }
         if self.files.take().is_some() {
             self.file_status(SUPERSEDED);
@@ -965,7 +1010,7 @@ impl Session {
                     paths,
                     expected,
                     live,
-                    started: now,
+                    retry_since: None,
                     next: now,
                 });
             }
@@ -974,12 +1019,12 @@ impl Session {
     }
 
     fn file_copy_current(&mut self, expected: u64, live: &std::sync::Weak<()>) -> bool {
-        if live.upgrade().is_none() {
-            self.file_status("已取消写入系统文件剪贴板");
-            return false;
-        }
         if self.local.sequence != Some(expected) {
             self.file_status(SUPERSEDED);
+            return false;
+        }
+        if live.upgrade().is_none() {
+            self.file_status("已取消写入系统文件剪贴板");
             return false;
         }
         true
@@ -988,6 +1033,12 @@ impl Session {
     // Some apps briefly keep the OS clipboard locked after a copy. Retry
     // publication only, never re-request the batch or issue extra pastes.
     fn publish_files(&mut self) {
+        // A delayed Event::Local must describe the pre-publication sequence.
+        // Letting a full event queue carry it across the write would revoke
+        // the very staging files that Finder or Explorer is about to paste.
+        if self.changed_due {
+            return;
+        }
         let Some(mut pending) = self.files.take_if(|f| f.next <= Instant::now()) else {
             return;
         };
@@ -1002,14 +1053,14 @@ impl Session {
         let message = match result {
             Ok(sequence) => {
                 self.local_copy();
-                self.private_write(KEY.hash_one(&pending.paths), sequence);
+                self.private_write(file_fingerprint(&pending.paths), sequence);
                 "已接收对方的剪贴板文件，可直接粘贴"
             }
             Err(WRITE_FAILED)
-                if pending.started.elapsed() < Duration::from_secs(1)
-                    && platform::sequence() == Some(pending.expected) =>
+                if platform::sequence() == Some(pending.expected)
+                    && pending.live.strong_count() != 0
+                    && pending.retry_write(Instant::now()) =>
             {
-                pending.next = Instant::now() + POLL;
                 self.files = Some(pending);
                 return;
             }
@@ -1080,6 +1131,10 @@ impl Session {
     }
 
     fn wait_duration(&self, wait: Duration, notified: bool, now: Instant) -> Duration {
+        let wait = match &self.files {
+            Some(files) if !self.changed_due => wait.min(files.next.saturating_duration_since(now)),
+            _ => wait,
+        };
         if self.local.trigger.is_some()
             && self.local.sequence.is_some()
             && self.peer_accepts == Some(true)
@@ -1490,17 +1545,132 @@ mod tests {
     }
 
     #[test]
+    fn file_permission_is_bound_to_new_local_copies() {
+        let (mut session, _cmd, _network) = session_with_pending_offer();
+        let policy = |files| json!({"t":"clip.policy","accept":true,"files":files});
+        session.wire(policy(true)).unwrap();
+        session.observe(Some(2));
+        let mut settings = session.settings.clone();
+        settings.files = true;
+        session.configure(settings.clone());
+        session.switch();
+        assert!(!session.local.files_allowed);
+        assert!(session.local.trigger == Some(Trigger::Switch));
+
+        session.observe(Some(3));
+        assert!(session.local.files_allowed);
+        session.wire(policy(false)).unwrap();
+        session.wire(policy(true)).unwrap();
+        session.wire(json!({"t":"clip.request"})).unwrap();
+        assert!(!session.local.files_allowed);
+
+        session.observe(Some(4));
+        assert!(session.local.files_allowed);
+        settings.files = false;
+        session.configure(settings.clone());
+        settings.files = true;
+        session.configure(settings);
+        assert!(!session.local.files_allowed);
+        session.observe(Some(5));
+        assert!(session.local.files_allowed);
+
+        // A copy before the initial handshake is still eligible once the
+        // very first affirmative policy arrives, unlike an explicit denial.
+        session.peer_accepts = None;
+        session.peer_files = false;
+        session.observe(Some(6));
+        session.wire(policy(true)).unwrap();
+        assert!(session.local.files_allowed);
+        session.wire(policy(false)).unwrap();
+        session.observe(Some(7));
+        session.wire(policy(true)).unwrap();
+        assert!(!session.local.files_allowed);
+    }
+
+    #[test]
+    fn delayed_local_event_cannot_revoke_just_published_files() {
+        let (mut session, _cmd, _network) = session_with_pending_offer();
+        let (tx, events) = flume::bounded(1);
+        session.events = tx;
+        session.settings.receive_files = true;
+        session.observe(Some(2));
+        let live = std::sync::Arc::new(());
+        session
+            .command(Command::SetFiles(
+                vec!["unused".into()],
+                2,
+                std::sync::Arc::downgrade(&live),
+            ))
+            .unwrap();
+        drop(live); // Never touch a native clipboard, even if the gate regresses.
+        session.publish_files();
+        assert!(session.files.is_some());
+        assert!(events.is_empty());
+        assert_eq!(session.wait_duration(POLL, true, Instant::now()), POLL);
+
+        session.observe(Some(3));
+        session.changed_due = false;
+        session.publish_files();
+        assert!(session.files.is_none());
+        assert!(matches!(events.try_recv(), Ok(Event::FileStatus(s)) if s == SUPERSEDED));
+    }
+
+    #[test]
+    fn busy_file_write_shortens_first_wait_then_obeys_fixed_deadline() {
+        let (mut session, _cmd, _network) = session_with_pending_offer();
+        session.settings.receive_files = true;
+        let live = std::sync::Arc::new(());
+        session
+            .command(Command::SetFiles(
+                vec!["unused".into()],
+                1,
+                std::sync::Arc::downgrade(&live),
+            ))
+            .unwrap();
+        let started = Instant::now();
+        assert!(session.files.as_mut().unwrap().retry_write(started));
+        let delay = Duration::from_millis(25);
+        assert_eq!(session.wait_duration(POLL, true, started), delay);
+        let next = started + delay;
+        assert_eq!(session.wait_duration(POLL, false, next), Duration::ZERO);
+        let pending = session.files.as_mut().unwrap();
+        assert!(pending.retry_write(next));
+        assert_eq!(pending.next, next + POLL);
+        let deadline = started + Duration::from_secs(1);
+        assert!(pending.retry_write(deadline - Duration::from_millis(2)));
+        assert_eq!(pending.next, deadline);
+        assert!(!pending.retry_write(deadline));
+    }
+
+    #[test]
+    fn manager_republished_files_remain_private_on_late_switch() {
+        let (mut session, _cmd, _network) = session_with_pending_offer();
+        #[cfg(windows)]
+        let (stage, republished) = (r"\\?\C:\stage\copy.txt", r"C:\stage\copy.txt");
+        #[cfg(not(windows))]
+        let (stage, republished) = ("/stage/copy.txt", "/stage/copy.txt");
+        let hash = file_fingerprint(&[PathBuf::from(stage)]);
+        session.private_write(hash, Some(2));
+        session.observe(Some(3));
+        session.echo = None; // the switch happened after the live echo guard expired
+        let reread = Item::Files(vec![PathBuf::from(republished)]).fingerprint();
+        assert_eq!(hash, reread);
+        assert!(private_echo(reread, session.local.changed));
+        assert!(!private_echo(reread, session.local.changed + ECHO_WINDOW));
+    }
+
+    #[test]
     fn private_os_writes_are_not_relayed_to_another_peer() {
         let (mut session, _cmd, _network) = session_with_pending_offer();
         let hash = Item::Text("remote".into()).fingerprint();
         session.private_write(hash, Some(2));
         let changed = Instant::now();
-        assert!(private_echo(true, hash, changed));
-        assert!(!private_echo(true, hash, changed + ECHO_WINDOW));
+        assert!(private_echo(hash, changed));
+        assert!(!private_echo(hash, changed + ECHO_WINDOW));
         let another = Item::Text("tablet".into()).fingerprint();
         session.tablet = true;
         session.private_write(another, Some(3));
-        assert!(private_echo(false, another, Instant::now()));
+        assert!(private_echo(another, Instant::now()));
     }
 
     #[test]
