@@ -981,14 +981,14 @@ fn serve(
                         state.edit(|v| v.file_clipboard = "正在写入系统文件剪贴板…".into());
                     }
                 }
-                Next::Files(e) => file_event(state, &mut meters, e),
+                Next::Files(e) => file_event(state, &mut meters, e, true),
             }
         }
         Ok(())
     })
 }
 
-fn file_event(state: &State, meters: &mut [Meter; 2], e: files::Event) {
+fn file_event(state: &State, meters: &mut [Meter; 2], e: files::Event, primary: bool) {
     state.edit(|v| {
         v.files = match e {
             files::Event::SendState { active, paused } => {
@@ -1047,9 +1047,10 @@ fn file_event(state: &State, meters: &mut [Meter; 2], e: files::Event) {
                 return;
             }
             files::Event::Done(path, _) => {
-                let message = format!("已接收：{}", path.display());
-                v.last_received = Some(path);
-                message
+                if primary {
+                    v.received_path(path);
+                }
+                "文件已接收".into()
             }
             files::Event::ClipboardFiles(..) => return,
         }
@@ -1360,7 +1361,7 @@ fn serve_companion(
                     v.progress[0] = None;
                     meters[0] = Meter::default();
                 }),
-                Next::Files(e) => file_event(state, &mut meters, e),
+                Next::Files(e) => file_event(state, &mut meters, e, false),
                 Next::Request(Request::Act(Action::Send(paths), _))
                     if !paths.is_empty() && paths.len() <= 10000 =>
                 {

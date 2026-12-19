@@ -19,6 +19,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn receipt_paths_are_bounded_not_persisted_and_reset_per_session() {
+        let mut v = View::default();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::make_mut(&mut v.settings);
+        settings.receive_files = true;
+        settings.save_history = true;
+        for n in 0..15 {
+            v.received_path(dir.path().join(n.to_string()));
+        }
+        let before = v.clone();
+        let selected = dir.path().join("6");
+        v.received_path(selected.clone());
+        v.received_path("relative".into());
+        assert_eq!(v.recent_received.len(), 12);
+        assert_eq!(v.recent_received.front(), Some(&selected));
+        assert_eq!(
+            v.recent_received.iter().filter(|p| **p == selected).count(),
+            1
+        );
+        assert_ne!(v.recent_received.front(), before.recent_received.front());
+        assert!(v.history.is_empty());
+        v.reset_session();
+        assert!(v.last_received.is_none() && v.recent_received.is_empty());
+        Arc::make_mut(&mut v.settings).save_history = false;
+        v.received_path(selected.clone());
+        assert_eq!(v.last_received.as_ref(), Some(&selected));
+        assert!(v.recent_received.is_empty());
+        v.clear_received();
+        Arc::make_mut(&mut v.settings).receive_files = false;
+        v.received_path(selected);
+        assert!(v.last_received.is_none());
+    }
+
+    #[test]
     fn rate_restarts_after_a_gap_without_reusing_the_old_eta() {
         let mut meter = Meter::default();
         let start = Instant::now() - Duration::from_secs(10);
@@ -78,6 +112,24 @@ fn filename(name: &str) -> String {
 }
 
 impl View {
+    pub(super) fn clear_received(&mut self) {
+        self.last_received = None;
+        self.recent_received = Arc::default();
+    }
+
+    pub(super) fn received_path(&mut self, path: std::path::PathBuf) {
+        if !self.settings.receive_files || !path.is_absolute() {
+            return;
+        }
+        if self.settings.save_history {
+            let paths = Arc::make_mut(&mut self.recent_received);
+            paths.retain(|other| *other != path);
+            paths.truncate(11);
+            paths.push_front(path.clone());
+        }
+        self.last_received = Some(path);
+    }
+
     pub(super) fn completed(&mut self, name: &str, received: bool, bytes: u64) {
         if !self.settings.save_history {
             return;

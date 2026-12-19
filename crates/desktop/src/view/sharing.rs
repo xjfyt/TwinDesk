@@ -1,3 +1,4 @@
+mod receipts;
 mod targets;
 
 use super::*;
@@ -423,7 +424,7 @@ impl Desktop {
             .child(paste)
     }
 
-    fn transfers(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+    fn transfers(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
         // A click can be delivered after a reconnect and a state refresh.
         let epoch = state.session;
@@ -542,14 +543,8 @@ impl Desktop {
             .when(!state.files.is_empty(), |card| {
                 card.child(hint(dark, i18n::status(&state.files)).pb(px(10.)))
             })
-            .when_some(state.last_received.clone(), |card, path| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                card.child(divider(dark)).child(
-                    literal_row(format!("{}{name}", tr("最近接收："))).child(
-                        button("reveal-received", "在文件夹中显示")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path))),
-                    ),
-                )
+            .when_some(self.receipts(dark, window, cx), |card, items| {
+                card.child(divider(dark)).child(items)
             })
     }
 
@@ -625,7 +620,13 @@ impl Desktop {
             .child(titled("传输", card(dark).child(edge)))
     }
 
-    fn shelf(&self, dark: bool, targets: &[Target], cx: &mut Context<Self>) -> Div {
+    fn shelf(
+        &self,
+        dark: bool,
+        targets: &[Target],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let local = self.state.mode == Mode::Home && !self.state.alternate_input;
         let plan = Arc::new(ShelfPlan::new(targets, &self.delivery_selection));
         let disabled = !plan.ready() || self.shelf.is_empty();
@@ -691,6 +692,8 @@ impl Desktop {
                 body = body.child(literal_hint(dark, plan.hint.clone()).pb(px(10.)));
             }
         }
+        let (paths_switch, show_paths) = self.shelf_path_switch(window, cx);
+        body = body.children(paths_switch);
         for (index, path) in self.shelf.iter().enumerate() {
             let plan = plan.clone();
             let source = path.clone();
@@ -709,7 +712,9 @@ impl Desktop {
                                         .into_owned(),
                                 ),
                             )
-                            .child(literal_hint(dark, path.display().to_string()).truncate()),
+                            .when(show_paths, |el| {
+                                el.child(literal_hint(dark, path.display().to_string()).truncate())
+                            }),
                     )
                     .child(
                         button(("send-staged", index), "发送")
@@ -731,7 +736,13 @@ impl Desktop {
         body
     }
 
-    pub(super) fn files(&self, dark: bool, tab: Tab, cx: &mut Context<Self>) -> Div {
+    pub(super) fn files(
+        &self,
+        dark: bool,
+        tab: Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         match tab {
             Tab::Settings => return self.file_settings(dark, cx),
             Tab::Outbox if self.state.paired.is_none() => {
@@ -740,7 +751,7 @@ impl Desktop {
             Tab::Outbox => {
                 return stack()
                     .child(self.file_outbox(dark, cx))
-                    .child(titled("传输", self.transfers(dark, cx)));
+                    .child(titled("传输", self.transfers(dark, window, cx)));
             }
             Tab::Transfer => (),
         }
@@ -796,9 +807,9 @@ impl Desktop {
             .child(self.send_zone(dark, &targets, cx))
             .when(
                 state.sending || state.progress.iter().any(Option::is_some),
-                |el| el.child(titled("传输", self.transfers(dark, cx))),
+                |el| el.child(titled("传输", self.transfers(dark, window, cx))),
             )
-            .child(titled("文件暂存架", self.shelf(dark, &targets, cx)))
+            .child(titled("文件暂存架", self.shelf(dark, &targets, window, cx)))
             .when(state.phone.peer.is_some(), |el| {
                 el.child(titled(
                     "手机文件",
@@ -816,7 +827,7 @@ impl Desktop {
             })
             .when(
                 !state.sending && state.progress.iter().all(Option::is_none),
-                |el| el.child(titled("传输", self.transfers(dark, cx))),
+                |el| el.child(titled("传输", self.transfers(dark, window, cx))),
             )
             .child(self.history(dark, cx))
     }

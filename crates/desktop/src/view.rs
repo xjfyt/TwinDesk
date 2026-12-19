@@ -1086,7 +1086,7 @@ impl Desktop {
                 }
                 file_tab = *tab.read(cx);
                 content = content.child(self.file_tabs(dark, tab, cx).mx(px(inset)).mb(px(10.)));
-                vec![("", self.files(dark, file_tab, cx))]
+                vec![("", self.files(dark, file_tab, window, cx))]
             }
             Page::General => self.general(dark, window, cx),
         };

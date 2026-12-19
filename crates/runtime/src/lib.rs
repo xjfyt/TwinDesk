@@ -108,6 +108,8 @@ pub struct View {
     pub sending: bool,
     pub paused: bool,
     pub last_received: Option<PathBuf>,
+    /// Local paths for the active primary session only. Never serialized.
+    pub recent_received: Arc<std::collections::VecDeque<PathBuf>>,
     pub can_drag_to_peer: bool,
     pub paste: Option<(String, usize)>,
     pub drag: String,
@@ -158,7 +160,7 @@ impl View {
         self.controls = Controls::default();
         self.via_service = false;
         self.can_drag_to_peer = false;
-        self.last_received = None;
+        self.clear_received();
         self.sending = false;
         self.paused = false;
         self.paste = None;
@@ -862,7 +864,10 @@ fn supervise(
                     }
                 }
                 Command::ClearHistory => {
-                    state.edit(|v| v.history = History::default());
+                    state.edit(|v| {
+                        v.history = History::default();
+                        v.clear_received();
+                    });
                     save_history();
                 }
                 Command::Refresh => {
@@ -1146,8 +1151,9 @@ fn supervise(
                     let helper_installed = settings::helper().is_file();
                     state.edit(|v| {
                         v.save_revision += 1;
-                        if v.settings.directory != prefs.directory {
-                            v.last_received = None;
+                        if clear || !prefs.receive_files || v.settings.directory != prefs.directory
+                        {
+                            v.clear_received();
                         }
                         v.settings = Arc::new(prefs.clone());
                         if clear {
