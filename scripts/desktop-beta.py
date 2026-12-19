@@ -1,6 +1,5 @@
-"""Publish desktop betas or stage a complete stable draft for manual review."""
+"""Publish all-platform betas or stage a complete stable draft for manual review."""
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,9 @@ import sys
 import tarfile
 import tomllib
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mobile.verify import checksums, verify as verify_mobile
 
 
 def list_items(resource):
@@ -56,7 +58,7 @@ def verify_linux(path, arch):
                     raise ValueError(f"Wrong architecture: {path} / {binary}")
 
 
-def verify_packages(version):
+def verify_desktop(version):
     packages = []
     for arch, cpu in (("x64", 0x01000007), ("arm64", 0x0100000C)):
         win = Path(f"TwinDesk-{version}-{arch}.exe")
@@ -78,12 +80,14 @@ def verify_packages(version):
         linux = Path(f"TwinDesk-{version}-Linux-{arch}.tar.gz")
         verify_linux(linux, arch)
         packages.extend([win, mac, linux])
-    manifest = Path("SHA256SUMS.txt")
-    with manifest.open("w") as out:
-        for package in packages:
-            with package.open("rb") as stream:
-                print(hashlib.file_digest(stream, "sha256").hexdigest(), package, sep="  ", file=out)
-    return [*packages, manifest]
+    return packages
+
+
+def verify_packages(version):
+    packages = verify_desktop(version)
+    packages.extend(verify_mobile(Path("mobile"), os.environ["MOBILE_VERSION"],
+                                  os.environ["BUILD_NUMBER"], os.environ["UPSTREAM_SHA"]))
+    return [*packages, checksums(Path("."), packages)]
 
 
 def stage(tag, sha, notes, assets, previous, stable):
@@ -154,9 +158,9 @@ def main(command):
     assets = verify_packages(version)
     notes = f"""请先核对下载包与本页 SHA256SUMS.txt 的 SHA-256 摘要。仓库已更名为 xjfyt/TwinDesk。Beta.7 及更早版本请从这里手动下载安装一次，后续可在「通用 → 软件更新」检查。
 
-本版优化鼠标移动和拖窗时的响应，增加键鼠通道诊断，调整 Windows 向 Mac 拖放文件时的事件顺序。macOS 启动后会加载浅色 Dock 图标。请在两端同时升级，使用配套的程序与助手。
+本版改进 Windows 与 macOS 的有线直连发现。本页同时提供六个桌面安装包和移动端测试包。请在两台电脑上同时升级，使用配套的程序与助手。
 
-「连接」页支持链路本地网络直连和实验性 USB 串口直连。后者需要能在两端提供串口的主动 USB 桥接线，普通双头 Type-C 数据线无法直接连接两台 USB 主机。实体线缆兼容性和跨系统拖放仍待双机验证。详见[直连说明]({repo}/blob/{sha}/docs/04-modules/02-link.md)。
+「连接」页支持链路本地网络直连和实验性 USB 串口直连。后者支持提供双端串口的 USB 2.0 桥接线或已配置的 USB CDC 设备模式，普通双头 Type-C 数据线无法直接连接两台 USB 主机。实体线缆兼容性和跨系统拖放仍待双机验证。详见[直连说明]({repo}/blob/{sha}/docs/04-modules/02-link.md)。
 
 **Windows**：按系统架构下载 x64 或 ARM64 安装包。安装包未做发行签名。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。直接运行新安装包，在本机确认升级即可。正常的同目录交互升级会暂时停止并恢复原本运行的 TwinDesk 登录服务，保留原授权和配对。升级期间远程键鼠会短暂中断。若旧版应用内提示移除服务，请直接运行此页的新版安装包。建议两台电脑升级到同一版本。可在「影音」单独选择安装 MttVDD 虚拟显示驱动，安装后会持续保留设备。已有 VddSwitch 时检查其切换策略。
 **macOS 13+**：Apple Silicon 选 arm64，Intel 选 x64。解压后将 TwinDesk.app 放入「应用程序」。若已有原版同名应用，请放入单独的子目录，避免覆盖。此包使用临时签名，未公证。
@@ -164,9 +168,15 @@ def main(command):
 
 Windows 和 macOS 新配置默认同步剪贴板中的文本、图片和文件。升级保留原有选择。要用系统复制粘贴文件，请在两端开启共享剪贴板和「剪贴板 → 选项 → 同步系统剪贴板中的文件」，按提示核对收发权限，重新复制并等传输完成后再粘贴。
 
-[移动端测试包]({repo}/releases?q=mobile-v)单独发布，Android 建议先用 standard，iOS 的 IPA 需要自行签名。电脑端可通过「连接 → 手机文件」独立配对手机，保留现有的电脑主连接。
+**手机和平板测试包**（[原生客户端 {os.environ['MOBILE_VERSION']}](https://github.com/InukaAsith/TwinDesk/tree/{os.environ['UPSTREAM_SHA']})，附对应源码及许可）
 
-首次使用请在同一局域网内连接并核对配对码。双机、登录屏幕和 Touch ID 仍需实测。
+- Android 10+ 只提供 **Android-full.apk** 完整包。平板键鼠需手动启用 TwinDesk 无障碍服务，无需开启通知读取或短信权限。测试包使用临时签名，可能无法覆盖以前的安装。卸载会丢失本地数据。
+- iPhone 和 iPad 需要 iOS/iPadOS 16+。IPA 未签名，需要自行签名后安装。
+- 移动端沿用上游应用标识和更新地址。上游更新包签名可能不同，请从本页下载。
+- 保留电脑主连接，在「连接 → 手机与平板」选择「平板协作」，核对「· Tablet」邀请与配对码。剪贴板和文件遵循共享设置，切换键鼠目标后可控制 Android。若只需文件，选「仅传文件」。
+- Android 平板首次通过局域网完成「平板协作」配对后，也可通过普通 USB 数据线重连。电脑需安装 adb，平板需手动授权 USB 调试。[跨端使用说明]({repo}/blob/{sha}/docs/04-modules/02-link.md)
+
+首次使用请在同一局域网内连接并核对配对码。双机、Android 平板协作、登录屏幕和 Touch ID 仍需实测。
 
 [更新日志]({repo}/blob/{sha}/docs/08-progress/01-changelog.md) · [连接说明]({repo}/blob/{sha}/docs/02-getting-started/01-first-connection.md) · [构建记录]({run})
 """

@@ -1,0 +1,123 @@
+name: Build mobile packages
+on:
+  workflow_call:
+    outputs:
+      version:
+        description: Upstream mobile version
+        value: ${{ jobs.android.outputs.version }}
+      upstream_sha:
+        description: Source archive revision
+        value: ${{ jobs.android.outputs.upstream_sha }}
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_SHA: 3f1671592f6dd94fff7ad9b9904aca481a447766
+  MOBILE_VERSION: '3.3.5'
+  BUILD_NUMBER: ${{ github.run_number }}
+
+jobs:
+  android:
+    name: Android full
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      upstream_sha: ${{ steps.source.outputs.upstream_sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: InukaAsith/TwinDesk
+          ref: ${{ env.UPSTREAM_SHA }}
+          persist-credentials: false
+      - id: source
+        name: Check source and prepare matching source archive
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          grep -F "versionName = \"$MOBILE_VERSION\"" android/app/build.gradle.kts
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="TwinDesk-$MOBILE_VERSION/" \
+            --output="dist/TwinDesk-$MOBILE_VERSION-mobile-source.tar.gz" HEAD \
+            LICENSE THIRD_PARTY_NOTICES licenses android ios
+          echo "version=$MOBILE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+      - name: Compile and verify the complete Android APK
+        working-directory: android
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          if ! ./gradlew --no-daemon assembleFullRelease 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then
+            # Retry only dependency resolution, never mask a compiler or packaging failure.
+            grep -Eq 'Plugin .* was not found|Could not (resolve|download|GET|HEAD|find)' "$RUNNER_TEMP/gradle.log" || exit 1
+            echo "::warning::Retrying dependency resolution with Google's Maven Central mirror"
+            cat > "$RUNNER_TEMP/mirror.gradle" <<'EOF'
+          settingsEvaluated { s ->
+              [s.pluginManagement.repositories, s.dependencyResolutionManagement.repositories].each { repos ->
+                  repos.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                      if (repo.url.host == 'repo.maven.apache.org') {
+                          repo.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+                      }
+                  }
+              }
+          }
+          EOF
+            ./gradlew --no-daemon --info --init-script "$RUNNER_TEMP/mirror.gradle" assembleFullRelease
+          fi
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          apk="app/build/outputs/apk/full/release/app-full-release.apk"
+          "$tools" verify --print-certs "$apk" > "$RUNNER_TEMP/full.txt"
+          grep -q 'certificate SHA-256 digest:' "$RUNNER_TEMP/full.txt"
+          aapt="$(dirname "$tools")/aapt"
+          "$aapt" dump badging "$apk" > "$RUNNER_TEMP/full.info"
+          grep -F "package: name='com.twindesk.android'" "$RUNNER_TEMP/full.info" | grep -F "versionName='$MOBILE_VERSION'"
+          "$aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/full.manifest"
+          for marker in .InputService android.permission.BIND_ACCESSIBILITY_SERVICE \
+              android.accessibilityservice.AccessibilityService .NotifListener \
+              android.permission.BIND_NOTIFICATION_LISTENER_SERVICE \
+              android.permission.READ_SMS android.permission.SEND_SMS; do
+            grep -Fq "$marker" "$RUNNER_TEMP/full.manifest" || { echo "Missing Android component: $marker"; exit 1; }
+          done
+          cp "$apk" "../dist/TwinDesk-$MOBILE_VERSION-Android-full.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mobile-android-${{ github.run_id }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
+
+  ios:
+    name: iPhone + iPad (unsigned)
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: InukaAsith/TwinDesk
+          ref: ${{ env.UPSTREAM_SHA }}
+          persist-credentials: false
+      - name: Build the app and embedded extensions
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          grep -F "MARKETING_VERSION: \"$MOBILE_VERSION\"" ios/project.yml
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)/Contents/Developer"
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          bash ios/build.sh
+          mkdir -p dist
+          cp ios/dist/TwinDesk.ipa "dist/TwinDesk-$MOBILE_VERSION-iOS-unsigned.ipa"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mobile-ios-${{ github.run_id }}
+          path: dist/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true

@@ -1,12 +1,8 @@
 name: Mobile build
 
+# Standalone testing only. Pushes build all platforms together in desktop.yml.
 on:
   workflow_dispatch:
-  push:
-    branches: [rust]
-    paths:
-      - '.github/workflows/mobile.yml'
-      - 'mobile/**'
 
 permissions:
   contents: read
@@ -15,113 +11,16 @@ concurrency:
   group: mobile-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  UPSTREAM_SHA: 3f1671592f6dd94fff7ad9b9904aca481a447766
-  MOBILE_VERSION: '3.3.5'
-  BUILD_NUMBER: ${{ github.run_number }}
-
 jobs:
-  android:
-    name: Android standard + full
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: InukaAsith/TwinDesk
-          ref: ${{ env.UPSTREAM_SHA }}
-          persist-credentials: false
-      - name: Check source and prepare matching source archive
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
-          grep -F "versionName = \"$MOBILE_VERSION\"" android/app/build.gradle.kts
-          mkdir -p dist
-          git archive --format=tar.gz --prefix="TwinDesk-$MOBILE_VERSION/" \
-            --output="dist/TwinDesk-$MOBILE_VERSION-mobile-source.tar.gz" HEAD \
-            LICENSE THIRD_PARTY_NOTICES licenses android ios
-      - name: Compile both APKs with the same temporary test signature
-        working-directory: android
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="$JAVA_HOME_21_X64"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          tasks=(assembleStandardRelease assembleFullRelease)
-          if ! ./gradlew --no-daemon "${tasks[@]}" 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then
-            # Retry only dependency resolution, never mask a compiler or packaging failure.
-            grep -Eq 'Plugin .* was not found|Could not (resolve|download|GET|HEAD|find)' "$RUNNER_TEMP/gradle.log" || exit 1
-            echo "::warning::Retrying dependency resolution with Google's Maven Central mirror"
-            cat > "$RUNNER_TEMP/mirror.gradle" <<'EOF'
-          settingsEvaluated { s ->
-              [s.pluginManagement.repositories, s.dependencyResolutionManagement.repositories].each { repos ->
-                  repos.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
-                      if (repo.url.host == 'repo.maven.apache.org') {
-                          repo.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
-                      }
-                  }
-              }
-          }
-          EOF
-            ./gradlew --no-daemon --info --init-script "$RUNNER_TEMP/mirror.gradle" "${tasks[@]}"
-          fi
-          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          for flavor in standard full; do
-            apk="app/build/outputs/apk/$flavor/release/app-$flavor-release.apk"
-            "$tools" verify --print-certs "$apk" > "$RUNNER_TEMP/$flavor.txt"
-            grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/$flavor.txt" > "$RUNNER_TEMP/$flavor.sha256"
-            "$(dirname "$tools")/aapt" dump badging "$apk" > "$RUNNER_TEMP/$flavor.info"
-            grep -F "package: name='com.twindesk.android'" "$RUNNER_TEMP/$flavor.info" | grep -F "versionName='$MOBILE_VERSION'"
-            if grep -q 'android.permission.READ_SMS' "$RUNNER_TEMP/$flavor.info"; then
-              test "$flavor" = full
-            else
-              test "$flavor" = standard
-            fi
-            cp "$apk" "../dist/TwinDesk-$MOBILE_VERSION-Android-$flavor.apk"
-          done
-          cmp "$RUNNER_TEMP/standard.sha256" "$RUNNER_TEMP/full.sha256"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: mobile-android-${{ github.run_id }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
-          overwrite: true
-
-  ios:
-    name: iPhone + iPad (unsigned)
-    runs-on: macos-26
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: InukaAsith/TwinDesk
-          ref: ${{ env.UPSTREAM_SHA }}
-          persist-credentials: false
-      - name: Build the app and embedded extensions
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
-          grep -F "MARKETING_VERSION: \"$MOBILE_VERSION\"" ios/project.yml
-          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)/Contents/Developer"
-          xcodebuild -version
-          command -v xcodegen || brew install xcodegen
-          bash ios/build.sh
-          mkdir -p dist
-          cp ios/dist/TwinDesk.ipa "dist/TwinDesk-$MOBILE_VERSION-iOS-unsigned.ipa"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: mobile-ios-${{ github.run_id }}
-          path: dist/*.ipa
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
-          overwrite: true
+  mobile:
+    uses: ./.github/workflows/mobile-build.yml
 
   release:
-    needs: [android, ios]
+    needs: mobile
+    env:
+      MOBILE_VERSION: ${{ needs.mobile.outputs.version }}
+      UPSTREAM_SHA: ${{ needs.mobile.outputs.upstream_sha }}
+      BUILD_NUMBER: ${{ github.run_number }}
     if: github.repository == 'xjfyt/TwinDesk' && github.ref == 'refs/heads/rust'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -149,15 +48,15 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           由 [TwinDesk $MOBILE_VERSION 原生客户端源码](https://github.com/InukaAsith/TwinDesk/tree/$UPSTREAM_SHA) 编译，附对应源码和许可。移动端版本独立于桌面版。[构建记录]($run)
 
-          - 电脑端请在「连接 → 手机文件」发起邀请，手机选择名称以「· Mobile」结尾的电脑，核对配对码。[跨端使用说明](https://github.com/xjfyt/TwinDesk/blob/rust/docs/04-modules/02-link.md)
-          - Android 10+ 建议先用 standard。full 另含通知读取、短信和无障碍服务，按需授权。两包使用本轮同一临时签名，不能保证覆盖上游或其他轮次的安装，卸载会丢失本地数据。
+          - 电脑端请在「连接 → 手机与平板」发起邀请。平板协作选择「· Tablet」，仅传文件选择「· Mobile」，请在两端核对配对码。[跨端使用说明](https://github.com/xjfyt/TwinDesk/blob/rust/docs/04-modules/02-link.md)
+          - Android 10+ 只提供 Android-full.apk 完整包。平板键鼠需手动启用 TwinDesk 无障碍服务，无需开启通知读取或短信权限。测试包使用临时签名，可能无法覆盖以前的安装。卸载会丢失本地数据。
           - iPhone 和 iPad 需要 iOS/iPadOS 16+。IPA 未签名，需要自行签名后安装。
           - 沿用上游应用标识和更新地址。上游更新包签名可能不同，测试包请从本仓库下载。
-          - 连接手机会占用当前主配对。请保留已有电脑配对，另选测试设备或独立配置进行手机测试。
+          - 已有电脑配对时请使用独立的「手机与平板」入口。直接选择电脑主连接会占用主配对。
           EOF
           if gh release view "$tag" --json isDraft,targetCommitish,body > "$RUNNER_TEMP/existing.json"; then
             jq -e --arg sha "$GITHUB_SHA" --arg run "$run" \
-              '.targetCommitish == $sha and (.body | contains($run))' "$RUNNER_TEMP/existing.json"
+              '.targetCommitish == $sha and (.body | contains("](" + $run + ")"))' "$RUNNER_TEMP/existing.json"
             if jq -e '.isDraft == false' "$RUNNER_TEMP/existing.json"; then exit 0; fi
           else
             gh release create "$tag" --draft --prerelease --target "$GITHUB_SHA" \
