@@ -1,25 +1,59 @@
-use super::super::store::sha256;
+use super::super::{schedule::priority_clip, store::sha256};
 use super::*;
 use aws_lc_rs::digest::{Context as Hash, SHA256};
 use base64_simd::STANDARD;
 use flow::Flow;
-use futures_util::future::try_join_all;
+use futures_util::future::{BoxFuture, Fuse, FusedFuture, FutureExt, try_join_all};
 use serde_json::json;
 use tokio::{io::AsyncWriteExt, task::JoinSet, time::Instant};
 
 // A local cancellation can arrive while a connect, write or final HTTPS
-// acknowledgement is pending. Keep a small look-ahead. Only independent
-// download replies may bypass the blocked upload's data chunks.
-struct Outgoing {
+// acknowledgement is pending. Count any in-flight WSS send in the same
+// four-message look-ahead as queued frames.
+struct Outgoing<'a> {
     bulk: tokio::sync::mpsc::Receiver<Value>,
     pending: VecDeque<Value>,
+    forward: Fuse<BoxFuture<'a, Result<()>>>,
 }
 
-impl Outgoing {
-    async fn next(&mut self) -> Option<Value> {
+impl Outgoing<'_> {
+    fn new(bulk: tokio::sync::mpsc::Receiver<Value>) -> Self {
+        Self {
+            bulk,
+            pending: VecDeque::new(),
+            forward: Fuse::terminated(),
+        }
+    }
+
+    // Never cross another transfer, pause, offer, grant or cancellation.
+    // Independent download replies have a shorter deadline than HTTPS.
+    fn bypass(&mut self, id: &str, clips: &mut u8) -> Option<Value> {
+        let i = self
+            .pending
+            .iter()
+            .position(|m| kind(m) != "file.chunk" || m["id"] != id)?;
+        let m = &self.pending[i];
+        let other = m["id"].as_str().is_some_and(|peer| peer != id);
+        let t = kind(m);
+        if other && matches!(t, "file.accept" | "file.refuse" | "file.done") {
+            return self.pending.remove(i);
+        }
+        if *clips > 0 && (priority_clip(t) || (other && t == "fclip.paste")) {
+            *clips -= 1;
+            return self.pending.remove(i);
+        }
+        None
+    }
+
+    async fn next(&mut self) -> Result<Value> {
+        // A cancelled HTTPS operation drops its streams immediately. Its
+        // unrelated WSS reply still goes out ahead of the next queued item.
+        if !self.forward.is_terminated() {
+            (&mut self.forward).await?;
+        }
         match self.pending.pop_front() {
-            Some(msg) => Some(msg),
-            None => self.bulk.recv().await,
+            Some(msg) => Ok(msg),
+            None => self.bulk.recv().await.context("文件发送通道已关闭"),
         }
     }
 }
@@ -238,31 +272,42 @@ impl Bridge {
         None
     }
 
-    async fn while_active<F: Future>(
-        &self,
+    async fn while_active<'a, F: Future>(
+        &'a self,
         id: &str,
-        outgoing: &mut Outgoing,
+        outgoing: &mut Outgoing<'a>,
+        allow_clip: bool,
         work: F,
-    ) -> Option<F::Output> {
+    ) -> Result<Option<F::Output>> {
         let mut work = std::pin::pin!(work);
+        let mut result = None;
+        // Keep file.end ordered and cap clipboard overtakes per wait.
+        let mut clips = if allow_clip { 3 } else { 0 };
         while self.state.borrow().uploads.size(id).is_some() {
+            if outgoing.forward.is_terminated() {
+                if result.is_some() {
+                    return Ok(result);
+                }
+                if let Some(mut msg) = outgoing.bypass(id, &mut clips) {
+                    self.negotiate_window(&mut msg);
+                    self.track(&msg, true);
+                    // Keep the same send across wakeups. A one-shot try_send
+                    // strands the reply behind a stalled upload if WSS fills.
+                    match self.wire.try_send(msg) {
+                        Ok(()) => continue,
+                        Err(err) => {
+                            outgoing.forward = enqueue(&self.wire, err.into_inner()).boxed().fuse()
+                        }
+                    }
+                }
+            }
+            let forwarding = !outgoing.forward.is_terminated();
             tokio::select! {
                 biased;
                 _=self.changed.notified()=>{},
-                result=&mut work=>return Some(result),
-                Some(mut msg) = outgoing.bulk.recv(), if outgoing.pending.len() < 4 => {
-                    // The peer may be waiting for an answer to an opposite-
-                    // direction offer. Its 15 s deadline is shorter than the
-                    // HTTPS write timeout. Never cross other control messages.
-                    self.negotiate_window(&mut msg);
-                    if matches!(kind(&msg), "file.accept" | "file.refuse" | "file.done")
-                        && msg["id"].as_str().is_some_and(|other| other != id)
-                        && outgoing.pending.iter().all(|m| kind(m) == "file.chunk" && m["id"] == id)
-                        && self.wire.try_send(msg.clone()).is_ok()
-                    {
-                        self.track(&msg, true);
-                        continue;
-                    }
+                done=&mut work, if result.is_none()=>result=Some(done),
+                sent=&mut outgoing.forward, if forwarding=>sent?,
+                Some(msg) = outgoing.bulk.recv(), if outgoing.pending.len() + usize::from(forwarding) < 4 => {
                     if kind(&msg) == "file.cancel" && msg["id"] == id {
                         self.state.borrow_mut().retire(id);
                     }
@@ -270,17 +315,14 @@ impl Bridge {
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// File I/O is polled separately from input, heartbeats and the WSS reader.
     /// Before the first byte we can replay the original frame on WSS. After
     /// that point a failure cancels only this file, never duplicates a prefix.
     pub async fn send(&self, bulk: tokio::sync::mpsc::Receiver<Value>) -> Result<()> {
-        let mut outgoing = Outgoing {
-            bulk,
-            pending: VecDeque::new(),
-        };
+        let mut outgoing = Outgoing::new(bulk);
         let flow = Arc::new(Flow::new(self.traffic.clone()));
         let mut sending = HashMap::<String, Upload>::new();
         let mut retry = [Instant::now(); 2];
@@ -288,7 +330,7 @@ impl Bridge {
             sending.retain(|id, _| self.state.borrow().uploads.size(id).is_some());
             let mut msg = tokio::select! {
                 _=self.changed.notified()=>continue,
-                msg=outgoing.next()=>msg.context("文件发送通道已关闭")?,
+                msg=outgoing.next()=>msg?,
             };
             self.negotiate_window(&mut msg);
             let t = kind(&msg);
@@ -315,9 +357,10 @@ impl Bridge {
                             .while_active(
                                 &id,
                                 &mut outgoing,
+                                true,
                                 self.start(&id, size, multi, &flow, &mut retry),
                             )
-                            .await
+                            .await?
                         {
                             Some(Some(upload)) => {
                                 sending.insert(id.clone(), upload);
@@ -329,8 +372,8 @@ impl Bridge {
                 }
                 if let Some(upload) = sending.get_mut(&id) {
                     if let Some(Err(_)) = self
-                        .while_active(&id, &mut outgoing, upload.chunk(&mut msg, &flow))
-                        .await
+                        .while_active(&id, &mut outgoing, true, upload.chunk(&mut msg, &flow))
+                        .await?
                     {
                         sending.remove(&id);
                         self.fail(&id).await?;
@@ -342,8 +385,8 @@ impl Bridge {
                 if let Some(upload) = sending.remove(&id) {
                     let host = self.endpoint.as_ref().is_some_and(Endpoint::host);
                     match self
-                        .while_active(&id, &mut outgoing, upload.finish(&mut msg, host))
-                        .await
+                        .while_active(&id, &mut outgoing, false, upload.finish(&mut msg, host))
+                        .await?
                     {
                         Some(Ok(())) => {}
                         Some(Err(_)) => {
@@ -423,5 +466,66 @@ impl Upload {
         msg["sha256"] = hex::encode(sha256(hashes.join(",").as_bytes())).into();
         msg["fx2"] = hashes.into();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_drops_https_work_before_full_wire_drains() {
+        let (wire, rx) = flume::bounded(1);
+        wire.try_send(json!({"t":"busy"})).unwrap();
+        let bridge = Bridge::new(None, wire, flume::bounded(1).0);
+        {
+            let mut state = bridge.state.borrow_mut();
+            state.uploads.offer("a", &json!({"size":42}));
+            state.uploads.accept("a", &json!({}));
+        }
+        let (out, bulk) = tokio::sync::mpsc::channel(4);
+        let mut q = Outgoing::new(bulk);
+        out.try_send(json!({"t":"clip.text"})).unwrap();
+        out.try_send(json!({"t":"file.cancel","id":"a"})).unwrap();
+        let blocked = std::future::pending::<()>();
+        let mut work = std::pin::pin!(bridge.while_active("a", &mut q, true, blocked));
+        assert!(matches!(
+            futures_util::poll!(&mut work),
+            std::task::Poll::Ready(Ok(None))
+        ));
+        assert_eq!(rx.try_recv().unwrap()["t"], "busy");
+    }
+
+    #[test]
+    fn bypass_respects_controls_other_transfers_and_clip_budget() {
+        let mut q = Outgoing::new(tokio::sync::mpsc::channel(1).1);
+        for (t, id) in [
+            ("file.hold", "a"),
+            ("file.cancel", "a"),
+            ("file.end", "a"),
+            ("file.accept", "a"),
+            ("file.chunk", "b"),
+            ("fclip.offer", "b"),
+            ("fclip.gone", "b"),
+        ] {
+            q.pending = [
+                json!({"t":"file.chunk","id":"a"}),
+                json!({"t":t,"id":id}),
+                json!({"t":"clip.text"}),
+                json!({"t":"file.accept","id":"b"}),
+            ]
+            .into();
+            assert!(q.bypass("a", &mut 3).is_none(), "{t}");
+        }
+        q.pending = [
+            json!({"t":"file.chunk","id":"a"}),
+            json!({"t":"clip.text"}),
+            json!({"t":"fclip.paste","id":"b"}),
+        ]
+        .into();
+        let mut clips = 1;
+        assert_eq!(kind(&q.bypass("a", &mut clips).unwrap()), "clip.text");
+        assert!(q.bypass("a", &mut clips).is_none());
+        assert_eq!(q.pending.len(), 2);
     }
 }

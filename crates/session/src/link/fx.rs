@@ -574,6 +574,60 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn full_wire_retries_download_reply_before_stalled_https_upload() {
+        let (wire, rx) = flume::bounded(1);
+        let (inbox, _inbox) = flume::bounded(1);
+        let peer = Endpoint::Host {
+            ip: Ipv4Addr::LOCALHOST,
+            token: "test".into(),
+            fx2: true,
+        };
+        let bridge = Bridge::new(Some(peer), wire, inbox);
+        bridge.track(&json!({"t":"file.offer","id":"large","size":12*MIB}), true);
+        bridge.track(&json!({"t":"file.accept","id":"large","hold":1}), false);
+        bridge.track(&json!({"t":"file.offer","id":"tiny","size":3}), false);
+        let (out, bulk) = tokio::sync::mpsc::channel(4);
+        let mut sender = std::pin::pin!(bridge.send(bulk));
+        let chunk = |seq: u32| json!({"t":"file.chunk","id":"large","seq":seq,"data":"YWJj"});
+        out.try_send(chunk(0)).unwrap();
+        assert!(futures_util::poll!(&mut sender).is_pending());
+        // The open HTTPS pull occupies the last WSS slot. No GET arrives.
+        assert!(rx.is_full());
+        out.try_send(chunk(1)).unwrap();
+        out.try_send(json!({"t":"file.accept","id":"tiny"}))
+            .unwrap();
+        assert!(futures_util::poll!(&mut sender).is_pending());
+        assert_eq!(rx.try_recv().unwrap()["t"], "file.pull");
+        assert!(futures_util::poll!(&mut sender).is_pending());
+        assert_eq!(
+            rx.try_recv()
+                .expect("independent reply blocked by the upload")["id"],
+            "tiny"
+        );
+        assert_eq!(bridge.state.borrow().downloads.size("tiny"), Some(3));
+        assert!(rx.is_empty());
+
+        // A clipboard frame fills WSS again. Retire the upload immediately
+        // even with the paste request in flight, without losing that request.
+        out.try_send(json!({"t":"clip.text"})).unwrap();
+        out.try_send(json!({"t":"fclip.paste","id":"tiny"}))
+            .unwrap();
+        assert!(futures_util::poll!(&mut sender).is_pending());
+        assert!(rx.is_full());
+        out.try_send(json!({"t":"file.hold","id":"large","on":true}))
+            .unwrap();
+        out.try_send(json!({"t":"file.cancel","id":"large"}))
+            .unwrap();
+        assert!(futures_util::poll!(&mut sender).is_pending());
+        assert!(bridge.state.borrow().pull.is_empty());
+        for t in ["clip.text", "fclip.paste", "file.cancel"] {
+            assert_eq!(rx.try_recv().unwrap()["t"], t);
+            assert!(futures_util::poll!(&mut sender).is_pending());
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn congestion_selects_streaming_fx_and_local_cancel_interrupts_open() {
         use crate::link::stats::Sampler;
         let (wire, rx) = flume::bounded(4);

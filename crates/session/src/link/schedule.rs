@@ -19,6 +19,20 @@ fn chunk(m: &Value) -> bool {
     matches!(kind(m), "file.chunk" | "folder.chunk")
 }
 
+pub(super) fn priority_clip(t: &str) -> bool {
+    matches!(
+        t,
+        "clip"
+            | "clip.text"
+            | "clip.policy"
+            | "clip.request"
+            | "clip.image"
+            | "clip.image.part"
+            | "clip.image.ack"
+            | "clip.image.cancel"
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Pending {
     queue: VecDeque<Value>,
@@ -40,17 +54,7 @@ impl Pending {
         if self.overtakes < 3
             && self.queue.front().is_some_and(chunk)
             && let Some((index, m)) = self.queue.iter().enumerate().find(|(_, m)| !chunk(m))
-            && matches!(
-                kind(m),
-                "clip"
-                    | "clip.text"
-                    | "clip.policy"
-                    | "clip.request"
-                    | "clip.image"
-                    | "clip.image.part"
-                    | "clip.image.ack"
-                    | "clip.image.cancel"
-            )
+            && priority_clip(kind(m))
         {
             return index;
         }
