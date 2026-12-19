@@ -38,6 +38,7 @@ impl Platform {
 
 pub enum Request {
     Refresh,
+    ProbeMobile(Ipv4Addr),
     InviteMobile(String, SocketAddrV4),
     InvitePhone(String, SocketAddrV4, Endpoint, flume::Sender<bool>),
 }
@@ -201,27 +202,110 @@ fn invite_mobile(
     true
 }
 
-fn interfaces() -> (BTreeSet<Ipv4Addr>, BTreeMap<Ipv4Addr, String>) {
-    let mut broadcasts = BTreeSet::from([Ipv4Addr::BROADCAST]);
+#[derive(Default)]
+struct Broadcasts {
+    shared: BTreeSet<Ipv4Addr>,
+    // Do not collapse two different adapters with the same /16 broadcast.
+    direct: BTreeMap<Ipv4Addr, Ipv4Addr>,
+}
+
+impl Broadcasts {
+    fn add(&mut self, local: Ipv4Addr, prefix: u8, broadcast: Option<Ipv4Addr>) {
+        let dest = broadcast.filter(|ip| *ip != local && !ip.is_unspecified());
+        if local.is_link_local() {
+            let dest = if prefix == 16 {
+                Ipv4Addr::new(169, 254, 255, 255)
+            } else {
+                dest.unwrap_or(Ipv4Addr::BROADCAST)
+            };
+            self.direct.insert(local, dest);
+        } else if let Some(ip) = dest {
+            self.shared.insert(ip);
+        }
+    }
+
+    fn send(
+        &self,
+        shared: &UdpSocket,
+        links: &mut BTreeMap<Ipv4Addr, UdpSocket>,
+        port: u16,
+        packet: &[u8],
+    ) {
+        for &ip in &self.shared {
+            let _ = shared.send_to(packet, (ip, port));
+        }
+        for (&local, &dest) in &self.direct {
+            if let std::collections::btree_map::Entry::Vacant(entry) = links.entry(local) {
+                let Ok(s) = crate::direct::broadcast_socket(local) else {
+                    continue;
+                };
+                entry.insert(s);
+            }
+            if links[&local].send_to(packet, (dest, port)).is_err() {
+                links.remove(&local);
+            }
+        }
+    }
+}
+
+fn interfaces() -> (Broadcasts, BTreeMap<Ipv4Addr, String>) {
+    let mut broadcasts = Broadcasts::default();
+    broadcasts.shared.insert(Ipv4Addr::BROADCAST);
     let mut local = BTreeMap::new();
-    for nic in if_addrs::get_if_addrs().unwrap_or_default() {
+    for nic in crate::direct::interfaces().unwrap_or_default() {
         if let IfAddr::V4(v4) = nic.addr
             && !v4.ip.is_loopback()
             && !v4.ip.is_unspecified()
         {
             local.insert(v4.ip, nic.name);
-            // Some direct adapters report no broadcast even with a /16.
-            if v4.ip.is_link_local() && v4.prefixlen == 16 {
-                broadcasts.insert(Ipv4Addr::new(169, 254, 255, 255));
-            }
-            if let Some(ip) = v4.broadcast
-                && ip != v4.ip
-            {
-                broadcasts.insert(ip);
-            }
+            broadcasts.add(v4.ip, v4.prefixlen, v4.broadcast);
         }
     }
     (broadcasts, local)
+}
+
+// A v1 peer replies to the probe's source port. Scoped sockets use ephemeral
+// ports to keep the fixed listener exclusive. Accept only peer announcements
+// here, with bounded work per adapter even under continuous traffic.
+fn direct_replies(
+    links: &BTreeMap<Ipv4Addr, UdpSocket>,
+    own_id: &str,
+    seen: &mut HashMap<String, Sighting>,
+    buf: &mut [u8],
+) -> bool {
+    let mut dirty = false;
+    for s in links.values() {
+        for _ in 0..8 {
+            let Ok((n, std::net::SocketAddr::V4(source))) = s.recv_from(buf) else {
+                break;
+            };
+            if n <= 4096
+                && source.ip().is_link_local()
+                && let Ok(msg) = serde_json::from_slice::<Beacon>(&buf[..n])
+                && msg.v == 1
+                && msg.t == "beacon"
+                && crate::valid_id(&msg.id)
+                && msg.id != own_id
+            {
+                dirty |= record(seen, *source.ip(), msg, Instant::now());
+            }
+        }
+    }
+    dirty
+}
+
+#[test]
+fn usb4_broadcast_is_scoped_per_adapter_even_with_wifi() {
+    let mut routes = Broadcasts::default();
+    let wifi = Ipv4Addr::new(192, 168, 0, 255);
+    let direct = Ipv4Addr::new(169, 254, 255, 255);
+    let a = Ipv4Addr::new(169, 254, 10, 1);
+    let b = Ipv4Addr::new(169, 254, 20, 1);
+    routes.add(Ipv4Addr::new(192, 168, 0, 1), 24, Some(wifi));
+    routes.add(a, 16, None);
+    routes.add(b, 16, Some(direct));
+    assert_eq!(routes.shared, [wifi].into());
+    assert_eq!(routes.direct, [(a, direct), (b, direct)].into());
 }
 
 #[test]
@@ -339,6 +423,27 @@ fn linux_beacon_and_invitation_share_one_device() {
     assert!(device.invited.is_some());
 }
 
+/// Probe only the single LAN address entered locally. As with a broadcast,
+/// a response is just a sighting; the user must still invite a device.
+pub fn mobile_target(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+
+#[test]
+fn tablet_probe_is_limited_to_private_or_link_local_addresses() {
+    assert!(mobile_target(Ipv4Addr::new(192, 168, 1, 10)));
+    assert!(mobile_target(Ipv4Addr::new(169, 254, 12, 3)));
+    for ip in [
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::BROADCAST,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::new(224, 0, 0, 1),
+        Ipv4Addr::new(203, 0, 113, 5),
+    ] {
+        assert!(!mobile_target(ip));
+    }
+}
+
 /// The refresh channel is owned by the supervisor. Dropping it closes the socket.
 pub fn watch(
     id: String,
@@ -367,6 +472,7 @@ pub fn watch(
     let mut seen = HashMap::<String, Sighting>::new();
     let mut previous = Vec::new();
     let mut addresses = BTreeMap::new();
+    let mut links = BTreeMap::new();
     let mut next = Instant::now();
     let mut repeat_probe = None;
     let mut announcement = 0u32;
@@ -383,6 +489,9 @@ pub fn watch(
                 repeat_probe = Some(now + Duration::from_millis(500));
             }
             let (targets, local) = interfaces();
+            if requested || addresses != local {
+                links.clear();
+            }
             if addresses != local {
                 network_changed = true;
                 addresses = local;
@@ -395,20 +504,27 @@ pub fn watch(
                     network_changed = false;
                 }
             }
-            for ip in targets {
-                let _ = socket.send_to(&beacon, (ip, port));
-                if requested || announcement.is_multiple_of(5) {
-                    let _ = socket.send_to(&probe, (ip, port));
-                }
+            targets.send(&socket, &mut links, port, &beacon);
+            if requested || announcement.is_multiple_of(5) {
+                targets.send(&socket, &mut links, port, &probe);
             }
             announcement = announcement.wrapping_add(1);
             replies = 0;
             next = now + INTERVAL;
         } else if repeat_probe.is_some_and(|at| now >= at) {
             repeat_probe = None;
-            for ip in interfaces().0 {
-                let _ = socket.send_to(&probe, (ip, port));
-            }
+            interfaces().0.send(&socket, &mut links, port, &probe);
+        }
+        if let Some(Request::ProbeMobile(ip)) = &request
+            && mobile_target(*ip)
+            && !addresses.contains_key(ip)
+        {
+            let outbound = if ip.is_link_local() && links.len() == 1 {
+                links.values().next().unwrap()
+            } else {
+                &socket
+            };
+            let _ = outbound.send_to(&probe, (*ip, port));
         }
         let mut dirty = requested || network_changed;
         let sent = request
@@ -425,6 +541,7 @@ pub fn watch(
         if let Some(Request::InvitePhone(_, _, _, result)) = request {
             let _ = result.try_send(sent);
         }
+        dirty |= direct_replies(&links, &primary.id, &mut seen, &mut buf);
         let packet = socket.recv_from(&mut buf);
         let now = Instant::now();
         match packet {
@@ -439,7 +556,12 @@ pub fn watch(
                     && msg.id != primary.id
                 {
                     if msg.t == "probe" && replies < 64 {
-                        let _ = socket.send_to(&beacon, source);
+                        let reply = if ip.is_link_local() && links.len() == 1 {
+                            links.values().next().unwrap()
+                        } else {
+                            &socket
+                        };
+                        let _ = reply.send_to(&beacon, source);
                         replies += 1;
                     } else if matches!(msg.t.as_str(), "beacon" | "invite") {
                         dirty |= record(&mut seen, ip, msg, now);
@@ -519,4 +641,64 @@ pub fn watch(
         }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires an active IPv4 link-local network adapter"]
+fn live_link_local_discovery_and_unicast_reply() {
+    let (routes, local) = interfaces();
+    let (&ip, &dest) = routes
+        .direct
+        .first_key_value()
+        .expect("connect a direct adapter");
+    assert!(local.contains_key(&ip));
+    let socket = crate::direct::broadcast_socket(ip).unwrap();
+    assert_eq!(socket.local_addr().unwrap().ip(), ip);
+    // UDP connect only requests route selection. Send no test data to peers.
+    socket.connect((dest, DISCOVERY_PORT)).unwrap();
+    assert_eq!(socket.local_addr().unwrap().ip(), ip);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut index = 0u32;
+        let mut length = std::mem::size_of_val(&index) as libc::socklen_t;
+        // SAFETY: both output buffers are live and the length matches a u32.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_BOUND_IF,
+                (&raw mut index).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_ne!(index, 0);
+        assert!(
+            crate::direct::interfaces()
+                .unwrap()
+                .iter()
+                .any(|n| n.ip() == ip && n.index == Some(index))
+        );
+    }
+    // Simulate a v1 unicast response to the probe's ephemeral source port.
+    let rx = UdpSocket::bind((ip, 0)).unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let tx = UdpSocket::bind((ip, 0)).unwrap();
+    let beacon = Endpoint {
+        id: "test-peer".into(),
+        name: "test".into(),
+        fp: "".into(),
+        port: SESSION_PORT,
+    };
+    tx.send_to(&beacon.packet("beacon").unwrap(), rx.local_addr().unwrap())
+        .unwrap();
+    let links = BTreeMap::from([(ip, rx)]);
+    let mut seen = HashMap::new();
+    let until = Instant::now() + Duration::from_secs(1);
+    while !direct_replies(&links, "here", &mut seen, &mut [0; 4096]) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(seen["test-peer"].routes[&ip].0, SESSION_PORT);
 }

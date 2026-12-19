@@ -1,4 +1,5 @@
 //! Direct TwinDesk v1 network protocol, independent of the Local API.
+mod direct;
 pub mod discovery;
 pub mod link;
 

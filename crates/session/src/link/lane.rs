@@ -40,6 +40,9 @@ pub(super) async fn bind_on(local: Option<Ipv4Addr>) -> Option<(UdpSocket, u16)>
     let s = UdpSocket::bind((local.unwrap_or(bind), 0)).await.ok()?;
     #[cfg(target_os = "macos")]
     {
+        if let Some(ip) = local {
+            crate::direct::pin(&s, ip).ok()?;
+        }
         use std::os::fd::AsRawFd;
         // Darwin sys/socket.h: responsive screen sharing. Advisory only,
         // restricted to the input socket, never the bulk/file connections.
