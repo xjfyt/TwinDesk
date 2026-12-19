@@ -815,12 +815,14 @@ fn confirm_visit(worker: &mut Worker, native: &Receiver<Value>, screens: &Value)
 
 #[test]
 fn shortcut_releases_each_peer_before_switching_directly_both_ways() {
-    direct_roundtrip(false, false);
+    direct_roundtrip(false, false, Side::Right);
+    direct_roundtrip(false, false, Side::Left);
 }
 
 #[test]
 fn revoked_return_restores_helper_without_taking_peer() {
-    direct_roundtrip(true, false);
+    direct_roundtrip(true, false, Side::Right);
+    direct_roundtrip(true, false, Side::Left);
 }
 
 fn push_pointer(worker: &mut Worker, dx: f64) {
@@ -833,8 +835,8 @@ fn push_pointer(worker: &mut Worker, dx: f64) {
 
 #[test]
 fn fast_push_enters_the_corresponding_edge_and_honors_revocation_both_ways() {
-    direct_roundtrip(false, true);
-    direct_roundtrip(true, true);
+    direct_roundtrip(false, true, Side::Right);
+    direct_roundtrip(true, true, Side::Right);
 }
 
 #[test]
@@ -888,7 +890,7 @@ fn only_a_local_fast_push_and_a_clean_center_return_can_skip_home() {
     }
 }
 
-fn direct_roundtrip(revoke: bool, through: bool) {
+fn direct_roundtrip(revoke: bool, through: bool, extra_side: Side) {
     use crate::{
         FocusChange, Handoff,
         focus::{Focus, TEST_LEASE},
@@ -899,7 +901,7 @@ fn direct_roundtrip(revoke: bool, through: bool) {
     main.worker.focus = Focus::initial(true);
     main.worker.path = Some("simulated".into());
     main.worker.portal_capable = true;
-    main.worker.extra_edge = Some((7, Side::Right));
+    main.worker.extra_edge = Some((7, extra_side));
     main.worker.display_change(screens.clone()).unwrap();
     confirm_config(&mut main.worker, &main.native);
     main.events.drain().for_each(drop);
@@ -935,7 +937,7 @@ fn direct_roundtrip(revoke: bool, through: bool) {
     extra.worker.focus = Focus::Standby;
     extra.worker.helper = None;
     extra.worker.path = Some("simulated".into());
-    extra.worker.settings.side = Side::Right;
+    extra.worker.settings.side = extra_side;
     extra.worker.settings.crossing_modifier = main.worker.settings.crossing_modifier;
     extra.worker.settings.driven = false;
     assert!(
@@ -1699,6 +1701,135 @@ fn linux_numeric_layout_reply_is_scoped_to_this_route() {
         .helper_event("ev", &json!({"ev":{"t":"k.kd","code":"KeyY"}}))
         .unwrap();
     assert_eq!(driver.wire.try_recv().unwrap()["ch"], "z");
+}
+
+fn split_desktop(side: Side, screens: Value) -> (Desktop, Value) {
+    let mut main = desktop(true);
+    main.worker.path = Some("simulated".into());
+    main.worker.portal_capable = true;
+    main.worker.settings.side = side;
+    main.worker.display_change(screens).unwrap();
+    main.worker
+        .arm_target(Some((21, side)), true, true)
+        .unwrap();
+    let config = main.native.drain().last().unwrap();
+    main.worker
+        .native_message(json!({"ok":true,"id":config["id"]}))
+        .unwrap();
+    main.events.drain().for_each(drop);
+    main.wire.drain().for_each(drop);
+    (main, config)
+}
+
+#[test]
+fn same_side_reserves_the_midpoint_even_if_the_portal_cannot_fire() {
+    for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+        let (mut main, config) =
+            split_desktop(side, json!([{"id":"0","x":0,"y":0,"w":1920,"h":1080}]));
+        assert_eq!(config["zones"], "0.0500-0.5000");
+        let portal = &config["portals"][0];
+        assert_eq!(portal["source"]["side"], json!(side));
+        assert_eq!(portal["source"]["from"], 0.5);
+        assert_eq!(portal["source"]["to"], 0.95);
+        assert_eq!(portal["modifiers"], json!(["Shift"]));
+        let id = &portal["id"];
+        for denied in [
+            json!({"event":"edge","offset":0.5}),
+            json!({"event":"edge","offset":0.8}),
+            json!({"event":"portal","id":id,"offset":0.49}),
+            json!({"event":"portal","id":id,"offset":0.98}),
+            json!({"event":"portal","id":id,"offset":0.7,"drag":{}}),
+        ] {
+            main.worker.native_message(denied).unwrap();
+            assert_eq!(
+                main.native.try_recv().unwrap(),
+                json!({"cmd":"capture","on":false})
+            );
+            assert!(main.worker.route.is_none() && main.events.is_empty() && main.wire.is_empty());
+        }
+        main.worker
+            .native_message(json!({"event":"portal","id":id,"offset":0.5,"crossingFlags":4}))
+            .unwrap();
+        let Event::Cross(hit) = main.events.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(main.worker.may_lend(hit));
+        assert!(main.wire.is_empty());
+        main.worker
+            .native_message(json!({"event":"edge","offset":0.49}))
+            .unwrap();
+        let take = main.wire.try_recv().unwrap();
+        assert_eq!(take["t"], "kvm.take");
+        assert_eq!(take["offset"], 0.49);
+    }
+}
+
+#[test]
+fn moving_the_primary_to_the_extra_side_fences_pending_fast_push_permission() {
+    let (mut main, _) = split_desktop(
+        Side::Right,
+        json!([{"id":"0","x":0,"y":0,"w":1920,"h":1080}]),
+    );
+    main.worker.settings.crossing_modifier = "";
+    main.worker.settings.side = Side::Left;
+    main.worker
+        .arm_target(Some((22, Side::Right)), true, true)
+        .unwrap();
+    assert!(main.worker.through_available());
+    let config = main.native.drain().last().unwrap();
+    main.worker
+        .native_message(json!({"ok":true,"id":config["id"]}))
+        .unwrap();
+    main.worker
+        .native_message(json!({"event":"portal","id":config["portals"][0]["id"],"offset":0.8}))
+        .unwrap();
+    let Event::Cross(hit) = main.events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(main.worker.may_lend(hit));
+    main.worker.settings.side = Side::Right;
+    assert!(!main.worker.through_available());
+    assert!(!main.worker.may_lend(hit));
+}
+
+#[test]
+fn same_side_clips_at_desktop_midpoint_and_disarm_restores_full_main_edge() {
+    let (mut main, config) = split_desktop(
+        Side::Top,
+        json!([
+            {"id":"a","x":-400,"y":0,"w":400,"h":720},
+            {"id":"b","x":0,"y":0,"w":1200,"h":720}
+        ]),
+    );
+    assert_eq!(config["portals"].as_array().unwrap().len(), 1);
+    let portal = &config["portals"][0];
+    assert_eq!(portal["source"]["display"], "b");
+    assert_eq!(portal["source"]["from"], 1. / 3.);
+    let midpoint = json!({"event":"portal","id":portal["id"],"offset":0.333333,"crossingFlags":4});
+    main.worker.native_message(midpoint.clone()).unwrap();
+    let Event::Cross(hit) = main.events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(main.worker.may_lend(hit));
+    main.worker.settings.crossing_modifier = "";
+    main.worker
+        .arm_target(Some((22, Side::Top)), true, true)
+        .unwrap();
+    assert!(!main.worker.through_enabled);
+    main.worker.arm_target(None, false, false).unwrap();
+    let full = main.native.drain().last().unwrap();
+    assert_eq!(full["zones"], "0.0500-0.9500");
+    assert_eq!(full["portals"], json!([]));
+    main.worker
+        .native_message(json!({"ok":true,"id":full["id"]}))
+        .unwrap();
+    assert!(!main.worker.may_lend(hit));
+    main.worker.native_message(midpoint).unwrap();
+    assert!(main.wire.is_empty() && main.worker.route.is_none());
+    main.worker
+        .native_message(json!({"event":"edge","offset":0.8}))
+        .unwrap();
+    assert_eq!(main.wire.try_recv().unwrap()["t"], "kvm.take");
 }
 
 #[test]

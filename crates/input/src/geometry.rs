@@ -156,10 +156,15 @@ fn project(d: &Display, side: Side) -> (i64, i64, i64) {
     }
 }
 
+fn parse_zone(zone: &str) -> Option<(f64, f64)> {
+    let (lo, hi) = zone.split_once('-')?;
+    Some((lo.parse().ok()?, hi.parse().ok()?))
+}
+
 impl Monitors {
     /// At most 2n-1 runs for n <= 32 displays. Keep only the furthest
     /// display in each strip, even if there is a gap before the next one.
-    pub(super) fn outer_spans(&self, side: Side, corners: u8) -> Vec<OuterSpan> {
+    pub(super) fn outer_spans(&self, side: Side, corners: u8, split: bool) -> Vec<OuterSpan> {
         let screens: Vec<_> = self.local.iter().map(|d| project(d, side)).collect();
         let mut cuts: Vec<_> = screens.iter().flat_map(|&(a, b, _)| [a, b]).collect();
         cuts.sort_unstable();
@@ -170,6 +175,9 @@ impl Monitors {
         let lo = cuts[0];
         let total = (cuts[cuts.len() - 1] - lo) as f64;
         let margin = total * f64::from(corners.min(20)) / 100.;
+        // Split the entire desktop before projecting onto each monitor. A
+        // seam or gap need not line up with the middle of any one screen.
+        let lower = if split { total / 2. } else { margin };
         let mut spans: Vec<OuterSpan> = Vec::new();
         for pair in cuts.windows(2) {
             let Some((index, &(start, end, _))) = screens
@@ -182,7 +190,7 @@ impl Monitors {
             };
             let width = (end - start) as f64;
             let base = (start - lo) as f64;
-            let from = (((pair[0] - lo) as f64).max(margin) - base) / width;
+            let from = (((pair[0] - lo) as f64).max(lower) - base) / width;
             let to = (((pair[1] - lo) as f64).min(total - margin) - base) / width;
             if from >= to {
                 continue;
@@ -289,20 +297,21 @@ impl Monitors {
 
     // Trim the two outer corners of the desktop, not every monitor seam.
     // Keep the full contacts for landing and for returning home.
-    pub fn outbound(&self, layout: Layout, corners: u8) -> Option<String> {
+    pub fn outbound(&self, layout: Layout, corners: u8, split: bool) -> Option<String> {
         let zones = self.zones(layout);
-        if corners == 0 {
+        if corners == 0 && !split {
             return zones;
         }
         let margin = f64::from(corners) / 100.;
+        let upper = if split { 0.5 } else { 1. - margin };
         let trimmed = zones
             .as_deref()
             .unwrap_or("0-1")
             .split(',')
-            .filter_map(|zone| {
-                let (lo, hi) = zone.split_once('-')?;
-                let lo = lo.parse::<f64>().ok()?.max(margin);
-                let hi = hi.parse::<f64>().ok()?.min(1. - margin);
+            .filter_map(parse_zone)
+            .filter_map(|(lo, hi)| {
+                let lo = lo.max(margin);
+                let hi = hi.min(upper);
                 (lo < hi).then(|| format!("{lo:.4}-{hi:.4}"))
             })
             .collect::<Vec<_>>();
@@ -311,6 +320,25 @@ impl Monitors {
         } else {
             trimmed.join(",")
         })
+    }
+
+    pub(super) fn accepts_edge(&self, layout: Layout, offset: f64, split: bool) -> bool {
+        // Helper zones include both endpoints, but the midpoint belongs to
+        // the extra device. Also reject a stale hit in a gap between contacts.
+        if split && offset >= 0.5 {
+            return false;
+        }
+        match self.zones(layout).as_deref() {
+            None => true,
+            Some("none") => false,
+            Some(zones) => {
+                !split
+                    || zones
+                        .split(',')
+                        .filter_map(parse_zone)
+                        .any(|(lo, hi)| (lo..=hi).contains(&offset))
+            }
+        }
     }
 
     pub fn to_peer(&self, layout: Layout, offset: f64) -> f64 {
@@ -334,7 +362,7 @@ fn outer_spans_skip_seams_and_keep_exposed_shoulders() {
         {"id":"left","x":-1000,"y":-250,"w":1000,"h":1000},
         {"id":"right","x":0,"y":0,"w":500,"h":500}
     ]));
-    let spans = monitors.outer_spans(Side::Right, 5);
+    let spans = monitors.outer_spans(Side::Right, 5, false);
     assert_eq!(
         spans
             .iter()
@@ -344,7 +372,7 @@ fn outer_spans_skip_seams_and_keep_exposed_shoulders() {
     );
     assert_eq!(spans[0].desktop_offset(0.25), None);
     assert_eq!(spans[1].desktop_offset(0.5), Some(0.5));
-    let left = monitors.outer_spans(Side::Left, 0);
+    let left = monitors.outer_spans(Side::Left, 0, false);
     assert_eq!(left.len(), 1);
     assert_eq!((left[0].index, left[0].from, left[0].to), (0, 0., 1.));
 }
@@ -357,9 +385,9 @@ fn vertical_edges_ignore_gaps_and_map_from_the_whole_desktop() {
         {"id":"b","x":-600,"y":0,"w":500,"h":800},
         {"id":"c","x":100,"y":0,"w":500,"h":800}
     ]));
-    let top = m.outer_spans(Side::Top, 0);
+    let top = m.outer_spans(Side::Top, 0, false);
     assert_eq!(top.iter().map(|s| s.index).collect::<Vec<_>>(), [0, 2]);
-    let bottom = m.outer_spans(Side::Bottom, 0);
+    let bottom = m.outer_spans(Side::Bottom, 0, false);
     assert_eq!(bottom.iter().map(|s| s.index).collect::<Vec<_>>(), [1, 2]);
     let pos = bottom[1].desktop_offset(0.4).unwrap();
     assert!((pos - 0.75).abs() < 1e-9);
@@ -380,13 +408,32 @@ fn corners_intersect_contacts_but_leave_the_way_back_open() {
         side: Side::Top,
         along: 0,
     };
-    assert_eq!(m.outbound(layout, 5).as_deref(), Some("0.0500-0.9500"));
+    assert_eq!(
+        m.outbound(layout, 5, false).as_deref(),
+        Some("0.0500-0.9500")
+    );
     m.update_local(json!([{"x":0,"y":0,"w":1000,"h":600}]));
     m.update_remote(&json!([{"x":0,"y":0,"w":100,"h":600}]));
-    assert_eq!(m.outbound(layout, 5).as_deref(), Some("0.0500-0.1000"));
+    assert_eq!(
+        m.outbound(layout, 5, false).as_deref(),
+        Some("0.0500-0.1000")
+    );
     assert_eq!(m.zones(layout).as_deref(), Some("0.0000-0.1000"));
+    layout.along = 450;
+    assert_eq!(
+        m.outbound(layout, 0, true).as_deref(),
+        Some("0.4500-0.5000")
+    );
+    assert!(!m.accepts_edge(layout, 0.4, true));
+    assert!(m.accepts_edge(layout, 0.49, true));
+    assert!(!m.accepts_edge(layout, 0.5, true));
+    assert_eq!(m.zones(layout).as_deref(), Some("0.4500-0.5500"));
+    layout.along = 600;
+    assert_eq!(m.outbound(layout, 0, true).as_deref(), Some("none"));
+    assert!(!m.accepts_edge(layout, 0.49, true));
+    assert_eq!(m.zones(layout).as_deref(), Some("0.6000-0.7000"));
     layout.along = 960;
-    assert_eq!(m.outbound(layout, 5).as_deref(), Some("none"));
+    assert_eq!(m.outbound(layout, 5, false).as_deref(), Some("none"));
 }
 
 fn parse(list: &Value) -> Option<Vec<Display>> {

@@ -985,11 +985,17 @@ impl Worker {
             && self.settings.enabled
             && self.peer.mouse
             && !self.excluded()
-            && offset(m).is_some_and(|v| (margin..=1. - margin).contains(&v))
-            && (destination.is_some()
-                || (m["event"] != "portal"
-                    && !self.custom_layout()
-                    && self.monitors.zones(self.settings.layout()).as_deref() != Some("none")));
+            && offset(m).is_some_and(|v| {
+                (margin..=1. - margin).contains(&v)
+                    && (destination.is_some()
+                        || (m["event"] != "portal"
+                            && !self.custom_layout()
+                            && self.monitors.accepts_edge(
+                                self.settings.layout(),
+                                v,
+                                self.split_edge(),
+                            )))
+            });
         if !allowed || (m.get("drag").is_some() && !self.drag_files) {
             // Both helpers grab the pointer BEFORE reporting an edge.
             if self.mode() == Mode::Driving {

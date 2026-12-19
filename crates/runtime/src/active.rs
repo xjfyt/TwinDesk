@@ -386,7 +386,6 @@ fn arm(
             && router.settings.mouse
             && (!shortcut || router.settings.keyboard)
             && router.settings.drive
-            && router.settings.side != target.side
             && target.side == router.settings.companion_side
             && state.view.lock().unwrap().controls.extra_available
             && let Some(commands) = target.commands.upgrade()

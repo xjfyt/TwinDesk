@@ -730,6 +730,7 @@ impl Worker {
         let mut portals = self.portal_rules();
         portals.extend(self.target_rules());
         let custom = self.custom_layout();
+        let split = self.split_edge();
         let pad = self.using_gamepad() || self.controls.direct.exclusive();
         let keyboard = self.settings.keyboard && self.peer.keyboard;
         let gestures = self.settings.gestures && keyboard && self.ordinary_desktop();
@@ -750,7 +751,7 @@ impl Worker {
             && !self.controls.locked;
         helper.configure(json!({
             "cmd":"kvmConfig", "side":layout.side,
-            "zones":if custom { Some("none".to_string()) } else { self.monitors.outbound(layout, self.settings.corner_percent) },
+            "zones":if custom { Some("none".to_string()) } else { self.monitors.outbound(layout, self.settings.corner_percent, split) },
             "portals": portals,
             "driveOther":drive, "keyboard":keyboard,
             "hotkey":self.settings.hotkey, "emergencyKeys":self.settings.emergency_keys,

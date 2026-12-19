@@ -176,17 +176,24 @@ impl Worker {
             && !self.using_gamepad()
     }
 
+    // Keep the second half reserved even while a portal is temporarily
+    // unavailable. Only disarming the target restores the full main edge.
+    pub(super) fn split_edge(&self) -> bool {
+        self.extra_edge
+            .is_some_and(|(_, side)| side == self.settings.side)
+    }
+
     pub(super) fn target_rules(&self) -> Vec<Value> {
         let Some((token, side)) = self.extra_edge else {
             return Vec::new();
         };
-        if self.settings.side == side || self.controls.locked || !self.target_available() {
+        if self.controls.locked || !self.target_available() {
             return Vec::new();
         }
         let key = self.settings.crossing_modifier;
         let modifiers: Vec<_> = (!key.is_empty()).then_some(key).into_iter().collect();
         self.monitors
-            .outer_spans(side, self.settings.corner_percent)
+            .outer_spans(side, self.settings.corner_percent, self.split_edge())
             .into_iter()
             .enumerate()
             .filter_map(|(i, span)| {
@@ -204,12 +211,12 @@ impl Worker {
     pub(super) fn may_lend(&self, hit: EdgeHit) -> bool {
         self.extra_edge == Some((hit.token, hit.side))
             && self.switch_enabled == hit.shortcut_allowed
-            && self.through_enabled == hit.through_allowed
+            && self.through_available() == hit.through_allowed
             && (hit.crossing == Crossing::Edge
                 || (self.switch_enabled && self.settings.keyboard && self.peer.keyboard))
-            && (hit.crossing != Crossing::Through || self.through_available())
+            && (hit.crossing != Crossing::Through || hit.through_allowed)
             && hit.generation == self.controls.generation
-            && self.settings.side != hit.side
+            && (!self.split_edge() || hit.offset >= 0.5)
             && self.target_available()
             && self.can_drive()
             && self.reusable()
@@ -238,11 +245,18 @@ impl Worker {
         };
         let Some(offset) = self
             .monitors
-            .outer_spans(side, self.settings.corner_percent)
+            .outer_spans(side, self.settings.corner_percent, self.split_edge())
             .get(index)
             .and_then(|span| span.desktop_offset(offset))
         else {
             return Ok(());
+        };
+        // A monitor-relative midpoint can round down at six decimal places.
+        // Only correct it after validating against the clipped portal above.
+        let offset = if self.split_edge() {
+            offset.max(0.5)
+        } else {
+            offset
         };
         let hit = EdgeHit {
             token,
@@ -250,7 +264,7 @@ impl Worker {
             side,
             offset,
             shortcut_allowed: self.switch_enabled,
-            through_allowed: self.through_enabled,
+            through_allowed: self.through_available(),
             crossing: Crossing::Edge,
             flags: m["crossingFlags"]
                 .as_u64()
@@ -285,9 +299,7 @@ impl Worker {
                 .helper
                 .as_ref()
                 .is_some_and(|h| h.configuring.is_none())
-            && (self.visiting
-                || (self.extra_edge.is_some_and(|e| e.1 != self.settings.side)
-                    && self.target_available()))
+            && (self.visiting || (self.extra_edge.is_some() && self.target_available()))
             && !self.excluded()
     }
 
@@ -323,7 +335,7 @@ impl Worker {
                 flags: 0,
                 offset: offset.unwrap_or(0.5),
                 shortcut_allowed: true,
-                through_allowed: self.through_enabled,
+                through_allowed: self.through_available(),
                 crossing: if offset.is_some() {
                     Crossing::Through
                 } else {
