@@ -63,7 +63,7 @@ fn file_fingerprint(paths: &[PathBuf]) -> u64 {
     KEY.hash_one(paths)
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -910,6 +910,7 @@ impl Session {
     }
 
     fn edit_recent(&mut self, action: Action) -> ClipResult<()> {
+        self.history.expire();
         let (expected, item) = match action {
             Action::SendText(text) => {
                 self.history.send_notice = Some(match self.send_to_history(text) {
@@ -953,6 +954,7 @@ impl Session {
         expected: u64,
         reply: &Sender<ClipResult<u64>>,
     ) -> ClipResult<u64> {
+        self.history.expire();
         let item = self.history.item(id)?;
         let signature = item.fingerprint();
         let sequence = platform::write(item, true, || {
@@ -1842,6 +1844,36 @@ mod tests {
         assert!(session.local.trigger.is_none() && session.local.offered);
         session.observe(Some(3));
         assert!(session.local.instant_copy && session.local.trigger.is_some());
+    }
+
+    #[test]
+    fn direct_history_send_requires_consent_and_a_live_item() {
+        let (mut session, _cmd, network) = session_with_pending_offer();
+        session
+            .history
+            .add(Record::text("favorite", false, 1), &session.settings.recent);
+        let id = session.history.view().entries[0].id;
+        session.edit_recent(Action::Pin(id, true)).unwrap();
+        let send = Action::SendSelection(vec![id]);
+        let mut policy = json!({"t":"clip.policy","queue":true,"accept":true});
+        session.wire(policy.clone()).unwrap();
+        assert!(session.edit_recent(send.clone()).is_err());
+        policy["queueHistoryOnly"] = true.into();
+        session.wire(policy.clone()).unwrap();
+        session.edit_recent(send.clone()).unwrap();
+        let delivered = network.try_recv().unwrap();
+        assert_eq!(delivered["t"], "clip.queue");
+        assert_eq!(delivered["items"][0]["text"], "favorite");
+        policy["queue"] = false.into();
+        session.wire(policy.clone()).unwrap();
+        assert!(session.edit_recent(send.clone()).is_err());
+        policy["queue"] = true.into();
+        session.wire(policy).unwrap();
+        session.edit_recent(Action::Pin(id, false)).unwrap();
+        session.edit_recent(Action::Clear).unwrap();
+        assert!(session.edit_recent(send).is_err());
+        assert!(network.is_empty());
+        assert_eq!(session.local.sequence, Some(1));
     }
 
     #[test]

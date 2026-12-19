@@ -9,11 +9,13 @@ use std::{
     path::PathBuf,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 pub(super) const MAX_PINS: usize = 50;
 pub(super) const MAX_IMAGES: usize = 5;
 pub(super) const BUDGET: usize = 32 * 1024 * 1024;
+const DAY_MS: u64 = 86_400_000;
 const MISSING: &str = "这条记录已失效";
 const UNAVAILABLE: &str = "无法解锁或读取加密记录，原文件未覆盖。本次新增记录仅在内存中保留。";
 const FAILED: &str = "无法更新加密记录，磁盘上的内容可能仍是旧版本。";
@@ -99,6 +101,8 @@ impl Record {
 #[derive(Default)]
 pub(crate) struct History {
     records: Vec<Record>,
+    retention_ms: u64,
+    pruned_at: Option<Instant>,
     snapshot: Option<Arc<[Entry]>>,
     profile: PathBuf,
     local_id: String,
@@ -115,11 +119,13 @@ impl History {
         let mut history = Self {
             profile,
             local_id,
+            retention_ms: u64::from(settings.keep_days) * DAY_MS,
             dirty: true,
             ..Self::default()
         };
         history.storage(settings.save, true);
-        if history.trim(settings.size) {
+        let expired = history.prune();
+        if history.trim(settings.size) || expired {
             history.changed(None);
         }
         history
@@ -152,8 +158,10 @@ impl History {
         if new.save != old.save {
             self.storage(new.save, false);
         }
+        self.retention_ms = u64::from(new.keep_days) * DAY_MS;
+        let expired = self.prune();
         let trimmed = self.trim(new.size);
-        if trimmed || (!old.save && new.save) {
+        if expired || trimmed || (!old.save && new.save) {
             self.changed(None);
         }
         if old.receive_queue && !new.receive_queue {
@@ -194,7 +202,42 @@ impl History {
         }
     }
 
+    // Only ordinary records use our local wall clock. Queue items carry
+    // peer timestamps and have their own session-only expiry policy.
+    fn prune_at(&mut self, now: u64) -> bool {
+        let before = self.records.len();
+        self.records.retain(|r| {
+            r.entry.pinned
+                || r.entry.temporary
+                || now.saturating_sub(r.entry.at_ms) < self.retention_ms
+        });
+        self.records.len() != before
+    }
+
+    fn prune(&mut self) -> bool {
+        if self.retention_ms == 0 || self.records.is_empty() {
+            return false;
+        }
+        self.pruned_at = Some(Instant::now());
+        self.prune_at(crate::worker::now_ms())
+    }
+
+    pub(crate) fn expire(&mut self) {
+        if self.prune() {
+            self.changed(None);
+        }
+    }
+
     pub(crate) fn poll_save(&mut self) {
+        // Reuse the worker's normal tick; never create an expiry timer.
+        if self.retention_ms != 0
+            && !self.records.is_empty()
+            && self
+                .pruned_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            self.expire();
+        }
         if let Some(writer) = &self.writer {
             let warning = writer.failed().then_some(FAILED);
             if warning != self.warning {
@@ -359,6 +402,9 @@ impl History {
             return Err("最多可收藏 50 条记录");
         }
         self.records[index].entry.pinned = on;
+        if !on {
+            self.prune();
+        }
         self.trim(size);
         self.changed(None);
         Ok(())
@@ -380,6 +426,69 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn age_limit_is_opt_in_and_skips_favorites_and_temporary_messages() {
+        let mut history = History::default();
+        let cfg = Settings {
+            receive_queue: true,
+            ..Default::default()
+        };
+        history.add(Record::text("favorite", false, 1), &cfg);
+        let pin = history.view().entries[0].id;
+        history.pin(pin, true, cfg.size).unwrap();
+        history.add(Record::text("ordinary", false, 2), &cfg);
+        history.receive_queue(vec![("temporary", 1)], &cfg);
+        let snapshot = history.view().entries;
+        assert_eq!(snapshot.len(), 3);
+        let old = snapshot
+            .iter()
+            .find(|e| e.preview.as_ref() == "ordinary")
+            .unwrap()
+            .id;
+        history.expire();
+        assert!(Arc::ptr_eq(&snapshot, &history.view().entries));
+        let next = Settings {
+            keep_days: 1,
+            ..cfg.clone()
+        };
+        history.configure(&cfg, &next);
+        let trimmed = history.view().entries;
+        assert_eq!(trimmed.len(), 2);
+        assert!(trimmed.iter().all(|e| e.pinned || e.temporary));
+        assert!(history.selection(&[old], true).is_err());
+        history.pin(pin, false, cfg.size).unwrap();
+        assert_eq!(history.view().entries.len(), 1);
+        history.configure(&next, &Settings::default());
+        assert!(history.view().entries.is_empty());
+    }
+
+    #[test]
+    fn retention_uses_wall_clock_age_and_rewrites_the_saved_snapshot() {
+        let mut history = History {
+            retention_ms: DAY_MS,
+            ..Default::default()
+        };
+        history.records.push(Record::text("old", false, 1));
+        assert!(!history.prune_at(0));
+        assert!(!history.prune_at(DAY_MS));
+        assert!(history.prune_at(DAY_MS + 1));
+        let (tx, rx) = flume::bounded(1);
+        history.writer = Some(
+            Writer::start(move |snapshot| {
+                tx.send(snapshot.len())?;
+                Ok(())
+            })
+            .unwrap(),
+        );
+        history.records.push(Record::text("old", false, 1));
+        let snapshot = history.view().entries;
+        history.poll_save();
+        assert!(history.view().entries.is_empty());
+        assert!(!Arc::ptr_eq(&snapshot, &history.view().entries));
+        drop(history);
+        assert_eq!(rx.try_recv().unwrap(), 0);
+    }
 
     #[test]
     fn merge_preserves_order_and_rejects_partial_or_oversize_selections() {

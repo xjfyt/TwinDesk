@@ -32,6 +32,9 @@ pub(crate) use history::{History, Record};
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub size: usize,
+    /// Optional rolling age cap for ordinary items. Zero preserves the
+    /// previous count-only behavior for both old and new profiles.
+    pub keep_days: u16,
     pub paused: bool,
     pub receive_queue: bool,
     pub to_top: bool,
@@ -44,6 +47,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             size: 20,
+            keep_days: 0,
             paused: false,
             receive_queue: false,
             to_top: true,
@@ -80,7 +84,10 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.size > 100 || !matches!(self.max_kb, 16 | 64 | 256) {
+        if self.size > 100
+            || !matches!(self.max_kb, 16 | 64 | 256)
+            || !matches!(self.keep_days, 0 | 1 | 7 | 30 | 365)
+        {
             return Err("剪贴板容量设置无效");
         }
         if self.skip_apps.len() > 30
@@ -257,6 +264,11 @@ mod tests {
         let mut cfg: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg, Settings::default());
         assert!(!cfg.save);
+        assert_eq!(cfg.keep_days, 0);
+        cfg.keep_days = 2;
+        assert!(cfg.validate().is_err());
+        cfg = serde_json::from_str(r#"{"keepDays":365}"#).unwrap();
+        assert_eq!(cfg.keep_days, 365);
         cfg.skip_apps = Settings::parse_apps("Vault, vault；My Notes, com.example.Notes").unwrap();
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.skip_apps.len(), 3);

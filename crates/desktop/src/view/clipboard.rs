@@ -164,10 +164,7 @@ fn filter_group(
     group
 }
 
-fn caption(entry: &Entry) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+fn caption(entry: &Entry, now: Duration) -> String {
     let minutes = now.as_secs().saturating_sub(entry.at_ms / 1000) / 60;
     let age = i18n::age(minutes * 60);
     let direction = tr(if entry.temporary {
@@ -204,11 +201,39 @@ impl Render for PicturePreview {
     }
 }
 
+fn history_owner(state: &twindesk_runtime::View, epoch: u64) -> bool {
+    state.session == epoch && state.mode == Mode::Home && !state.alternate_input
+}
+
+fn can_share_recent(state: &twindesk_runtime::View, epoch: u64) -> bool {
+    history_owner(state, epoch)
+        && state.peer.is_some()
+        && state.settings.clipboard
+        && state.settings.send_clip
+        && state.recent.peer_accepts == Some(true)
+        && state.recent.peer_history_only
+}
+
+// Never address a send by row position. IDs are unique across reloads, and
+// both the runtime and clipboard worker recheck their own session and policy.
+fn single_send_enabled(state: &twindesk_runtime::View, epoch: u64) -> bool {
+    can_share_recent(state, epoch)
+        && !state.settings.recent.paused
+        && state.settings.recent.size > 0
+}
+
+struct RowActions {
+    quick: bool,
+    selecting: Option<Selection>,
+    send: Option<(u64, usize)>,
+    saving: bool,
+    now: Duration,
+}
+
 fn recent_row(
     entry: &Entry,
     offset: usize,
-    quick: bool,
-    selecting: Option<Selection>,
+    actions: &RowActions,
     dark: bool,
     window: &mut Window,
     cx: &mut Context<Desktop>,
@@ -257,9 +282,9 @@ fn recent_row(
                 } else {
                     entry.excerpt(offset)
                 }))
-                .child(hint(dark, caption(entry)).truncate()),
+                .child(hint(dark, caption(entry, actions.now)).truncate()),
         );
-    if let Some(selection) = selecting {
+    if let Some(selection) = actions.selecting.clone() {
         let ids = selection.read(cx).as_deref().unwrap_or_default();
         let position = ids.iter().position(|&v| v == id);
         let full = ids.len() == MAX_SELECTION && position.is_none();
@@ -290,12 +315,15 @@ fn recent_row(
                 }),
         );
     }
+    let direct = actions
+        .send
+        .filter(|_| !entry.temporary && entry.thumbnail.is_none());
     line()
         .gap(px(6.))
         .child(copy.on_click(
             cx.listener(move |app, _, _, cx| app.action(Action::Recent(Recent::Copy(id)), cx)),
         ))
-        .when(quick && cfg!(windows), |r| {
+        .when(actions.quick && cfg!(windows), |r| {
             #[cfg(windows)]
             let r = r.child(
                 button(("recent-return", id as usize), "粘贴回原窗口").on_click(
@@ -311,6 +339,39 @@ fn recent_row(
                     app.action(Action::Recent(Recent::Copy(id)), cx)
                 })),
         )
+        .when_some(direct, |line, (epoch, limit)| {
+            let too_long = entry.bytes > limit;
+            line.child(
+                button(("recent-send-one", id as usize), "发到最近")
+                    .ghost()
+                    .disabled(too_long || actions.saving)
+                    .tooltip(tr(if too_long {
+                        "所选文字超过发送上限，请减少选择"
+                    } else {
+                        "发送至对方最近记录"
+                    }))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let live = app.runtime.snapshot();
+                        if !too_long
+                            && !app.saving
+                            && !app.quick_history
+                            && app.state.session == epoch
+                            && single_send_enabled(&live, epoch)
+                            && live.recent.entries.iter().any(|e| {
+                                e.id == id
+                                    && e.thumbnail.is_none()
+                                    && !e.temporary
+                                    && e.bytes <= live.settings.recent.max_kb.min(256) * 1024
+                            })
+                        {
+                            app.action(Action::Recent(Recent::SendSelection(vec![id])), cx);
+                        } else {
+                            app.message = "连接、权限或记录已改变，请重新选择".into();
+                            cx.notify();
+                        }
+                    })),
+            )
+        })
         .child(
             button(
                 ("recent-pin", id as usize),
@@ -439,12 +500,8 @@ impl Desktop {
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     let current = app.runtime.snapshot();
-                                    if current.session == epoch
+                                    if can_share_recent(&current, epoch)
                                         && app.state.session == epoch
-                                        && current.peer.is_some()
-                                        && current.recent.peer_history_only
-                                        && current.mode == Mode::Home
-                                        && !current.alternate_input
                                         && current_selection.read(cx).as_ref() == Some(&send_ids)
                                         && !app.saving
                                         && !disabled
@@ -467,12 +524,28 @@ impl Desktop {
                         cx.notify();
                     })
                 });
+            let epoch = self.state.session;
+            let original = Arc::downgrade(&recent.entries);
             let clear = button("recent-clear", "清空")
-                .disabled(searching || recent.entries.iter().all(|r| r.pinned))
+                .disabled(
+                    searching
+                        || !history_owner(&self.state, epoch)
+                        || recent.entries.iter().all(|r| r.pinned),
+                )
                 .tooltip(tr("清空所有未收藏的记录"))
-                .on_click(
-                    cx.listener(|app, _, _, cx| app.action(Action::Recent(Recent::Clear), cx)),
-                );
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let live = app.runtime.snapshot();
+                    if history_owner(&live, epoch)
+                        && app.state.session == epoch
+                        && live.peer.is_some()
+                        && original.ptr_eq(&Arc::downgrade(&live.recent.entries))
+                    {
+                        app.action(Action::Recent(Recent::Clear), cx)
+                    } else {
+                        app.message = "连接、权限或记录已改变，请重新选择".into();
+                        cx.notify();
+                    }
+                }));
             let select = selection.clone();
             let can_select = visible
                 .clone()
@@ -560,19 +633,45 @@ impl Desktop {
         } else {
             "同步过的文本和图片会显示在这里。"
         };
+        let epoch = self.state.session;
+        let direct = !choosing && !self.quick_history && single_send_enabled(&self.state, epoch);
+        if direct
+            && let Some(name) = self.state.peer.as_ref()
+            && visible
+                .clone()
+                .any(|(e, _)| e.thumbnail.is_none() && !e.temporary)
+        {
+            group = group.child(
+                line().child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .v_flex()
+                        .child(
+                            div()
+                                .truncate()
+                                .child(format!("{} · {name}", tr("发送至对方最近记录"))),
+                        )
+                        .child(hint(dark, "「发到最近」仅发送这条文字，不改写双方剪贴板。")),
+                ),
+            );
+        }
+        let actions = RowActions {
+            quick: self.quick_history && self.state.mode == Mode::Home,
+            selecting: choosing.then(|| selection.clone()),
+            send: direct.then_some((epoch, p.max_kb.min(256) * 1024)),
+            saving: self.saving,
+            now: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
+        };
         let mut list = div().v_flex().w_full().max_h(px(302.));
         let mut count = 0;
         for (entry, offset) in visible {
             count += 1;
-            list = list.child(divider(dark)).child(recent_row(
-                entry,
-                offset,
-                self.quick_history && self.state.mode == Mode::Home,
-                choosing.then(|| selection.clone()),
-                dark,
-                window,
-                cx,
-            ));
+            list = list
+                .child(divider(dark))
+                .child(recent_row(entry, offset, &actions, dark, window, cx));
         }
         if count == 0 {
             group = group.child(hint(dark, empty).py(px(14.)).text_center());
@@ -584,6 +683,53 @@ impl Desktop {
                 });
         }
         group
+    }
+
+    fn history_limit(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let epoch = self.state.session;
+        let current = self.state.settings.recent.keep_days;
+        let allowed = history_owner(&self.state, epoch);
+        let mut options = segments(dark);
+        for (label, days) in [
+            ("不限", 0),
+            ("1 天", 1),
+            ("7 天", 7),
+            ("30 天", 30),
+            ("365 天", 365),
+        ] {
+            options = options.child(
+                segment(("keep-days", days as usize), label, current == days, dark)
+                    .disabled(!allowed || self.saving || self.state.port == 0)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let live = app.runtime.snapshot();
+                        if history_owner(&live, epoch)
+                            && app.state.session == epoch
+                            && live.settings.recent.keep_days == current
+                        {
+                            app.save(|p| p.recent.keep_days = days, cx);
+                        }
+                    })),
+            );
+        }
+        div()
+            .v_flex()
+            .child(
+                line()
+                    .flex_wrap()
+                    .child(div().flex_1().child(tr("保留期限")))
+                    .child(options),
+            )
+            .child(
+                hint(
+                    dark,
+                    if allowed {
+                        "缩短期限会清除过期的普通记录，收藏除外。离线时在下次连接后清理。"
+                    } else {
+                        "将键鼠切回本机后才能更改授权。"
+                    },
+                )
+                .pb(px(8.)),
+            )
     }
 
     fn clip_privacy(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -697,6 +843,7 @@ impl Desktop {
                     |p, n| p.recent.size = n,
                     cx,
                 ),
+                self.history_limit(dark, cx),
                 line()
                     .child(details(dark, "暂停记录", "继续同步，暂停期间不添加记录。"))
                     .child(self.switch("暂停记录", flag!(recent.paused), cx)),
@@ -927,6 +1074,38 @@ impl Desktop {
 #[cfg(test)]
 mod file_copy_tests {
     use super::{Arc, PUBLISHED, file_copy_event, file_copy_hints, file_copy_warning};
+
+    #[test]
+    fn direct_history_send_requires_current_session_home_and_active_recording() {
+        let mut state = twindesk_runtime::View {
+            session: 3,
+            peer: Some("primary".into()),
+            ..Default::default()
+        };
+        let p = Arc::make_mut(&mut state.settings);
+        p.clipboard = true;
+        p.send_clip = true;
+        let may_send = super::single_send_enabled;
+        state.recent.peer_accepts = Some(true);
+        assert!(!may_send(&state, 3));
+        state.recent.peer_history_only = true;
+        assert!(may_send(&state, 3));
+        assert!(!may_send(&state, 2));
+        state.alternate_input = true;
+        assert!(!may_send(&state, 3));
+        state.alternate_input = false;
+        state.mode = super::Mode::Driven;
+        assert!(!may_send(&state, 3));
+        state.mode = super::Mode::Home;
+        Arc::make_mut(&mut state.settings).recent.paused = true;
+        assert!(!may_send(&state, 3));
+        Arc::make_mut(&mut state.settings).recent.paused = false;
+        Arc::make_mut(&mut state.settings).recent.size = 0;
+        assert!(!may_send(&state, 3));
+        Arc::make_mut(&mut state.settings).recent.size = 20;
+        Arc::make_mut(&mut state.settings).send_clip = false;
+        assert!(!may_send(&state, 3));
+    }
 
     #[test]
     fn only_clipboard_events_report_a_write_and_never_claim_live_contents() {
