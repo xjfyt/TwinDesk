@@ -1,12 +1,19 @@
 //! Keep the authenticated input path serviceable during bulk WSS transfers.
 //! No independent stream of clipboard messages: file offers, paste grants,
 //! other control messages and earlier clipboard items remain order barriers.
-use super::{kind, stats::Traffic};
+use super::{kind, stats::Traffic, wire::SILENCE};
 use anyhow::{Context, Result};
-use flume::Receiver;
+use flume::{Receiver, Sender};
 use serde_json::Value;
 use std::{collections::VecDeque, time::Duration};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
+
+pub(super) async fn send_input(urgent: &Sender<Value>, msg: Value) -> Result<()> {
+    timeout(SILENCE, urgent.send_async(msg))
+        .await
+        .context("键鼠发送队列已满")?
+        .context("键鼠通道已关闭")
+}
 
 fn chunk(m: &Value) -> bool {
     matches!(kind(m), "file.chunk" | "folder.chunk")
@@ -65,6 +72,22 @@ pub(super) struct Writer {
 }
 
 impl Writer {
+    // Give a ready bulk frame one turn after 16 priority messages. A USB
+    // slice waiting for its baud-rate deadline cannot use that turn yet.
+    pub fn allow_input(
+        &self,
+        burst: u8,
+        next_part: Option<Instant>,
+        queue: &Receiver<Value>,
+        traffic: &Traffic,
+    ) -> bool {
+        burst < 16
+            || match next_part {
+                Some(at) => at > Instant::now(),
+                None => !self.ready(queue, traffic),
+            }
+    }
+
     fn delayed(&self, now: Instant, pressure: u8) -> Option<Instant> {
         let until = self.next?;
         (pressure != 0
@@ -145,6 +168,39 @@ impl Writer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fallback_waits_for_a_slot_behind_the_last_queued_event() {
+        let (tx, rx) = flume::bounded(1);
+        let press = json!({"t":"k.md","route":3});
+        tx.try_send(press.clone()).unwrap();
+        let fence = json!({"t":"k.mm","route":3,"mn":5,"dx":0,"dy":0});
+        let mut handoff = std::pin::pin!(send_input(&tx, fence.clone()));
+        assert!(futures_util::poll!(&mut handoff).is_pending());
+        assert_eq!(rx.try_recv().unwrap(), press);
+        handoff.await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), fence);
+        drop(rx);
+        assert!(send_input(&tx, press).await.is_err());
+    }
+
+    #[test]
+    fn burst_limit_yields_only_to_ready_frames_and_due_usb_slices() {
+        let writer = Writer::default();
+        let traffic = Traffic::default();
+        let (tx, rx) = flume::bounded(1);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        assert!(writer.allow_input(16, None, &rx, &traffic));
+        tx.try_send(json!({"t":"folder.chunk"})).unwrap();
+        assert!(writer.allow_input(15, None, &rx, &traffic));
+        assert!(!writer.allow_input(16, None, &rx, &traffic));
+        // Other frames cannot interrupt a USB message in progress.
+        assert!(writer.allow_input(16, Some(later), &rx, &traffic));
+        assert!(writer.allow_input(15, Some(now), &rx, &traffic));
+        assert!(!writer.allow_input(16, Some(now), &rx, &traffic));
+        assert!(!writer.allow_input(u8::MAX, Some(now), &rx, &traffic));
+    }
 
     #[test]
     fn clipboard_overtakes_bulk_only_in_order_and_file_progress_cannot_starve() {

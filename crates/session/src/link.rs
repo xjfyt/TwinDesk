@@ -852,6 +852,7 @@ async fn relay(
         let mut ready = Vec::new();
         let mut assembly = usb_rate.map(|_| usb::Assembly::default());
         loop {
+            let mut reliable_input = None;
             tokio::select! {
                 _ = tokio::time::sleep_until(sampler.deadline()), if !control.machine => {
                     sampler.publish(control.events, &bridge.traffic, &heartbeat, lane.as_ref(), fast_files);
@@ -909,26 +910,33 @@ async fn relay(
                 }
                 msg=keys.recv_async() => {
                     let mut msg=msg.context("键鼠通道已关闭")?;
-                    sampler.input_peak=sampler.input_peak.max((keys.len()+1).min(64));
                     let t = kind(&msg);
                     ensure!(if tablet {
                         matches!(t, "phone.in" | "phone.pointer" | "phone.input.ask" | "remote.state" | "kvm.layout")
                     } else {
                         t.starts_with("k.") || t.starts_with("kvm.")
                     }, "键鼠通道收到非输入消息");
-                    if !control.machine { sampler.motion(false, t); }
+                    if !control.machine {
+                        sampler.input_queue(&bridge.traffic, keys.len());
+                        sampler.motion(false, t);
+                    }
                     let send=if let Some(lane)=&mut lane {lane.outgoing(&mut msg)?} else {true};
                     if send {
-                        timeout(SILENCE,urgent.send_async(msg)).await
-                            .context("键鼠发送队列已满")?.context("键鼠通道已关闭")?;
+                        reliable_input=Some(msg);
                     }
                 }
                 result = async {lane.as_mut().unwrap().next(&mut ready).await}, if lane.is_some() => {
-                    if let Some(msg)=result? {
-                        urgent.try_send(msg).map_err(|_|anyhow!("键鼠发送队列已满"))?;
-                    }
+                    reliable_input=result?;
                 }
                 result = downloads.next(&bridge,&requests) => result?,
+            }
+            if let Some(msg) = reliable_input {
+                if !control.machine {
+                    sampler.input_queue(&bridge.traffic, urgent.len());
+                }
+                // UDP recovery emits one final position fence. Like a key-up,
+                // it must survive a temporarily full priority queue in FIFO order.
+                schedule::send_input(&urgent, msg).await?;
             }
             if let Some(reply) = downloads.take_reply() {
                 if kind(&reply) == "file.cancel" {
@@ -966,7 +974,7 @@ async fn relay(
                     heartbeat.ping(ts);
                     json!({"t": "ping", "ts": ts})
                 }
-                msg=priority.recv_async(), if burst<16 || (parts.is_none() && !writer.ready(&messages, &bridge.traffic)) => {
+                msg=priority.recv_async(), if writer.allow_input(burst, next_part, &messages, &bridge.traffic) => {
                     burst=burst.saturating_add(1);
                     msg.context("键鼠通道已关闭")?
                 }

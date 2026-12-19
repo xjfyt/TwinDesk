@@ -35,7 +35,7 @@ pub struct Stats {
     /// Local inter-event gaps, separate from probe RTT and native injection.
     pub motion_out: MotionGaps,
     pub motion_in: MotionGaps,
-    /// Highest observed input queue occupancy before dequeue during this interval.
+    /// Peak of the input and priority write queues during input handoff, not their sum.
     pub input_peak: usize,
     /// Includes intervals when the view was too busy to receive a sample.
     pub input_peak_60s: usize,
@@ -183,6 +183,14 @@ struct Pressure {
 }
 
 impl Pressure {
+    fn queue_level(peak: usize) -> u8 {
+        match peak {
+            32.. => 2,
+            12.. => 1,
+            _ => 0,
+        }
+    }
+
     fn sample(&mut self, beat: &Heartbeat, pending: u64, peak: usize, interval: Duration) {
         if self.level != 0 {
             self.limited += interval;
@@ -204,14 +212,14 @@ impl Pressure {
             .min()
             .unwrap_or(rtt);
         let excess = rtt.saturating_sub(floor);
-        let level = if peak >= 32 || pending >= 1800 || rtt >= 500 || excess >= 220 || jitter >= 130
-        {
+        let network = if pending >= 1800 || rtt >= 500 || excess >= 220 || jitter >= 130 {
             2
-        } else if peak >= 12 || pending >= 1100 || rtt >= 250 || excess >= 65 || jitter >= 35 {
+        } else if pending >= 1100 || rtt >= 250 || excess >= 65 || jitter >= 35 {
             1
         } else {
             0
         };
+        let level = network.max(Self::queue_level(peak));
         if level >= self.level {
             self.level = level;
             self.healthy = 0;
@@ -310,7 +318,7 @@ pub(super) struct Sampler {
     last: Instant,
     tx: u64,
     rx: u64,
-    pub input_peak: usize,
+    input_peak: usize,
     peaks: VecDeque<(Instant, usize)>,
 }
 
@@ -330,6 +338,25 @@ impl Sampler {
     pub fn motion(&mut self, incoming: bool, kind: &str) {
         if kind == "k.mm" || kind.starts_with("kvm.") {
             self.motion[usize::from(incoming)].observe(kind, Instant::now());
+        }
+    }
+
+    // Include the message in hand. Before dispatch it has just been taken
+    // off the input queue. At WSS handoff it has not yet entered the writer
+    // queue. Either can fill while the other stays empty.
+    pub fn input_queue(&mut self, traffic: &Traffic, waiting: usize) {
+        let depth = (waiting + 1).min(64);
+        if depth <= self.input_peak {
+            return;
+        }
+        let previous = Pressure::queue_level(self.input_peak);
+        self.input_peak = depth;
+        let level = Pressure::queue_level(depth);
+        // The relay owns all pressure updates. Slow bulk writers immediately
+        // on threshold crossings, without advancing the heartbeat clock or
+        // lowering the previous sample's level before normal recovery.
+        if level > previous && level > self.pressure.level {
+            traffic.pressure.store(level, Relaxed);
         }
     }
 
@@ -499,6 +526,46 @@ mod tests {
         traffic.pressure.store(0, Relaxed);
         assert_eq!(writer.next(&rx, &traffic).await.unwrap(), part(1));
         assert_eq!(writer.next(&rx, &traffic).await.unwrap(), part(2));
+    }
+
+    #[test]
+    fn input_backlog_limits_bulk_before_the_next_sample_and_recovers_on_replies() {
+        let mut s = Sampler::new();
+        let traffic = Traffic::default();
+        let beat = Heartbeat::default();
+        let (events, rx) = flume::bounded(1);
+        // Count one handoff at each stage, never add both depths together.
+        s.input_queue(&traffic, 10);
+        s.input_queue(&traffic, 10);
+        assert_eq!(traffic.pressure(), 0);
+        s.input_queue(&traffic, 11);
+        assert_eq!(traffic.pressure(), 1);
+        s.input_queue(&traffic, 30);
+        assert_eq!(traffic.pressure(), 1);
+        s.input_queue(&traffic, 31);
+        assert_eq!(traffic.pressure(), 2);
+        s.input_queue(&traffic, 64);
+        s.input_queue(&traffic, 0);
+        assert_eq!(s.input_peak, 64);
+        assert_eq!(traffic.pressure(), 2);
+        assert!(rx.is_empty());
+        s.publish(&events, &traffic, &beat, None, None);
+        let Event::Stats(first) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((first.input_peak, first.pressure), (64, 2));
+        // A weaker burst cannot override the preceding congestion level.
+        s.input_queue(&traffic, 11);
+        assert_eq!(traffic.pressure(), 2);
+        s.publish(&events, &traffic, &beat, None, None);
+        assert_eq!(traffic.pressure(), 2);
+        let now = Instant::now();
+        for (i, expected) in [2, 2, 1, 1, 1, 0].into_iter().enumerate() {
+            beat.latest
+                .set(Some((now + Duration::from_millis(i as u64), 1)));
+            s.publish(&events, &traffic, &beat, None, None);
+            assert_eq!(traffic.pressure(), expected);
+        }
     }
 
     #[test]

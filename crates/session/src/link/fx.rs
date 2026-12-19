@@ -476,7 +476,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn congestion_selects_streaming_fx_and_local_cancel_interrupts_open() {
-        use crate::link::stats::{Heartbeat, Sampler};
+        use crate::link::stats::Sampler;
         let (wire, rx) = flume::bounded(4);
         let (inbox, _inbox) = flume::bounded(4);
         let peer = Endpoint::Host {
@@ -486,15 +486,9 @@ mod tests {
         };
         let bridge = Bridge::new(Some(peer), wire, inbox);
         let mut sampler = Sampler::new();
-        sampler.input_peak = 32;
-        let (events, _events) = flume::bounded(1);
-        sampler.publish(
-            &events,
-            &bridge.traffic,
-            &Heartbeat::default(),
-            None,
-            Some("fx2"),
-        );
+        // A backed-up priority queue must affect a new upload even before
+        // the first one-second diagnostics sample.
+        sampler.input_queue(&bridge.traffic, 31);
         assert_eq!(bridge.traffic.pressure(), 2);
         let (out, bulk) = tokio::sync::mpsc::channel(4);
         let peer = async {
