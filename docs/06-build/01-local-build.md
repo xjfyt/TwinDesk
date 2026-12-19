@@ -125,9 +125,9 @@ cargo clippy --locked --workspace -- -D warnings
 cargo test --locked --workspace
 ```
 
-## 八、移动端构建（TD-051、TD-123、TD-128、TD-155、TD-156）
+## 八、移动端构建（TD-051、TD-123、TD-128、TD-155、TD-156、TD-163、TD-167）
 
-`mobile/prepare_android.py` 在固定上游检出中按文件名顺序应用补丁，并核对关键标记及归档字节。080 使仅含地址的二维码走双端确认流程，090 增加平板「媒体」页的本次授权和播放器控制。两者随同一份 Android 完整版和移动源码包交付。只编译 Kotlin 可运行 `./gradlew :app:compileFullReleaseKotlin`，验证未签名包使用 `./gradlew :app:assembleFullRelease`。以上命令在经准备脚本处理的临时检出的 `android/` 下执行。
+`mobile/prepare_android.py` 在固定上游检出中按文件名顺序应用补丁，并核对关键标记及归档字节。080 使仅含地址的二维码走双端确认流程，090 增加平板「媒体」页的本次授权和播放器控制。100 增加只读预览和系统录屏授权，110 增加独立平板随手发。所有补丁随同一份 Android 完整版和移动源码包交付。只编译 Kotlin 可运行 `./gradlew :app:compileFullReleaseKotlin`，验证未签名包使用 `./gradlew :app:assembleFullRelease`。以上命令在经准备脚本处理的临时检出的 `android/` 下执行。
 
 [Desktop build](../../.github/workflows/desktop.yml) 同时调用[移动端构建](../../.github/workflows/mobile-build.yml)，包括推送移动工作流或 `mobile/**` 变更。若只需独立移动预发布，手动运行 [Mobile build](../../.github/workflows/mobile.yml)。两种入口均检出 [TwinDesk 3.3.5 固定提交](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，保留原生客户端和应用标识。编译与签名任务只有仓库读取权限，只有本仓库 `rust` 分支的发布任务获得写权限。
 

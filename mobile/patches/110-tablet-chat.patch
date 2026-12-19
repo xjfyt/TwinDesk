@@ -1,0 +1,309 @@
+diff --git a/android/app/src/main/java/com/twindesk/android/Core.kt b/android/app/src/main/java/com/twindesk/android/Core.kt
+index 04475219..1a00d8cc 100644
+--- a/android/app/src/main/java/com/twindesk/android/Core.kt
++++ b/android/app/src/main/java/com/twindesk/android/Core.kt
+@@ -584,2 +584,11 @@ class Core private constructor(val ctx: Context) : Link.Events {
+             }
++            if (t.startsWith("td.chat.")) {
++                if (drop in features && route != null) drop.chat.receive(t, m, route)
++                return@post
++            }
++            if (t.startsWith("drop.") && !link.accepts(route)) return@post
++            if (t == Proto.T.PHONE_IN || t == Proto.T.PHONE_SEND ||
++                (t == Proto.T.PHONE_POINTER && !m.optBoolean("on", true))) drop.chat.remoteInput()
++            val tabletAsk = t == Proto.T.PHONE_INPUT_ASK && m.optBoolean("tabletPolicy")
++            if (tabletAsk && !link.accepts(route)) return@post
+             for (f in features) {
+@@ -588,3 +597,6 @@ class Core private constructor(val ctx: Context) : Link.Events {
+                 } catch (e: Exception) { Log.e("TwinDesk", "message $t", e); true }
+-                if (mine) return@post
++                if (mine) {
++                    if (tabletAsk && f === input && route != null && drop in features) drop.chat.start(route)
++                    return@post
++                }
+             }
+diff --git a/android/app/src/main/java/com/twindesk/android/Drop.kt b/android/app/src/main/java/com/twindesk/android/Drop.kt
+index 9657710b..d5c1f078 100644
+--- a/android/app/src/main/java/com/twindesk/android/Drop.kt
++++ b/android/app/src/main/java/com/twindesk/android/Drop.kt
+@@ -133,3 +133,5 @@ class Drop(core: Core) : Feature(core) {
+
+-    val on: Boolean get() { load(); return onFlag }
++    val chat = TabletChat(core)
++    val tablet get() = core.link.tabletSession || core.input.tabletPolicy
++    val on: Boolean get() { if (tablet) return false; load(); return onFlag }
+
+@@ -160,3 +162,3 @@ class Drop(core: Core) : Feature(core) {
+     override fun onWelcome(host: Host) { members = emptyList(); hello() }
+-    override fun onClosed() { members = emptyList() }
++    override fun onClosed() { members = emptyList(); chat.reset() }
+
+diff --git a/android/app/src/main/java/com/twindesk/android/DropPage.kt b/android/app/src/main/java/com/twindesk/android/DropPage.kt
+index ac3d1331..fba8a89c 100644
+--- a/android/app/src/main/java/com/twindesk/android/DropPage.kt
++++ b/android/app/src/main/java/com/twindesk/android/DropPage.kt
+@@ -83,2 +83,6 @@ fun ColumnScope.DropPage(core: Core, v: Int) {
+     val drop = core.drop
++    if (drop.tablet) {
++        TabletChatPage(core, drop.chat, v)
++        return
++    }
+     var settings by rememberSaveable { mutableStateOf(false) }
+diff --git a/android/app/src/main/java/com/twindesk/android/Link.kt b/android/app/src/main/java/com/twindesk/android/Link.kt
+index 0ba5dabf..2942628e 100644
+--- a/android/app/src/main/java/com/twindesk/android/Link.kt
++++ b/android/app/src/main/java/com/twindesk/android/Link.kt
+@@ -109,2 +109,3 @@ class Link(
+     @Volatile private var parting = false
++    @Volatile var tabletSession = false; private set
+     @Volatile var canReclaim = false; private set
+@@ -294,2 +295,4 @@ class Link(
+         if (state != "connected") return false
++        // A late response from an earlier Drop session cannot follow a reconnect.
++        if (tabletSession && m.optString("t").startsWith("drop.")) return false
+         if (quietSince != 0L && probeAt == 0L) probeAt = System.currentTimeMillis()
+@@ -665,2 +668,4 @@ class Link(
+         pinger = exec.scheduleWithFixedDelay({ beat() }, Proto.PING_MS, Proto.PING_MS, TimeUnit.MILLISECONDS)
++        // Before any feature can advertise local Drop history in onWelcome.
++        tabletSession = m.optInt("tdTablet") == 1
+         setState("connected", "")
+diff --git a/android/app/src/main/java/com/twindesk/android/MainActivity.kt b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+index f927c5ca..83548fdf 100644
+--- a/android/app/src/main/java/com/twindesk/android/MainActivity.kt
++++ b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+@@ -232,3 +232,3 @@ private fun isOnPc(core: Core, t: Tab): Boolean = when (t) {
+     Tab.Rezume -> core.rezume.on
+-    Tab.Drop -> core.drop.on
++    Tab.Drop -> if (core.drop.tablet) core.drop.chat.enabled else core.drop.on
+     Tab.Calls -> core.hub.callsOn
+diff --git a/android/app/src/main/java/com/twindesk/android/TabletChat.kt b/android/app/src/main/java/com/twindesk/android/TabletChat.kt
+new file mode 100644
+index 00000000..c157bd7b
+--- /dev/null
++++ b/android/app/src/main/java/com/twindesk/android/TabletChat.kt
+@@ -0,0 +1,225 @@
++// TwinDesk — GPL-3.0, see LICENSE.
++// This protocol deliberately shares no history, files, destinations or storage with Drop.
++package com.twindesk.android
++
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import androidx.compose.foundation.background
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.items
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material3.Button
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.*
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import java.util.UUID
++import org.json.JSONObject
++
++private const val MAX_BYTES = 8192
++private fun validText(s: String) = s.length <= MAX_BYTES && s.isNotBlank() &&
++    s.none { (it.isISOControl() && it !in "\t\r\n") || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' } &&
++    s.toByteArray().size <= MAX_BYTES && Charsets.UTF_8.newEncoder().canEncode(s)
++
++// Main thread only. A callback rendered for an older pair of grants cannot act on a new one.
++class TabletChat(private val core: Core) {
++    class Grants(val route: Link.TrustedRoute, val local: String? = null, val peer: String? = null)
++    class Line(val text: String, val sent: Long?)
++    private var offered: Link.TrustedRoute? = null
++    var grants: Grants? = null; private set
++    val enabled get() = grants?.local != null
++    var lines: List<Line> = emptyList(); private set
++    var delivered = 0L; private set
++    var posted = 0L; private set
++    private var received = 0L
++    private val token = Regex("[0-9a-f]{32}")
++
++    fun current(route: Link.TrustedRoute) = core.link.tabletSession && core.input.tabletPolicy &&
++        core.sync.tabletHost == route.id && core.link.accepts(route)
++
++    private fun replace(next: Grants?) {
++        grants = next
++        lines = emptyList()
++        delivered = 0L
++        posted = 0L
++        received = 0L
++        core.changed()
++    }
++
++    fun reset() {
++        offered = null
++        if (grants != null) replace(null)
++    }
++
++    fun start(route: Link.TrustedRoute) {
++        if (!current(route) || offered?.marker === route.marker) return
++        reset()
++        if (core.link.sendFor(route, msg("td.chat.hello", "version" to 1))) offered = route
++    }
++
++    fun receive(t: String, m: JSONObject, route: Link.TrustedRoute) {
++        if (offered?.marker !== route.marker || !current(route)) return
++        if (t == "td.chat.hello" && m.opt("version") == 1 && grants == null) {
++            replace(Grants(route))
++            return
++        }
++        val g = grants ?: return
++        if (t == "td.chat.ready") {
++            if (!m.has("id")) return
++            val value = m.opt("id")
++            val peer = when {
++                value is String -> value.takeIf { token.matches(it) && it.any { c -> c != '0' } } ?: return
++                value === JSONObject.NULL -> null
++                else -> return
++            }
++            if (peer == g.peer) return
++            // A closed or replaced peer grant retires our own grant as well.
++            val local = g.local.takeIf { g.peer == null }
++            replace(Grants(route, local, peer))
++            if (local != g.local) core.link.sendFor(route, msg("td.chat.ready", "id" to null))
++            return
++        }
++        if (g.local == null || g.peer == null || m.opt("from") != g.peer || m.opt("to") != g.local) return
++        val n = m.opt("seq")
++        val seq = when {
++            n is Long -> n
++            n is Int -> n.toLong()
++            else -> return
++        }
++        when (t) {
++            "td.chat.text" -> {
++                if (seq <= received) return
++                val text = m.opt("text") as? String ?: return
++                if (!validText(text)) return
++                received = seq
++                lines = (listOf(Line(text, null)) + lines).take(64)
++                core.link.sendFor(route, msg("td.chat.ack", "from" to g.local, "to" to g.peer, "seq" to seq))
++            }
++            "td.chat.ack" -> if (seq > delivered && seq <= posted) delivered = seq else return
++            else -> return
++        }
++        core.changed()
++    }
++
++    // Accessibility can dispatch an already released gesture for up to 3 seconds.
++    // Keep navigation usable but never enable a chat or post via a remote click/key.
++    private val main = Handler(Looper.getMainLooper())
++    private var quietAt = 0L
++    var remote by mutableStateOf(false); private set
++    private val quiet = object : Runnable {
++        override fun run() {
++            val left = quietAt - SystemClock.uptimeMillis()
++            if (left > 0) main.postDelayed(this, left) else remote = false
++        }
++    }
++
++    fun remoteInput() {
++        quietAt = SystemClock.uptimeMillis() + 3500
++        if (!remote) {
++            remote = true
++            main.postDelayed(quiet, 3500)
++        }
++    }
++
++    private fun canAct(g: Grants) = grants === g && current(g.route) && !remote && !core.pointer.visible
++
++    fun toggle(g: Grants) {
++        if (!canAct(g)) return
++        val local = if (g.local == null) UUID.randomUUID().toString().replace("-", "") else null
++        val sent = core.link.sendFor(g.route, msg("td.chat.ready", "id" to local))
++        if (sent || local == null) replace(Grants(g.route, local, g.peer))
++    }
++
++    fun post(g: Grants, expected: Long, text: String): Boolean {
++        if (!canAct(g) || g.local == null || g.peer == null || posted != expected || !validText(text)) return false
++        val frame = msg("td.chat.text", "from" to g.local, "to" to g.peer, "seq" to posted + 1, "text" to text)
++        if (!core.link.sendFor(g.route, frame)) return false
++        posted++
++        lines = (listOf(Line(text, posted)) + lines).take(64)
++        core.changed()
++        return true
++    }
++}
++
++@Composable
++fun ColumnScope.TabletChatPage(core: Core, chat: TabletChat, v: Int) {
++    @Suppress("UNUSED_EXPRESSION") v
++    val zh = I18n.lang.startsWith("zh")
++    val name = core.host?.name.orEmpty()
++    PageHead(if (zh) "随手发" else "Quick chat", name)
++    val g = chat.grants
++    if (g == null || !chat.current(g.route)) {
++        Note(if (zh) "请连接支持随手发的电脑，并从电脑发起平板协作。" else
++            "Start a tablet session from a computer that supports quick chat.")
++        return
++    }
++    val local = !chat.remote && !core.pointer.visible
++    val status = when {
++        !local -> if (zh) "请停止远程输入，稍后在平板上操作。" else "Pause remote input and use this tablet in a moment."
++        g.peer != null && g.local == null -> if (zh) "电脑已开启，等待你确认。" else "The computer is ready. Join on this tablet."
++        g.local == null -> if (zh) "双方开启后即可互发文字。" else "Enable on both devices to exchange text."
++        g.peer == null -> if (zh) "等待电脑开启随手发。" else "Waiting for the computer to join."
++        else -> if (zh) "仅与这台电脑互发文字" else "Text only · This computer"
++    }
++    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
++        Text(status, color = pal.text, modifier = Modifier.weight(1f))
++        if (g.local == null) Button(onClick = { chat.toggle(g) }, enabled = local) {
++            Text(if (zh) "本次开启" else "Enable once")
++        } else TextButton(onClick = { chat.toggle(g) }, enabled = local) {
++            Text(if (zh) "关闭并清空" else "End and clear")
++        }
++    }
++    if (g.peer == null || g.local == null) {
++        Text(if (zh) "只保留最近 64 条文字。关闭或断开即清空，不同步历史和剪贴板。文件请用文件传输。" else
++            "Keeps the last 64 messages until either side ends chat or disconnects. No history or clipboard sync. Use Files for attachments.",
++            color = pal.muted, fontSize = 14.sp)
++        return
++    }
++    val lines = chat.lines
++    val delivered = chat.delivered
++    LazyColumn(Modifier.fillMaxWidth().weight(1f), reverseLayout = true) {
++        items(lines) { line ->
++            val mine = line.sent != null
++            Column(Modifier.fillMaxWidth().padding(vertical = 5.dp),
++                horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
++                Text(line.text, color = pal.text, modifier = Modifier.widthIn(max = 460.dp)
++                    .background(if (mine) pal.accent.copy(alpha = 0.15f) else pal.card, RoundedCornerShape(14.dp))
++                    .padding(horizontal = 14.dp, vertical = 9.dp))
++                if (line.sent != null) {
++                    val ack = line.sent <= delivered
++                    Text(if (zh) (if (ack) "已送达" else "待确认") else (if (ack) "Delivered" else "Pending"),
++                        color = pal.muted, fontSize = 12.sp)
++                }
++            }
++        }
++    }
++    var draft by remember(g) { mutableStateOf("") }
++    var busy by remember(g) { mutableStateOf(false) }
++    var tooLong by remember(g) { mutableStateOf(false) }
++    val valid = remember(draft) { validText(draft) }
++    val expected = chat.posted
++    if (busy || tooLong || (!valid && draft.isNotBlank())) {
++        val hint = if (busy) (if (zh) "未发送，请重试。" else "Not sent. Try again.") else
++            (if (zh) "每条最多 8 KiB，请检查长度和特殊字符。" else "Check special characters and the 8 KiB limit.")
++        Text(hint, color = pal.bad, fontSize = 13.sp)
++    }
++    Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
++        OutlinedTextField(draft, {
++            tooLong = it.length > MAX_BYTES
++            if (!tooLong) draft = it
++            busy = false
++        },
++            enabled = local, modifier = Modifier.weight(1f).padding(end = 8.dp), maxLines = 4,
++            placeholder = { Text(if (zh) "输入文字" else "Type a message") })
++        Button(enabled = local && valid && !tooLong, onClick = {
++            busy = !chat.post(g, expected, draft)
++            if (!busy) draft = ""
++        }) { Text(if (zh) "发送" else "Send") }
++    }
++}

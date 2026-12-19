@@ -1,0 +1,491 @@
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index f23bd342..c3a8353a 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -278,2 +278,13 @@
+
++        <!-- A separate, per-request projection with no audio or input permissions. -->
++        <service
++            android:name=".PreviewService"
++            android:exported="false"
++            android:foregroundServiceType="mediaProjection" />
++        <activity
++            android:name=".PreviewConsent"
++            android:exported="false"
++            android:theme="@style/Theme.TwinDesk.Invisible"
++            android:excludeFromRecents="true" />
++
+         <!-- This phone's sound on the computer without wireless debugging (Sound.kt) -->
+diff --git a/android/app/src/main/java/com/twindesk/android/Core.kt b/android/app/src/main/java/com/twindesk/android/Core.kt
+index 8dc59e6f..04475219 100644
+--- a/android/app/src/main/java/com/twindesk/android/Core.kt
++++ b/android/app/src/main/java/com/twindesk/android/Core.kt
+@@ -89,2 +89,3 @@ class Core private constructor(val ctx: Context) : Link.Events {
+     val shots = Screenshots(this) // screenshots both ways, onto the other clipboard
++    val preview = TabletPreview(this)
+     val nowPlaying = NowPlaying(this) // what plays here, for the computer's media controls
+@@ -525,2 +526,3 @@ class Core private constructor(val ctx: Context) : Link.Events {
+         screen.doctorLinkChanged()
++        main.post { preview.routeChanged() }
+         runCatching { share.linkChanged() } // the session moved (Bluetooth <-> Wi-Fi): shared folders follow
+@@ -559,2 +561,8 @@ class Core private constructor(val ctx: Context) : Link.Events {
+         main.post {
++            if (t.startsWith("td.preview.")) {
++                if (moduleOn("media") && route != null && link.accepts(route)) preview.receive(t, m, route)
++                return@post
++            }
++            // Close first, even if this input is an in-flight click from the previous page.
++            if (t == Proto.T.PHONE_IN || t == Proto.T.PHONE_SEND) preview.remoteInput()
+             if (t.startsWith("phone.playback.")) {
+@@ -587,2 +595,3 @@ class Core private constructor(val ctx: Context) : Link.Events {
+         main.post {
++            preview.routeChanged()
+             // bad_token forgets the pair in Link before this runs. A drop keeps the while-away queue.
+diff --git a/android/app/src/main/java/com/twindesk/android/MediaPage.kt b/android/app/src/main/java/com/twindesk/android/MediaPage.kt
+index e67ea775..f0409732 100644
+--- a/android/app/src/main/java/com/twindesk/android/MediaPage.kt
++++ b/android/app/src/main/java/com/twindesk/android/MediaPage.kt
+@@ -60,2 +60,3 @@ fun MediaPage(core: Core, v: Int) {
+         PageHead(tr("Media"), if (I18n.lang.startsWith("zh")) "平板协作 · $name" else "Tablet session · $name")
++        PreviewPanel(core, name, v)
+         TabletPlayback(core, name, v)
+diff --git a/android/app/src/main/java/com/twindesk/android/Preview.kt b/android/app/src/main/java/com/twindesk/android/Preview.kt
+new file mode 100644
+index 00000000..1922fb5e
+--- /dev/null
++++ b/android/app/src/main/java/com/twindesk/android/Preview.kt
+@@ -0,0 +1,434 @@
++// TwinDesk — GPL-3.0. TD-163. Single-session, read-only Android screen preview.
++package com.twindesk.android
++
++import android.app.Activity
++import android.app.KeyguardManager
++import android.app.Notification
++import android.app.PendingIntent
++import android.app.Service
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
++import android.content.pm.ServiceInfo
++import android.graphics.Bitmap
++import android.graphics.PixelFormat
++import android.hardware.display.DisplayManager
++import android.hardware.display.VirtualDisplay
++import android.media.Image
++import android.media.ImageReader
++import android.media.projection.MediaProjection
++import android.media.projection.MediaProjectionManager
++import android.os.Build
++import android.os.Bundle
++import android.os.Handler
++import android.os.HandlerThread
++import android.os.Looper
++import android.os.PowerManager
++import android.os.SystemClock
++import android.util.Base64
++import android.util.DisplayMetrics
++import android.view.Display
++import androidx.compose.foundation.layout.*
++import androidx.compose.material3.Button
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.unit.dp
++import org.json.JSONObject
++import java.io.ByteArrayOutputStream
++import java.util.UUID
++
++private const val STOP = "com.twindesk.android.STOP_PREVIEW"
++private const val MAX_JPEG = 192 * 1024
++private const val PROMPT_MS = 60_000L
++
++// Mutated only on the main thread. Never use a network id to identify a system
++// grant: even two requests with the same id get different local tickets.
++class TabletPreview(private val core: Core) {
++    private val main = Handler(Looper.getMainLooper())
++    private var route: Link.TrustedRoute? = null
++    private var id = ""
++    private var expires = 0L
++    private var remoteUntil = 0L
++    private val timeout = Runnable { end(ticket, "denied") }
++    private var service: PreviewService? = null
++    var ticket = ""; private set
++    var asking = false; private set
++    val showing get() = service != null
++    val live get() = ticket.isNotEmpty() && core.link.accepts(route) && core.input.tabletPolicy &&
++        core.sync.tabletHost == route?.id && core.host?.id == route?.id
++
++    fun routeChanged() {
++        if (ticket.isNotEmpty() && !live) end(ticket)
++    }
++
++    fun remoteInput() {
++        // A previously injected swipe can finish up to three seconds later.
++        remoteUntil = SystemClock.elapsedRealtime() + 3_200L
++        if (ticket.isNotEmpty()) end(ticket, if (showing) "ended" else "denied")
++    }
++
++    fun receive(t: String, m: JSONObject, from: Link.TrustedRoute) {
++        if (!core.input.tabletPolicy || core.sync.tabletHost != from.id || core.host?.id != from.id) return
++        val key = m.optString("id")
++        if (t == "td.preview.open") {
++            if (ticket.isNotEmpty() || !key.matches(Regex("[0-9a-f]{32}"))) return
++            id = key
++            route = from
++            ticket = UUID.randomUUID().toString()
++            expires = SystemClock.elapsedRealtime() + PROMPT_MS
++            main.postDelayed(timeout, PROMPT_MS)
++            if (!state("waiting")) return end(ticket)
++            core.changed()
++            return
++        }
++        if (route?.marker !== from.marker || key != id || !live) return
++        when (t) {
++            "td.preview.close" -> end(ticket)
++            "td.preview.ack" -> service?.ack(m.optLong("seq", -1), m.optLong("delay", 200).coerceIn(200L, 1200L))
++        }
++    }
++
++    fun canStart(token: String) = live && token == ticket && !showing &&
++        SystemClock.elapsedRealtime() in remoteUntil until expires
++
++    fun ask(ctx: Context, token: String) {
++        if (token != ticket || asking || showing) return
++        if (!canStart(token)) return end(token, "denied")
++        asking = true
++        core.changed()
++        runCatching { ctx.startActivity(Intent(ctx, PreviewConsent::class.java).putExtra("token", token)) }
++            .onFailure { end(token, "error") }
++    }
++
++    fun attach(token: String, owner: PreviewService): Boolean {
++        if (!asking || !canStart(token)) return false
++        main.removeCallbacks(timeout)
++        service = owner
++        asking = false
++        core.changed()
++        return true
++    }
++
++    fun state(value: String) = live && core.link.sendFor(route, msg("td.preview.state", "id" to id, "state" to value))
++
++    fun frame(seq: Long, jpeg: String) = live && core.link.sendFor(route,
++        msg("td.preview.frame", "id" to id, "seq" to seq, "data" to jpeg))
++
++    fun end(token: String, status: String = "ended") {
++        if (token.isEmpty() || token != ticket) return
++        main.removeCallbacks(timeout)
++        state(status)
++        val old = service
++        service = null
++        route = null
++        ticket = ""
++        id = ""
++        asking = false
++        old?.shutdown()
++        core.changed()
++    }
++}
++
++@Composable
++fun PreviewPanel(core: Core, name: String, version: Int) {
++    val p = core.preview
++    val token = p.ticket
++    if (!p.live) return
++    val ctx = LocalContext.current
++    val zh = I18n.lang.startsWith("zh")
++    MacCard(if (zh) "屏幕预览" else "Screen preview") {
++        @Suppress("UNUSED_EXPRESSION") version // Refresh within the remembered card too.
++        Column(Modifier.fillMaxWidth().padding(16.dp)) {
++            Text(when {
++                p.showing -> if (zh) "$name 正在查看画面。锁屏或断线会停止共享。" else
++                    "$name can see your screen. Locking or disconnecting stops sharing."
++                zh -> "$name 想查看平板画面，包括可能出现的敏感内容。无音频、只读。请直接在平板上确认。"
++                else -> "$name wants a read-only preview. Sensitive content may be visible. No audio. Confirm on the tablet."
++            }, color = pal.text)
++            Row {
++                if (!p.asking && !p.showing) Button(onClick = { p.ask(ctx, token) }) {
++                    Text(if (zh) "允许本次" else "Allow once")
++                }
++                TextButton(onClick = { p.end(token, if (p.showing) "ended" else "denied") }) {
++                    Text(if (p.showing) tr("Stop") else tr("Deny"))
++                }
++            }
++        }
++    }
++    Spacer(Modifier.height(14.dp))
++}
++
++// Non-exported. The one-time result is never persisted or shared with SoundService.
++class PreviewConsent : Activity() {
++    private val token get() = intent.getStringExtra("token").orEmpty()
++    private val preview get() = Core.get(this).preview
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        if (!preview.asking || !preview.canStart(token)) return finish()
++        if (savedInstanceState != null) return
++        @Suppress("DEPRECATION")
++        runCatching { startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 1) }
++            .onFailure { preview.end(token, "error"); finish() }
++    }
++
++    @Deprecated("Deprecated in Java")
++    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
++        @Suppress("DEPRECATION")
++        super.onActivityResult(requestCode, resultCode, data)
++        if (requestCode == 1 && resultCode == RESULT_OK && data != null && preview.asking && preview.canStart(token)) {
++            runCatching { startForegroundService(Intent(this, PreviewService::class.java)
++                .putExtra("token", token).putExtra("grant", data)) }.onFailure { preview.end(token, "error") }
++        } else preview.end(token, "denied")
++        finish()
++    }
++}
++
++// One projection, one virtual display, one pending image OR one unacknowledged
++// frame. No image listeners or deferred work at the native display refresh rate.
++class PreviewService : Service() {
++    private val preview by lazy { Core.get(this).preview }
++    private val main = Handler(Looper.getMainLooper())
++    private val thread = HandlerThread("tablet-preview")
++    private lateinit var worker: Handler
++    private val encoder = PreviewEncoder()
++    private val displays by lazy { getSystemService(DisplayManager::class.java) }
++    private var projection: MediaProjection? = null
++    private var virtualDisplay: VirtualDisplay? = null
++    private var reader: ImageReader? = null
++    private var token = ""
++    private var stopping = false
++    private var seq = 0L
++    private var awaiting = false
++    private val ackTimeout = Runnable { finishCapture("error") }
++    private val capture = Runnable { grab() }
++    private val heartbeat = object : Runnable {
++        override fun run() {
++            if (!valid() || !preview.state("started")) return finishCapture()
++            main.postDelayed(this, 5_000)
++        }
++    }
++    private val screenOff = object : BroadcastReceiver() {
++        override fun onReceive(context: Context, intent: Intent) { finishCapture() }
++    }
++    private val listener = object : DisplayManager.DisplayListener {
++        override fun onDisplayChanged(id: Int) {
++            if (id == Display.DEFAULT_DISPLAY && !stopping) {
++                runCatching { resizeScreen() }.onFailure { finishCapture("error") }
++            }
++        }
++        override fun onDisplayAdded(id: Int) {}
++        override fun onDisplayRemoved(id: Int) { if (id == Display.DEFAULT_DISPLAY) finishCapture() }
++    }
++    private val callback = object : MediaProjection.Callback() {
++        override fun onStop() { finishCapture() }
++        override fun onCapturedContentResize(width: Int, height: Int) {
++            if (!stopping) runCatching { resize(width, height) }.onFailure { finishCapture("error") }
++        }
++    }
++
++    private fun valid() = !stopping && preview.ticket == token && preview.live &&
++        getSystemService(PowerManager::class.java).isInteractive &&
++        !getSystemService(KeyguardManager::class.java).isKeyguardLocked
++
++    override fun onBind(intent: Intent?) = null
++
++    @Suppress("DEPRECATION")
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        if (intent?.action?.startsWith(STOP) == true) {
++            if (token.isEmpty()) stopSelf(startId) else if (intent.action == STOP + token) finishCapture()
++            return START_NOT_STICKY
++        }
++        if (token.isNotEmpty()) return START_NOT_STICKY
++        token = intent?.getStringExtra("token").orEmpty()
++        val grant: Intent? = intent?.getParcelableExtra("grant")
++        if (grant == null || !preview.attach(token, this)) {
++            preview.end(token, "denied")
++            stopSelf(startId)
++            return START_NOT_STICKY
++        }
++        try {
++            check(valid())
++            startForeground(86, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
++            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
++            if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenOff, filter, Context.RECEIVER_NOT_EXPORTED)
++            else registerReceiver(screenOff, filter)
++            thread.start()
++            worker = Handler(thread.looper)
++            projection = checkNotNull(getSystemService(MediaProjectionManager::class.java)
++                .getMediaProjection(Activity.RESULT_OK, grant))
++            projection!!.registerCallback(callback, main)
++            resizeScreen()
++            // Android 14+ reports the chosen app's dimensions via the projection callback.
++            if (Build.VERSION.SDK_INT < 34) displays.registerDisplayListener(listener, main)
++            heartbeat.run()
++            if (!stopping) main.post(capture)
++        } catch (_: Exception) {
++            finishCapture("error")
++        }
++        return START_NOT_STICKY
++    }
++
++    private fun notification(): Notification {
++        Notify.channels(this)
++        val stop = PendingIntent.getService(this, 0, Intent(this, PreviewService::class.java)
++            .setAction(STOP + token), PendingIntent.FLAG_IMMUTABLE)
++        val zh = I18n.lang.startsWith("zh")
++        val b = Notification.Builder(this, Notify.CH_LINK)
++            .setSmallIcon(R.drawable.ic_stat)
++            .setContentTitle(if (zh) "TwinDesk 正在共享屏幕预览" else "TwinDesk is sharing a screen preview")
++            .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(Notify.openApp(this))
++            .addAction(Notification.Action.Builder(null, tr("Stop"), stop).build())
++        if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
++        return b.build()
++    }
++
++    @Suppress("DEPRECATION")
++    private fun resizeScreen() {
++        val m = DisplayMetrics()
++        checkNotNull(displays.getDisplay(Display.DEFAULT_DISPLAY)).getRealMetrics(m)
++        resize(m.widthPixels, m.heightPixels)
++    }
++
++    private fun resize(width: Int, height: Int) {
++        require(width > 0 && height > 0)
++        val longest = maxOf(width, height)
++        val target = minOf(960, longest).toLong()
++        val w = (width * target / longest).toInt().coerceAtLeast(1)
++        val h = (height * target / longest).toInt().coerceAtLeast(1)
++        val old = reader
++        if (old?.width == w && old.height == h) return
++        val dpi = resources.displayMetrics.densityDpi
++        val next = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
++        reader = next
++        try {
++            val current = virtualDisplay
++            if (current == null) {
++                virtualDisplay = checkNotNull(projection!!.createVirtualDisplay("TwinDesk preview", w, h, dpi,
++                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, next.surface, null, main))
++            } else {
++                // A second createVirtualDisplay on the same grant is forbidden on Android 14+.
++                current.resize(w, h, dpi)
++                current.surface = next.surface
++            }
++        } finally {
++            if (old != null) worker.post { old.close() }
++        }
++    }
++
++    private fun grab() {
++        if (!valid()) return finishCapture()
++        val source = reader ?: return finishCapture("error")
++        worker.post {
++            val result = runCatching { source.acquireLatestImage()?.use { encoder.jpeg(it) } }
++            main.post { deliver(source, result) }
++        }
++    }
++
++    private fun deliver(source: ImageReader, result: Result<String?>) {
++        if (!valid()) return finishCapture()
++        if (source === reader && result.isFailure) return finishCapture("error")
++        val jpeg = result.getOrNull()
++        if (source !== reader || jpeg == null) {
++            main.postDelayed(capture, 200)
++            return
++        }
++        if (!preview.frame(++seq, jpeg)) return finishCapture("error")
++        awaiting = true
++        main.postDelayed(ackTimeout, 10_000)
++    }
++
++    fun ack(number: Long, delay: Long) {
++        if (!awaiting || seq != number || stopping) return
++        awaiting = false
++        main.removeCallbacks(ackTimeout)
++        main.postDelayed(capture, delay)
++    }
++
++    private fun finishCapture(reason: String = "ended") {
++        if (stopping) return
++        preview.end(token, reason)
++        shutdown()
++    }
++
++    fun shutdown() {
++        if (stopping) return
++        stopping = true
++        main.removeCallbacksAndMessages(null)
++        runCatching { unregisterReceiver(screenOff) }
++        runCatching { displays.unregisterDisplayListener(listener) }
++        runCatching { virtualDisplay?.release() }
++        runCatching { projection?.unregisterCallback(callback) }
++        runCatching { projection?.stop() }
++        projection = null
++        virtualDisplay = null
++        val old = reader
++        reader = null
++        if (::worker.isInitialized) worker.post {
++            old?.close()
++            encoder.release()
++        }
++        if (thread.isAlive) thread.quitSafely()
++        stopForeground(STOP_FOREGROUND_REMOVE)
++        stopSelf()
++    }
++
++    override fun onTaskRemoved(rootIntent: Intent?) { finishCapture() }
++    override fun onDestroy() {
++        finishCapture()
++        super.onDestroy()
++    }
++}
++
++private class PreviewEncoder {
++    private var bitmap: Bitmap? = null
++    private var tight: java.nio.ByteBuffer? = null
++    private val bytes = ByteArrayOutputStream(MAX_JPEG)
++
++    fun release() {
++        bitmap?.recycle()
++        bitmap = null
++        tight = null
++    }
++
++    fun jpeg(image: Image): String {
++        val w = image.width
++        val h = image.height
++        val plane = image.planes[0]
++        require(plane.pixelStride == 4 && w in 1..960 && h in 1..960)
++        val frame = bitmap?.takeIf { it.width == w && it.height == h } ?: run {
++            release()
++            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bitmap = it }
++        }
++        val source = plane.buffer
++        if (plane.rowStride == w * 4) frame.copyPixelsFromBuffer(source)
++        else {
++            // Skip row padding, including when the final row has no trailing padding.
++            val buf = tight ?: java.nio.ByteBuffer.allocateDirect(w * h * 4).also { tight = it }
++            buf.clear()
++            val start = source.position()
++            for (y in 0 until h) {
++                val offset = start + y * plane.rowStride
++                source.limit(offset + w * 4)
++                source.position(offset)
++                buf.put(source)
++            }
++            buf.flip()
++            frame.copyPixelsFromBuffer(buf)
++        }
++        if (!compress(frame, 65) && !compress(frame, 38)) {
++            val small = Bitmap.createScaledBitmap(frame, maxOf(1, w / 2), maxOf(1, h / 2), true)
++            try { check(compress(small, 38)) } finally { if (small !== frame) small.recycle() }
++        }
++        return Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
++    }
++
++    private fun compress(frame: Bitmap, quality: Int): Boolean {
++        bytes.reset()
++        return frame.compress(Bitmap.CompressFormat.JPEG, quality, bytes) && bytes.size() in 1..MAX_JPEG
++    }
++}
