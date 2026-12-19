@@ -1,3 +1,4 @@
+mod tablet;
 use super::*;
 use twindesk_runtime::{
     InputAction,
@@ -390,7 +391,7 @@ impl Desktop {
         let state = &self.state;
         let media = &state.media;
         let lang = Language(state.settings.language == 1);
-        let mut body = stack();
+        let mut body = stack().children(self.tablet_player(dark, lang, cx));
         if cfg!(windows)
             && (state.peer.is_none() || (media.ready && media.local_helper))
             && media.streams.is_empty()

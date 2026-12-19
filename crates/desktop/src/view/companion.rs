@@ -611,6 +611,7 @@ impl Desktop {
                                     | Page::Devices
                                     | Page::Files
                                     | Page::Mouse
+                                    | Page::Media
                             )
                         {
                             cx.notify();

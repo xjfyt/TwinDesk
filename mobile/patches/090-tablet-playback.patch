@@ -1,0 +1,246 @@
+diff --git a/android/app/src/main/java/com/twindesk/android/Core.kt b/android/app/src/main/java/com/twindesk/android/Core.kt
+index 3f21f8e..598402a 100644
+--- a/android/app/src/main/java/com/twindesk/android/Core.kt
++++ b/android/app/src/main/java/com/twindesk/android/Core.kt
+@@ -556,4 +556,13 @@ class Core private constructor(val ctx: Context) : Link.Events {
+         }
+         main.post {
++            if (t.startsWith("phone.playback.")) {
++                if (nowPlaying in features && route != null && link.accepts(route)) {
++                    runCatching { nowPlaying.tablet(t, m, route) }.onFailure { nowPlaying.endRequest() }
++                }
++                return@post
++            }
++            // A remote tap or keystroke cannot answer the tablet's consent prompt.
++            if (t == Proto.T.PHONE_IN && nowPlaying.pending) nowPlaying.endRequest()
++            if (t == Proto.T.PHONE_INPUT_ASK && m.optBoolean("tabletPolicy")) nowPlaying.enterTablet()
+             if (t == Proto.T.REMOTE_STATE) {
+                 if (link.accepts(route)) runCatching { remote.state(m, route) }.onFailure { Log.e("TwinDesk", "remote state", it) }
+diff --git a/android/app/src/main/java/com/twindesk/android/MediaPage.kt b/android/app/src/main/java/com/twindesk/android/MediaPage.kt
+index 3103e82..e67ea77 100644
+--- a/android/app/src/main/java/com/twindesk/android/MediaPage.kt
++++ b/android/app/src/main/java/com/twindesk/android/MediaPage.kt
+@@ -57,4 +57,9 @@ fun MediaPage(core: Core, v: Int) {
+     @Suppress("UNUSED_EXPRESSION") v // redraw on every Core change (Compose skips unread parameters)
+     val name = core.host?.name ?: core.hosts().firstOrNull()?.name ?: tr("the computer")
++    if (core.input.tabletPolicy) {
++        PageHead(tr("Media"), if (I18n.lang.startsWith("zh")) "平板协作 · $name" else "Tablet session · $name")
++        TabletPlayback(core, name, v)
++        return
++    }
+     var tab by rememberSaveable { mutableStateOf("play") }
+     // Open: the computer sends what plays even with the notification off.
+@@ -69,4 +74,43 @@ fun MediaPage(core: Core, v: Int) {
+ }
+
++@Composable
++private fun TabletPlayback(core: Core, name: String, version: Int) {
++    @Suppress("UNUSED_EXPRESSION") version
++    val player = core.nowPlaying
++    val request = player.request
++    if (core.host == null) return
++    val zh = I18n.lang.startsWith("zh")
++    if (request.isEmpty()) {
++        Text(if (zh) "未共享播放信息。请从电脑的「影音共享」发起请求。" else
++            "Playback sharing is off. Request access from Media sharing on the computer.", color = pal.muted)
++        return
++    }
++    val ctx = LocalContext.current
++    MacCard(if (zh) "本机正在播放" else "Playback on this device") {
++        Column(Modifier.fillMaxWidth().padding(16.dp)) {
++            Text(if (zh) "允许 $name 在本次连接查看播放应用、标题、作者并切换曲目或播放状态。不传音频。" else
++                "Allow $name to see the app, title and artist and control playback for this connection. Audio stays here.", color = pal.text)
++            if (player.pending && NotifListener.running == null) {
++                Text(if (zh) "Android 需要通知使用权来读取播放状态。授权后返回此页确认。" else
++                    "Android requires notification access for playback. Return here to confirm after granting access.", color = pal.muted)
++                androidx.compose.material3.TextButton(onClick = {
++                    runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
++                }) { Text(tr("Notification access")) }
++            }
++            Row {
++                if (player.pending && NotifListener.running != null) {
++                    androidx.compose.material3.Button(onClick = { player.allow(request) }) {
++                        Text(if (zh) "允许本次" else "Allow once")
++                    }
++                }
++                androidx.compose.material3.TextButton(onClick = { if (request == player.request) player.endRequest() }) {
++                    Text(if (player.pending) tr("Deny") else tr("Stop"))
++                }
++            }
++        }
++    }
++    Spacer(Modifier.height(14.dp))
++}
++
+ // Two or more tabs in a pill, the selected one filled (TwinDesk's segmented control).
+ @Composable
+diff --git a/android/app/src/main/java/com/twindesk/android/NowPlaying.kt b/android/app/src/main/java/com/twindesk/android/NowPlaying.kt
+index 78444fa..e37a975 100644
+--- a/android/app/src/main/java/com/twindesk/android/NowPlaying.kt
++++ b/android/app/src/main/java/com/twindesk/android/NowPlaying.kt
+@@ -36,5 +36,72 @@ class NowPlaying(core: Core) : Feature(core) {
+     private val sendNow = Runnable { send() }
+
++    // Tablet collaboration is separate from the legacy desktop media module.
++    // A new authenticated connection needs a new, local decision every time.
++    private var route: Link.TrustedRoute? = null
++    private var revision = 0L
++    private var permitted = emptySet<String>()
++    var request = ""; private set
++    val pending get() = request.isNotEmpty() && !want
++    private val expire = Runnable { if (pending) endRequest() }
++
++    fun enterTablet() {
++        if (request.isEmpty() && want) stop()
++    }
++
++    fun tablet(t: String, m: JSONObject, from: Link.TrustedRoute) {
++        if (!core.input.tabletPolicy || core.sync.tabletHost != from.id) return
++        val id = m.optString("id")
++        if (t == "phone.playback.open") {
++            if (request.isNotEmpty() || !id.matches(Regex("[0-9a-f]{32}"))) return
++            stop()
++            route = from
++            request = id
++            revision = 0
++            main.postDelayed(expire, 60_000L)
++            state(if (NotifListener.running == null) "permission" else "waiting")
++            core.changed()
++            return
++        }
++        if (route?.marker !== from.marker || id != request || request.isEmpty()) return
++        if (t == "phone.playback.close") return endRequest()
++        if (t != "phone.playback.control" || !want || revision != m.optLong("rev", -1)) return
++        if (NotifListener.running == null) return endRequest()
++        val a = m.optString("action")
++        if (a !in permitted) return
++        permitted = emptySet()
++        control(a, -1)
++        later()
++    }
++
++    fun allow(id: String) {
++        if (!pending || request != id || !core.link.accepts(route) || NotifListener.running == null) return
++        main.removeCallbacks(expire)
++        runCatching { start() }.onFailure { endRequest() }
++        core.changed()
++    }
++
++    private fun state(status: String, vararg fields: Pair<String, Any?>) {
++        val packet = msg("phone.playback.state", "id" to request, "rev" to ++revision, "state" to status, *fields)
++        if (!core.link.sendFor(route, packet)) endRequest(false)
++    }
++
++    fun endRequest(notify: Boolean = true) {
++        if (request.isEmpty()) return
++        main.removeCallbacks(expire)
++        val previous = route
++        val id = request
++        request = ""
++        route = null
++        permitted = emptySet()
++        stop()
++        if (notify) core.link.sendFor(previous, msg("phone.playback.state", "id" to id, "rev" to ++revision, "state" to "ended"))
++        core.changed()
++    }
++
++    // A quick reconnect must not silently restore an old permission.
++    fun listenerLost() = main.post { endRequest() }
++
+     override fun onMessage(t: String, m: JSONObject): Boolean {
++        if (core.input.tabletPolicy || request.isNotEmpty()) return false
+         when (t) {
+             Proto.T.PHONE_MEDIA_WANT -> if (m.optBoolean("on")) start() else stop()
+@@ -45,5 +112,7 @@ class NowPlaying(core: Core) : Feature(core) {
+     }
+
+-    override fun onClosed() = stop()
++    override fun onClosed() {
++        if (request.isNotEmpty()) endRequest(false) else stop()
++    }
+
+     private fun start() {
+@@ -57,4 +126,5 @@ class NowPlaying(core: Core) : Feature(core) {
+             pick(m.getActiveSessions(component))
+         } catch (_: SecurityException) {
++            runCatching { msm?.removeOnActiveSessionsChangedListener(sessions) }
+             msm = null
+             none("listener") // notification access not allowed (yet)
+@@ -64,5 +134,10 @@ class NowPlaying(core: Core) : Feature(core) {
+     // Notification access came on (NotifListener connected) while the computer asks: start for real
+     // (before, Android refused the sessions and it said "listener").
+-    fun retry() = main.post { if (want && msm == null) start() }
++    fun retry() = main.post {
++        if (pending) {
++            state("waiting")
++            core.changed()
++        } else if (want && msm == null && request.isEmpty()) start()
++    }
+
+     private fun stop() {
+@@ -78,4 +153,5 @@ class NowPlaying(core: Core) : Feature(core) {
+     // (the computer's sound playing here): the computer knows what it plays.
+     private fun pick(all: List<MediaController>?) {
++        if (!want) return
+         val list = all.orEmpty().filter { it.packageName != core.ctx.packageName }
+         val c = list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING } ?: list.firstOrNull()
+@@ -91,4 +167,5 @@ class NowPlaying(core: Core) : Feature(core) {
+     // Metadata and state come in bursts: one message for them.
+     private fun later() {
++        permitted = emptySet()
+         main.removeCallbacks(sendNow)
+         main.postDelayed(sendNow, 150)
+@@ -96,4 +173,8 @@ class NowPlaying(core: Core) : Feature(core) {
+
+     private fun none(why: String = "") {
++        if (request.isNotEmpty()) {
++            if (why.isNotEmpty()) endRequest() else state("idle")
++            return
++        }
+         if (want) core.send(msg(Proto.T.PHONE_MEDIA, "none" to true, "why" to why))
+     }
+@@ -101,4 +182,5 @@ class NowPlaying(core: Core) : Feature(core) {
+     private fun send() {
+         if (!want) return
++        if (request.isNotEmpty() && (!core.link.accepts(route) || NotifListener.running == null)) return endRequest()
+         val c = controller ?: return none()
+         val md = c.metadata
+@@ -112,4 +194,17 @@ class NowPlaying(core: Core) : Feature(core) {
+         val playing = st?.state == PlaybackState.STATE_PLAYING || st?.state == PlaybackState.STATE_BUFFERING
+         val actions = st?.actions ?: 0L
++        if (request.isNotEmpty()) {
++            // Metadata only. No artwork, audio, media URL or generic remote command.
++            val toggle = if (playing) PlaybackState.ACTION_PAUSE else PlaybackState.ACTION_PLAY
++            permitted = buildSet {
++                if (actions and (toggle or PlaybackState.ACTION_PLAY_PAUSE) != 0L) add(if (playing) "pause" else "play")
++                if (actions and PlaybackState.ACTION_SKIP_TO_PREVIOUS != 0L) add("prev")
++                if (actions and PlaybackState.ACTION_SKIP_TO_NEXT != 0L) add("next")
++            }
++            state("track", "app" to appName.toString().take(64), "title" to title.take(160),
++                "artist" to artist.take(120), "playing" to playing, "toggle" to ("pause" in permitted || "play" in permitted),
++                "prev" to ("prev" in permitted), "next" to ("next" in permitted))
++            return
++        }
+         // The position as of a wall-clock time, so the computer moves it on by itself.
+         val at = if (st != null) System.currentTimeMillis() - (SystemClock.elapsedRealtime() - st.lastPositionUpdateTime) else System.currentTimeMillis()
+diff --git a/android/app/src/main/java/com/twindesk/android/Services.kt b/android/app/src/main/java/com/twindesk/android/Services.kt
+index c9e967a..cf973ae 100644
+--- a/android/app/src/main/java/com/twindesk/android/Services.kt
++++ b/android/app/src/main/java/com/twindesk/android/Services.kt
+@@ -79,5 +79,14 @@ class NotifListener : NotificationListenerService() {
+     }
+
+-    override fun onListenerDisconnected() {
+-        if (running === this) running = null
++    override fun onListenerDisconnected() = lost()
++    override fun onDestroy() {
++        lost()
++        super.onDestroy()
++    }
++
++    private fun lost() {
++        if (running === this) {
++            running = null
++            runCatching { Core.get(this).nowPlaying.listenerLost() }
++        }
+     }

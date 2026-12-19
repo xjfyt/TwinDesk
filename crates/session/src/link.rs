@@ -744,10 +744,52 @@ fn tablet_message(msg: &Value) -> bool {
                 )
         }
         "kvm.link" => msg["on"].is_boolean(),
+        // The tablet may only report a state to its explicit local request.
+        "phone.playback.state" => {
+            msg["id"]
+                .as_str()
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                && msg["rev"].as_i64().is_some_and(|rev| rev > 0)
+                && matches!(
+                    msg["state"].as_str(),
+                    Some("permission" | "waiting" | "idle" | "track" | "ended")
+                )
+                && msg.as_object().is_some_and(|o| {
+                    o.iter().all(|(k, v)| match k.as_str() {
+                        "t" | "id" | "rev" | "state" => true,
+                        "app" | "title" | "artist" => v.as_str().is_some_and(|s| s.len() <= 640),
+                        "toggle" | "next" | "prev" | "playing" => v.is_boolean(),
+                        _ => false,
+                    })
+                })
+        }
         "clip" | "phone.info" | "phone.input" | "remote.hello" | "remote.release" | "remote.mm"
         | "remote.wh" | "remote.md" | "remote.mu" | "remote.kd" | "remote.ku" => true,
         _ => t.starts_with("files.") || t.starts_with("clip."),
     }
+}
+
+#[test]
+fn tablet_playback_only_accepts_bounded_metadata() {
+    let mut frame = json!({"t":"phone.playback.state","id":"ab".repeat(16),"rev":1,
+        "state":"track","app":"Player","title":"Track","artist":"Artist","playing":true,
+        "next":true,"prev":false,"toggle":true});
+    assert!(tablet_message(&frame));
+    for t in [
+        "phone.playback.open",
+        "phone.playback.control",
+        "phone.media",
+        "phone.media.ctl",
+    ] {
+        frame["t"] = t.into();
+        assert!(!tablet_message(&frame));
+    }
+    frame["t"] = "phone.playback.state".into();
+    frame["title"] = "x".repeat(641).into();
+    assert!(!tablet_message(&frame));
+    frame["title"] = "Title".into();
+    frame["art"] = "image".into();
+    assert!(!tablet_message(&frame));
 }
 
 fn business(kind: &str) -> bool {

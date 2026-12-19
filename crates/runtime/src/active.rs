@@ -848,6 +848,7 @@ fn serve(
                             router.folders.push(folders::Command::Act(action))?
                         }
                     }
+                    Action::TabletPlayback(_) => {} // exclusive to the independent tablet session
                     Action::Media(action) => router.media.push(media::Command::Act(action))?,
                     Action::Handoff(url) => {
                         if router.mode == Mode::Home {
@@ -1073,6 +1074,8 @@ fn serve_companion(
     let mut returning = false;
     thread::scope(|scope| {
         let tablet = state.view.lock().unwrap().tablet;
+        let mut player = super::tablet_playback::Player::default();
+        let playback_wire = outgoing.clone();
         // Tablet and desktop are mutually exclusive roles for this independent
         // connection. Only locally rebuilt tablet events reach input.
         let mut reverse = tablet_reverse::Reverse::default();
@@ -1131,6 +1134,13 @@ fn serve_companion(
         });
         let mut meters = [Meter::default(), Meter::default()];
         while !requests.is_disconnected() && !incoming.is_disconnected() {
+            if player
+                .deadline
+                .is_some_and(|at| at <= std::time::Instant::now())
+            {
+                player.close(&playback_wire, true)?;
+                state.edit(|v| v.tablet_playback = player.view.clone());
+            }
             let mut selector = flume::Selector::new();
             if let Some(active) = &grant {
                 selector = selector.recv(&active.revoked, |_| Next::Restore);
@@ -1160,8 +1170,11 @@ fn serve_companion(
             {
                 drop(selector);
                 Next::Restore
-            } else if let Some(until) = deadline {
-                selector.wait_deadline(until).unwrap_or(Next::Restore)
+            } else if let Some(until) = deadline.into_iter().chain(player.deadline).min() {
+                let Ok(next) = selector.wait_deadline(until) else {
+                    continue;
+                };
+                next
             } else {
                 selector.wait()
             };
@@ -1188,6 +1201,10 @@ fn serve_companion(
                     {
                         state.warn("键鼠授权与当前设备不匹配，请重新选择目标");
                         continue;
+                    }
+                    if player.deadline.is_some() {
+                        player.close(&playback_wire, false)?;
+                        state.edit(|v| v.tablet_playback = player.view.clone());
                     }
                     input.push(input::Command::Settings((*next.settings).clone()))?;
                     grant = Some(next);
@@ -1340,6 +1357,10 @@ fn serve_companion(
                         || (!tablet && (t.starts_with("kvm.") || t.starts_with("k.")))
                     {
                         input.push(input::Command::Wire(m))?;
+                    } else if tablet && t == "phone.playback.state" {
+                        if player.incoming(&m) {
+                            state.edit(|v| v.tablet_playback = player.view.clone());
+                        }
                     } else if tablet && t.starts_with("remote.") {
                         returning = reverse.remote(&m, &input, &replies)?;
                     } else if matches!(t, "phone.info" | "phone.input" | "kvm.link" | "pair.sync")
@@ -1366,6 +1387,12 @@ fn serve_companion(
                     if !paths.is_empty() && paths.len() <= 10000 =>
                 {
                     files.push(files::Command::Send(paths))?
+                }
+                Next::Request(Request::Act(Action::TabletPlayback(action), _)) if tablet => {
+                    if grant.is_none() || action.is_stop() {
+                        player.act(action, &playback_wire)?;
+                        state.edit(|v| v.tablet_playback = player.view.clone());
+                    }
                 }
                 Next::Request(Request::Act(Action::PauseFiles(p), _)) => {
                     files.push(files::Command::Pause(p))?

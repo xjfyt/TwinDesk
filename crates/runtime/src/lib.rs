@@ -10,6 +10,7 @@ pub mod outbox;
 pub mod phone;
 mod settings;
 mod tablet;
+pub mod tablet_playback;
 pub mod tablet_usb;
 #[cfg(target_os = "macos")]
 mod unlock;
@@ -66,6 +67,7 @@ pub struct View {
     pub tablet_ready: bool,
     pub tablet_keyboard: bool,
     pub tablet_reverse: bool,
+    pub tablet_playback: tablet_playback::View,
     pub outbox: outbox::View,
     pub folders: folders::View,
     pub recent: recent::View,
@@ -151,6 +153,7 @@ impl View {
         self.tablet_ready = false;
         self.tablet_keyboard = false;
         self.tablet_reverse = false;
+        self.tablet_playback = Default::default();
         self.code = None;
         self.mode = Mode::Home;
         self.alternate_input = false;
@@ -218,6 +221,7 @@ pub enum Action {
     Handoff(device::Handoff),
     Device(device::Action),
     Media(media::Action),
+    TabletPlayback(tablet_playback::Action),
     Folders(folders::Action),
     Recent(recent::Action),
     #[cfg(windows)]
