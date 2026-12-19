@@ -161,7 +161,6 @@ pub(super) struct Route {
 impl Route {
     fn fast_return(&self) -> bool {
         !self.pending
-            && self.heartbeat
             && self.modifiers
             && self.mouse
             && self.keyboard
@@ -568,6 +567,25 @@ impl Worker {
         self.routed_event(event)
     }
 
+    // Android's pointer position and edge are computed by the local adapter.
+    // It uses session ping/pong, not the desktop's per-route heartbeat. Do
+    // not relax the heartbeat requirement on network kvm.home frames.
+    pub(super) fn tablet_return(&mut self, id: u64, point: f64) -> Result<()> {
+        let Some(route) = self.route.as_ref().filter(|r| {
+            self.focus.active() && r.mode == Mode::Driving && r.id == id && !r.heartbeat
+        }) else {
+            return Ok(());
+        };
+        if self.visiting
+            && THROUGH_BAND.contains(&point)
+            && self.incoming_drag.is_none()
+            && route.fast_return()
+        {
+            return self.switch_remote(Some(point));
+        }
+        self.home(false, (0.0..=1.0).contains(&point).then_some(point))
+    }
+
     pub(super) fn wire(&mut self, message: Value) -> Result<()> {
         self.wire_from(message, false)
     }
@@ -668,7 +686,10 @@ impl Worker {
                 if let Some(point) = offset(m).filter(|p| THROUGH_BAND.contains(p))
                     && m.get("drag").is_none()
                     && self.incoming_drag.is_none()
-                    && self.route.as_ref().is_some_and(Route::fast_return)
+                    && self
+                        .route
+                        .as_ref()
+                        .is_some_and(|r| r.heartbeat && r.fast_return())
                 {
                     return self.switch_remote(Some(point));
                 }
@@ -792,10 +813,12 @@ impl Worker {
         }
         self.extra_edge = edge;
         self.switch_enabled = shortcut && edge.is_some();
-        self.through_enabled = through
+        self.through_side = (through
             && self.switch_enabled
             && self.settings.crossing_modifier.is_empty()
-            && edge.is_some_and(|(_, side)| side == self.settings.layout().reverse().side);
+            && (self.split_edge()
+                || edge.is_some_and(|(_, side)| side == self.settings.layout().reverse().side)))
+        .then_some(self.settings.side);
         self.configure()
     }
 

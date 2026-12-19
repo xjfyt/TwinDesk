@@ -139,7 +139,7 @@ fn driving_pair_with_permissions(shortcut: bool, through: bool) -> (Desktop, Des
     if through {
         driver.worker.settings.crossing_modifier = "";
         driver.worker.extra_edge = Some((7, Side::Right));
-        driver.worker.through_enabled = true;
+        driver.worker.through_side = Some(driver.worker.settings.side);
     }
     let mut peer = desktop(true);
     driver.worker.helper_event("hotkey", &Value::Null).unwrap();
@@ -815,14 +815,14 @@ fn confirm_visit(worker: &mut Worker, native: &Receiver<Value>, screens: &Value)
 
 #[test]
 fn shortcut_releases_each_peer_before_switching_directly_both_ways() {
-    direct_roundtrip(false, false, Side::Right);
-    direct_roundtrip(false, false, Side::Left);
+    direct_roundtrip(false, Switch::Shortcut, Side::Right);
+    direct_roundtrip(false, Switch::Shortcut, Side::Left);
 }
 
 #[test]
 fn revoked_return_restores_helper_without_taking_peer() {
-    direct_roundtrip(true, false, Side::Right);
-    direct_roundtrip(true, false, Side::Left);
+    direct_roundtrip(true, Switch::Shortcut, Side::Right);
+    direct_roundtrip(true, Switch::Shortcut, Side::Left);
 }
 
 fn push_pointer(worker: &mut Worker, dx: f64) {
@@ -835,8 +835,53 @@ fn push_pointer(worker: &mut Worker, dx: f64) {
 
 #[test]
 fn fast_push_enters_the_corresponding_edge_and_honors_revocation_both_ways() {
-    direct_roundtrip(false, true, Side::Right);
-    direct_roundtrip(true, true, Side::Right);
+    direct_roundtrip(false, Switch::Desktop, Side::Right);
+    direct_roundtrip(true, Switch::Desktop, Side::Right);
+}
+
+#[test]
+fn same_side_fast_push_lands_in_the_center_to_avoid_bouncing_back() {
+    direct_roundtrip(false, Switch::Desktop, Side::Left);
+    direct_roundtrip(true, Switch::Desktop, Side::Left);
+}
+
+#[test]
+fn local_tablet_crossing_can_return_to_the_primary_in_both_layouts() {
+    for side in [Side::Left, Side::Right] {
+        direct_roundtrip(false, Switch::Tablet, side);
+        direct_roundtrip(true, Switch::Tablet, side);
+    }
+}
+
+#[test]
+fn only_a_local_adapter_return_can_skip_home_without_a_route_heartbeat() {
+    for (local, dx, point, switched) in [
+        (false, 80., 0.5, false),
+        (true, 8., 0.5, false),
+        (true, 80., 0.9, false),
+        (true, 80., 0.5, true),
+    ] {
+        let mut extra = desktop(true);
+        let worker = &mut extra.worker;
+        worker.path = Some("simulated".into());
+        worker.settings.crossing_modifier = "";
+        worker.settings.driven = false;
+        worker.visiting = true;
+        worker.switch_enabled = true;
+        worker.through_side = Some(worker.settings.side);
+        worker.start_drive(true, None, None).unwrap();
+        worker.wire(json!({"t":"kvm.accept","route":1,"keyboard":true,"heartbeat":false,"crossingModifierV1":true})).unwrap();
+        push_pointer(worker, dx);
+        if local {
+            worker.tablet_return(1, point).unwrap();
+        } else {
+            worker
+                .wire(json!({"t":"kvm.home","route":1,"offset":point}))
+                .unwrap();
+        }
+        assert!(worker.route.is_none());
+        assert_eq!(worker.switch_back.is_some(), switched);
+    }
 }
 
 #[test]
@@ -890,14 +935,23 @@ fn only_a_local_fast_push_and_a_clean_center_return_can_skip_home() {
     }
 }
 
-fn direct_roundtrip(revoke: bool, through: bool, extra_side: Side) {
+enum Switch {
+    Shortcut,
+    Desktop,
+    Tablet,
+}
+
+fn direct_roundtrip(revoke: bool, switch: Switch, extra_side: Side) {
     use crate::{
         FocusChange, Handoff,
         focus::{Focus, TEST_LEASE},
     };
     let _lease = TEST_LEASE.lock().unwrap();
     let screens = json!([{"id":"screen","x":0,"y":0,"w":1920,"h":1080}]);
+    let through = !matches!(switch, Switch::Shortcut);
+    let tablet = matches!(switch, Switch::Tablet);
     let (mut main, mut primary) = driving_pair_with_permissions(true, through);
+    let split = extra_side == main.worker.settings.side;
     main.worker.focus = Focus::initial(true);
     main.worker.path = Some("simulated".into());
     main.worker.portal_capable = true;
@@ -949,7 +1003,7 @@ fn direct_roundtrip(revoke: bool, through: bool, extra_side: Side) {
     assert!(main.worker.helper.is_none());
     confirm_visit(&mut extra.worker, &main.native, &screens);
     let take = extra.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
-    if through {
+    if through && !split {
         assert_eq!(take["offset"], 0.4);
         assert_eq!(take["side"], "left");
     } else {
@@ -957,14 +1011,21 @@ fn direct_roundtrip(revoke: bool, through: bool, extra_side: Side) {
     }
     extra
         .worker
-        .wire(json!({"t":"kvm.accept","route":take["route"],"keyboard":true,"heartbeat":true,"crossingModifierV1":true}))
+        .wire(json!({"t":"kvm.accept","route":take["route"],"keyboard":true,"heartbeat":!tablet,"crossingModifierV1":true}))
         .unwrap();
     if through {
-        push_pointer(&mut extra.worker, -80.);
-        extra
-            .worker
-            .wire(json!({"t":"kvm.home","route":take["route"],"offset":0.6}))
-            .unwrap();
+        push_pointer(&mut extra.worker, if split { 80. } else { -80. });
+        if tablet {
+            let id = take["route"].as_u64().unwrap();
+            extra.worker.tablet_return(id + 1, 0.6).unwrap();
+            assert!(extra.worker.route.is_some(), "ignore stale adapter return");
+            extra.worker.tablet_return(id, 0.6).unwrap();
+        } else {
+            extra
+                .worker
+                .wire(json!({"t":"kvm.home","route":take["route"],"offset":0.6}))
+                .unwrap();
+        }
     } else {
         switch_middle(&mut extra.worker);
     }
@@ -996,7 +1057,7 @@ fn direct_roundtrip(revoke: bool, through: bool, extra_side: Side) {
         return;
     }
     let take = main.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
-    if through {
+    if through && !split {
         assert_eq!(take["offset"], 0.6);
         assert_eq!(take["side"], "right");
     } else {
@@ -1815,7 +1876,7 @@ fn same_side_clips_at_desktop_midpoint_and_disarm_restores_full_main_edge() {
     main.worker
         .arm_target(Some((22, Side::Top)), true, true)
         .unwrap();
-    assert!(!main.worker.through_enabled);
+    assert!(main.worker.through_available());
     main.worker.arm_target(None, false, false).unwrap();
     let full = main.native.drain().last().unwrap();
     assert_eq!(full["zones"], "0.0500-0.9500");

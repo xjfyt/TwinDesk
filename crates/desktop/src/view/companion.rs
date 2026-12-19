@@ -113,8 +113,10 @@ fn edge_blocker(state: &View) -> Option<&'static str> {
 const THROUGH_HELP: &str = "松开按键，朝本机快速推过远端屏幕边缘的中间三分之一，直达另一台电脑。慢推或从边缘其他位置返回本机。";
 
 fn through_blocker(state: &View) -> Option<&'static str> {
-    if state.settings.companion_side != opposite(state.settings.side) {
-        Some("请将两台远端分别放在本机的左右或上下两侧。")
+    if state.settings.companion_side != state.settings.side
+        && state.settings.companion_side != opposite(state.settings.side)
+    {
+        Some("请将两台远端放在同一侧，或分别放在左右、上下两侧。")
     } else if state.settings.crossing_modifier != 0 {
         Some("请在「触边切换」中将「按住键跨屏」设为「无」。")
     } else if !state.edge_enabled || !state.peer_shortcut || !state.settings.keyboard {
@@ -327,7 +329,7 @@ impl Desktop {
             .child(hint(
                 dark,
                 if same {
-                    "启用触边后两台设备共用一条边。需要快速穿屏时，请移到对面。"
+                    "两台设备共用一条边。快速穿屏会将指针移到目标屏幕中央。"
                 } else {
                     "方位以本机为中心。选择另一台设备所在的方位会交换位置。"
                 },
@@ -339,13 +341,15 @@ impl Desktop {
         dark: bool,
         layout: Layout,
         can_switch: bool,
-        tablet: bool,
+        peer: &View,
         cx: &mut Context<Self>,
     ) -> Div {
+        let tablet = peer.tablet;
+        let keyboard = !tablet || peer.tablet_keyboard;
         let state = &self.state;
         let reason = edge_blocker(state);
         let through_help = if tablet {
-            "从主设备快速穿屏可进入平板。从平板退回本机时，请将指针推过进入时的屏幕边缘。"
+            "松开按键，快速推过返回边的中间三分之一，可在主设备和平板间互切。慢推或从其他位置退出可返回本机。"
         } else {
             THROUGH_HELP
         };
@@ -454,6 +458,8 @@ impl Desktop {
         let shortcut = state.peer_shortcut;
         let shortcut_help = if !state.settings.keyboard {
             "要使用互切和快速穿屏，请先开启键盘共享。"
+        } else if !keyboard {
+            "要使用互切和快速穿屏，请先在平板上允许键盘输入。"
         } else if off {
             "请先启用触边，再按需开启互切和快速穿屏。"
         } else {
@@ -471,7 +477,7 @@ impl Desktop {
                 "alternate-shortcut-on",
                 "启用互切",
                 Selection::Shortcut,
-                !off && available && state.settings.keyboard,
+                !off && available && state.settings.keyboard && keyboard,
             )
         };
         body = body
@@ -492,7 +498,7 @@ impl Desktop {
                 "alternate-through-on",
                 "开启快速穿屏",
                 Selection::Through,
-                available && blocker.is_none(),
+                available && blocker.is_none() && keyboard,
             )
         };
         body = body.child(permission("鼠标快速穿屏", through).child(through_button));
@@ -733,7 +739,7 @@ impl Desktop {
             }
         }
         if !cfg!(target_os = "linux") && (can_edit || self.state.edge_enabled) {
-            body = body.child(self.companion_edges(dark, layout, can_switch, peer.tablet, cx));
+            body = body.child(self.companion_edges(dark, layout, can_switch, peer, cx));
         }
         if idle && peer.tablet {
             return body;
@@ -1141,7 +1147,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn quick_crossing_requires_shortcut_opposite_sides_and_no_modifier() {
+    fn quick_crossing_requires_shortcut_shared_or_opposite_edges_and_no_modifier() {
         let mut v = View::default();
         std::sync::Arc::make_mut(&mut v.settings).side = Side::Left;
         std::sync::Arc::make_mut(&mut v.settings).companion_side = Side::Right;
@@ -1182,7 +1188,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn same_side_allows_edge_but_not_fast_crossing() {
+    fn same_side_requires_separate_fast_crossing_opt_in() {
         let mut state = View {
             peer: Some("workstation".into()),
             ..Default::default()
@@ -1193,6 +1199,9 @@ mod layout_tests {
         assert!(switch_blocker(&state).is_none());
         assert!(edge_blocker(&state).is_none());
         assert!(through_blocker(&state).is_some());
+        state.edge_enabled = true;
+        state.peer_shortcut = true;
+        assert!(through_blocker(&state).is_none());
         std::sync::Arc::make_mut(&mut state.settings).companion_side =
             opposite(state.settings.side);
         assert!(edge_blocker(&state).is_none());

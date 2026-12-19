@@ -1,6 +1,9 @@
 //! A compact map of the two local edge preferences, not a shared desktop.
 //! Drawing a screen never selects it, authorizes input, or moves the pointer.
+mod drag;
+
 use super::*;
+use drag::{Drag, Ghost};
 use targets::Target;
 use twindesk_runtime::{InputAction, TabletControl};
 
@@ -105,12 +108,12 @@ fn return_edge(v: &View, extra: Option<&View>) -> Option<ReturnEdge> {
             peer.peer.is_some()
                 && !peer.tablet_reverse
                 && (!peer.tablet
-                    || (screen == Screen::Primary
-                        && v.tablet_active
+                    || (v.tablet_active
                         && p.multi_device
                         && !v.via_service
                         && v.presentation_until.is_none()
-                        && peer.tablet_ready))
+                        && peer.tablet_ready
+                        && peer.tablet_keyboard))
         });
     Some(ReturnEdge {
         screen,
@@ -141,54 +144,12 @@ impl ReturnEdge {
     }
 }
 
-#[derive(Clone)]
-struct Drag {
-    device: Position,
-    layout: Layout,
-    worker: Option<flume::Receiver<()>>,
-}
-
-impl Drag {
-    fn apply(&self, app: &mut Desktop, side: Side, cx: &mut Context<Desktop>) {
-        if self.layout.extra.is_some()
-            && !same_worker(
-                self.worker.as_ref(),
-                app.file_peer.as_ref().map(|p| &p.updates),
-            )
-        {
-            app.message = "布局或连接已改变，请重新操作。".into();
-            cx.notify();
-            return;
-        }
-        if self.device.side(&app.state.settings) != side {
-            app.edit_layout(
-                self.layout,
-                |prefs| place(self.device, prefs, side, self.layout.extra.is_some()),
-                cx,
-            );
-        }
-    }
-}
-
 pub(super) fn place(device: Position, p: &mut Preferences, side: Side, paired: bool) {
     if paired {
         device.place(p, side);
     } else if matches!(device, Position::Primary) {
         // Moving the main display alone must not move an absent tablet.
         p.side = side;
-    }
-}
-
-struct Ghost(&'static str);
-impl Render for Ghost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(12.))
-            .py(px(6.))
-            .rounded(px(6.))
-            .bg(rgb(ACCENT))
-            .text_color(rgb(0xffffff))
-            .child(tr(self.0))
     }
 }
 
@@ -368,6 +329,7 @@ impl Map<'_> {
         .gap(px(4.));
         // Keep the primary first even when it is offline and the extra is live.
         let mut occupied = false;
+        let mut offline = false;
         for (device, screen, role, name, saved) in [
             (
                 Position::Primary,
@@ -394,6 +356,7 @@ impl Map<'_> {
             let cell = |tile: Div| tile.when(columns, |el| el.flex_1());
             let Some(name) = name else {
                 if let Some(saved) = saved.filter(|_| !self.edit) {
+                    offline = true;
                     items = items.child(cell(self.offline(saved)));
                 }
                 continue;
@@ -401,10 +364,11 @@ impl Map<'_> {
             occupied = true;
             let tile = cell(self.tile(screen, role, name))
                 .id(("devices-screen", screen as usize))
-                .when(self.edit && !self.saving, |el| {
+                .when(self.can_drag(), |el| {
                     el.cursor_move().hover(|s| s.opacity(0.8)).on_drag(
                         Drag {
                             device,
+                            origin: side,
                             layout: self.layout,
                             worker: self.worker.cloned(),
                         },
@@ -413,18 +377,17 @@ impl Map<'_> {
                 });
             items = items.child(tile);
         }
-        if !occupied && self.edit {
+        if !occupied && !offline && (self.edit || self.can_drag()) {
+            let compact = !self.edit && matches!(side, Side::Top | Side::Bottom);
             items = items.child(
                 div()
-                    .h(px(52.))
+                    .h(px(if compact { 32. } else { 52. }))
                     .w_full()
                     .h_flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_dashed()
-                    .border_color(muted(self.dark).alpha(0.5))
+                    .bg(muted(self.dark).alpha(0.06))
                     .child(hint(self.dark, side_label(side))),
             );
         }
@@ -434,16 +397,7 @@ impl Map<'_> {
             // With one spacer on each side, 1:4:1 gives two tiles the
             // same width as a pair of single screens in the 1:1:1 row.
             .when(columns, |el| el.flex_grow(4.))
-            .child(items.id(("devices-side", side as usize)).when(
-                self.edit && !self.saving,
-                |el| {
-                    el.rounded(px(8.))
-                        .drag_over::<Drag>(|s, _, _, _| s.bg(rgb(ACCENT).alpha(0.22)))
-                        .on_drop(
-                            cx.listener(move |app, drag: &Drag, _, cx| drag.apply(app, side, cx)),
-                        )
-                },
-            ))
+            .child(self.drop_slot(items, side, occupied, cx))
     }
 
     fn draw(&self, cx: &Context<Desktop>) -> Div {
@@ -461,6 +415,7 @@ impl Map<'_> {
         };
         let show = |side| {
             self.edit
+                || self.can_drag()
                 || (self.state.peer.is_some() || self.saved[0].is_some()) && p.side == side
                 || (self.peer.is_some() || self.saved[1].is_some()) && p.companion_side == side
         };
@@ -485,6 +440,16 @@ impl Map<'_> {
                     .child(self.slot(Side::Right, cx)),
             )
             .when(show(Side::Bottom), |el| el.child(row(Side::Bottom)))
+            .when(!self.edit && self.can_drag(), |el| {
+                el.child(hint(
+                    self.dark,
+                    if self.peer.is_some() {
+                        "拖到空位可移动，拖到另一台设备上可选择交换方位或同侧分区。"
+                    } else {
+                        "拖动设备可调整方位。"
+                    },
+                ))
+            })
             .when_some(self.split_hint(), |el, label| {
                 el.child(hint(self.dark, label))
             })
@@ -772,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_return_requires_a_live_destination_and_an_armed_opposite_edge() {
+    fn fast_return_requires_a_live_destination_and_an_armed_compatible_edge() {
         use super::{ReturnEdge, return_edge};
         let mut host = View {
             peer: Some("primary".into()),
@@ -809,6 +774,8 @@ mod tests {
         extra.tablet_ready = true;
         assert!(!return_edge(&host, Some(&extra)).unwrap().through);
         host.tablet_active = true;
+        assert!(!return_edge(&host, Some(&extra)).unwrap().through);
+        extra.tablet_keyboard = true;
         assert!(return_edge(&host, Some(&extra)).unwrap().through);
         host.alternate_input = true;
         host.mode = Mode::Home;
@@ -820,9 +787,19 @@ mod tests {
             Some(ReturnEdge {
                 screen: Screen::Extra,
                 side: Side::Top,
-                through: false
+                through: true
             })
         );
+        Arc::make_mut(&mut host.settings).companion_side = Side::Top;
+        let shared = return_edge(&host, Some(&extra)).unwrap();
+        assert_eq!(shared.side, Side::Bottom);
+        assert!(shared.through);
+        extra.tablet_keyboard = false;
+        assert!(!return_edge(&host, Some(&extra)).unwrap().through);
+        extra.tablet_keyboard = true;
+        extra.tablet_ready = false;
+        assert!(!return_edge(&host, Some(&extra)).unwrap().through);
+        extra.tablet_ready = true;
         host.controls.edges.push(Some((Side::Left, 0)));
         assert!(return_edge(&host, Some(&extra)).is_none());
         host.controls.edges.clear();

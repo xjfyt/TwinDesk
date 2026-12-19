@@ -107,6 +107,12 @@ pub enum Command {
     Settings(Settings),
     Local(InputAction),
     Wire(Value),
+    /// The local tablet adapter computed this crossing from captured motion.
+    /// Never construct this command from a remote kvm.home frame.
+    TabletReturn {
+        route: u64,
+        offset: f64,
+    },
     Home,
     DragPolicy(bool),
     ArmTarget(Option<(u64, Side)>, bool, bool),
@@ -215,7 +221,8 @@ struct Worker {
     // Drop the native helper before releasing the process-wide slot.
     extra_edge: Option<(u64, Side)>,
     switch_enabled: bool,
-    through_enabled: bool,
+    // Bind both split and opposite layouts to the side that was granted.
+    through_side: Option<Side>,
     switch_back: Option<edge_target::SwitchBack>,
     pending_edge: Option<(Handoff, Value)>,
     visiting: bool,
@@ -365,7 +372,7 @@ impl Worker {
             restart_delay: RESTART_MIN,
             extra_edge: None,
             switch_enabled: false,
-            through_enabled: false,
+            through_side: None,
             switch_back: None,
             pending_edge: None,
             visiting: false,
@@ -448,6 +455,7 @@ impl Worker {
                     Command::Local(action) => self.local_action(action),
                     Command::Wire(m) if m["t"] == "bye" => break,
                     Command::Wire(m) => self.wire(m),
+                    Command::TabletReturn { route, offset } => self.tablet_return(route, offset),
                     Command::DragPolicy(on) => {
                         if self.drag_files == on {
                             continue;
@@ -985,7 +993,7 @@ impl Worker {
         self.cancel_handoff();
         if self.visiting {
             self.switch_enabled = false;
-            self.through_enabled = false;
+            self.through_side = None;
         }
         self.visiting = false;
         let _ = self.close_direct(true);

@@ -33,6 +33,7 @@ pub struct EdgeHit {
     offset: f64,
     shortcut_allowed: bool,
     through_allowed: bool,
+    shared_edge: bool,
     crossing: Crossing,
     at: Instant,
 }
@@ -124,7 +125,8 @@ impl Handoff {
             worker.monitors.clear_local();
             worker.visiting = true;
             worker.switch_enabled = self.hit.shortcut_allowed;
-            worker.through_enabled = self.hit.through_allowed && worker.switch_enabled;
+            worker.through_side =
+                (self.hit.through_allowed && worker.switch_enabled).then_some(self.hit.side);
             worker.pending_edge = Some((self.clone(), topology));
         } else if let Some(request) = switch_back
             && self.hit.shortcut_allowed
@@ -216,7 +218,8 @@ impl Worker {
                 || (self.switch_enabled && self.settings.keyboard && self.peer.keyboard))
             && (hit.crossing != Crossing::Through || hit.through_allowed)
             && hit.generation == self.controls.generation
-            && (!self.split_edge() || hit.offset >= 0.5)
+            && self.split_edge() == hit.shared_edge
+            && (!hit.shared_edge || hit.crossing != Crossing::Edge || hit.offset >= 0.5)
             && self.target_available()
             && self.can_drive()
             && self.reusable()
@@ -265,6 +268,7 @@ impl Worker {
             offset,
             shortcut_allowed: self.switch_enabled,
             through_allowed: self.through_available(),
+            shared_edge: self.split_edge(),
             crossing: Crossing::Edge,
             flags: m["crossingFlags"]
                 .as_u64()
@@ -304,10 +308,11 @@ impl Worker {
     }
 
     pub(super) fn through_available(&self) -> bool {
-        self.through_enabled
+        self.through_side == Some(self.settings.side)
             && self.switch_enabled
             && self.settings.crossing_modifier.is_empty()
             && (self.visiting
+                || self.split_edge()
                 || self
                     .extra_edge
                     .is_some_and(|(_, side)| side == self.settings.layout().reverse().side))
@@ -336,6 +341,7 @@ impl Worker {
                 offset: offset.unwrap_or(0.5),
                 shortcut_allowed: true,
                 through_allowed: self.through_available(),
+                shared_edge: self.split_edge(),
                 crossing: if offset.is_some() {
                     Crossing::Through
                 } else {
@@ -375,8 +381,11 @@ impl Worker {
         }
         let hit = transfer.hit;
         self.pending_edge = None;
-        if hit.crossing == Crossing::Shortcut {
-            // Explicit switches follow normal manual Take placement (center).
+        if hit.crossing == Crossing::Shortcut
+            || (hit.crossing == Crossing::Through && hit.shared_edge)
+        {
+            // On a shared edge the next movement continues *out* of the
+            // destination. Start in the center to avoid bouncing straight back.
             return self.start_drive(true, None, None);
         }
         self.native(json!({"cmd":"capture","on":true,"mouse":true,"keyboard":self.settings.keyboard && self.peer.keyboard}))?;

@@ -358,10 +358,11 @@ impl Armed {
             && self.target.session == target.session
             && self.target.side == target.side
             && prefs.crossing_modifier == 0
-            && matches!(
-                (prefs.side, target.side),
-                (Left, Right) | (Right, Left) | (Top, Bottom) | (Bottom, Top)
-            )
+            && (prefs.side == target.side
+                || matches!(
+                    (prefs.side, target.side),
+                    (Left, Right) | (Right, Left) | (Top, Bottom) | (Bottom, Top)
+                ))
             && self
                 .target
                 .commands
@@ -1419,7 +1420,16 @@ fn serve_companion(
                             input.push(input::Command::Wire(m))?;
                         }
                     } else if !reverse.selected() {
-                        input.push(input::Command::Wire(m))?;
+                        // Only the in-process adapter can produce this position.
+                        // Permission loss and display changes return without an offset.
+                        if m["t"] == "kvm.home"
+                            && let Some(route) = m["route"].as_u64()
+                            && let Some(offset) = m["offset"].as_f64()
+                        {
+                            input.push(input::Command::TabletReturn { route, offset })?;
+                        } else {
+                            input.push(input::Command::Wire(m))?;
+                        }
                     }
                 }
                 Next::PreviewGone => {
@@ -1602,6 +1612,8 @@ fn fast_crossing_requires_the_same_live_shortcut_grant() {
     assert!(bound.may_enable_through(&target(&a, 1), &prefs));
     assert!(!bound.may_enable_through(&target(&b, 1), &prefs));
     assert!(!bound.may_enable_through(&target(&a, 2), &prefs));
+    prefs.side = Side::Right;
+    assert!(bound.may_enable_through(&target(&a, 1), &prefs));
     prefs.side = Side::Top;
     assert!(!bound.may_enable_through(&target(&a, 1), &prefs));
     prefs.side = Side::Left;
