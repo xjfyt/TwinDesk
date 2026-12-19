@@ -7479,7 +7479,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-clipboard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64-simd",
@@ -7509,7 +7509,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64-simd",
  "serde",
@@ -7521,7 +7521,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dirs 6.0.0",
  "flume 0.11.1",
@@ -7555,7 +7555,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-display"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -7564,7 +7564,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-drag"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7580,7 +7580,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-files"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64-simd",
@@ -7603,7 +7603,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-input"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -7624,7 +7624,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-runtime"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -7650,7 +7650,7 @@ dependencies = [
 
 [[package]]
 name = "twindesk-session"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
