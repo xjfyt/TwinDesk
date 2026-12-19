@@ -21,6 +21,7 @@ pub type ClipResult<T> = Result<T, &'static str>;
 pub const MAX_TEXT: usize = crate::recent::MAX_TEXT_BYTES;
 pub const READ_FAILED: &str = "无法读取系统剪贴板";
 pub const WRITE_FAILED: &str = "无法写入系统剪贴板";
+const SUPERSEDED: &str = "本机剪贴板已更新，已跳过旧内容";
 pub const TOO_LARGE: &str = "剪贴板内容过大，已跳过";
 // A session can end mid-presentation. Do not offer its last clipboard
 // generation on the first switch of a new primary session.
@@ -557,7 +558,7 @@ impl Session {
                 return Err("剪贴板会话已结束");
             }
             if private && (expected.is_none() || platform::sequence() != expected) {
-                return Err("本机剪贴板已更新，已跳过旧内容");
+                return Err(SUPERSEDED);
             }
             Ok(())
         })
@@ -899,8 +900,7 @@ impl Session {
                 if !self.receives()
                     || !self.settings.receive_files
                     || paths.is_empty()
-                    || self.local.sequence != Some(expected)
-                    || live.upgrade().is_none()
+                    || !self.file_copy_current(expected, &live)
                 {
                     return Ok(());
                 }
@@ -917,13 +917,24 @@ impl Session {
         Ok(())
     }
 
+    fn file_copy_current(&self, expected: u64, live: &std::sync::Weak<()>) -> bool {
+        if live.upgrade().is_none() {
+            return false;
+        }
+        if self.local.sequence != Some(expected) {
+            let _ = self.events.try_send(Event::FileStatus(SUPERSEDED.into()));
+            return false;
+        }
+        true
+    }
+
     // Some apps briefly keep the OS clipboard locked after a copy. Retry
     // publication only, never re-request the batch or issue extra pastes.
     fn publish_files(&mut self) {
         let Some(mut pending) = self.files.take_if(|f| f.next <= Instant::now()) else {
             return;
         };
-        if self.local.sequence != Some(pending.expected) || pending.live.upgrade().is_none() {
+        if !self.file_copy_current(pending.expected, &pending.live) {
             return;
         }
         let result = crate::publish_files(pending.paths.clone(), pending.expected, || {
@@ -1638,6 +1649,8 @@ mod tests {
         assert!(session.peer_files);
         // A stale transfer must be rejected before opening the real clipboard.
         let live = std::sync::Arc::new(());
+        let (events, status) = flume::bounded(1);
+        session.events = events;
         session
             .command(Command::SetFiles(
                 vec!["unused".into()],
@@ -1646,5 +1659,9 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(session.local.sequence, Some(2));
+        assert!(session.files.is_none());
+        assert!(
+            matches!(status.try_recv(), Ok(Event::FileStatus(message)) if message == SUPERSEDED)
+        );
     }
 }

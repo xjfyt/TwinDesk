@@ -164,9 +164,15 @@ pub fn check_root(path: &Path) -> io::Result<()> {
 // rechecked before any file is written into it.
 pub fn clipboard_root(base: &Path) -> io::Result<PathBuf> {
     let root = root(base)?;
+    let builder = &mut fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
     for _ in 0..8 {
         let path = root.join(format!("clipboard-{}", Uuid::new_v4()));
-        match fs::create_dir(&path) {
+        match builder.create(&path) {
             Ok(()) => {
                 check_root(&path)?;
                 return Ok(path);

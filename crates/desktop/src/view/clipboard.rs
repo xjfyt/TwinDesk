@@ -11,6 +11,37 @@ use twindesk_runtime::recent::{
 mod search;
 use search::Matches;
 
+const PEER_NOT_RECEIVING: &str = "对方未接收文件，请在对方开启文件同步和接收权限。";
+const PEER_NOT_SENDING: &str = "对方未自动发送文件，请检查对方的文件同步、发送权限和演示模式。";
+
+// Keep the sidebar, transfer page and clipboard options in sync. An old
+// peer that omits its sending policy must not trigger a rejection warning.
+fn blocked_file_directions(state: &twindesk_runtime::View) -> (bool, bool) {
+    let p = &state.settings;
+    if !p.clipboard || !p.file_clipboard || state.peer.is_none() {
+        return (false, false);
+    }
+    let peer = &state.recent;
+    let send = p.send_clip
+        && p.send_files
+        && state.presentation_until.is_none()
+        && peer.peer_accepts.is_some()
+        && (!peer.peer_files || peer.peer_accepts == Some(false));
+    let receive = p.receive_clip && p.receive_files && peer.peer_sends_files == Some(false);
+    (send, receive)
+}
+
+pub(super) fn file_copy_warning(state: &twindesk_runtime::View) -> Option<&'static str> {
+    match blocked_file_directions(state) {
+        (true, true) => Some(
+            "对方未开启文件剪贴板收发。请在对方的「剪贴板」开启「同步系统剪贴板中的文件」，检查收发方向后重新复制。",
+        ),
+        (true, false) => Some(PEER_NOT_RECEIVING),
+        (false, true) => Some(PEER_NOT_SENDING),
+        _ => None,
+    }
+}
+
 // Show the missing direction instead of implying the master switch covers
 // system file copies. Old clients do not advertise whether they send files.
 fn file_copy_hints(state: &twindesk_runtime::View) -> [&'static str; 2] {
@@ -21,17 +52,13 @@ fn file_copy_hints(state: &twindesk_runtime::View) -> [&'static str; 2] {
             "",
         ];
     }
-    let online = state.peer.is_some();
-    let peer = &state.recent;
+    let (blocked_send, blocked_receive) = blocked_file_directions(state);
     let send = if !p.send_clip || !p.send_files {
         "本机发送需开启「共享本机剪贴板」和「发送文件」。"
     } else if state.presentation_until.is_some() {
         "演示期间暂停自动发送文件。"
-    } else if online
-        && peer.peer_accepts.is_some()
-        && (!peer.peer_files || peer.peer_accepts == Some(false))
-    {
-        "对方未接收文件，请在对方开启文件同步和接收权限。"
+    } else if blocked_send {
+        "对方未接收文件。拖放与文件复制分别设置，改完后请重新复制。"
     } else if p.instant {
         "复制后自动发送文件，请等传输完成再粘贴。"
     } else {
@@ -39,8 +66,8 @@ fn file_copy_hints(state: &twindesk_runtime::View) -> [&'static str; 2] {
     };
     let receive = if !p.receive_clip || !p.receive_files {
         "本机接收需开启「接收对方的剪贴板」和「接收对方的文件」。"
-    } else if online && peer.peer_sends_files == Some(false) {
-        "对方未自动发送文件，请检查对方的文件同步、发送权限和演示模式。"
+    } else if blocked_receive {
+        "对方未自动发送文件。请在对方重新复制，传完后再粘贴。"
     } else {
         "在对方电脑开启同一选项后重新复制，传完即可在本机粘贴。"
     };
@@ -679,6 +706,7 @@ impl Desktop {
                 false,
                 self.toggle("接收对方的剪贴板", flag!(receive_clip), cx),
             ));
+        let file_warning = file_copy_warning(&self.state);
         let [copy_hint, paste_hint] = file_copy_hints(&self.state);
         let options = rows(
             dark,
@@ -828,7 +856,9 @@ impl Desktop {
                 el.child(note(i18n::label(status.to_owned()), !p.clipboard))
             })
             .child(directions)
-            .when_some(peer_note, |el, message| el.child(note(message, false)))
+            .when_some(file_warning.or(peer_note), |el, message| {
+                el.child(note(message, file_warning.is_some()))
+            })
             .child(titled("选项", options))
             .when_some(
                 self.shortcuts.error.filter(|_| p.history_shortcut),
@@ -843,7 +873,7 @@ impl Desktop {
 
 #[cfg(test)]
 mod file_copy_tests {
-    use super::{Arc, file_copy_hints};
+    use super::{Arc, file_copy_hints, file_copy_warning};
 
     #[test]
     fn legacy_profiles_and_directional_file_grants_are_distinct() {
@@ -860,7 +890,16 @@ mod file_copy_tests {
         settings.receive_files = true;
         assert!(file_copy_hints(&state)[0].contains("两端"));
         Arc::make_mut(&mut state.settings).file_clipboard = true;
+        assert_eq!(file_copy_warning(&state), None);
         state.recent.peer_accepts = Some(true);
+        assert!(file_copy_warning(&state).unwrap().contains("未接收"));
+        state.recent.peer_sends_files = Some(false);
+        assert!(
+            file_copy_warning(&state)
+                .unwrap()
+                .contains("同步系统剪贴板中的文件")
+        );
+        state.recent.peer_sends_files = None;
         assert!(file_copy_hints(&state)[0].contains("对方未接收"));
         assert!(!file_copy_hints(&state)[1].contains("对方未自动发送"));
         state.recent.peer_files = true;
@@ -868,5 +907,9 @@ mod file_copy_tests {
         assert!(file_copy_hints(&state)[1].contains("对方未自动发送"));
         Arc::make_mut(&mut state.settings).receive_files = false;
         assert!(file_copy_hints(&state)[1].contains("本机接收需"));
+        assert_eq!(file_copy_warning(&state), None);
+        state.peer = None;
+        state.recent.peer_files = false;
+        assert_eq!(file_copy_warning(&state), None);
     }
 }

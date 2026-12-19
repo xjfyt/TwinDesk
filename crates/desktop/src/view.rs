@@ -654,8 +654,10 @@ impl Desktop {
                     })
                     .when(enabled && pending == 0, |el| {
                         el.child(dot(
-                            if matches!(page, Page::Mouse | Page::Keyboard)
-                                && self.access.missing_input().is_some()
+                            if (matches!(page, Page::Mouse | Page::Keyboard)
+                                && self.access.missing_input().is_some())
+                                || (page == Page::Clipboard
+                                    && clipboard::file_copy_warning(state).is_some())
                             {
                                 rgb(0xe8a10c)
                             } else if page == Page::Media && state.media.active {

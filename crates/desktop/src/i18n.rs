@@ -909,6 +909,15 @@ fn english(text: &str) -> Option<&'static str> {
         "演示期间暂停自动发送文件。" => {
             "Automatic file sending is paused during presentations."
         }
+        "对方未接收文件。拖放与文件复制分别设置，改完后请重新复制。" => {
+            "The peer is not receiving files. Drag and drop has separate settings. Copy again after changing them."
+        }
+        "对方未自动发送文件。请在对方重新复制，传完后再粘贴。" => {
+            "The peer is not sending files automatically. Copy again there and wait for the transfer before pasting."
+        }
+        "对方未开启文件剪贴板收发。请在对方的「剪贴板」开启「同步系统剪贴板中的文件」，检查收发方向后重新复制。" => {
+            "The other computer is neither sending nor accepting clipboard files. Enable Sync files on the system clipboard under Clipboard there, check both directions and copy again."
+        }
         "对方未接收文件，请在对方开启文件同步和接收权限。" => {
             "The peer is not accepting files. Check file clipboard sync and receiving permissions there."
         }
@@ -1481,7 +1490,18 @@ fn english(text: &str) -> Option<&'static str> {
             "Copied. Waiting for the peer to receive files."
         }
         "正在接收对方的剪贴板文件…" => "Receiving clipboard files…",
-        "剪贴板文件接收失败" => "Could not receive clipboard files.",
+        "对方的剪贴板文件清单无效，请重新复制" => {
+            "Invalid clipboard file list. Copy the files again."
+        }
+        "无法创建剪贴板暂存目录，请检查文件接收目录及写入权限" => {
+            "Could not stage clipboard files. Check the receiving folder and write permissions."
+        }
+        "剪贴板文件接收中断，请重新复制" => {
+            "Clipboard file transfer interrupted. Copy the files again."
+        }
+        "剪贴板暂存文件已变化或无法访问，请重新复制" => {
+            "Staged clipboard files changed or are inaccessible. Copy the files again."
+        }
         "正在断开当前连接…" => "Disconnecting the current session…",
         "请在本机确认 Windows 管理员提示…" => {
             "Confirm the Windows administrator prompt on this computer…"

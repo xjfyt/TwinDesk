@@ -692,7 +692,20 @@ fn system_clipboard_copy_is_auto_received_and_published_to_the_local_clipboard()
     };
     assert_eq!(paths.len(), 1);
     assert!(paths[0].starts_with(dst.canonicalize().unwrap()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stage = paths[0].parent().unwrap().metadata().unwrap();
+        assert_eq!(stage.permissions().mode() & 0o077, 0);
+    }
     assert_eq!(seq, 42);
+    assert!(live.upgrade().is_some());
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"abc");
+    // A redelivery of the one-shot offer must not clear Finder/Explorer's
+    // backing file or ask the sender to grant it a second time.
+    b.command(Command::AutoOffer(manifest, 42));
+    b.deliver(json!({"t":"file.offer","id":"barrier","name":"barrier","size":0}));
+    assert_eq!(b.next("file.accept")["id"], "barrier");
     assert!(live.upgrade().is_some());
     assert_eq!(fs::read(&paths[0]).unwrap(), b"abc");
     let added = paths[0].with_file_name("unrelated");
@@ -705,6 +718,49 @@ fn system_clipboard_copy_is_auto_received_and_published_to_the_local_clipboard()
     assert!(added.exists());
     a.stop();
     b.stop();
+}
+
+#[test]
+fn changed_or_missing_staged_file_does_not_publish_a_partial_selection() {
+    let root = tempdir().unwrap();
+    let settings = Settings {
+        send: false,
+        receive: true,
+        copy: false,
+        paste: true,
+        auto_copy: false,
+        auto_paste: true,
+        directory: root.path().into(),
+    };
+    let offer = json!({"t":"fclip.offer","auto":true,"id":"batch","list":[
+        {"rel":"a","size":1},{"rel":"b","size":1}],"files":2,"bytes":2});
+    for missing in [false, true] {
+        let mut output = Output::new(flume::bounded(4).0);
+        let mut clipboard = paste::Clipboard::default();
+        let manifest = paste::Manifest::automatic(&offer).unwrap();
+        clipboard.auto_offer(manifest, 7, &settings, &mut output);
+        let mut grant = clipboard.take_grant("batch").unwrap();
+        let stage = grant.directory.clone().unwrap();
+        for name in ["a", "b"] {
+            let file = stage.join(name);
+            fs::write(&file, [0]).unwrap();
+            assert!(grant.committed(&file));
+        }
+        grant.finish();
+        let receipt = clipboard.auto_receiver().unwrap().recv();
+        if missing {
+            fs::remove_file(stage.join("a")).unwrap();
+        } else {
+            fs::write(stage.join("a"), b"changed").unwrap();
+        }
+        clipboard.auto_done(receipt, &mut output);
+        assert!(output.clipboard.is_none());
+        assert!(clipboard.auto_id().is_none());
+        assert!(!stage.join("b").exists());
+        if !missing {
+            assert_eq!(fs::read(stage.join("a")).unwrap(), b"changed");
+        }
+    }
 }
 
 #[test]

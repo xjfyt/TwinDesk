@@ -523,14 +523,20 @@ pub fn run_with_resume(
                     stop_auto(&mut clipboard, &mut receiving, &mut output);
                 }
             }
-            Command::AutoOffer(m, sequence) => {
-                if settings.auto_paste
-                    && let Some(manifest) = paste::Manifest::automatic(&m)
-                {
-                    stop_auto(&mut clipboard, &mut receiving, &mut output);
-                    clipboard.auto_offer(manifest, sequence, &settings, &mut output);
+            Command::AutoOffer(m, sequence) if settings.auto_paste => {
+                // A one-shot offer can be redelivered while its files still
+                // back the OS clipboard. Only a different batch replaces it.
+                if clipboard.auto_id().is_some_and(|id| m["id"] == id) {
+                    continue;
                 }
+                let Some(manifest) = paste::Manifest::automatic(&m) else {
+                    output.status("对方的剪贴板文件清单无效，请重新复制");
+                    continue;
+                };
+                stop_auto(&mut clipboard, &mut receiving, &mut output);
+                clipboard.auto_offer(manifest, sequence, &settings, &mut output);
             }
+            Command::AutoOffer(..) => {}
             Command::Paste(token) if settings.paste && settings.directory.is_absolute() => {
                 clipboard.paste(token, None, None, &mut output)
             }

@@ -412,6 +412,8 @@ impl Desktop {
         }
         let instructions = if !p.clipboard {
             "请先在「剪贴板」开启共享，并允许相应的文件和剪贴板方向。"
+        } else if let Some(warning) = super::clipboard::file_copy_warning(&self.state) {
+            warning
         } else if p.file_clipboard {
             "两端都开启系统文件同步后，直接复制文件，传输完成后在另一台电脑粘贴。手动发送可用「复制给对方」。"
         } else {

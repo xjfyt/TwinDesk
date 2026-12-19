@@ -443,7 +443,7 @@ impl Clipboard {
         }
         let root = match paths::clipboard_root(&settings.directory) {
             Ok(root) => root,
-            Err(_) => return output.status("无法准备剪贴板文件接收目录"),
+            Err(_) => return output.status("无法创建剪贴板暂存目录，请检查文件接收目录及写入权限"),
         };
         let (tx, rx) = flume::bounded(1);
         self.clear_remote(output);
@@ -479,18 +479,31 @@ impl Clipboard {
         let root = &auto.stage.root;
         // Derive top-level selections only from completed local paths. A
         // folder copy must paste a folder, not a flattened list of children.
-        let targets = result.ok().and_then(|paths| {
+        let Ok(paths) = result else {
+            self.auto = None;
+            return output.status("剪贴板文件接收中断，请重新复制");
+        };
+        let targets = (|| {
+            // Receipts and stamps are recorded together in commit order.
+            // The first file may have changed while the others arrived.
+            let committed = auto.stage.files.lock().unwrap();
+            if committed.len() != paths.len() {
+                return None;
+            }
             let mut items = std::collections::BTreeSet::new();
-            for path in paths {
-                paths::check_parent(root, &path).ok()?;
-                if !path.symlink_metadata().ok()?.is_file() || path.canonicalize().ok()? != path {
+            for (path, (saved, stamp)) in paths.iter().zip(committed.iter()) {
+                paths::check_parent(root, path).ok()?;
+                if path != saved
+                    || file_stamp(path).as_ref() != Some(stamp)
+                    || path.canonicalize().ok()? != *path
+                {
                     return None;
                 }
                 let top = path.strip_prefix(root).ok()?.iter().next()?;
                 items.insert(root.join(top));
             }
             (!items.is_empty()).then(|| items.into_iter().collect())
-        });
+        })();
         if let Some(paths) = targets {
             output.clipboard = Some(Event::ClipboardFiles(
                 paths,
@@ -499,7 +512,7 @@ impl Clipboard {
             ));
         } else {
             self.auto = None;
-            output.status("剪贴板文件接收失败");
+            output.status("剪贴板暂存文件已变化或无法访问，请重新复制");
         }
     }
 

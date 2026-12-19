@@ -293,6 +293,27 @@ fn dib_candidates() -> [u32; 2] {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum DropKind {
+    Files,
+    Image,
+    Skip,
+}
+
+fn drop_kind(has_image: bool, shell_selection: bool, effect: Option<u32>) -> DropKind {
+    if effect.is_some_and(|flags| flags & 1 == 0) {
+        // A cut must not fall through to its preview.
+        DropKind::Skip
+    } else if has_image && !(shell_selection && effect.is_some()) {
+        // IM clients can include a temporary HDROP alongside a bitmap.
+        // Require the shell selection and an explicit copy effect before
+        // treating a mixed-format item as a file transfer.
+        DropKind::Image
+    } else {
+        DropKind::Files
+    }
+}
+
 fn clipboard_files() -> ClipResult<Vec<PathBuf>> {
     // Check the block and entry count before clipboard-win reserves its vector.
     if raw::size(CF_HDROP).ok_or(READ_FAILED)?.get() > 32 * 1024 * 1024 {
@@ -304,10 +325,12 @@ fn clipboard_files() -> ClipResult<Vec<PathBuf>> {
         if drop.is_null() {
             return Err(READ_FAILED);
         }
-        if windows_sys::Win32::UI::Shell::DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0)
-            as usize
-            > MAX_FILES
-        {
+        let count =
+            windows_sys::Win32::UI::Shell::DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0);
+        if count == 0 {
+            return Err(READ_FAILED); // delayed rendering, retry this generation
+        }
+        if count as usize > MAX_FILES {
             return Err(TOO_LARGE);
         }
     }
@@ -361,25 +384,33 @@ pub fn read(
             || has(CF_DIBV5)
             || has(CF_DIB)
             || has(CF_BITMAP);
-        // A bitmap can have a text placeholder or a temporary file alongside it.
-        // Do not turn that into a text or file copy when pictures are disabled.
-        if !has_image && has(CF_HDROP) {
-            if !files {
+        if has(CF_HDROP) {
+            if !files && !has_image {
                 return Ok(None);
             }
-            let effect = format("Preferred DropEffect")?;
-            let mut flag = [0u8; 4];
-            if has(effect)
-                && (raw::get(effect, &mut flag).ok() != Some(4)
-                    || u32::from_le_bytes(flag) & 1 == 0)
-            {
-                return Ok(None); // e.g. Explorer Cut
+            let format_id = format("Preferred DropEffect")?;
+            let effect = if has(format_id) {
+                let mut flag = [0u8; 4];
+                if raw::get(format_id, &mut flag).ok() != Some(4) {
+                    return Err(READ_FAILED);
+                }
+                Some(u32::from_le_bytes(flag))
+            } else {
+                None
+            };
+            let shell = has_image && has(format("Shell IDList Array")?);
+            match drop_kind(has_image, shell, effect) {
+                DropKind::Skip => return Ok(None),
+                DropKind::Files if !files => return Ok(None),
+                DropKind::Files => {
+                    let paths = clipboard_files()?;
+                    if paths.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(rendered_sequence(expected)?.map(|seq| (Item::Files(paths), seq)));
+                }
+                DropKind::Image => {}
             }
-            let paths = clipboard_files()?;
-            if paths.is_empty() {
-                return Ok(None);
-            }
-            return Ok(rendered_sequence(expected)?.map(|seq| (Item::Files(paths), seq)));
         }
         if !has_image && has(CF_UNICODETEXT) {
             let data = bytes(CF_UNICODETEXT, MAX_TEXT * 2 + 16)?;
@@ -601,6 +632,15 @@ pub fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_copy_beats_preview_but_a_cut_or_temporary_bitmap_is_never_a_file() {
+        assert_eq!(drop_kind(true, true, Some(5)), DropKind::Files);
+        assert_eq!(drop_kind(true, true, Some(2)), DropKind::Skip);
+        assert_eq!(drop_kind(true, false, Some(1)), DropKind::Image);
+        assert_eq!(drop_kind(true, true, None), DropKind::Image);
+        assert_eq!(drop_kind(false, false, None), DropKind::Files);
+    }
 
     #[test]
     fn jpeg_representation_is_bounded_and_invalid_data_can_fall_back() {
