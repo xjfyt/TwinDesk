@@ -2,9 +2,9 @@
 mod order;
 mod packet;
 
-use super::wire::kind;
+use super::{stats::Heartbeat, wire::kind};
 use anyhow::{Context, Result};
-use order::{Move, Order, event, number};
+use order::{Move, Order, Step, event, number};
 use packet::{Codec, MAX, ROOM};
 use serde_json::{Value, json};
 use std::{
@@ -20,18 +20,44 @@ use tokio::{
 const PING: u8 = 1;
 const PONG: u8 = 2;
 const MOVE: u8 = 3;
+const MAX_BURST: usize = 12;
 const EVENTS: u8 = 4;
 const MS: Duration = Duration::from_millis(1);
 const ACTIVE_PING: Duration = Duration::from_millis(250);
 const IDLE_PING: Duration = Duration::from_millis(1000);
 
-pub(super) async fn bind() -> Option<(UdpSocket, u16)> {
+#[cfg(test)]
+async fn bind() -> Option<(UdpSocket, u16)> {
+    bind_on(None).await
+}
+
+pub(super) async fn bind_on(local: Option<Ipv4Addr>) -> Option<(UdpSocket, u16)> {
     let bind = if cfg!(test) {
         Ipv4Addr::LOCALHOST
     } else {
         Ipv4Addr::UNSPECIFIED
     };
-    let s = UdpSocket::bind((bind, 0)).await.ok()?;
+    let s = UdpSocket::bind((local.unwrap_or(bind), 0)).await.ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // Darwin sys/socket.h: responsive screen sharing. Advisory only,
+        // restricted to the input socket, never the bulk/file connections.
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_RV: libc::c_int = 5;
+        let service = NET_SERVICE_TYPE_RV;
+        // SAFETY: s owns the live descriptor and service is an initialized
+        // c_int that remains in scope for this synchronous call.
+        unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&raw const service).cast(),
+                std::mem::size_of_val(&service) as libc::socklen_t,
+            );
+        }
+    }
     let port = s.local_addr().ok()?.port();
     Some((s, port))
 }
@@ -41,6 +67,111 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::time::timeout;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn link_local_input_pins_the_peer_ip_and_keeps_port_updates() {
+        let (socket, port) = bind_on(Some(Ipv4Addr::LOCALHOST)).await.unwrap();
+        assert_eq!(socket.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+        let peer = Ipv4Addr::new(169, 254, 6, 7);
+        let mut lane = Lane::new(socket, peer, port, &[23; 32], true).unwrap();
+        let mut sender = Codec::new(&[23; 32], false).unwrap();
+        let mut packet = [0; MAX];
+        let len = sender
+            .seal(MOVE, &Move::default().bytes(), &mut packet)
+            .unwrap();
+        let mut out = Vec::new();
+        let ordinary = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 4), 48000).into();
+        let new_port = SocketAddrV4::new(peer, 48001).into();
+        assert!(
+            !lane
+                .receive(&mut packet[..len], ordinary, &mut None, &mut out)
+                .unwrap()
+        );
+        assert_eq!(lane.peer.ip(), peer);
+        assert!(
+            lane.receive(&mut packet[..len], new_port, &mut None, &mut out)
+                .unwrap()
+        );
+        assert_eq!(lane.peer, new_port);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_moves_merge_before_release_without_losing_a_reversal() {
+        let (a, ap) = bind().await.unwrap();
+        let (b, bp) = bind().await.unwrap();
+        let mut host = Lane::new(a, Ipv4Addr::LOCALHOST, bp, &[42; 32], true).unwrap();
+        let mut guest = Lane::new(b, Ipv4Addr::LOCALHOST, ap, &[42; 32], false).unwrap();
+        let mut out = vec![];
+        let mut take = json!({"t":"kvm.take","route":1});
+        host.outgoing(&mut take).unwrap();
+        guest.incoming(take, &mut out).unwrap();
+        let mut down = json!({"t":"k.md","route":1,"b":0});
+        host.outgoing(&mut down).unwrap();
+        guest.incoming(down, &mut out).unwrap();
+
+        let mut pending = None;
+        let mut packet = [0; MAX];
+        let addr = host.socket.local_addr().unwrap();
+        for mn in 1..=MAX_BURST as u32 {
+            host.totals.mn = mn;
+            host.totals.x = f64::from(mn) * 2.;
+            let len = host
+                .codec
+                .seal(MOVE, &host.totals.bytes(), &mut packet)
+                .unwrap();
+            assert!(
+                guest
+                    .receive(&mut packet[..len], addr, &mut pending, &mut out)
+                    .unwrap()
+            );
+        }
+        assert_eq!(guest.merged, MAX_BURST as u64 - 1);
+        let end = host.totals.x;
+        host.totals.mn += 1;
+        host.totals.x -= 3.;
+        let len = host
+            .codec
+            .seal(MOVE, &host.totals.bytes(), &mut packet)
+            .unwrap();
+        assert!(
+            guest
+                .receive(&mut packet[..len], addr, &mut pending, &mut out)
+                .unwrap()
+        );
+        host.pong = Some(Instant::now());
+        let mut up = json!({"t":"k.mu","route":1,"b":0});
+        host.outgoing(&mut up).unwrap();
+        let len = host.codec.seal(EVENTS, &host.bundle, &mut packet).unwrap();
+        assert!(
+            !guest
+                .receive(&mut packet[..len], addr, &mut pending, &mut out)
+                .unwrap()
+        );
+        guest.incoming(up, &mut out).unwrap();
+        assert!(pending.is_none());
+        assert_eq!(
+            out.iter().map(kind).collect::<Vec<_>>(),
+            ["kvm.take", "k.md", "k.mm", "k.mm", "k.mu"]
+        );
+        assert_eq!(out[2]["dx"], end);
+        assert_eq!(out[3]["dx"], -3.);
+    }
+
+    #[test]
+    fn reordered_udp_probes_count_once_and_expire() {
+        let probes = Heartbeat::default();
+        probes.ping(1);
+        probes.ping(2);
+        for ts in [2, 1, 2, 3] {
+            probes.udp_pong(ts);
+        }
+        let now = Instant::now();
+        assert_eq!(probes.percentiles(now).2, 2);
+        assert_eq!(
+            probes.percentiles(now + Duration::from_secs(60)),
+            (None, None, 0)
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn heartbeat_repairs_a_lost_udp_tail_without_repeating_the_move_or_key_up() {
@@ -196,6 +327,8 @@ mod tests {
                     result = guest.next(&mut received) => { result.unwrap(); }
                 }
             }
+            assert!(host.probes.percentiles(Instant::now()).2 > 0);
+            assert!(guest.probes.percentiles(Instant::now()).2 > 0);
             let mut take = json!({"t":"kvm.take","route":1});
             assert!(host.outgoing(&mut take).unwrap());
             guest.incoming(take, &mut received).unwrap();
@@ -264,8 +397,11 @@ struct Recovery {
 pub(super) struct Lane {
     socket: UdpSocket,
     peer: SocketAddr,
+    pinned_ip: bool,
     codec: Codec,
     order: Order,
+    pub(super) probes: Heartbeat,
+    pub(super) merged: u64,
     totals: Move,
     coverage: Coverage,
     start: Instant,
@@ -294,8 +430,11 @@ impl Lane {
         Some(Self {
             socket,
             peer: SocketAddrV4::new(ip, port).into(),
+            pinned_ip: ip.is_link_local(),
             codec: Codec::new(secret, host)?,
             order: Order::default(),
+            probes: Heartbeat::default(),
+            merged: 0,
             totals: Move::default(),
             coverage: Coverage::Reliable,
             start,
@@ -358,6 +497,7 @@ impl Lane {
                 .checked_sub(Duration::from_micros(sent_us))
                 .is_some_and(|age| age < self.pong_timeout())
         {
+            self.probes.udp_pong(sent_us);
             // Startup still needs one probe. After an outage, require two
             // distinct, recent probes sent since fallback before resuming.
             if let Some(recovery) = &mut self.recovery {
@@ -529,10 +669,9 @@ impl Lane {
                 } else {
                     100 * MS
                 };
-            self.send(
-                PING,
-                &(self.start.elapsed().as_micros() as u64).to_le_bytes(),
-            );
+            let stamp = self.start.elapsed().as_micros() as u64;
+            self.probes.ping(stamp);
+            self.send(PING, &stamp.to_le_bytes());
             repeat_move =
                 self.pong.is_some() && self.last_move.is_some_and(|t| now - t < MS * 3000);
         }
@@ -565,12 +704,41 @@ impl Lane {
             }
             r = self.socket.recv_from(&mut buf) => r,
         };
-        let Ok((len, addr)) = received else {
+        let Ok((mut len, mut addr)) = received else {
             tokio::time::sleep(10 * MS).await;
             return Ok(None);
         };
-        if let Some((ty, body)) = self.codec.open(&mut buf[..len]) {
-            self.rx_bytes += len as u64;
+        // Never wait to fill a batch. Stop after the first non-move,
+        // and give WSS and timers another turn even under sustained input.
+        let mut pending = None;
+        for i in 0..MAX_BURST {
+            if !self.receive(&mut buf[..len], addr, &mut pending, out)? || i + 1 == MAX_BURST {
+                break;
+            }
+            let Ok(next) = self.socket.try_recv_from(&mut buf) else {
+                break;
+            };
+            (len, addr) = next;
+        }
+        if let Some(step) = pending {
+            step.emit(out);
+        }
+        Ok(None)
+    }
+
+    fn receive(
+        &mut self,
+        packet: &mut [u8],
+        addr: SocketAddr,
+        pending: &mut Option<Step>,
+        out: &mut Vec<Value>,
+    ) -> Result<bool> {
+        if self.pinned_ip && addr.ip() != self.peer.ip() {
+            return Ok(false);
+        }
+        let size = packet.len();
+        if let Some((ty, body)) = self.codec.open(packet) {
+            self.rx_bytes += size as u64;
             self.peer = addr;
             match ty {
                 PING if body.len() == 8 => self.send(PONG, body),
@@ -579,10 +747,21 @@ impl Lane {
                 }
                 MOVE => {
                     if let Some(m) = Move::decode(body) {
-                        self.order.movement(m, out);
+                        if let Some(next) = self.order.accept(m) {
+                            if pending.as_mut().is_some_and(|step| step.merge(&next)) {
+                                self.merged += 1;
+                            } else if let Some(step) = pending.replace(next) {
+                                step.emit(out);
+                            }
+                        }
+                        return Ok(true);
                     }
                 }
                 EVENTS if !body.is_empty() && body[0] <= 4 => {
+                    // Flush motion before the event's own position fence.
+                    if let Some(step) = pending.take() {
+                        step.emit(out);
+                    }
                     let mut rest = &body[1..];
                     for _ in 0..body[0] {
                         if rest.len() < 6 {
@@ -605,6 +784,6 @@ impl Lane {
                 _ => {}
             }
         }
-        Ok(None)
+        Ok(false)
     }
 }

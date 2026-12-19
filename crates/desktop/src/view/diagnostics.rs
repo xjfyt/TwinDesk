@@ -330,6 +330,16 @@ impl Desktop {
                     },
                 ),
                 (
+                    "键鼠 UDP 往返 P50 / P95",
+                    match (s.udp_p50_ms, s.udp_p95_ms) {
+                        (Some(median), Some(p95)) => {
+                            format!("{median} / {p95} ms · n={}", s.udp_samples)
+                        }
+                        _ => "—".to_string(),
+                    },
+                ),
+                ("本机累计合并的鼠标移动", s.moves_merged.to_string()),
+                (
                     "键鼠队列峰值 · 当前 / 近 60 秒",
                     format!("{}/64 · {}/64", s.input_peak, s.input_peak_60s),
                 ),

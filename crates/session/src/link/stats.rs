@@ -26,6 +26,12 @@ pub struct Stats {
     pub rtt_p50_ms: Option<u64>,
     pub rtt_p95_ms: Option<u64>,
     pub rtt_samples: usize,
+    /// Up to 60 authenticated input probe replies, no older than one minute.
+    pub udp_p50_ms: Option<u64>,
+    pub udp_p95_ms: Option<u64>,
+    pub udp_samples: usize,
+    /// Local UDP steps folded into earlier motion in this session.
+    pub moves_merged: u64,
     /// Highest observed input queue occupancy before dequeue during this interval.
     pub input_peak: usize,
     /// Includes intervals when the view was too busy to receive a sample.
@@ -98,11 +104,24 @@ impl Heartbeat {
     }
 
     pub fn pong(&self, ts: u64) {
+        self.reply(ts, true);
+    }
+
+    pub fn udp_pong(&self, ts: u64) {
+        self.reply(ts, false);
+    }
+
+    fn reply(&self, ts: u64, ordered: bool) {
         let mut pending = self.pending.borrow_mut();
         if let Some(i) = pending.iter().position(|(sent, _)| *sent == ts) {
             let now = Instant::now();
             let elapsed = now - pending[i].1;
-            pending.drain(..=i);
+            if ordered {
+                pending.drain(..=i);
+            } else {
+                // A later UDP probe may overtake a slow one. Keep both samples.
+                pending.remove(i);
+            }
             if elapsed < SILENCE {
                 let ms = elapsed.as_millis() as u64;
                 if let Some(previous) = self.rtt() {
@@ -123,7 +142,7 @@ impl Heartbeat {
         }
     }
 
-    fn percentiles(&self, now: Instant) -> (Option<u64>, Option<u64>, usize) {
+    pub(super) fn percentiles(&self, now: Instant) -> (Option<u64>, Option<u64>, usize) {
         let history = self.history.borrow();
         let mut samples = [0u64; 60];
         let mut count = 0;
@@ -288,7 +307,13 @@ impl Sampler {
                 _ => None,
             };
             let (rtt_p50_ms, rtt_p95_ms, rtt_samples) = beat.percentiles(now);
+            let (udp_p50_ms, udp_p95_ms, udp_samples) =
+                lane.map(|l| l.probes.percentiles(now)).unwrap_or_default();
             let _ = events.try_send(Event::Stats(Stats {
+                udp_p50_ms,
+                udp_p95_ms,
+                udp_samples,
+                moves_merged: lane.map_or(0, |l| l.merged),
                 rtt_p50_ms,
                 rtt_p95_ms,
                 rtt_samples,

@@ -11,6 +11,7 @@ pub(super) enum Assessment {
     Fluctuating,
     Congested,
     InputQueue,
+    InputSpikes,
     HighLatency,
     Spikes,
     InputFallback,
@@ -51,6 +52,13 @@ impl Assessment {
             return Self::InputQueue;
         }
         // At fewer than 20 samples nearest-rank P95 is just the maximum.
+        if s.input_udp
+            && s.udp_samples >= 20
+            && let (Some(median), Some(high)) = (s.udp_p50_ms, s.udp_p95_ms)
+            && high >= median.saturating_add(50)
+        {
+            return Self::InputSpikes;
+        }
         if s.rtt_ms.is_some()
             && let Some(typical) = s.rtt_p50_ms
         {
@@ -99,6 +107,10 @@ impl Assessment {
                 "键鼠队列曾接近满载",
                 "近一分钟内本机队列曾达到 75%。可暂停大文件发送，观察一分钟后峰值是否下降。",
             ),
+            Self::InputSpikes => (
+                "键鼠 UDP 延迟波动较大",
+                "指针可能时停时跳。试用有线网络，拖动窗口时对比两端的键鼠 UDP 延迟。",
+            ),
             Self::HighLatency => (
                 "心跳延迟偏高",
                 "往返延迟中位数达到 80 毫秒。试用有线网络，或暂停大流量任务后对比。",
@@ -142,6 +154,7 @@ pub(super) fn summary(v: &View) -> String {
             "Primary: {:?} · TCP ready: {} · discovery error: {} · local address count: {}\n",
             "Helper installed: {} · helper ready: {} · connected: {} · service running: {} · service attached: {}\n",
             "RTT (ms): {} · P50/P95 (60s): {}/{} (n={}) · input peak (current/60s, capacity 64): {}/{}\n",
+            "Input UDP RTT P50/P95 (ms): {}/{} (n={}) · moves merged locally: {}\n",
             "Pressure: {} · jitter (ms): {} · oldest pending (ms): {} · limited (s): {}\n",
             "UDP: {} · input fallback: {} · file: {} · file fallback: {} · tx/rx (B/s): {}/{}"
         ),
@@ -163,6 +176,10 @@ pub(super) fn summary(v: &View) -> String {
         s.rtt_samples,
         s.input_peak,
         s.input_peak_60s,
+        latency(s.udp_p50_ms),
+        latency(s.udp_p95_ms),
+        s.udp_samples,
+        s.moves_merged,
         s.pressure,
         latency(s.jitter_ms),
         latency(s.pending_ms),
@@ -180,6 +197,28 @@ pub(super) fn summary(v: &View) -> String {
 mod tests {
     use super::*;
     use twindesk_session::link::Stats;
+
+    #[test]
+    fn input_spikes_require_an_active_lane_and_enough_samples() {
+        let mut v = View {
+            peer: Some("peer".into()),
+            stats: Stats {
+                input_udp: true,
+                udp_p50_ms: Some(7),
+                udp_p95_ms: Some(90),
+                udp_samples: 19,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(Assessment::check(&v), Assessment::Sampling);
+        v.stats.udp_samples = 20;
+        assert_eq!(Assessment::check(&v), Assessment::InputSpikes);
+        assert!(summary(&v).contains("7/90 (n=20)"));
+        v.stats.input_udp = false;
+        v.stats.input_fallback = true;
+        assert_eq!(Assessment::check(&v), Assessment::InputFallback);
+    }
 
     #[test]
     fn requires_fresh_samples_before_classifying_latency() {

@@ -1295,7 +1295,17 @@ impl Worker {
                 if !route.heartbeat {
                     route.last_rx = now;
                 }
+                let turn = !route.holding_drag
+                    && route.motion.turns(delta)
+                    && self
+                        .helper
+                        .as_ref()
+                        .is_some_and(|h| h.queued() < MOVE_BACKLOG);
+                let previous = if turn { route.motion.take() } else { None };
                 route.motion.add(delta, now);
+                if let Some([dx, dy]) = previous {
+                    self.inject_move(dx, dy)?;
+                }
             }
             return Ok(());
         }

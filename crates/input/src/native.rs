@@ -113,6 +113,10 @@ impl Helper {
         Ok(())
     }
 
+    pub fn queued(&self) -> usize {
+        self.tx.as_ref().map_or(0, Sender::len)
+    }
+
     pub fn send(&self, message: Value) -> Result<()> {
         let tx = self.tx.as_ref().context("键鼠助手已关闭")?;
         tx.try_send(message)

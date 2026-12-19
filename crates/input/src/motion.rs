@@ -88,6 +88,13 @@ impl Motion {
         }
     }
 
+    // A loaded receiver can see several moves in one worker turn. Do not
+    // cancel a quick reversal or straighten a corner before native injection.
+    pub fn turns(&self, [dx, dy]: [f64; 2]) -> bool {
+        let [x, y] = self.sum;
+        x * dx < 0. || y * dy < 0. || (x * dy - y * dx).abs() > (x * dx + y * dy) * 0.5
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.retry.or_else(|| self.first.map(|t| t + BURST))
     }

@@ -165,6 +165,29 @@ fn driving_pair_with_permissions(shortcut: bool, through: bool) -> (Desktop, Des
 }
 
 #[test]
+fn drag_burst_preserves_turns_and_reversals_before_button_up() {
+    let (_driver, mut peer) = driving_pair();
+    peer.worker
+        .wire(json!({"t":"k.md","route":1,"b":0}))
+        .unwrap();
+    for (dx, dy) in [(2, 0), (4, 0), (-3, 0), (0, 5)] {
+        peer.worker
+            .wire(json!({"t":"k.mm","route":1,"dx":dx,"dy":dy}))
+            .unwrap();
+    }
+    peer.worker
+        .wire(json!({"t":"k.mu","route":1,"b":0}))
+        .unwrap();
+    let events: Vec<_> = peer.native.drain().map(|v| v["ev"].clone()).collect();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0]["t"], "k.md");
+    assert_eq!(events[1]["dx"], 6.);
+    assert_eq!(events[2]["dx"], -3.);
+    assert_eq!(events[3]["dy"], 5.);
+    assert_eq!(events[4]["t"], "k.mu");
+}
+
+#[test]
 fn wheel_burst_preserves_release_and_does_not_leak_after_return() {
     let (mut driver, mut peer) = driving_pair();
     driver
@@ -545,6 +568,74 @@ fn driven_local_file_return_sends_only_a_count_and_id() {
     };
     assert_eq!(home["drag"]["id"], tag);
     assert_eq!(paths[0].file_name().unwrap(), "Test file");
+
+    #[cfg(target_os = "macos")]
+    {
+        driver.worker.wire(home).unwrap();
+        assert!(driver.worker.route.is_none());
+        arm_mac_file_drag(&mut driver, &tag, true);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn arm_mac_file_drag(mac: &mut Desktop, wire_id: &str, home: bool) -> Value {
+    let mut events = mac.events.drain();
+    let mode = if home {
+        crate::Mode::Home
+    } else {
+        crate::Mode::Driven
+    };
+    assert!(events.any(|e| matches!(e, Event::Mode(m) if m == mode)));
+    let expected = events
+        .find_map(|e| match e {
+            Event::DragHelper(m) if m["event"] == "dragExpected" => Some(m),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(expected["wireId"], wire_id);
+    let tag = &expected["tag"];
+    mac.worker
+        .arm_drag(
+            wire_id.to_owned(),
+            json!({"cmd":"dragStart","drag":tag,"items":[{"name":"Test file","dir":false}]}),
+        )
+        .unwrap();
+    let start = mac
+        .native
+        .drain()
+        .find(|v| v["cmd"] == "dragStart")
+        .unwrap();
+    assert_eq!(start["home"], home);
+    assert_eq!(start["drag"], *tag);
+    tag.clone()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_remote_drop_waits_for_finder_before_replaying_button_up() {
+    let mut driver = desktop(true);
+    driver.worker.drag_files = true;
+    driver
+        .worker
+        .native_message(json!({"event":"edge","offset":0.5,"drag":local_drag()}))
+        .unwrap();
+    let take = driver.wire.try_recv().unwrap();
+    let mut mac = desktop(true);
+    mac.worker.wire(take.clone()).unwrap();
+    let tag = arm_mac_file_drag(&mut mac, take["drag"]["id"].as_str().unwrap(), false);
+    for event in [
+        json!({"t":"k.mm","route":take["route"],"dx":4,"dy":0}),
+        json!({"t":"k.mu","route":take["route"],"b":0}),
+    ] {
+        mac.worker.wire(event).unwrap();
+    }
+    assert!(mac.native.is_empty());
+    mac.worker
+        .native_message(json!({"event":"dragStarted","drag":tag}))
+        .unwrap();
+    assert_eq!(mac.native.try_recv().unwrap()["ev"]["t"], "k.mm");
+    assert_eq!(mac.native.try_recv().unwrap()["ev"]["t"], "k.mu");
+    assert!(mac.native.is_empty());
 }
 
 fn switch_keys(worker: &mut Worker) {

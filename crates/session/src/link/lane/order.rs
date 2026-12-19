@@ -67,6 +67,37 @@ impl Move {
     }
 }
 
+// Only combine already received, nearly straight steps. Keep corners,
+// reversals and large jumps distinct so a drag can still hit an edge.
+pub(super) struct Step {
+    route: u32,
+    dx: f64,
+    dy: f64,
+}
+
+impl Step {
+    pub fn merge(&mut self, next: &Self) -> bool {
+        let (dx, dy) = (self.dx + next.dx, self.dy + next.dy);
+        let dot = self.dx * next.dx + self.dy * next.dy;
+        let cross = self.dx * next.dy - self.dy * next.dx;
+        if self.route != next.route
+            || self.dx * next.dx < 0.
+            || self.dy * next.dy < 0.
+            || cross.abs() > dot * 0.5
+            || dx.abs().max(dy.abs()) > 128.
+        {
+            return false;
+        }
+        self.dx = dx;
+        self.dy = dy;
+        true
+    }
+
+    pub fn emit(self, out: &mut Vec<Value>) {
+        out.push(json!({"t":"k.mm","route":self.route,"dx":self.dx,"dy":self.dy}));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Order {
     current: Move,
@@ -97,9 +128,9 @@ impl Order {
         self.latest_route = self.latest_route.max(route);
     }
 
-    fn apply(&mut self, m: Move, out: &mut Vec<Value>) {
+    fn step(&mut self, m: Move) -> Option<Step> {
         if !self.active() || m.route != self.current.route || m.mn <= self.current.mn {
-            return;
+            return None;
         }
         let (dx, dy) = (m.x - self.current.x, m.y - self.current.y);
         // Ignore an uninjectable jump, but consume its sequence and rebase
@@ -107,14 +138,22 @@ impl Order {
         // frozen until the pointer moves an entire screenful in reverse.
         self.current = m;
         if dx.abs() > 65536. || dy.abs() > 65536. {
-            return;
+            return None;
         }
-        if dx != 0. || dy != 0. {
-            out.push(json!({"t":"k.mm","route":m.route,"dx":dx,"dy":dy}));
+        (dx != 0. || dy != 0.).then_some(Step {
+            route: m.route,
+            dx,
+            dy,
+        })
+    }
+
+    fn apply(&mut self, m: Move, out: &mut Vec<Value>) {
+        if let Some(step) = self.step(m) {
+            step.emit(out);
         }
     }
 
-    pub fn movement(&mut self, m: Move, out: &mut Vec<Value>) {
+    pub fn accept(&mut self, m: Move) -> Option<Step> {
         if m.route > self.latest_route {
             if self.early.is_none_or(|e| e.route != m.route || e.mn < m.mn) {
                 self.early = Some(m);
@@ -124,7 +163,14 @@ impl Order {
                 self.waiting = Some(m);
             }
         } else {
-            self.apply(m, out);
+            return self.step(m);
+        }
+        None
+    }
+
+    pub fn movement(&mut self, m: Move, out: &mut Vec<Value>) {
+        if let Some(step) = self.accept(m) {
+            step.emit(out);
         }
     }
 
