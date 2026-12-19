@@ -1,7 +1,7 @@
 //! The tablet slot can be restricted before an invitation. An off master
 //! switch always wins, even if the saved tablet preference is on.
 use super::*;
-use twindesk_runtime::TabletSharing;
+use twindesk_runtime::{ClipTargets, TabletSharing};
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -46,7 +46,74 @@ impl Scope {
     }
 }
 
+fn target_note(p: &Preferences, extra: Option<&View>) -> &'static str {
+    let targets = p.clip_targets.unwrap_or_default();
+    if extra
+        .is_some_and(|v| v.tablet && v.peer.is_some() && v.settings.clip_targets != p.clip_targets)
+    {
+        "正在更新平板设置，请稍后再复制。"
+    } else if targets == ClipTargets::Paused {
+        "已暂停自动发送。接收、手动发送和文件传输不受影响。"
+    } else if !p.clipboard || !p.send_clip {
+        "自动发送已关闭。请先在「剪贴板」中开启共享本机剪贴板。"
+    } else if targets.includes(true) && (!p.multi_device || !p.tablet_sharing.send_clip) {
+        "平板发送受限，请检查「多设备连接」和「平板共享范围」。"
+    } else if targets == ClipTargets::Tablet && !extra.is_some_and(|v| v.tablet && v.peer.is_some())
+    {
+        "平板未连接，复制的内容不会改发给主设备。"
+    } else {
+        "按原有权限自动发送，切换目标后请重新复制。文件剪贴板仅支持主设备。"
+    }
+}
+
 impl Desktop {
+    pub(in crate::view) fn clip_targets(
+        &self,
+        dark: bool,
+        extra: Option<&View>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let state = &self.state;
+        let layout = Layout::read(state, extra);
+        let binding = state.tablet_paired.as_ref().map(|p| p.binding);
+        let blocked = self.saving
+            || !can_arrange(state, extra)
+            || state.presentation_until.is_some()
+            || extra.is_some_and(|e| e.tablet && e.peer.is_none());
+        let mut choices = segments(dark).flex_wrap();
+        for (target, label) in [
+            (ClipTargets::Both, "主设备和平板"),
+            (ClipTargets::Primary, "仅主设备"),
+            (ClipTargets::Tablet, "仅平板"),
+            (ClipTargets::Paused, "暂停发送"),
+        ] {
+            let selected = state.settings.clip_targets.unwrap_or_default() == target;
+            let channel = self.file_peer.as_ref().map(|r| r.updates.clone());
+            choices = choices.child(
+                segment(("clip-target", target as usize), label, selected, dark)
+                    .disabled(blocked || selected)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let live = app.runtime.snapshot();
+                        let current = app.file_peer.as_ref().map(|w| &w.updates);
+                        if live.presentation_until.is_some()
+                            || live.tablet_paired.as_ref().map(|p| p.binding) != binding
+                            || !(channel.is_none() && current.is_none()
+                                || same_worker(channel.as_ref(), current))
+                            || !app.layout_current(layout, cx)
+                        {
+                            app.message = "连接已改变，请重新操作".to_owned();
+                            cx.notify();
+                            return;
+                        }
+                        app.save(|p| p.clip_targets = Some(target), cx)
+                    })),
+            );
+        }
+        card(dark)
+            .child(row("自动发送到").flex_wrap().child(choices))
+            .child(hint(dark, target_note(&state.settings, extra)).pb(px(8.)))
+    }
+
     pub(in crate::view) fn tablet_sharing(
         &self,
         dark: bool,

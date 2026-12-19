@@ -105,6 +105,7 @@ pub(super) struct Invitation {
     session: u64,
     prefs: Arc<Preferences>,
     primary: Arc<Mutex<View>>,
+    saved: Receiver<()>,
     changed: flume::WeakSender<()>,
     discovery: flume::WeakSender<discovery::Request>,
 }
@@ -162,6 +163,7 @@ impl Runtime {
             session: v.session,
             prefs: v.settings.clone(),
             primary: self.state.clone(),
+            saved: self.tablet_settings.clone(),
             changed: self.changed.clone(),
             discovery: self.discovery.clone(),
         };
@@ -200,8 +202,8 @@ impl Invitation {
             && v.settings.multi_device
             && self.discovery.upgrade().is_some()
             && (Arc::ptr_eq(&v.settings, &self.prefs)
-                || (v.settings.files() == self.prefs.files()
-                    && v.settings.clipboard() == self.prefs.clipboard()
+                || (v.settings.base_files() == self.prefs.base_files()
+                    && v.settings.base_clipboard() == self.prefs.base_clipboard()
                     && v.settings.mouse == self.prefs.mouse
                     && v.settings.keyboard == self.prefs.keyboard
                     && v.settings.drive == self.prefs.drive
@@ -276,6 +278,7 @@ impl Invitation {
             let resume = twindesk_files::ResumeStore::default();
             enum Next {
                 Ui(Command),
+                Saved,
                 Link(link::Event),
                 Stop,
             }
@@ -285,7 +288,9 @@ impl Invitation {
                     return Ok("主连接或共享权限已改变，请重新邀请平板".into());
                 };
                 if !Arc::ptr_eq(&current, &self.prefs) {
-                    if current.tablet_sharing != self.prefs.tablet_sharing {
+                    if current.tablet_sharing != self.prefs.tablet_sharing
+                        || current.clip_targets != self.prefs.clip_targets
+                    {
                         let next = tablet_preferences(&current);
                         if let Some(worker) = &active {
                             let reset = (next.files() != prefs.files()).then(|| resume.clear());
@@ -321,6 +326,9 @@ impl Invitation {
                 }
                 let next = flume::Selector::new()
                     .recv(&commands, |r| r.map(Next::Ui).unwrap_or(Next::Stop))
+                    .recv(&self.saved, |r| {
+                        r.map(|_| Next::Saved).unwrap_or(Next::Stop)
+                    })
                     .recv(&rx, |r| r.map(Next::Link).unwrap_or(Next::Stop))
                     .wait_timeout(Duration::from_millis(150));
                 let Ok(next) = next else { continue };
@@ -328,6 +336,7 @@ impl Invitation {
                     break;
                 }
                 match next {
+                    Next::Saved => continue,
                     Next::Stop => bail!("平板连接已关闭"),
                     Next::Ui(Command::Disconnect | Command::Cancel) => break,
                     Next::Ui(Command::ResendTablet) => {
@@ -585,6 +594,30 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_groups_are_persisted_without_granting_new_permissions() {
+        let mut p: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(p.clip_targets.is_none());
+        p.file_clipboard = true;
+        p.tablet_sharing.send_clip = false;
+        for group in [
+            ClipTargets::Both,
+            ClipTargets::Primary,
+            ClipTargets::Tablet,
+            ClipTargets::Paused,
+        ] {
+            p.clip_targets = Some(group);
+            let main: Preferences =
+                serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+            assert_eq!(main.files().auto_copy, group.includes(false));
+            assert!(main.files().copy && main.files().auto_paste && main.clipboard().receive);
+            let tablet = tablet_preferences(&main);
+            assert!(!tablet.clipboard().send && !tablet.files().auto_copy);
+            assert_eq!(tablet.clipboard().targets, Some(group));
+            assert!(tablet.clipboard().receive);
+        }
+    }
+
+    #[test]
     fn tablet_limits_survive_reload_and_never_expand_desktop_permissions() {
         let mut main: Preferences = serde_json::from_str("{}").unwrap();
         main.send_clip = true;
@@ -631,6 +664,7 @@ mod tests {
         let primary = Arc::new(Mutex::new(v.clone()));
         let (discover, requests) = flume::bounded(1);
         let (changed, updates) = flume::bounded(1);
+        let (_saved, settings_rx) = flume::bounded(1);
         let mut invite = Invitation {
             usb: None,
             id: id.clone(),
@@ -639,6 +673,7 @@ mod tests {
             session: v.session,
             prefs: v.settings.clone(),
             primary: primary.clone(),
+            saved: settings_rx,
             changed: changed.downgrade(),
             discovery: discover.downgrade(),
         };
@@ -652,6 +687,12 @@ mod tests {
                 .tablet_sharing
                 .send_clip
         );
+        *primary.lock().unwrap() = v.clone();
+        Arc::make_mut(&mut primary.lock().unwrap().settings).clip_targets =
+            Some(ClipTargets::Tablet);
+        assert!(invite.current_settings(true).is_some());
+        Arc::make_mut(&mut primary.lock().unwrap().settings).send_clip = false;
+        assert!(invite.current_settings(true).is_none());
         *primary.lock().unwrap() = v.clone();
         for revoke in [
             (|v: &mut View| v.session += 1) as fn(&mut View),

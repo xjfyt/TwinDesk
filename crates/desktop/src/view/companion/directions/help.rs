@@ -94,6 +94,22 @@ pub(super) fn guide(
 ) -> Option<Guide> {
     use Feature::*;
     let p = &v.settings;
+    if status == Off
+        && out
+        && matches!(feature, Clipboard)
+        && p.clipboard
+        && p.send_clip
+        && !p
+            .clip_targets
+            .unwrap_or_default()
+            .includes(matches!(role,Role::Extra(peer) if peer.tablet))
+    {
+        return Some((
+            Page::Devices,
+            "剪贴板发送目标",
+            "在「剪贴板发送目标」中选中这台设备。",
+        ));
+    }
     if status == Off && matches!(role,Role::Extra(peer) if peer.tablet) {
         let master = match feature {
             Clipboard => p.clipboard && if out { p.send_clip } else { p.receive_clip },

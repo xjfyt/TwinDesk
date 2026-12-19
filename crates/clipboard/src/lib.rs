@@ -7,8 +7,34 @@ pub mod recent;
 #[cfg(any(target_os = "macos", windows))]
 pub mod sealed;
 
+/// Restrict automatic publication of local copies without altering either
+/// peer's consent or the explicit "send to recent" command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Targets {
+    #[default]
+    Both,
+    Primary,
+    Tablet,
+    Paused,
+}
+
+impl Targets {
+    pub fn includes(self, tablet: bool) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Primary => !tablet,
+            Self::Tablet => tablet,
+            Self::Paused => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    /// None retains the original first-switch behavior. After the user
+    /// selects a group, never offer the pre-session clipboard to any peer.
+    pub targets: Option<Targets>,
     pub enabled: bool,
     pub send: bool,
     pub receive: bool,

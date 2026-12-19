@@ -23,6 +23,7 @@ fn blocked_file_directions(state: &twindesk_runtime::View) -> (bool, bool) {
     }
     let peer = &state.recent;
     let send = p.send_clip
+        && p.clip_targets.unwrap_or_default().includes(false)
         && p.send_files
         && state.presentation_until.is_none()
         && peer.peer_accepts.is_some()
@@ -55,6 +56,8 @@ fn file_copy_hints(state: &twindesk_runtime::View) -> [&'static str; 2] {
     let (blocked_send, blocked_receive) = blocked_file_directions(state);
     let send = if !p.send_clip || !p.send_files {
         "本机发送需开启「共享本机剪贴板」和「发送文件」。"
+    } else if !p.clip_targets.unwrap_or_default().includes(false) {
+        "文件剪贴板仅支持主设备，请检查「剪贴板发送目标」。"
     } else if state.presentation_until.is_some() {
         "演示期间暂停自动发送文件。"
     } else if blocked_send {
@@ -952,7 +955,11 @@ impl Desktop {
         } else {
             &self.state.clipboard
         };
-        let peer_note = if p.clipboard && p.send_clip && self.state.peer.is_some() {
+        let peer_note = if p.clipboard
+            && p.send_clip
+            && p.clip_targets.unwrap_or_default().includes(false)
+            && self.state.peer.is_some()
+        {
             match self.state.recent.peer_accepts {
                 None => Some("等待对方确认剪贴板接收设置。"),
                 Some(false) => Some("对方未开启剪贴板接收。请在对方设备开启接收。"),
@@ -1053,6 +1060,13 @@ impl Desktop {
                 el.child(note(i18n::label(status.to_owned()), !p.clipboard))
             })
             .child(directions)
+            .when(p.multi_device || p.clip_targets.is_some(), |el| {
+                let extra = self.file_peer.as_ref().map(|w| w.snapshot());
+                el.child(titled(
+                    "剪贴板发送目标",
+                    self.clip_targets(dark, extra.as_ref(), cx),
+                ))
+            })
             .when_some(
                 file_warning
                     .or(peer_note)

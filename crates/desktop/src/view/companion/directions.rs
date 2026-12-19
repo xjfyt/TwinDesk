@@ -114,7 +114,10 @@ fn clipboard(peer: &View) -> Pair {
     // Tablet preferences belong to the invited session. Never borrow the
     // primary computer's policy, presentation state or receive directions.
     let p = &peer.settings;
-    let send = if !p.clipboard || !p.send_clip {
+    let send = if !p.clipboard
+        || !p.send_clip
+        || !p.clip_targets.unwrap_or_default().includes(peer.tablet)
+    {
         Off
     } else if peer.recent.peer_accepts == Some(false) {
         Declined
@@ -506,6 +509,36 @@ mod tests {
         assert_eq!(clipboard(&tablet), [Declined, Allowed]);
         Arc::make_mut(&mut tablet.settings).receive_clip = false;
         assert_eq!(clipboard(&tablet), [Declined, Off]);
+    }
+
+    #[test]
+    fn routing_is_reflected_in_both_rows_and_the_correct_help_section() {
+        use twindesk_runtime::ClipTargets;
+        let mut main = connected();
+        let mut tablet = connected();
+        tablet.tablet = true;
+        for target in [
+            ClipTargets::Both,
+            ClipTargets::Primary,
+            ClipTargets::Tablet,
+            ClipTargets::Paused,
+        ] {
+            Arc::make_mut(&mut main.settings).clip_targets = Some(target);
+            Arc::make_mut(&mut tablet.settings).clip_targets = Some(target);
+            for (peer, role) in [(&main, Role::Primary), (&tablet, Role::Extra(&tablet))] {
+                let [out, incoming] = clipboard(peer);
+                assert_eq!(incoming, Allowed);
+                if target.includes(peer.tablet) {
+                    assert_eq!(out, Waiting);
+                } else {
+                    assert_eq!(out, Off);
+                    assert!(matches!(
+                        guide(&main, role, Feature::Clipboard, true, out),
+                        Some((Page::Devices, "剪贴板发送目标", _))
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

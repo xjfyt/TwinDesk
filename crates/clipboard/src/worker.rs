@@ -334,16 +334,25 @@ impl Session {
     fn presentation(&mut self, on: bool, sequence: Option<u64>) {
         if self.presenting != on {
             self.presenting = on;
-            self.policy_due |= self.settings.enabled && self.settings.send && self.settings.files;
+            self.policy_due |= self.settings.enabled && self.auto_send() && self.settings.files;
             REQUIRE_FRESH_COPY.store(true, Ordering::Relaxed);
             self.reanchor(sequence, true);
         }
     }
 
+    fn auto_send(&self) -> bool {
+        self.settings.send
+            && self
+                .settings
+                .targets
+                .unwrap_or_default()
+                .includes(self.tablet)
+    }
+
     fn can_schedule(&self) -> bool {
         !self.presenting
             && self.settings.enabled
-            && self.settings.send
+            && self.auto_send()
             && self.peer_accepts != Some(false)
     }
 
@@ -404,7 +413,9 @@ impl Session {
             settings
         };
         let old = &self.settings;
-        self.policy_due |= old.enabled != settings.enabled
+        let rerouted = old.targets != settings.targets;
+        self.policy_due |= rerouted
+            || old.enabled != settings.enabled
             || old.receive != settings.receive
             || old.recent.receive_queue != settings.recent.receive_queue
             || old.recent.recording() != settings.recent.recording()
@@ -418,13 +429,14 @@ impl Session {
         // watch() already tracks the current sequence in switch mode. Keep
         // its stamp and any in-flight switch when instant mode is selected.
         let resumed = settings.enabled && settings.send && (!old.enabled || !old.send);
-        if policy_changed
+        if rerouted
+            || policy_changed
             || resumed
             || (settings.enabled && (!old.enabled || (!old.send && !old.receive)))
         {
             self.reanchor(
                 platform::sequence(),
-                exclusions_changed || resumed || !settings.recent.skip_apps.is_empty(),
+                rerouted || exclusions_changed || resumed || !settings.recent.skip_apps.is_empty(),
             );
         }
         if !settings.recent.recording()
@@ -441,7 +453,7 @@ impl Session {
     }
 
     fn watching(&self) -> bool {
-        self.settings.enabled && (self.settings.send || self.settings.receive)
+        self.settings.enabled && (self.auto_send() || self.settings.receive)
     }
 
     fn watch(&mut self) {
@@ -467,7 +479,7 @@ impl Session {
             self.local.stamp = stamp;
             self.changed_due = true;
         }
-        if self.presenting || !self.settings.send {
+        if self.presenting || !self.auto_send() {
             self.local.offered = true;
             return;
         }
@@ -492,9 +504,9 @@ impl Session {
     }
 
     fn switch(&mut self) {
-        // Switching to the tablet cannot grant access to a copy made
-        // before this session, even on the very first local switch.
-        if self.tablet && self.local.stamp.is_none() {
+        // A new tablet session or explicit routing choice requires a fresh
+        // copy, even if the clipboard sequence was unavailable at startup.
+        if (self.tablet || self.settings.targets.is_some()) && self.local.stamp.is_none() {
             return;
         }
         if self.can_schedule() && !self.local.offered {
@@ -531,7 +543,9 @@ impl Session {
         let read = platform::read(
             pictures,
             self.settings.files && self.peer_files && self.local.files_allowed,
-            trigger == Trigger::Switch && !self.tablet,
+            // Keep the legacy macOS Universal Clipboard text exception
+            // only for ungrouped primary sessions.
+            trigger == Trigger::Switch && !self.tablet && self.settings.targets.is_none(),
             expected,
             &self.settings.recent,
         );
@@ -1007,7 +1021,14 @@ impl Session {
     }
 
     fn command(&mut self, command: Command) -> ClipResult<()> {
-        if self.tablet && !matches!(command, Command::Switch | Command::Wire(_)) {
+        // Settings come from the local supervisor. configure() applies the
+        // tablet-only caps again before accepting a live restriction.
+        if self.tablet
+            && !matches!(
+                command,
+                Command::Switch | Command::Wire(_) | Command::Settings(_)
+            )
+        {
             return Ok(());
         }
         match command {
@@ -1125,7 +1146,7 @@ impl Session {
             let policy = json!({
                 "t": "clip.policy", "accept": accept, "images": accept && self.settings.pictures,
                 "files": accept && self.settings.receive_files,
-                "sendFiles": !self.presenting && self.settings.enabled && self.settings.send && self.settings.files,
+                "sendFiles": !self.presenting && self.settings.enabled && self.auto_send() && self.settings.files,
                 "queue": queue, "queueHistoryOnly": queue, "imageFlow": u8::from(!self.tablet)
             });
             if self.tx.try_send(policy).is_err() {
@@ -1367,8 +1388,9 @@ pub(super) fn run(
         Peer::Tablet => (true, PathBuf::new()),
     };
     let mut local = Local::baseline();
-    local.offered =
-        !settings.recent.skip_apps.is_empty() || REQUIRE_FRESH_COPY.load(Ordering::Relaxed);
+    local.offered = settings.targets.is_some()
+        || !settings.recent.skip_apps.is_empty()
+        || REQUIRE_FRESH_COPY.load(Ordering::Relaxed);
     Session {
         tablet,
         flow: ImageControl::default(),
@@ -1441,6 +1463,7 @@ mod tests {
             flow: ImageControl::default(),
             presenting: false,
             settings: Settings {
+                targets: None,
                 enabled: true,
                 send: true,
                 receive: true,
@@ -1587,6 +1610,70 @@ mod tests {
         assert!(session.local.trigger.is_none());
         session.switch();
         assert!(session.local.trigger == Some(Trigger::Switch));
+    }
+
+    #[test]
+    fn live_targets_cancel_pending_payloads_and_never_replay_the_baseline() {
+        use crate::Targets;
+        for tablet in [false, true] {
+            for targets in [
+                Targets::Both,
+                Targets::Primary,
+                Targets::Tablet,
+                Targets::Paused,
+            ] {
+                let (mut session, _cmd, network) = session_with_pending_offer();
+                session.tablet = tablet;
+                session.request_due = false;
+                let mut settings = session.settings.clone();
+                settings.files = true;
+                settings.receive_files = true;
+                settings.targets = Some(targets);
+                session.command(Command::Settings(settings)).unwrap();
+                assert!(session.outgoing.is_none() && session.receives());
+                session.switch();
+                assert!(session.local.trigger.is_none());
+                session.pump();
+                let policy = network.try_recv().unwrap();
+                let selected = targets.includes(tablet);
+                assert_eq!(policy["sendFiles"], !tablet && selected);
+                assert_eq!(policy["files"], !tablet);
+                assert_eq!(policy["accept"], true);
+                session.observe(None);
+                session.observe(Some(3));
+                session.switch();
+                assert!(session.local.trigger.is_none());
+                session.observe(Some(4));
+                assert_eq!(session.local.trigger == Some(Trigger::Change), selected);
+                session.switch();
+                session.wire(json!({"t":"clip.request"})).unwrap();
+                assert_eq!(session.local.trigger.is_some(), selected);
+                assert!(network.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn tablet_revocation_reaches_the_worker_through_the_command_queue() {
+        let (mut session, cmd, network) = session_with_pending_offer();
+        session.tablet = true;
+        let mut settings = session.settings.clone();
+        settings.send = false;
+        settings.receive = false;
+        settings.recent.receive_queue = true;
+        settings.files = true;
+        cmd.try_send(Command::Settings(settings)).unwrap();
+        session.pump();
+        assert!(network.is_empty());
+        session
+            .command(session.commands.try_recv().unwrap())
+            .unwrap();
+        assert!(!session.watching());
+        assert!(session.outgoing.is_none());
+        assert!(!session.settings.files && !session.settings.recent.receive_queue);
+        session.pump();
+        assert_eq!(network.try_recv().unwrap()["accept"], false);
+        assert!(network.is_empty());
     }
 
     #[test]

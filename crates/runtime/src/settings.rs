@@ -57,6 +57,8 @@ pub struct Preferences {
     pub direct_only: bool,
     pub multi_device: bool,
     pub tablet_sharing: TabletSharing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_targets: Option<crate::ClipTargets>,
     pub device: crate::device::Settings,
     pub folders: crate::folders::Settings,
     pub recent: crate::recent::Settings,
@@ -133,6 +135,7 @@ impl Default for Preferences {
             direct_only: false,
             multi_device: true,
             tablet_sharing: Default::default(),
+            clip_targets: None,
             device: Default::default(),
             folders: Default::default(),
             recent: Default::default(),
@@ -301,6 +304,15 @@ impl Preferences {
     }
     pub(crate) fn clipboard(&self) -> twindesk_clipboard::Settings {
         twindesk_clipboard::Settings {
+            targets: self.clip_targets,
+            ..self.base_clipboard()
+        }
+    }
+    // The invitation pins master permissions. The target filter may
+    // change live, even when the underlying permission is currently off.
+    pub(crate) fn base_clipboard(&self) -> twindesk_clipboard::Settings {
+        twindesk_clipboard::Settings {
+            targets: None,
             recent: self.recent.clone(),
             enabled: self.clipboard,
             send: self.send_clip,
@@ -327,6 +339,11 @@ impl Preferences {
         self.folders = Default::default();
     }
     pub(crate) fn files(&self) -> twindesk_files::Settings {
+        let mut settings = self.base_files();
+        settings.auto_copy &= self.clip_targets.unwrap_or_default().includes(false);
+        settings
+    }
+    pub(crate) fn base_files(&self) -> twindesk_files::Settings {
         twindesk_files::Settings {
             send: self.send_files,
             receive: self.receive_files,

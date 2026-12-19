@@ -754,6 +754,9 @@ impl Desktop {
                 ),
             ));
             sections.push(("多设备连接", toggle));
+            if self.page == Page::Devices {
+                sections.push(("剪贴板发送目标", self.clip_targets(dark, extra, cx)));
+            }
             if state.settings.multi_device || busy {
                 let mobile = if tablet {
                     let panel = self.companion(dark, cx);

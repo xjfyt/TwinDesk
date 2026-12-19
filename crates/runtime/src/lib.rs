@@ -27,6 +27,7 @@ pub use history::{History, Progress, Transfer, size as transfer_size};
 #[cfg(windows)]
 pub use machine::run_machine;
 pub use settings::{Preferences, RETURN_KEYS, TabletSharing};
+pub use twindesk_clipboard::Targets as ClipTargets;
 #[cfg(any(target_os = "macos", windows))]
 pub use twindesk_clipboard::publish_files;
 pub use twindesk_clipboard::recent;
@@ -493,6 +494,7 @@ pub struct Runtime {
     commands: Option<Sender<Command>>,
     changed: flume::WeakSender<()>,
     discovery: flume::WeakSender<discovery::Request>,
+    tablet_settings: Receiver<()>,
     pub updates: Receiver<()>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -514,6 +516,7 @@ impl Runtime {
         let (commands, rx) = flume::bounded(32);
         let (changed, updates) = flume::bounded(1);
         let (history_dirty, dirty) = flume::bounded(1);
+        let (saved, tablet_settings) = flume::bounded(1);
         let state = Arc::new(Mutex::new(View {
             tablet: tablet.is_some(),
             tablet_usb: tablet.as_ref().is_some_and(|t| t.usb.is_some()),
@@ -529,7 +532,7 @@ impl Runtime {
         let worker = thread::spawn(move || {
             let result = match tablet {
                 Some(invite) => invite.run(rx, &bus),
-                None => supervise(rx, dirty, &bus, companion, refresh, watch),
+                None => supervise(rx, dirty, &bus, companion, refresh, watch, saved),
             };
             if let Err(e) = result {
                 bus.edit(|v| {
@@ -551,6 +554,7 @@ impl Runtime {
             discovery,
             changed,
             updates,
+            tablet_settings,
             worker: Some(worker),
         }
     }
@@ -720,6 +724,7 @@ fn supervise(
     companion: bool,
     refresh: Sender<discovery::Request>,
     watch: Receiver<discovery::Request>,
+    saved: Sender<()>,
 ) -> Result<()> {
     let (dir, _lock) = settings::profile(companion)?;
     let mut prefs = Preferences::load(&dir)?;
@@ -1212,6 +1217,11 @@ fn supervise(
                         }
                         v.warning.clear();
                         v.helper_installed = helper_installed;
+                        if v.tablet_active {
+                            // Coalesce saves. The tablet reads the current preferences
+                            // under this same lock, never an outdated queued copy.
+                            let _ = saved.try_send(());
+                        }
                     });
                     if clear {
                         save_history();
