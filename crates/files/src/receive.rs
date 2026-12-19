@@ -1126,8 +1126,20 @@ impl Queue {
             && (self.files.get(id).and_then(|f| f.batch.as_deref()) == Some(key)
                 || self.batches.get(key).and_then(|b| b.last_id.as_deref()) == Some(id))
         {
-            self.stop_batch(key, Stop::Peer, output);
-            output.status("对方已取消发送");
+            // The sender timed out after dispatching file.end. It will not
+            // replay this file. Preserve nonempty directories for the tail
+            // only if this ordinary batch is already between offers.
+            if m["pause"] == true
+                && self.batches.get(key).is_some_and(|b| {
+                    b.resumable && b.grant.is_none() && b.indices.len() == b.finished
+                })
+            {
+                self.stop_batch(key, Stop::Pause, output);
+                output.status("对方已暂停发送");
+            } else {
+                self.stop_batch(key, Stop::Peer, output);
+                output.status("对方已取消发送");
+            }
             return;
         }
         if !self.files.contains_key(id) {
@@ -1189,7 +1201,14 @@ impl Queue {
         let idle = self.activity.is_some_and(|at| at.elapsed() >= IDLE);
         let mut batches = HashSet::new();
         for (key, b) in &self.batches {
-            if b.indices.len() == b.finished && b.last_step.elapsed() >= IDLE {
+            // Leave time for an ordinary sender's matching stop/pause at
+            // IDLE before retiring a batch that lost its last file.done.
+            let deadline = if b.resumable {
+                IDLE + Duration::from_secs(15)
+            } else {
+                IDLE
+            };
+            if b.indices.len() == b.finished && b.last_step.elapsed() >= deadline {
                 batches.insert(key.clone());
             }
         }
@@ -1346,6 +1365,53 @@ mod tests {
             q.cancel(&mut output);
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn stop_after_lost_ack_keeps_completed_folder_for_the_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            directory: dir.path().to_owned(),
+            receive: true,
+            send: false,
+            copy: false,
+            paste: false,
+            auto_copy: false,
+            auto_paste: false,
+        };
+        let mut q = Queue::default();
+        let mut out = Output::new(flume::bounded(16).0);
+        let mut clip = paste::Clipboard::default();
+        for (id, count) in [("a", 2), ("b", 1)] {
+            let mut offer = json!({"t":"file.offer","id":id,"batch":id,
+                "name":id,"rel":format!("folder/{id}"),"size":0,
+                "drop":"send","count":count,"resumeId":Uuid::new_v4().to_string()});
+            if id == "b" {
+                offer["cont"] = json!("a");
+            }
+            q.offer(&offer, &settings, &mut clip, &mut out);
+            assert_eq!(out.wire.pop_front().unwrap()["t"], "file.accept");
+            q.data(
+                json!({"t":"file.end","id":id,
+                "sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}),
+                &mut out,
+            );
+            assert_eq!(out.wire.pop_front().unwrap()["ok"], true);
+            if id == "a" {
+                q.batches.get_mut("a").unwrap().last_step = Instant::now() - IDLE;
+                q.expire(&mut out);
+                assert!(out.wire.is_empty());
+                q.abort(
+                    &json!({"t":"file.cancel","id":"a","batch":"a","stop":true,"pause":true}),
+                    &mut out,
+                );
+                assert_eq!(q.kept.len(), 1);
+            }
+        }
+        assert!(q.kept.is_empty());
+        assert!(dir.path().join("folder/a").is_file());
+        assert!(dir.path().join("folder/b").is_file());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

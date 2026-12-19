@@ -289,6 +289,10 @@ pub(super) struct Retry {
     paused: bool,
     // A lost acknowledgement is not permission to create a second copy.
     prefix_required: bool,
+    // A stop may cross the timeout while the user is reviewing the queue.
+    // The identifiers are scoped to this session and the pending retry only.
+    #[serde(skip)]
+    timed_out: Option<(String, String)>,
     // Only the head can have an in-flight offer. Other entries are frozen
     // selections, never clipboard grants or paths to re-enumerate later.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -305,9 +309,22 @@ impl Retry {
             start: 0,
             paused: false,
             prefix_required: false,
+            timed_out: None,
             queued: Vec::new(),
             at: None,
         }
+    }
+
+    fn stopped_after_timeout(&self, m: &Value) -> bool {
+        self.timed_out
+            .as_ref()
+            .is_some_and(|(batch, id)| match m["t"].as_str() {
+                Some("files.done") => m["batch"] == *batch && m["ok"] == false,
+                Some("file.cancel") => {
+                    m["id"] == *id && m.get("batch").is_none_or(|v| *v == *batch)
+                }
+                _ => false,
+            })
     }
 
     pub(super) fn drop_last(&mut self) -> bool {
@@ -477,7 +494,10 @@ impl Batch {
             Work::Paste(id, ..) => ("paste", id.clone(), None),
         };
         let retry = match &work {
-            Work::Resume(retry) => Some(retry.clone()),
+            Work::Resume(retry) => Some(Retry {
+                timed_out: None,
+                ..retry.clone()
+            }),
             Work::Planned(plan, at) => Some(Retry {
                 at: *at,
                 ..Retry::new(plan.clone(), id.clone())
@@ -733,6 +753,7 @@ impl Queue {
     }
 
     pub fn retry(&mut self, mut retry: Retry, output: &Output) {
+        retry.timed_out = None;
         let batches = retry.queued.len() + 1;
         self.pending.extend(
             std::mem::take(&mut retry.queued)
@@ -956,9 +977,18 @@ impl Queue {
             .then_some(&b.updates)
     }
 
+    fn stopped_retry(&self, message: &Value) -> Option<usize> {
+        // A paused head can sit behind one waiting clipboard grant.
+        self.pending
+            .iter()
+            .take(2)
+            .position(|work| matches!(work, Work::Resume(r) if r.stopped_after_timeout(message)))
+    }
+
     pub fn owns(&self, message: &Value) -> bool {
         self.current.as_ref().is_some_and(|b| b.owns(message))
             || self.held.as_ref().is_some_and(|b| b.owns(message))
+            || self.stopped_retry(message).is_some()
     }
 
     pub fn update(&mut self, result: Result<Update, flume::RecvError>, output: &mut Output) {
@@ -1050,6 +1080,11 @@ impl Queue {
     }
 
     pub fn answer(&mut self, message: &Value, output: &mut Output) {
+        if let Some(index) = self.stopped_retry(message) {
+            self.pending.remove(index);
+            output.status("对方已停止接收此批文件");
+            return;
+        }
         if message["t"] == "files.done" && message["ok"] == false {
             self.pending
                 .retain(|w| !matches!(w, Work::Paste(id, ..) if message["batch"] == *id));
@@ -1325,12 +1360,15 @@ impl Queue {
                 "pause":true, "stalled":true, "resumeId":file.source().resume_id.to_string()
             }));
         }
-        let mut retry = batch.retry.take().unwrap();
+        self.park_retry(batch.retry.take().unwrap());
+        output.status("文件传输停滞，已暂停发送。检查连接后点「继续发送」");
+    }
+
+    fn park_retry(&mut self, mut retry: Retry) {
         retry.at.get_or_insert_with(Instant::now);
         self.paused = true;
         let first = usize::from(matches!(self.pending.front(), Some(Work::Paste(..))));
         self.pending.insert(first, Work::Resume(retry));
-        output.status("文件传输停滞，已暂停发送。检查连接后点「继续发送」");
     }
 
     pub fn expire(&mut self, output: &mut Output) {
@@ -1404,6 +1442,27 @@ impl Queue {
         }
         if b.kind == "send" && matches!(b.phase, Phase::Offered | Phase::Streaming) {
             self.pause_stalled(output, true);
+            return;
+        }
+        // file.end left our queue. The receiver may already have saved it.
+        // Never send it twice or report success. Preserve only the unoffered
+        // suffix of this exact selection, requiring explicit local resume.
+        if b.kind == "send"
+            && b.phase == Phase::Confirming
+            && let Some(file) = &b.file
+            && file.index + 1 < file.count
+        {
+            let mut retry = b.retry.take().unwrap();
+            retry.start = file.position() + 1;
+            retry.prefix_required = false;
+            retry.timed_out = Some((b.id.clone(), file.id.clone()));
+            output.push(
+                json!({"t":"file.cancel","id":file.id,"batch":b.id,"stop":true,"pause":true}),
+            );
+            self.current = None;
+            self.ordinary_due = 0;
+            self.park_retry(retry);
+            output.status("等待保存确认超时，请检查接收端。继续时将跳过该文件，发送剩余项目");
             return;
         }
         if b.phase == Phase::Pasting {
@@ -1666,6 +1725,89 @@ mod tests {
         next.expire(&mut output);
         assert_eq!(next.state(), (false, false));
         assert!(next.checkpoint(&output).is_none());
+    }
+
+    #[test]
+    fn lost_save_ack_freezes_only_unoffered_files_for_manual_continue() {
+        for reconnect in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().join("dir");
+            fs::create_dir(&folder).unwrap();
+            for name in ["a", "b", "c"] {
+                fs::write(folder.join(name), b"abc").unwrap();
+            }
+            let (events, rx) = flume::bounded(32);
+            let mut out = Output::new(events);
+            let mut q = Queue::default();
+            q.enqueue(vec![folder.clone()], &out);
+            let offer = read_one(&mut q, &mut out);
+            q.answer(&json!({"t":"file.accept","id":offer["id"]}), &mut out);
+            assert_eq!(read_one(&mut q, &mut out)["t"], "file.chunk");
+            assert_eq!(read_one(&mut q, &mut out)["t"], "file.end");
+            fs::write(folder.join("late"), b"never selected").unwrap();
+            q.current.as_mut().unwrap().touched = Instant::now() - IDLE;
+            q.expire(&mut out);
+            assert_eq!(q.state(), (true, true));
+            let pause = out.wire.pop_front().unwrap();
+            assert_eq!(pause["stop"], true);
+            assert_eq!(pause["pause"], true);
+            assert_eq!(pause["id"], offer["id"]);
+            assert!(q.source(&mut out).is_none());
+            assert!(
+                !rx.drain()
+                    .any(|e| matches!(e, crate::Event::Completed { .. }))
+            );
+            if reconnect {
+                let saved = q.checkpoint(&out).unwrap();
+                assert!(saved.paused);
+                assert_eq!(saved.start, 1);
+                q = Queue::default();
+                q.retry(saved, &out);
+                assert!(q.source(&mut out).is_none());
+            }
+            q.pause(false, &mut out);
+            let next = read_one(&mut q, &mut out);
+            assert_eq!(next["cont"], offer["batch"]);
+            assert_ne!(next["batch"], offer["batch"]);
+            assert_ne!(next["id"], offer["id"]);
+            assert_ne!(next["name"], offer["name"]);
+            assert_ne!(next["name"], "late");
+            assert_eq!(next["count"], 2);
+            assert_eq!(next["index"], 0);
+            assert_eq!(next["bytes"], 6);
+            q.cancel(&mut out);
+            assert!(q.checkpoint(&out).is_none());
+        }
+    }
+
+    #[test]
+    fn matching_late_batch_stop_revokes_the_queued_suffix() {
+        for batch in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            fs::write(dir.join("a"), b"").unwrap();
+            fs::write(dir.join("b"), b"").unwrap();
+            let mut out = Output::new(flume::bounded(16).0);
+            let mut q = Queue::default();
+            q.enqueue(vec![dir.to_owned()], &out);
+            let offer = read_one(&mut q, &mut out);
+            q.answer(&json!({"t":"file.accept","id":offer["id"]}), &mut out);
+            assert_eq!(read_one(&mut q, &mut out)["t"], "file.end");
+            q.current.as_mut().unwrap().touched = Instant::now() - IDLE;
+            q.expire(&mut out);
+            let mut stop = if batch {
+                json!({"t":"files.done","batch":"wrong","ok":false})
+            } else {
+                json!({"t":"file.cancel","batch":"wrong","id":offer["id"]})
+            };
+            q.answer(&stop, &mut out);
+            assert_eq!(q.state(), (true, true));
+            stop["batch"] = offer["batch"].clone();
+            assert!(q.owns(&stop));
+            q.answer(&stop, &mut out);
+            assert_eq!(q.state(), (false, false));
+            assert!(q.checkpoint(&out).is_none());
+        }
     }
 
     #[test]
