@@ -12,7 +12,7 @@ mod browser;
 mod handoff;
 mod native;
 mod notifications;
-mod system;
+pub(crate) mod system;
 pub use browser::{BROWSERS, Browser, video_at};
 pub use handoff::{Handoff, Link, web_link};
 pub use notifications::Notice;

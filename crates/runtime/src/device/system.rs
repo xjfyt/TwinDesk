@@ -28,7 +28,7 @@ pub(super) fn output(path: &str, args: &[&str]) -> Option<String> {
     query(cmd, Duration::from_secs(2))
 }
 
-pub(super) fn query(mut cmd: std::process::Command, timeout: Duration) -> Option<String> {
+pub(crate) fn query(mut cmd: std::process::Command, timeout: Duration) -> Option<String> {
     use std::{io::Read, process::Stdio};
     #[cfg(windows)]
     {
