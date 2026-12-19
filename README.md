@@ -3,7 +3,7 @@
 > **对应代码** — `crates/desktop/`、`crates/runtime/`、`scripts/build-helper.*`、`scripts/package-windows.ps1`、`scripts/package-linux.sh`、`.github/workflows/mobile.yml`
 >
 > **维护提示** — 派生来源、默认共享行为、平台范围、构建入口或交付状态变化时更新本文
-> **最后验证** — 2026-12-19（0.1.2 本机检查与移动协议核对，跨机实测待完成）
+> **最后验证** — 2026-12-19（0.1.2 桌面与移动端发布包及校验清单已核对，跨机实测待完成）
 
 本项目是开源项目 [TwinDesk](https://github.com/InukaAsith/TwinDesk.git) 的 Rust 重写与衍生版本：上游版本 3.3.5，固定提交 `3f1671592f6dd94fff7ad9b9904aca481a447766`，本项目与其派生的上游部分均按 GNU GPL v3 授权，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
@@ -21,7 +21,7 @@
 ### 1、键鼠与跨屏协作
 
 - [USB 串口直连](docs/04-modules/02-link.md)支持 USB 2.0 双端串口桥接线和已配置的 Linux USB 串口设备模式。两端都是主机时，普通被动线不能建立串口。原生 USB CDC 可跳过模拟串口限速。
-- [有线直连](docs/04-modules/02-link.md)适用于两端系统已通过 USB4、雷雳或网线建立网络并取得 `169.254.x.x` 地址的场景。可在「连接」页限定主会话的连接路径，无需 Wi-Fi 或路由器。0.1.0 可手动按地址连接。
+- [有线直连](docs/04-modules/02-link.md)适用于两端系统已通过 USB4、雷雳或网线建立网络并取得 `169.254.x.x` 地址的场景。可在「连接」页限定主会话的连接路径，无需 Wi-Fi 或路由器。0.1.2 修复 Windows 链路本地地址识别和 Mac 多网卡选路。
 - 同一局域网配对后共用一套键鼠，指针移到屏幕边缘即切换控制；支持多屏布局与偏移、边缘阻力与停留时间、边角预留、按住修饰键切换，以及全屏或指定应用下不切屏。
 - 支持键盘跟随、Ctrl 与 Command 互换、左右修饰键分别映射、双击返回键或摇动鼠标收回控制，以及可自定义的紧急停止组合键。
 - Windows 和 macOS 普通桌面支持在键盘交还时同步本次实际切换的 Caps Lock，双方为 Windows 时还可同步 Num Lock。双方都需要支持此功能。
@@ -99,7 +99,7 @@ Windows x64 与 ARM64 安装包均内置 Full KVM 组件：
 
 ## 四、下载与安装
 
-[桌面与移动端下载](https://github.com/xjfyt/TwinDesk/releases/latest) · [首次连接](docs/02-getting-started/01-first-connection.md) · [平板协作与 USB](docs/04-modules/02-link.md)
+[0.1.2 正式版与移动端下载](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.2) · [首次连接](docs/02-getting-started/01-first-connection.md) · [平板协作与 USB](docs/04-modules/02-link.md)
 
 [![桌面构建](https://github.com/xjfyt/TwinDesk/actions/workflows/desktop.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk/actions/workflows/desktop.yml)
 
