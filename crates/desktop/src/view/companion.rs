@@ -5,9 +5,13 @@ use gpui_kit::component::input::Input;
 use twindesk_runtime::{Bluetooth, Runtime, View};
 
 mod directions;
+mod limits;
+mod restore;
+use restore::Restore;
 pub(super) mod targets;
 mod topology;
 use targets::{Position, same_worker, selection_blocker, side_label};
+pub(super) use topology::split_hint;
 
 fn tablet_hint(peer: &View) -> &'static str {
     match peer.tablet_reason.as_str() {
@@ -91,9 +95,7 @@ fn can_arrange(v: &View, peer: Option<&View>) -> bool {
 }
 
 fn edge_blocker(state: &View) -> Option<&'static str> {
-    if state.settings.side == state.settings.companion_side {
-        Some("两台设备方位相同，分开后可设置触边。")
-    } else if state.via_service {
+    if state.via_service {
         Some("额外触边需要普通桌面助手。")
     } else if state.controls.bluetooth != Bluetooth::Off {
         Some("请先关闭蓝牙键鼠。")
@@ -291,6 +293,15 @@ impl Desktop {
                     })),
             )
         })
+        .when(!same, |row| {
+            row.child(
+                button("layout-share-edge", "同侧分区")
+                    .disabled(self.saving)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.edit_layout(layout, |p| p.companion_side = p.side, cx)
+                    })),
+            )
+        })
         .when(opposite(p.side) != p.companion_side, |row| {
             row.child(
                 button("layout-separate", "移到对面")
@@ -315,7 +326,11 @@ impl Desktop {
             .child(actions)
             .child(hint(
                 dark,
-                "方位以本机为中心。选择另一台设备所在的方位会交换位置。",
+                if same {
+                    "启用触边后两台设备共用一条边。需要快速穿屏时，请移到对面。"
+                } else {
+                    "方位以本机为中心。选择另一台设备所在的方位会交换位置。"
+                },
             ))
     }
 
@@ -563,7 +578,7 @@ impl Desktop {
         let updates = peer.updates.clone();
         // Only a fresh, locally invited session can consume the saved choice.
         // Never re-arm on an ordinary state update after a local revocation.
-        let mut restore = self.state.settings.tablet_edge.is_some();
+        let mut restore = Restore::new(&self.state);
         let mut badge = (false, 0);
         self.file_peer = Some(peer);
         cx.spawn(async move |this, cx| {
@@ -574,34 +589,20 @@ impl Desktop {
                 let _ = updates.try_recv();
                 if this
                     .update(cx, |app, cx| {
-                        if restore
+                        if restore.is_some()
                             && let Some(slot) = &app.file_peer
                             && updates.same_channel(&slot.updates)
                         {
                             let peer = slot.snapshot();
-                            if peer.peer.is_some()
-                                && (!peer.tablet
-                                    || peer.tablet_ready
-                                    || peer.alternate_input
-                                    || app.state.edge_enabled)
-                            {
-                                restore = false;
-                                let primary = app.runtime.snapshot();
-                                if saved_tablet_matches(&primary, &peer)
-                                    && peer.tablet_ready
-                                    && !peer.alternate_input
-                                    && !primary.edge_enabled
-                                    && !primary.alternate_input
-                                    && primary.presentation_until.is_none()
-                                    && switch_blocker(&primary).is_none()
-                                    && edge_blocker(&primary).is_none()
-                                {
-                                    app.select_companion(
-                                        Layout::read(&primary, Some(&peer)),
-                                        Selection::Edge,
-                                        cx,
-                                    );
-                                }
+                            let main = app.runtime.snapshot();
+                            let saving =
+                                app.saving || app.state.save_revision != main.save_revision;
+                            if Restore::poll(&mut restore, &main, &peer, Instant::now(), saving) {
+                                app.select_companion(
+                                    Layout::read(&main, Some(&peer)),
+                                    Selection::Edge,
+                                    cx,
+                                );
                             }
                         }
                         let current = app
@@ -1181,7 +1182,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn same_side_blocks_edge_but_not_manual_selection() {
+    fn same_side_allows_edge_but_not_fast_crossing() {
         let mut state = View {
             peer: Some("workstation".into()),
             ..Default::default()
@@ -1190,7 +1191,8 @@ mod layout_tests {
         state.controls.can_take = true;
         state.controls.extra_available = true;
         assert!(switch_blocker(&state).is_none());
-        assert!(edge_blocker(&state).is_some());
+        assert!(edge_blocker(&state).is_none());
+        assert!(through_blocker(&state).is_some());
         std::sync::Arc::make_mut(&mut state.settings).companion_side =
             opposite(state.settings.side);
         assert!(edge_blocker(&state).is_none());

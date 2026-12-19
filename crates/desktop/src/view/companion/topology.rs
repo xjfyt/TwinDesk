@@ -205,6 +205,27 @@ struct Map<'a> {
     worker: Option<&'a flume::Receiver<()>>,
 }
 
+// A shared slot describes geometry only. Its second route is live only
+// after the user arms it for this session. Saved tiles are never draggable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Split {
+    Rows,
+    Columns,
+}
+
+pub(in crate::view) fn split_hint(side: Side, enabled: bool) -> &'static str {
+    match (side, enabled) {
+        (Side::Left | Side::Right, false) => {
+            "本次连接启用触边后，上半段进入主设备，中点及以下进入额外设备。"
+        }
+        (Side::Left | Side::Right, true) => "上半段进入主设备，中点及以下进入额外设备。",
+        (Side::Top | Side::Bottom, false) => {
+            "本次连接启用触边后，左半段进入主设备，中点及右侧进入额外设备。"
+        }
+        (Side::Top | Side::Bottom, true) => "左半段进入主设备，中点及右侧进入额外设备。",
+    }
+}
+
 impl Map<'_> {
     fn tile(&self, screen: Screen, role: &'static str, name: &str) -> Div {
         let active = self.active == Some(screen);
@@ -310,15 +331,50 @@ impl Map<'_> {
             .child(hint(self.dark, "未连接").truncate().max_w_full())
     }
 
+    fn split(&self, side: Side) -> Option<Split> {
+        let p = &self.state.settings;
+        let visible = |live: bool, saved: Option<Saved<'_>>| live || !self.edit && saved.is_some();
+        if p.side != side
+            || p.companion_side != side
+            || !visible(self.state.peer.is_some(), self.saved[0])
+            || !visible(self.peer.is_some(), self.saved[1])
+        {
+            return None;
+        }
+        Some(match side {
+            Side::Left | Side::Right => Split::Rows,
+            Side::Top | Side::Bottom => Split::Columns,
+        })
+    }
+
+    fn split_hint(&self) -> Option<&'static str> {
+        self.state.peer.as_ref()?;
+        self.peer?;
+        self.split(self.state.settings.side)?;
+        Some(split_hint(
+            self.state.settings.side,
+            self.state.edge_enabled,
+        ))
+    }
+
     fn slot(&self, side: Side, cx: &Context<Desktop>) -> Div {
-        let mut items = div().v_flex().w_full().gap(px(4.));
+        let columns = self.split(side) == Some(Split::Columns);
+        let mut items = if columns {
+            div().h_flex()
+        } else {
+            div().v_flex()
+        }
+        .w_full()
+        .gap(px(4.));
+        // Keep the primary first even when it is offline and the extra is live.
         let mut occupied = false;
-        for (device, screen, role, name) in [
+        for (device, screen, role, name, saved) in [
             (
                 Position::Primary,
                 Screen::Primary,
                 "主设备",
                 self.state.peer.as_deref(),
+                self.saved[0],
             ),
             (
                 Position::Extra,
@@ -329,14 +385,21 @@ impl Map<'_> {
                     "额外电脑"
                 },
                 self.peer.and_then(|p| p.peer.as_deref()),
+                self.saved[1],
             ),
         ] {
-            let Some(name) = name.filter(|_| device.side(&self.state.settings) == side) else {
+            if device.side(&self.state.settings) != side {
+                continue;
+            }
+            let cell = |tile: Div| tile.when(columns, |el| el.flex_1());
+            let Some(name) = name else {
+                if let Some(saved) = saved.filter(|_| !self.edit) {
+                    items = items.child(cell(self.offline(saved)));
+                }
                 continue;
             };
             occupied = true;
-            let tile = self
-                .tile(screen, role, name)
+            let tile = cell(self.tile(screen, role, name))
                 .id(("devices-screen", screen as usize))
                 .when(self.edit && !self.saving, |el| {
                     el.cursor_move().hover(|s| s.opacity(0.8)).on_drag(
@@ -349,14 +412,6 @@ impl Map<'_> {
                     )
                 });
             items = items.child(tile);
-        }
-        if !self.edit {
-            let p = &self.state.settings;
-            for (position, saved) in [(p.side, self.saved[0]), (p.companion_side, self.saved[1])] {
-                if let Some(item) = saved.filter(|_| position == side) {
-                    items = items.child(self.offline(item));
-                }
-            }
         }
         if !occupied && self.edit {
             items = items.child(
@@ -376,6 +431,9 @@ impl Map<'_> {
         div()
             .flex_1()
             .min_w_0()
+            // With one spacer on each side, 1:4:1 gives two tiles the
+            // same width as a pair of single screens in the 1:1:1 row.
+            .when(columns, |el| el.flex_grow(4.))
             .child(items.id(("devices-side", side as usize)).when(
                 self.edit && !self.saving,
                 |el| {
@@ -427,6 +485,9 @@ impl Map<'_> {
                     .child(self.slot(Side::Right, cx)),
             )
             .when(show(Side::Bottom), |el| el.child(row(Side::Bottom)))
+            .when_some(self.split_hint(), |el, label| {
+                el.child(hint(self.dark, label))
+            })
             .when(!self.edit && self.saved.iter().any(Option::is_some), |el| {
                 el.child(hint(
                     self.dark,
@@ -613,6 +674,69 @@ mod tests {
             name: name.into(),
             binding: [1; 32],
             address: None,
+        }
+    }
+
+    #[test]
+    fn shared_edges_follow_their_axis_and_only_advertise_a_live_pair() {
+        use super::{Layout, Map, Split, saved_extra};
+        let mut host = View {
+            peer: Some("main".into()),
+            tablet_paired: Some(saved("tablet")),
+            ..Default::default()
+        };
+        let extra = View {
+            peer: Some("tablet".into()),
+            tablet: true,
+            ..Default::default()
+        };
+        for (side, split) in [
+            (Side::Left, Split::Rows),
+            (Side::Right, Split::Rows),
+            (Side::Top, Split::Columns),
+            (Side::Bottom, Split::Columns),
+        ] {
+            let p = Arc::make_mut(&mut host.settings);
+            p.multi_device = true;
+            p.side = side;
+            p.companion_side = side;
+            for enabled in [false, true] {
+                host.edge_enabled = enabled;
+                let mut map = Map {
+                    state: &host,
+                    peer: Some(&extra),
+                    layout: Layout::read(&host, Some(&extra)),
+                    saved: [None, None],
+                    active: None,
+                    edge: None,
+                    dark: false,
+                    edit: false,
+                    saving: false,
+                    worker: None,
+                };
+                assert_eq!(map.split(side), Some(split));
+                assert_eq!(map.split(super::opposite(side)), None);
+                let hint = map.split_hint().unwrap();
+                assert!(hint.contains(if split == Split::Rows {
+                    "上半段"
+                } else {
+                    "左半段"
+                }));
+                assert_eq!(hint.contains("启用触边后"), !enabled);
+                map.peer = None;
+                map.saved[1] = saved_extra(&host, None);
+                assert_eq!(map.split(side), Some(split));
+                assert_eq!(map.split_hint(), None);
+                map.edit = true;
+                assert_eq!(map.split(side), None);
+            }
+
+            let p = Arc::make_mut(&mut host.settings);
+            let other = super::opposite(side);
+            place(Position::Extra, p, other, true);
+            assert_eq!((p.side, p.companion_side), (side, other));
+            place(Position::Primary, p, other, true);
+            assert_eq!((p.side, p.companion_side), (other, side));
         }
     }
 

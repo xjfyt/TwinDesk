@@ -765,6 +765,9 @@ impl Desktop {
                     None => mobile,
                 };
                 sections.push(("手机与平板", mobile));
+                if self.page == Page::Devices && (tablet || !busy) {
+                    sections.push(("平板共享范围", self.tablet_sharing(dark, extra, cx)));
+                }
                 if !tablet {
                     sections.push(("额外设备", self.companion(dark, cx)));
                 }

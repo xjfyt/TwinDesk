@@ -627,6 +627,69 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "主设备未连接，额外设备的键鼠切换暂不可用。" => {
             "Connect the primary device before switching input to an extra device."
         }
+        "本次连接启用触边后，上半段进入主设备，中点及以下进入额外设备。" => {
+            "Once edge switching is enabled for this session, use the upper half for the primary device and the midpoint or below for the extra device."
+        }
+        "上半段进入主设备，中点及以下进入额外设备。" => {
+            "Use the upper half for the primary device and the midpoint or below for the extra device."
+        }
+        "本次连接启用触边后，左半段进入主设备，中点及右侧进入额外设备。" => {
+            "Once edge switching is enabled for this session, use the left half for the primary device and the midpoint or farther right for the extra device."
+        }
+        "左半段进入主设备，中点及右侧进入额外设备。" => {
+            "Use the left half for the primary device and the midpoint or farther right for the extra device."
+        }
+        "上半区" => "Upper half",
+        "下半区" => "Lower half",
+        "左半区" => "Left half",
+        "右半区" => "Right half",
+        "未声明" => "Unknown",
+        "待本机" => "Enable here",
+        "待对方" => "Await peer",
+        "未读" => "Unread",
+        "查看本次会话的未读消息。" => "View unread messages in this conversation.",
+        "请在平板的 Drop 页点「本次开启」。" => {
+            "Open Drop on the tablet and tap Enable once."
+        }
+        "请更新平板端 TwinDesk，并检查是否已开启 Drop 模块。" => {
+            "Update TwinDesk on the tablet and check that the Drop module is enabled."
+        }
+        "发送已暂停，仍在接收" => "Sending paused · Receiving",
+        "连接或传输状态已改变，请核对设备后重试。" => {
+            "The connection or transfer changed. Check the device and try again."
+        }
+        "文件夹任务进行中" => "Folder task in progress",
+        "管理设备" => "Manage devices",
+        "返回" => "Back",
+        "确认取消" => "Confirm cancel",
+        "将取消主设备上的全部文件收发、文件夹传输和拖放，并清除续传断点。" => {
+            "This cancels file and folder transfers and drag and drop with the primary device. Resume data will be cleared."
+        }
+        "将取消这台手机的全部文件收发和正在进行的导入。" => {
+            "This cancels all file transfers and imports in progress with this phone."
+        }
+        "将取消这台设备的全部文件收发，并清除续传断点。" => {
+            "This cancels file transfers with this device and clears its resume data."
+        }
+        "同侧分区" => "Split one edge",
+        "启用触边后两台设备共用一条边。需要快速穿屏时，请移到对面。" => {
+            "Enable edge switching to split one edge. Move the extra device opposite the primary one for fast crossing."
+        }
+        "在「平板共享范围」中允许这个方向。" => {
+            "Enable this direction in Tablet sharing."
+        }
+        "平板共享范围" => "Tablet sharing",
+        "向平板发送剪贴板" => "Send clipboard to tablet",
+        "接收平板剪贴板" => "Receive clipboard from tablet",
+        "允许平板同步图片" => "Include clipboard images",
+        "向平板发送文件" => "Send files to tablet",
+        "接收平板文件" => "Receive files from tablet",
+        "只限制平板协作，重连后保留。电脑之间的共享不变，灰色项目需先开启对应的共享设置。" => {
+            "These limits apply only to tablet sessions and persist after reconnecting. Enable the corresponding sharing settings to use unavailable options."
+        }
+        "关闭文件方向会取消平板在该方向上进行中的传输。" => {
+            "Turning off a file direction cancels tablet transfers in that direction."
+        }
         "随手发" => "Drop",
         "选择主设备或平板，分别互发文字和链接。" => {
             "Choose the primary computer or tablet to exchange text and links privately."

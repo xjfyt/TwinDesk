@@ -246,8 +246,12 @@ impl Desktop {
                             })
                     })
             };
-            div()
-                .v_flex()
+            let group = if primary && secondary && matches!(side, Side::Top | Side::Bottom) {
+                div().h_flex()
+            } else {
+                div().v_flex()
+            };
+            group
                 .gap(px(4.))
                 .rounded(px(6.))
                 .id(label)
@@ -343,6 +347,9 @@ impl Desktop {
             )
             .child(slot(Side::Bottom, "下方"))
             .when(through, |el| el.child(hint(dark, "黄色短线标出快速穿屏区域。").mt(px(5.))))
+            .when(paired && self.state.peer.is_some() && p.side==p.companion_side, |el| {
+                el.child(hint(dark,companion::split_hint(p.side,self.state.edge_enabled)).mt(px(5.)))
+            })
             .child(hint(dark, if self.state.alternate_input || self.state.mode != Mode::Home {
                 "请先返回本机再调整布局。"
             } else if paired {

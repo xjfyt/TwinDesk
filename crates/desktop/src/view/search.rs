@@ -20,6 +20,8 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Connection, "附近", "", "ip 端口 搜索 局域网 发现 lan discovery port address"),
     (Page::Devices, "当前键鼠目标", "当前键鼠目标", "主设备 立即接管 返回本机 take home"),
     (Page::Devices, "调整方位", "当前键鼠目标", "拓扑 拖动布局 交换位置 topology arrange layout"),
+    (Page::Devices, "同侧分区", "当前键鼠目标", "上下 左右 半边 穿屏 触边 split edge same side"),
+    (Page::Devices, "平板共享范围", "平板共享范围", "安卓 独立权限 剪贴板 图片 文件 收发 tablet clipboard files permissions"),
     (Page::Devices, "共享方向", "共享方向", "收发 权限 共享状态 设备列表 鼠标 位置 permissions direction device list"),
     (Page::Devices, "多设备连接", "多设备连接", "多机协作 mesh multi-device"),
     (Page::Devices, "平板协作", "手机与平板", "android 安卓 反控 触控板 adb usb tablet"),
