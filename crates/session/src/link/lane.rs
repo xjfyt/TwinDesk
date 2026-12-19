@@ -25,6 +25,28 @@ const EVENTS: u8 = 4;
 const MS: Duration = Duration::from_millis(1);
 const ACTIVE_PING: Duration = Duration::from_millis(250);
 const IDLE_PING: Duration = Duration::from_millis(1000);
+const MOVE_INTERVAL: Duration = Duration::from_millis(2);
+const DIRECT_EARLY: Duration = Duration::from_micros(500);
+const PROBE_SLACK: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+struct MoveClock {
+    next: Option<Instant>,
+}
+
+impl MoveClock {
+    // Slightly early 500 Hz samples would otherwise wait for a millisecond
+    // timer, then drag every following deadline later. On a proven fast link
+    // borrow at most half a millisecond, never a second slot or idle credit.
+    fn wait_until(&self, now: Instant, fast: bool) -> Option<Instant> {
+        let tolerance = if fast { DIRECT_EARLY } else { Duration::ZERO };
+        self.next.filter(|due| now + tolerance < *due)
+    }
+
+    fn sent(&mut self, now: Instant) {
+        self.next = Some(self.next.unwrap_or(now).max(now) + MOVE_INTERVAL);
+    }
+}
 
 #[cfg(test)]
 async fn bind() -> Option<(UdpSocket, u16)> {
@@ -70,6 +92,68 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::time::timeout;
+
+    #[test]
+    fn direct_moves_absorb_early_samples_without_increasing_sustained_rate() {
+        let start = Instant::now();
+        let mut normal = MoveClock::default();
+        let mut fast = MoveClock::default();
+        let mut deferred = 0;
+        for i in 0..500u64 {
+            let at = start + Duration::from_micros(i * 2000 - i % 2 * 200);
+            let due = normal.wait_until(at, false);
+            deferred += usize::from(due.is_some());
+            normal.sent(due.unwrap_or(at));
+            assert!(fast.wait_until(at, true).is_none());
+            fast.sent(at);
+        }
+        assert_eq!(deferred, 250);
+
+        let mut high = MoveClock::default();
+        let mut sent = 0;
+        for i in 0..16000u64 {
+            let at = start + Duration::from_micros(i * 125);
+            if high.wait_until(at, true).is_none() {
+                high.sent(at);
+                sent += 1;
+            }
+        }
+        // Over two seconds of 8 kHz input only one slot can be borrowed.
+        assert_eq!(sent, 1001);
+        let idle = start + Duration::from_secs(10);
+        high.sent(idle);
+        assert_eq!(high.wait_until(idle, true), Some(idle + MOVE_INTERVAL));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_activation_on_direct_link_needs_one_reply_but_three_to_relax_pacing() {
+        let (socket, port) = bind().await.unwrap();
+        let mut lane = Lane::new(socket, Ipv4Addr::LOCALHOST, port, &[22; 32], true).unwrap();
+        lane.pinned_ip = true;
+        lane.start -= 1000 * MS;
+        lane.pong = Some(Instant::now() - 900 * MS);
+        lane.reset(4);
+        let mut motion = json!({"t":"k.mm","route":4,"dx":1,"dy":-1});
+        assert!(lane.outgoing(&mut motion).unwrap());
+        assert!(lane.recovery.is_none() && lane.pong.is_none());
+        for i in 0..3 {
+            let stamp = 1_000_000 + i * 250_000;
+            let now = lane.start + Duration::from_micros(stamp) + MS;
+            lane.latest_probe = Some(stamp);
+            lane.observe_pong_at(stamp, now);
+            lane.observe_pong_at(stamp, now);
+            assert!(lane.pong.is_some());
+            assert_eq!(lane.fast_probes as u64, i + 1);
+        }
+        assert!(!lane.recent_probe(lane.start + 1900 * MS));
+        lane.latest_probe = Some(1_750_000);
+        lane.observe_pong_at(1_750_000, lane.start + 1760 * MS);
+        assert_eq!(lane.fast_probes, 0);
+        lane.pinned_ip = false;
+        lane.latest_probe = Some(2_000_000);
+        lane.observe_pong_at(2_000_000, lane.start + 2001 * MS);
+        assert_eq!(lane.fast_probes, 0);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn link_local_input_pins_the_peer_ip_and_keeps_port_updates() {
@@ -288,7 +372,7 @@ mod tests {
         lane.reset(8);
         let now = Instant::now();
         lane.pong = Some(now);
-        lane.last_move = Some(now);
+        lane.move_clock.sent(now);
         lane.moves.due = Some(now);
         lane.totals.mn = 5;
         lane.tick();
@@ -413,7 +497,9 @@ pub(super) struct Lane {
     recovery: Option<Recovery>,
     tx_bytes: u64,
     rx_bytes: u64,
-    last_move: Option<Instant>,
+    move_clock: MoveClock,
+    fast_probes: u8,
+    latest_probe: Option<u64>,
     pending: Option<Instant>,
     moves: Tail,
     events: Tail,
@@ -446,7 +532,9 @@ impl Lane {
             recovery: None,
             tx_bytes: 0,
             rx_bytes: 0,
-            last_move: None,
+            move_clock: MoveClock::default(),
+            fast_probes: 0,
+            latest_probe: None,
             pending: None,
             moves: Tail::default(),
             events: Tail::default(),
@@ -468,7 +556,7 @@ impl Lane {
     }
 
     fn pong_timeout(&self) -> Duration {
-        self.healthy_interval() * 3 + 50 * MS
+        self.healthy_interval() * 3 + PROBE_SLACK
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -478,12 +566,14 @@ impl Lane {
 
     fn downgrade(&mut self, now: Instant) {
         self.pong = None;
+        self.fast_probes = 0;
+        self.latest_probe = None;
         self.recovery = Some(Recovery {
             since_us: now.duration_since(self.start).as_micros() as u64,
             first_us: None,
         });
         self.pending = None;
-        self.last_move = None;
+        self.move_clock = MoveClock::default();
         self.moves = Tail::default();
         self.events = Tail::default();
         self.history.clear();
@@ -491,14 +581,17 @@ impl Lane {
     }
 
     fn observe_pong(&mut self, sent_us: u64) {
+        self.observe_pong_at(sent_us, Instant::now());
+    }
+
+    fn observe_pong_at(&mut self, sent_us: u64, now: Instant) {
         // An old probe can come back long after we have fallen back to WSS.
         // Its timestamp is the echo of our own monotonic microsecond clock.
-        let now = Instant::now();
         if !self.expired(now)
-            && now
+            && let Some(age) = now
                 .duration_since(self.start)
                 .checked_sub(Duration::from_micros(sent_us))
-                .is_some_and(|age| age < self.pong_timeout())
+            && age < self.pong_timeout()
         {
             self.probes.udp_pong(sent_us);
             // Startup still needs one probe. After an outage, require two
@@ -518,8 +611,40 @@ impl Lane {
                 }
                 self.recovery = None;
             }
+            if self.pinned_ip && self.latest_probe == Some(sent_us) {
+                self.latest_probe = None;
+                self.fast_probes = if age > 3 * MS {
+                    0
+                } else if self.recent_probe(now) {
+                    self.fast_probes.saturating_add(1)
+                } else {
+                    1
+                };
+            }
             self.pong = Some(now);
         }
+    }
+
+    fn recent_probe(&self, now: Instant) -> bool {
+        self.pong
+            .is_some_and(|last| now.duration_since(last) < ACTIVE_PING + PROBE_SLACK)
+    }
+
+    fn wake_route(&mut self, now: Instant) {
+        // The normal idle interval exceeds the active timeout. A crossing
+        // just before the next idle probe must not simulate a lost link and
+        // force two recovery probes. Use WSS until the first fresh reply.
+        if self.pinned_ip
+            && self.healthy_interval() == IDLE_PING
+            && self.pong.is_some_and(|last| {
+                (ACTIVE_PING * 3 + PROBE_SLACK..IDLE_PING + PROBE_SLACK)
+                    .contains(&now.duration_since(last))
+            })
+        {
+            self.pong = None;
+            self.fast_probes = 0;
+        }
+        self.ping = now;
     }
 
     fn send(&mut self, ty: u8, b: &[u8]) {
@@ -533,6 +658,7 @@ impl Lane {
     }
 
     fn reset(&mut self, route: u32) {
+        self.wake_route(Instant::now());
         self.totals = Move {
             route,
             es: self.totals.es,
@@ -540,16 +666,15 @@ impl Lane {
         };
         self.coverage = Coverage::Reliable;
         self.pending = None;
-        self.last_move = None;
+        self.move_clock = MoveClock::default();
         self.moves = Tail::default();
         self.events = Tail::default();
         self.history.clear();
-        self.ping = Instant::now();
     }
 
     fn flush_move(&mut self, now: Instant) {
         self.pending = None;
-        self.last_move = Some(now);
+        self.move_clock.sent(now);
         self.send(MOVE, &self.totals.bytes());
         self.moves.arm(now);
     }
@@ -609,8 +734,9 @@ impl Lane {
                 self.totals.y += msg["dy"].as_f64().context("无效纵向位移")?;
                 if self.pong.is_some() {
                     self.coverage = Coverage::UdpOnly;
-                    if let Some(last) = self.last_move.filter(|t| *t + 2 * MS > now) {
-                        self.pending = Some(last + 2 * MS);
+                    let fast = self.fast_probes >= 3 && self.recent_probe(now);
+                    if let Some(at) = self.move_clock.wait_until(now, fast) {
+                        self.pending = Some(at);
                     } else {
                         self.flush_move(now);
                     }
@@ -647,7 +773,7 @@ impl Lane {
             self.reset(0);
         }
         if kind(&msg) == "kvm.take" {
-            self.ping = Instant::now();
+            self.wake_route(Instant::now());
         }
         self.order.process(msg, false, out)
     }
@@ -673,10 +799,13 @@ impl Lane {
                     100 * MS
                 };
             let stamp = self.start.elapsed().as_micros() as u64;
+            self.latest_probe = Some(stamp);
             self.probes.ping(stamp);
             self.send(PING, &stamp.to_le_bytes());
-            repeat_move =
-                self.pong.is_some() && self.last_move.is_some_and(|t| now - t < MS * 3000);
+            repeat_move = self.pong.is_some()
+                && self.move_clock.next.is_some_and(|due| {
+                    now.saturating_duration_since(due - MOVE_INTERVAL) < MS * 3000
+                });
         }
         if self.pending.is_some_and(|t| t <= now) {
             self.flush_move(now);
