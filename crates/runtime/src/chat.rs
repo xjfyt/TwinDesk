@@ -136,6 +136,7 @@ impl View {
 #[derive(Default)]
 pub(crate) struct Room {
     pub view: View,
+    hello_pending: bool,
     announce: bool,
     receipt: bool,
     received: u64,
@@ -153,6 +154,14 @@ impl Room {
     // Coalesce unsent control frames. Heartbeats retry them without waking
     // another thread. User text never goes into an automatic retry queue.
     pub fn flush(&mut self, tx: &Sender<Value>) {
+        if self.hello_pending {
+            self.hello_pending = tx
+                .try_send(json!({"t":"td.chat.hello","version":1}))
+                .is_err();
+            if self.hello_pending {
+                return;
+            }
+        }
         if self.announce {
             let token = self.view.local.map(|id| id.simple().to_string());
             self.announce = tx
@@ -183,6 +192,19 @@ impl Room {
         };
         self.view.supported = supported;
         supported
+    }
+
+    pub fn tablet(&mut self, m: &Value, tx: &Sender<Value>) -> bool {
+        if m["t"] != "td.chat.hello" {
+            return self.incoming(m, tx);
+        }
+        if self.view.supported || m["version"] != 1 {
+            return false;
+        }
+        self.hello_pending = true;
+        self.flush(tx);
+        self.view.supported = true;
+        true
     }
 
     pub fn incoming(&mut self, m: &Value, tx: &Sender<Value>) -> bool {
@@ -318,6 +340,34 @@ mod tests {
         assert!(a.incoming(&rx.try_recv().unwrap(), &tx));
         assert!(a.view.ready() && b.view.ready());
         (a, b, tx, rx)
+    }
+
+    #[test]
+    fn tablet_hello_is_ordered_before_consent_and_isolated_from_primary() {
+        let (tx, rx) = bounded(1);
+        let mut tablet = Room::default();
+        let mut primary = Room::default();
+        let greeting = json!({"t":"td.chat.hello","version":1});
+        let peer = json!({"t":"td.chat.ready","id":"ab".repeat(16)});
+        assert!(!tablet.tablet(&peer, &tx));
+        assert!(!primary.incoming(&greeting, &tx));
+        tx.try_send(Value::Null).unwrap();
+        assert!(tablet.tablet(&greeting, &tx));
+        assert!(!tablet.tablet(&greeting, &tx));
+        tablet.act(tablet.view.action(Command::Open), true, &tx);
+        assert_eq!(rx.try_recv().unwrap(), Value::Null);
+        tablet.flush(&tx);
+        assert_eq!(rx.try_recv().unwrap(), greeting);
+        tablet.flush(&tx);
+        assert_eq!(rx.try_recv().unwrap()["t"], "td.chat.ready");
+        assert!(!tablet.view.ready() && tablet.tablet(&peer, &tx));
+        assert!(tablet.view.ready() && !primary.view.supported);
+        tablet.act(tablet.view.action(Command::Post("hi".into())), true, &tx);
+        let text = rx.try_recv().unwrap();
+        assert_eq!(text["to"], peer["id"]);
+        assert!(!primary.incoming(&text, &tx));
+        assert!(tablet.tablet(&json!({"t":"td.chat.ready","id":null}), &tx));
+        assert!(tablet.view.items.is_empty() && !tablet.view.open());
     }
 
     #[test]

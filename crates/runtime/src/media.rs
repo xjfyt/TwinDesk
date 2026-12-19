@@ -456,10 +456,18 @@ fn defaults() -> Vec<Source> {
 }
 
 fn decode(data: &[u8], profiles: bool) -> Option<image::Frame> {
+    decode_frame(
+        data,
+        if profiles { 1920 } else { 1280 },
+        if profiles { 1080 } else { 720 },
+    )
+}
+
+pub(crate) fn decode_frame(data: &[u8], width: u32, height: u32) -> Option<image::Frame> {
     let mut decoder = JpegDecoder::new(Cursor::new(data)).ok()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(if profiles { 1920 } else { 1280 });
-    limits.max_image_height = Some(if profiles { 1080 } else { 720 });
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
     limits.max_alloc = Some(12 * 1024 * 1024);
     decoder.set_limits(limits).ok()?;
     let mut rgba = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();

@@ -9,6 +9,7 @@ use std::{
 };
 
 mod browser;
+pub(crate) mod deck;
 mod handoff;
 mod native;
 mod notifications;

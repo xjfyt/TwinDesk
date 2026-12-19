@@ -11,7 +11,9 @@ pub mod outbox;
 pub mod phone;
 mod settings;
 mod tablet;
+pub mod tablet_deck;
 pub mod tablet_playback;
+pub mod tablet_preview;
 pub mod tablet_usb;
 #[cfg(target_os = "macos")]
 mod unlock;
@@ -69,6 +71,8 @@ pub struct View {
     pub tablet_ready: bool,
     pub tablet_keyboard: bool,
     pub tablet_reverse: bool,
+    pub tablet_deck: tablet_deck::View,
+    pub tablet_preview: tablet_preview::View,
     pub tablet_playback: tablet_playback::View,
     pub outbox: outbox::View,
     pub folders: folders::View,
@@ -156,6 +160,8 @@ impl View {
         self.tablet_ready = false;
         self.tablet_keyboard = false;
         self.tablet_reverse = false;
+        self.tablet_deck = Default::default();
+        self.tablet_preview = Default::default();
         self.tablet_playback = Default::default();
         self.code = None;
         self.mode = Mode::Home;
@@ -225,6 +231,8 @@ pub enum Action {
     Device(device::Action),
     Chat(chat::Action),
     Media(media::Action),
+    TabletDeck(tablet_deck::Action),
+    TabletPreview(tablet_preview::Action),
     TabletPlayback(tablet_playback::Action),
     Folders(folders::Action),
     Recent(recent::Action),
@@ -624,6 +632,19 @@ impl Runtime {
         self.submit(Command::Act(session, action(selection)))
     }
 
+    /// Avoid cloning transfer history, messages or preview frames for the sidebar.
+    pub fn tablet_chat_badge(&self) -> (bool, usize) {
+        let v = self.state.lock().unwrap();
+        if !v.tablet
+            || v.peer.is_none()
+            || v.alternate_input
+            || v.tablet_reverse
+            || v.mode != Mode::Home
+        {
+            return (false, 0);
+        }
+        (v.chat.invited() || v.chat.open(), v.chat.unread)
+    }
     pub fn snapshot(&self) -> View {
         self.state.lock().unwrap().clone()
     }

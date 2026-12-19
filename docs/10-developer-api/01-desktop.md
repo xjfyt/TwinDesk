@@ -42,9 +42,13 @@ TD-114　`Preferences.direct_only` 对应配置项 `directOnly`，旧配置默�
 
 ## 二、状态通知
 
-TD-162 的 `View.chat` 是主会话的临时消息快照。普通桌面在既有 `device.hello` 或 Linux 的 `notify.hello` 声明 `tdChat: 1`。只有当前主会话接受 `Action::Chat`，按会话代数和双方本次授权标识复核。`td.chat.ready` 表示开关，`td.chat.text` 承载有界文字，`td.chat.ack` 只确认接收。拥堵时仅重试最新控制状态和累计回执。不得在诊断或持久历史中写入消息正文。
+TD-162 的 `View.chat` 是主会话的临时消息快照。普通桌面在既有 `device.hello` 或 Linux 的 `notify.hello` 声明 `tdChat: 1`。普通电脑仅在当前主会话接受 `Action::Chat`，按会话代数和双方本次授权标识复核。`td.chat.ready` 表示开关，`td.chat.text` 承载有界文字，`td.chat.ack` 只确认接收。拥堵时仅重试最新控制状态和累计回执。不得在诊断或持久历史中写入消息正文。
 
 TD-154 的 `View.recent_received` 是本次主连接最近接收文件的本机绝对路径快照，最多 12 项。仅由完成事件生成。不要写入持久历史、日志或网络消息。操作前重新检查会话、接收权限和文件状态。
+
+TD-167 在独立平板连接用 `td.chat.hello` 交换版本 1，另建 `chat::Room`。握手拥堵时先重试能力应答，再发授权状态。桌面路由核对主连接代数、平板进程内通道和本次平板会话，不能仅靠从 1 开始的计数区分设备。平板连接没有本地复制入口。`Runtime::tablet_chat_badge` 只读取活动标志和未读数。
+
+TD-163 的 `tablet_preview::View::request` 返回操作和页面持有的发送端。提交 `Action::TabletPreview` 后，页面销毁或失焦释放发送端，运行时停止预览。仅接受当前请求的递增序号帧。队列拥堵时合并等待发送的确认，撤回无法入队则结束独立连接。TD-164 的 `Action::TabletDeck` 只用于本机允许或撤回，`deck.run` 不携带可执行命令。两者均在平板获得键鼠前清理。
 
 TD-155 的 `Action::TabletPlayback` 只提交给独立平板会话。`tablet_playback::View::action` 捕获当前请求标识和修订号，控制指令须与对端最新状态和支持的操作匹配。`phone.playback.state` 只接受有界元数据，关闭和超时后旧响应无效。
 

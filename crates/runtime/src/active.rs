@@ -556,6 +556,8 @@ enum Next {
     Failed,
     Request(Request),
     Wire(Value),
+    Preview(super::tablet_preview::Decoded),
+    PreviewGone,
     TabletInput(Value),
     TabletClipboard(String),
     Input(input::Event),
@@ -741,7 +743,11 @@ fn serve(
                     );
                     state.edit(|v| v.alternate_input = false);
                 }
-                Next::Failed | Next::TabletInput(_) | Next::TabletClipboard(_) => {
+                Next::Failed
+                | Next::Preview(_)
+                | Next::PreviewGone
+                | Next::TabletInput(_)
+                | Next::TabletClipboard(_) => {
                     anyhow::bail!("共享服务退出")
                 }
                 Next::Wire(m) => {
@@ -870,7 +876,9 @@ fn serve(
                         }
                         state.edit(|v| v.chat = chat.view.clone());
                     }
-                    Action::TabletPlayback(_) => {} // exclusive to the independent tablet session
+                    Action::TabletDeck(_)
+                    | Action::TabletPreview(_)
+                    | Action::TabletPlayback(_) => {} // exclusive to the independent tablet session
                     Action::Media(action) => router.media.push(media::Command::Act(action))?,
                     Action::Handoff(url) => {
                         if router.mode == Mode::Home {
@@ -1096,6 +1104,11 @@ fn serve_companion(
     let mut returning = false;
     thread::scope(|scope| {
         let tablet = state.view.lock().unwrap().tablet;
+        use super::tablet_preview::{self, Status};
+        let mut deck = super::tablet_deck::Deck::default();
+        let mut preview = tablet_preview::Preview::default();
+        let mut decoder: Option<Port<tablet_preview::Packet, tablet_preview::Decoded>> = None;
+        let mut chat = super::chat::Room::default();
         let mut player = super::tablet_playback::Player::default();
         let playback_wire = outgoing.clone();
         // Tablet and desktop are mutually exclusive roles for this independent
@@ -1163,7 +1176,35 @@ fn serve_companion(
                 player.close(&playback_wire, true)?;
                 state.edit(|v| v.tablet_playback = player.view.clone());
             }
+            if deck
+                .deadline
+                .is_some_and(|d| d <= std::time::Instant::now())
+            {
+                let old = deck.view.status;
+                deck.tick(&playback_wire);
+                if old != deck.view.status {
+                    state.edit(|v| v.tablet_deck = deck.view.clone());
+                }
+            }
+            if preview
+                .deadline
+                .is_some_and(|d| d <= std::time::Instant::now())
+            {
+                preview.close(&playback_wire, Status::Timeout)?;
+                state.edit(|v| v.tablet_preview = preview.view.clone());
+            }
+            if !preview.view.active() {
+                decoder = None;
+            }
             let mut selector = flume::Selector::new();
+            if let Some(port) = &decoder {
+                selector = selector.recv(&port.events, |e| {
+                    e.map(Next::Preview).unwrap_or(Next::Failed)
+                });
+            }
+            if let Some(owner) = &preview.owner {
+                selector = selector.recv(owner, |_| Next::PreviewGone);
+            }
             if let Some(active) = &grant {
                 selector = selector.recv(&active.revoked, |_| Next::Restore);
             }
@@ -1192,7 +1233,13 @@ fn serve_companion(
             {
                 drop(selector);
                 Next::Restore
-            } else if let Some(until) = deadline.into_iter().chain(player.deadline).min() {
+            } else if let Some(until) = deadline
+                .into_iter()
+                .chain(player.deadline)
+                .chain(deck.deadline)
+                .chain(preview.deadline)
+                .min()
+            {
                 let Ok(next) = selector.wait_deadline(until) else {
                     continue;
                 };
@@ -1223,6 +1270,14 @@ fn serve_companion(
                     {
                         state.warn("键鼠授权与当前设备不匹配，请重新选择目标");
                         continue;
+                    }
+                    if deck.view.requested() {
+                        deck.close(&playback_wire);
+                        state.edit(|v| v.tablet_deck = deck.view.clone());
+                    }
+                    if preview.view.active() {
+                        preview.close(&playback_wire, Status::Off)?;
+                        state.edit(|v| v.tablet_preview = preview.view.clone());
                     }
                     if player.deadline.is_some() {
                         player.close(&playback_wire, false)?;
@@ -1370,6 +1425,16 @@ fn serve_companion(
                         input.push(input::Command::Wire(m))?;
                     }
                 }
+                Next::PreviewGone => {
+                    preview.close(&playback_wire, Status::Off)?;
+                    state.edit(|v| v.tablet_preview = preview.view.clone());
+                }
+                Next::Preview(d) => {
+                    let pressure = state.view.lock().unwrap().stats.pressure;
+                    if preview.decoded(d, &playback_wire, pressure)? {
+                        state.edit(|v| v.tablet_preview = preview.view.clone());
+                    }
+                }
                 Next::TabletClipboard(status) => state.edit(|v| v.clipboard = status),
                 Next::Wire(m) => {
                     let t = m["t"].as_str().unwrap_or_default();
@@ -1378,7 +1443,27 @@ fn serve_companion(
                     } else if matches!(t, "ping" | "pong")
                         || (!tablet && (t.starts_with("kvm.") || t.starts_with("k.")))
                     {
+                        if tablet {
+                            chat.flush(&playback_wire);
+                            preview.flush(&playback_wire)?;
+                        }
                         input.push(input::Command::Wire(m))?;
+                    } else if tablet && t.starts_with("td.chat.") {
+                        if chat.tablet(&m, &playback_wire) {
+                            state.edit(|v| v.chat = chat.view.clone());
+                        }
+                    } else if tablet && matches!(t, "deck.hello" | "deck.run") {
+                        let old = deck.view.status;
+                        deck.incoming(&m, &playback_wire);
+                        if old != deck.view.status {
+                            state.edit(|v| v.tablet_deck = deck.view.clone());
+                        }
+                    } else if tablet && t.starts_with("td.preview.") {
+                        if let Some(port) = &decoder
+                            && preview.incoming(m, &port.cmd, &playback_wire)?
+                        {
+                            state.edit(|v| v.tablet_preview = preview.view.clone());
+                        }
                     } else if tablet && t == "phone.playback.state" {
                         if player.incoming(&m) {
                             state.edit(|v| v.tablet_playback = player.view.clone());
@@ -1409,6 +1494,33 @@ fn serve_companion(
                     if !paths.is_empty() && paths.len() <= 10000 =>
                 {
                     files.push(files::Command::Send(paths))?
+                }
+                Next::Request(Request::Act(Action::Chat(action), _)) if tablet => {
+                    // Tablet rooms have no clipboard worker, even on explicit copy.
+                    let home =
+                        grant.is_none() && state.view.lock().unwrap().mode == super::Mode::Home;
+                    let _ = chat.act(action, home, &playback_wire);
+                    state.edit(|v| v.chat = chat.view.clone());
+                }
+                Next::Request(Request::Act(Action::TabletDeck(action), _)) if tablet => {
+                    if grant.is_none() || action.is_stop() {
+                        deck.act(action, &playback_wire);
+                        state.edit(|v| v.tablet_deck = deck.view.clone());
+                    }
+                }
+                Next::Request(Request::Act(Action::TabletPreview(action), _)) if tablet => {
+                    if grant.is_none() || action.stop() {
+                        preview.act(action, &playback_wire)?;
+                        if preview.view.active() {
+                            decoder.get_or_insert_with(|| {
+                                worker(scope, 1, |rx, tx| {
+                                    tablet_preview::decode(rx, tx);
+                                    Ok(())
+                                })
+                            });
+                        }
+                        state.edit(|v| v.tablet_preview = preview.view.clone());
+                    }
                 }
                 Next::Request(Request::Act(Action::TabletPlayback(action), _)) if tablet => {
                     if grant.is_none() || action.is_stop() {
