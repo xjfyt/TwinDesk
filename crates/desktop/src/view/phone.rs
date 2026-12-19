@@ -1,6 +1,7 @@
 //! The invited phone has its own identity and epoch. Never send a phone
 //! confirmation or a shelf batch through the primary desktop session.
 use super::*;
+use gpui_kit::component::input::Input;
 use twindesk_runtime::phone::{
     Action as Phone, BackupAction, BrowseAction, GalleryAction, PAGE, Permission, Selection,
 };
@@ -134,6 +135,47 @@ impl Desktop {
             )
     }
 
+    fn locate_mobile(&mut self, cx: &mut Context<Self>) {
+        if !self.phone_ready() || self.state.phone.active {
+            return;
+        }
+        let Ok(ip) = self
+            .mobile_address
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<std::net::Ipv4Addr>()
+        else {
+            self.message = "请输入手机或平板的局域网 IPv4 地址".into();
+            cx.notify();
+            return;
+        };
+        if !twindesk_session::discovery::mobile_target(ip) || self.state.addresses.contains(&ip) {
+            self.message = "请输入手机或平板的局域网 IPv4 地址".into();
+            cx.notify();
+            return;
+        }
+        if self
+            .mobile_lookup
+            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.mobile_lookup = Some((ip, Instant::now()));
+        self.submit(Command::ProbeMobile(ip), cx);
+        cx.spawn(async move |this, cx| {
+            for seconds in [1, 3] {
+                cx.background_executor()
+                    .timer(Duration::from_secs(seconds))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn phone_files(
         &self,
         dark: bool,
@@ -148,7 +190,7 @@ impl Desktop {
         let mut body = card(dark).child(
             hint(
                 dark,
-                "手机单独配对，不影响主连接。沿用「文件共享」的收发开关和接收目录。",
+                "手机和平板独立配对，保留电脑主连接。Android 平板首次通过局域网配对，之后也可用 USB 数据线。",
             )
             .py(px(10.)),
         );
@@ -187,13 +229,11 @@ impl Desktop {
                     }
                 }
             } else if phone.code.is_none() {
-                body = body.child(
-                    hint(
-                        dark,
-                        "请在手机上打开 TwinDesk，选择名称以「· Mobile」结尾的电脑。",
-                    )
-                    .pb(px(10.)),
-                );
+                body = body.child(line()
+                    .child(hint(dark,"请先退出旧的配对提示，在手机或平板上选择名称以「· Mobile」结尾的邀请。").flex_1().min_w_0())
+                    .child(button("phone-resend","重新邀请")
+                        .disabled(!ready || !phone.can_resend)
+                        .on_click(cx.listener(move |app,_,_,cx| app.phone_command(epoch, Phone::Resend, cx)))));
             }
             return body;
         }
@@ -248,7 +288,7 @@ impl Desktop {
         } else if state.mode != Mode::Home || state.alternate_input {
             "请先将键鼠切回本机。"
         } else {
-            "请在同一局域网的手机上打开 TwinDesk。"
+            "请在同一局域网的手机或平板上打开 TwinDesk。未发现时，输入移动设备的 IP 查找。"
         };
         body = body.child(divider(dark)).child(
             line().child(hint(dark, tip).min_w_0().flex_1()).child(
@@ -256,8 +296,105 @@ impl Desktop {
                     .on_click(cx.listener(|app, _, _, cx| app.submit(Command::Refresh, cx))),
             ),
         );
+        body = body.child(
+            line()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.mobile_address).small().cleanable(true)),
+                )
+                .child(
+                    button("find-tablet", "按 IP 查找")
+                        .disabled(
+                            !ready
+                                || self
+                                    .mobile_lookup
+                                    .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(1)),
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| app.locate_mobile(cx))),
+                ),
+        );
+        if let Some((ip, at)) = self.mobile_lookup
+            && !state
+                .nearby
+                .iter()
+                .any(|d| d.platform.mobile() && d.addresses.iter().any(|a| *a.ip() == ip))
+            && self.mobile_address.read(cx).value().trim() == ip.to_string()
+        {
+            body = body.child(hint(
+                dark,
+                if at.elapsed() < Duration::from_secs(4) {
+                    "正在等待移动设备回应…"
+                } else {
+                    "未收到回应。请检查 IP、移动端的本地网络权限和 Wi-Fi 设备隔离。"
+                },
+            ));
+        }
+        if let Some(paired) = &state.tablet_paired {
+            let binding = paired.binding;
+            let confirm = self.forget_tablet == Some(binding);
+            body = body.child(divider(dark)).child(
+                line()
+                    .child(literal_details(dark, paired.name.clone(), tr("平板协作")))
+                    .when(confirm, |el| {
+                        el.child(button("cancel-forget-tablet", "取消").on_click(cx.listener(
+                            |app, _, _, cx| {
+                                app.forget_tablet = None;
+                                cx.notify();
+                            },
+                        )))
+                    })
+                    .child(
+                        button(
+                            "forget-tablet",
+                            if confirm {
+                                "确认移除"
+                            } else {
+                                "忘记平板配对"
+                            },
+                        )
+                        .when(confirm, |button| button.danger())
+                        .disabled(!ready || state.tablet_active)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if confirm && app.forget_tablet == Some(binding) {
+                                app.forget_tablet = None;
+                                app.submit(Command::ForgetTablet(binding), cx);
+                            } else {
+                                app.forget_tablet = Some(binding);
+                                cx.notify();
+                            }
+                        })),
+                    ),
+            );
+        }
+        if let Some(paired) = &state.tablet_paired
+            && self.file_peer.is_none()
+            && state.peer.is_some()
+            && !state.via_service
+        {
+            body = body.child(divider(dark)).child(self.android_cable(
+                dark,
+                paired.binding,
+                ready && !state.tablet_active && state.presentation_until.is_none(),
+                cx,
+            ));
+        }
         let mut index = 0usize;
+        let mut android_help = false;
         for d in state.nearby.iter().filter(|d| d.platform.mobile()) {
+            if d.platform == Platform::Android && !android_help {
+                android_help = true;
+                body = body.child(divider(dark)).child(hint(dark, if state.peer.is_none() {
+                    "主电脑连接后可启用平板协作。仅传文件可直接邀请。"
+                } else if state.via_service || state.presentation_until.is_some() {
+                    "平板协作需退出演示模式，并使用普通桌面连接。"
+                } else if self.file_peer.is_some() {
+                    "请先关闭额外电脑连接，再使用平板协作。"
+                } else {
+                    "平板协作将按本机设置同步剪贴板和收发文件。键鼠需 Android full 版和无障碍授权。"
+                }));
+            }
             let primary = state.paired.as_ref().is_some_and(|p| p.id == d.id);
             let other = phone.paired.as_ref().is_some_and(|p| p.id != d.id);
             let os = if d.platform == Platform::Ios {
@@ -274,7 +411,7 @@ impl Desktop {
                 } else if d.invitation_sent {
                     "已邀请"
                 } else {
-                    "邀请手机"
+                    "仅传文件"
                 };
                 body = body.child(divider(dark)).child(
                     line()
@@ -283,6 +420,36 @@ impl Desktop {
                             d.name.clone(),
                             format!("{os} · {}", addr.ip()),
                         ))
+                        .when(d.platform == Platform::Android && !primary, |line| {
+                            let target = id.clone();
+                            let other =
+                                state.tablet_paired.as_ref().is_some_and(|p| p.id != target);
+                            line.child(
+                                button(
+                                    ("tablet-connect", index),
+                                    if other {
+                                        "请先移除原平板"
+                                    } else {
+                                        "平板协作"
+                                    },
+                                )
+                                .disabled(
+                                    !ready
+                                        || other
+                                        || state.peer.is_none()
+                                        || state.tablet_active
+                                        || state.via_service
+                                        || state.presentation_until.is_some()
+                                        || self.file_peer.is_some()
+                                        || d.invitation_sent,
+                                )
+                                .on_click(cx.listener(
+                                    move |app, _, _, cx| {
+                                        app.invite_tablet(target.clone(), addr, cx)
+                                    },
+                                )),
+                            )
+                        })
                         .child(
                             button(("phone-invite", index), label)
                                 .disabled(

@@ -779,7 +779,10 @@ impl Desktop {
                 |el| el.child(titled("传输", self.transfers(dark, cx))),
             )
             .child(titled("文件暂存架", self.shelf(dark, cx)))
-            .child(titled("额外设备", self.companion(dark, cx)))
+            .when(
+                state.settings.multi_device || self.file_peer.is_some(),
+                |el| el.child(titled("额外设备", self.companion(dark, cx))),
+            )
             .child(self.file_clipboard(dark, cx))
             .child(directions)
             .when(!state.drag.is_empty(), |el| {

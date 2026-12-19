@@ -304,11 +304,11 @@ impl Desktop {
         let help = if locked {
             "切换前请先断开主连接或取消配对。"
         } else if !direct {
-            "用 USB4、雷雳或以太网线连接两台电脑，无需路由器。"
+            "用 USB4、雷雳或网线连接两台电脑。开启后仅用直连地址，自动查找附近设备。"
         } else if !state.addresses.iter().any(|ip| ip.is_link_local()) {
             "等待 169.254 地址。请检查雷雳网桥或 USB4 网络适配器，普通充电线无法直连。"
         } else {
-            "主连接仅使用 169.254 地址。请选择下方设备，或输入对方的直连地址。"
+            "已检测到本机直连地址。请选择下方设备，或在另一台电脑上输入本机地址。"
         };
         card(dark).child(
             line()
@@ -484,7 +484,7 @@ impl Desktop {
             panel = panel.child(line().child(details(
                 dark,
                 "正在查找直连电脑…",
-                "在另一台电脑上打开 TwinDesk。两端都显示 169.254 地址后，可按地址连接。",
+                "两端都显示 169.254 地址后，可手动连接。若使用 Windows 和 Mac，建议从 Windows 输入 Mac 的地址。",
             )));
         } else if state.nearby.is_empty() {
             panel = panel.child(line().child(details(
@@ -559,9 +559,9 @@ impl Desktop {
                                 dark,
                                 d.name.clone(),
                                 if busy {
-                                    tr("请在「手机文件」中连接，保留主配对。").to_owned()
+                                    tr("请在「手机与平板」中连接，保留主配对。").to_owned()
                                 } else if mobile {
-                                    let tip = tr("仅传文件可用下方「手机文件」");
+                                    let tip = tr("仅传文件可用下方「手机与平板」");
                                     format!("{os} · {} · {tip}", addr.ip())
                                 } else {
                                     format!("{os} · {addr}")
@@ -714,16 +714,17 @@ impl Desktop {
     ) -> Sections {
         let state = &self.state;
         let mut first = stack();
-        if state.peer.is_none() && state.code.is_none() {
+        if state.usb_opening {
             first = first.child(self.usb_panel(dark, cx));
-        }
-        if !state.usb_opening {
+        } else {
             first = first
                 .child(self.direct_mode(dark, cx))
                 .child(self.addresses(dark, window, cx));
         }
         if state.peer.is_none() && state.code.is_none() && !state.usb_opening {
-            first = first.child(self.nearby(dark, window, cx));
+            first = first
+                .child(self.nearby(dark, window, cx))
+                .child(self.usb_panel(dark, cx));
         }
         first = first.child(self.connection_hero(dark, cx));
         let mut sections = vec![(
@@ -734,8 +735,32 @@ impl Desktop {
             },
             first,
         )];
-        if state.port != 0 && (state.code.is_none() || state.phone.active) {
-            sections.push(("手机文件", self.phone_files(dark, window, cx)));
+        let extra = self.file_peer.as_ref().map(|r| r.snapshot());
+        let tablet = extra.as_ref().is_some_and(|v| v.tablet);
+        if state.port != 0 && (state.code.is_none() || state.phone.active || tablet) {
+            let busy = state.phone.active || state.tablet_active || extra.is_some();
+            let help = if busy {
+                "关闭额外连接后可停用。主连接和独立设备分别配对。"
+            } else {
+                "自动查找电脑、手机和平板。选择设备后才连接，键鼠需要单独切换。"
+            };
+            let toggle = card(dark).child(line().child(hint(dark, help).flex_1().min_w_0()).child(
+                self.switch("多设备连接", flag!(multi_device), cx).disabled(
+                    busy || self.saving || state.mode != Mode::Home || state.professional.busy,
+                ),
+            ));
+            sections.push(("多设备连接", toggle));
+            if state.settings.multi_device || busy {
+                let mobile = if tablet {
+                    self.companion(dark, cx)
+                } else {
+                    self.phone_files(dark, window, cx)
+                };
+                sections.push(("手机与平板", mobile));
+                if !tablet {
+                    sections.push(("额外设备", self.companion(dark, cx)));
+                }
+            }
         }
         if state.port == 0 || state.code.is_some() || state.usb_opening {
             return sections;
@@ -839,7 +864,6 @@ impl Desktop {
                 "未安装 · 键鼠与跨屏拖放不可用"
             },
         ));
-        sections.push(("额外设备", self.companion(dark, cx)));
         sections.push(("设置", rows(dark, [sharing, helper])));
         sections
     }

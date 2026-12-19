@@ -1,5 +1,6 @@
 //! Only local, explicitly selected USB serial devices can start a session.
 use super::*;
+use twindesk_runtime::tablet_usb;
 use twindesk_session::link::usb::{self, Port, RATES};
 
 #[derive(Default)]
@@ -7,9 +8,81 @@ pub(crate) struct UsbPanel {
     ports: Option<Vec<Port>>,
     scanning: bool,
     rate: usize,
+    android: Option<([u8; 32], Vec<tablet_usb::Device>)>,
+    checking: bool,
 }
 
 impl Desktop {
+    pub(super) fn android_cable(
+        &self,
+        dark: bool,
+        binding: [u8; 32],
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div().v_flex().flex_none().child(
+            line().child(details(dark,"Android 有线连接","普通 USB 数据线即可。电脑需安装 adb，平板需打开 TwinDesk 并授权这台电脑进行 USB 调试。"))
+            .child(button("scan-android-usb", if self.usb.checking { "扫描中…" } else { "查找 USB 平板" })
+                .disabled(!enabled || self.usb.checking)
+                .on_click(cx.listener(move |app,_,_,cx| {
+                    app.usb.checking = true;
+                    app.usb.android = None;
+                    app.message.clear();
+                    cx.notify();
+                    let scan = cx.background_executor().spawn(async { tablet_usb::devices() });
+                    cx.spawn(async move |this,cx| {
+                        let result = scan.await;
+                        let _ = this.update(cx, |app,cx|{
+                            app.usb.checking=false;
+                            match result {
+                                Ok(devices)=>app.usb.android=Some((binding,devices)),
+                                Err(e)=>app.message=e.to_string(),
+                            }
+                            cx.notify();
+                        });
+                    }).detach();
+                }))));
+        if let Some((saved, devices)) = &self.usb.android
+            && *saved == binding
+        {
+            if devices.is_empty() {
+                row = row.child(
+                    hint(
+                        dark,
+                        "未发现已授权的 USB 平板。请解锁平板，确认 USB 调试授权后重新查找。",
+                    )
+                    .pb(px(10.)),
+                );
+            }
+            for (i, device) in devices.iter().enumerate() {
+                let device = device.clone();
+                row = row.child(
+                    line()
+                        .child(literal_hint(dark, device.label()).min_w_0().flex_1())
+                        .child(
+                            button(("connect-android-usb", i), "通过 USB 连接")
+                                .disabled(!enabled)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if app.saving || app.file_peer.is_some() {
+                                        return;
+                                    }
+                                    match app.runtime.start_tablet_usb(device.clone(), binding) {
+                                        Ok(peer) => {
+                                            app.usb.android = None;
+                                            app.message.clear();
+                                            app.watch_extra(peer, cx);
+                                        }
+                                        Err(e) => app.message = e.to_string(),
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+        }
+        row
+    }
+
     fn scan_usb(&mut self, cx: &mut Context<Self>) {
         if self.usb.scanning {
             return;
@@ -60,7 +133,7 @@ impl Desktop {
                 .child(details(
                     dark,
                     "USB 串口直连",
-                    "无需网络。使用两端均提供串口的 USB 桥接线，普通双头数据线无法连接两台主机。",
+                    "支持 USB 2.0 桥接线或已配置的 USB 串口设备模式。普通数据线无法连接两个 USB 主机。",
                 ))
                 .child(
                     button("scan-usb", title)
@@ -74,13 +147,17 @@ impl Desktop {
         if ports.is_empty() {
             return panel.child(divider(dark)).child(line().child(hint(
                 dark,
-                "未发现 USB 串口。请检查桥接线和驱动，确认两端均已出现串口。",
+                "未发现串口。USB4 电脑请用上方的网络直连，Android 平板请在「手机与平板」配对。",
             )));
         }
         let rate = RATES[self.usb.rate];
-        let mut rates = div().h_flex().gap(px(4.));
+        let mut rates = div().h_flex().flex_wrap().gap(px(4.));
         for (i, speed) in RATES.iter().enumerate() {
-            let label = speed.to_string();
+            let label = if *speed == usb::CDC_NATIVE {
+                tr("CDC 原生").to_owned()
+            } else {
+                speed.to_string()
+            };
             let b = if i == self.usb.rate {
                 primary(("usb-speed", i), label)
             } else {
@@ -104,7 +181,7 @@ impl Desktop {
             )
             .child(line().child(hint(
                 dark,
-                "只选连接两台电脑的桥接线。请勿选择调试器、控制板或其他外设。",
+                "仅原生 USB CDC 两端可选「CDC 原生」。请勿选择调试器、控制板或其他外设。",
             )));
         for (i, port) in ports.iter().enumerate() {
             let mut entry = line().child(literal_hint(dark, port.label()).flex_1().min_w_0());

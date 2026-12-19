@@ -477,6 +477,7 @@ impl Desktop {
         if self.page != page {
             self.quick_history = false;
             self.page = page;
+            self.forget_tablet = None;
             self.forget = false;
             self.forget_phone = false;
             self.discard_outbox = None;

@@ -4,6 +4,25 @@ use crate::delivery::Recipient;
 use gpui_kit::component::input::Input;
 use twindesk_runtime::{Bluetooth, Runtime, View};
 
+fn extra_title(peer: &View) -> &'static str {
+    if peer.tablet_usb {
+        "USB 平板协作"
+    } else if peer.tablet {
+        "平板协作"
+    } else {
+        "额外电脑"
+    }
+}
+
+fn show_invite(peer: &View) -> bool {
+    peer.tablet
+        && !peer.tablet_usb
+        && peer.port != 0
+        && peer.peer.is_none()
+        && peer.code.is_none()
+        && peer.connection != "等待对方确认…"
+}
+
 fn opposite(side: Side) -> Side {
     match side {
         Side::Top => Side::Bottom,
@@ -35,7 +54,7 @@ fn switch_blocker(state: &View) -> Option<&'static str> {
 
 fn edge_blocker(state: &View) -> Option<&'static str> {
     if state.settings.side == state.settings.companion_side {
-        Some("两台电脑方位相同，分开后可设置触边。")
+        Some("两台设备方位相同，分开后可设置触边。")
     } else if state.via_service {
         Some("额外触边需要普通桌面助手。")
     } else if state.controls.bluetooth != Bluetooth::Off {
@@ -157,7 +176,13 @@ impl Desktop {
         cx.notify();
     }
 
-    fn companion_position(&self, dark: bool, layout: Layout, cx: &mut Context<Self>) -> Div {
+    fn companion_position(
+        &self,
+        dark: bool,
+        layout: Layout,
+        tablet: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = &self.state.settings;
         let mut directions = segments(dark);
         for (label, side) in [
@@ -181,9 +206,9 @@ impl Desktop {
         }
         let same = p.side == p.companion_side;
         let actions = row(if same {
-            "两台电脑方位相同"
+            "两台设备方位相同"
         } else {
-            "两台电脑的相对位置"
+            "两台设备的相对位置"
         })
         .when(!same, |row| {
             row.child(
@@ -209,7 +234,14 @@ impl Desktop {
         });
         div()
             .v_flex()
-            .child(row("第三台方位").child(directions))
+            .child(
+                row(if tablet {
+                    "平板方位"
+                } else {
+                    "第三台方位"
+                })
+                .child(directions),
+            )
             .child(actions)
     }
 
@@ -218,10 +250,16 @@ impl Desktop {
         dark: bool,
         layout: Layout,
         can_switch: bool,
+        tablet: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let state = &self.state;
         let reason = edge_blocker(state);
+        let through_help = if tablet {
+            "从主设备快速穿屏可进入平板。从平板退回本机时，请将指针推过进入时的屏幕边缘。"
+        } else {
+            THROUGH_HELP
+        };
         let available = can_switch && reason.is_none();
         let mut body = div().v_flex().w_full();
         let permission = |label, on| {
@@ -256,22 +294,23 @@ impl Desktop {
 
         if state.alternate_input || state.mode != Mode::Home {
             if state.peer_through {
-                body = body.child(hint(dark, THROUGH_HELP));
+                body = body.child(hint(dark, through_help));
             }
             return body;
         }
         if (off || reason.is_some()) && switch_blocker(state).is_none() {
-            body = body.child(hint(dark, reason.unwrap_or(
-                "从指定方向的最外侧屏幕边缘进入额外电脑，屏幕接缝不会触发。回到本机后可从原方向进入主设备。",
-            )));
+            body = body.child(hint(
+                dark,
+                reason.unwrap_or("从指定侧的屏幕外缘进入额外设备。屏幕接缝不会触发切换。"),
+            ));
         }
         let shortcut = state.peer_shortcut;
         let shortcut_help = if !state.settings.keyboard {
-            "要使用互切和快速穿屏，请在三台电脑上开启键盘共享。"
+            "要使用互切和快速穿屏，请先开启键盘共享。"
         } else if off {
             "请先启用触边，再按需开启互切和快速穿屏。"
         } else {
-            "三台电脑均需开启键盘共享。控制任一远端时，按 Ctrl+Shift+F12 或 Ctrl+Shift+鼠标中键，全部松开后切换。拖放或按住其他键时不可用。"
+            "按 Ctrl+Shift+F12 或 Ctrl+Shift+鼠标中键，全部松开后切换。拖放或按住其他键时不可用。"
         };
         let shortcut_button = if shortcut {
             select(
@@ -315,7 +354,7 @@ impl Desktop {
                 body = body.child(hint(dark, reason));
             }
         } else {
-            body = body.child(hint(dark, THROUGH_HELP)).child(hint(
+            body = body.child(hint(dark, through_help)).child(hint(
                 dark,
                 "关闭快速穿屏会保留快捷键互切。关闭互切也会关闭快速穿屏。",
             ));
@@ -361,7 +400,34 @@ impl Desktop {
         if self.file_peer.is_some() || self.runtime.snapshot().mode != Mode::Home {
             return;
         }
-        let peer = Runtime::start_file_peer();
+        if !self.state.settings.multi_device {
+            return;
+        }
+        self.watch_extra(Runtime::start_file_peer(), cx);
+    }
+
+    pub(super) fn invite_tablet(
+        &mut self,
+        id: String,
+        addr: std::net::SocketAddrV4,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_peer.is_some() || self.saving {
+            return;
+        }
+        match self.runtime.start_tablet(id, addr) {
+            Ok(peer) => {
+                self.message.clear();
+                self.watch_extra(peer, cx);
+            }
+            Err(err) => {
+                self.message = err.to_string();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn watch_extra(&mut self, peer: Runtime, cx: &mut Context<Self>) {
         let updates = peer.updates.clone();
         self.file_peer = Some(peer);
         cx.spawn(async move |this, cx| {
@@ -383,11 +449,46 @@ impl Desktop {
                     })
                     .is_err()
                 {
-                    break;
+                    return;
                 }
             }
+
+            // The tablet listener is single-use. Reopen the device list after
+            // expiry or disconnect, without closing a newer slot on a late event.
+            let _ = this.update(cx, |app, cx| {
+                let Some(slot) = &app.file_peer else { return };
+                if !updates.same_channel(&slot.updates) {
+                    return;
+                }
+                let peer = slot.snapshot();
+                if peer.tablet {
+                    if !peer.warning.is_empty() {
+                        app.message = peer.warning;
+                    } else if peer.connection != "已断开连接" {
+                        app.message = format!(
+                            "{} · {}",
+                            tr(extra_title(&peer)),
+                            i18n::status(&peer.connection)
+                        );
+                    }
+                    app.close_extra(cx);
+                }
+            });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn close_extra(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut slot) = self.file_peer.take()
+            && let Some(worker) = slot.shutdown()
+        {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = worker.join();
+                })
+                .detach();
+        }
         cx.notify();
     }
 
@@ -410,20 +511,24 @@ impl Desktop {
         let can_switch = can_edit && !self.saving && blocker.is_none();
 
         if can_edit {
-            body = body.child(self.companion_position(dark, layout, cx));
+            body = body.child(self.companion_position(dark, layout, peer.tablet, cx));
             if self.state.edge_enabled {
                 body = body.child(hint(dark, "调整布局或手动切换目标会关闭本次触边和互切。"));
             }
         }
         if !cfg!(target_os = "linux") && (can_edit || self.state.edge_enabled) {
-            body = body.child(self.companion_edges(dark, layout, can_switch, cx));
+            body = body.child(self.companion_edges(dark, layout, can_switch, peer.tablet, cx));
         }
         if idle {
             body = body.child(
                 line()
                     .child(details(
                         dark,
-                        "仅允许从本机控制额外电脑",
+                        if peer.tablet {
+                            "仅允许从本机控制平板"
+                        } else {
+                            "仅允许从本机控制额外电脑"
+                        },
                         blocker.unwrap_or("切换目标后，再点按「立即接管」或从对应边缘进入。"),
                     ))
                     .child(
@@ -442,7 +547,11 @@ impl Desktop {
                 ));
             }
             body = body.child(
-                row(if peer.mode == Mode::Driving {
+                row(if peer.tablet && peer.mode == Mode::Driving {
+                    "正在控制平板"
+                } else if peer.tablet {
+                    "已选择平板，键鼠在本机"
+                } else if peer.mode == Mode::Driving {
                     "正在控制第三台电脑"
                 } else {
                     "第三台电脑已选中，键鼠在本机"
@@ -473,48 +582,105 @@ impl Desktop {
     pub(super) fn companion(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let disabled =
             self.state.mode != Mode::Home || self.state.port == 0 || self.state.professional.busy;
-        let mut body = card(dark).child(hint(
-            dark,
-            "独立配对第三台电脑，可发送暂存文件或切换键鼠控制目标。剪贴板仍与主连接同步。",
-        ));
+        let mut body = card(dark);
         let Some(runtime) = &self.file_peer else {
-            return body.child(
-                line().child(
-                    button("start-file-peer", "添加电脑")
-                        .disabled(disabled)
-                        .on_click(cx.listener(|app, _, _, cx| app.start_companion(cx))),
-                ),
+            body = body.child(
+                line()
+                    .py(px(12.))
+                    .child(
+                        details(
+                            dark,
+                            "额外电脑",
+                            "可切换键鼠目标、发送暂存文件。剪贴板仍与主设备同步。",
+                        )
+                        .gap(px(4.)),
+                    )
+                    .child(
+                        button("start-file-peer", "手动添加电脑")
+                            .disabled(disabled || self.saving)
+                            .on_click(cx.listener(|app, _, _, cx| app.start_companion(cx))),
+                    ),
             );
+            for (i, device) in self
+                .state
+                .nearby
+                .iter()
+                .filter(|d| {
+                    !d.platform.mobile() && self.state.paired.as_ref().is_none_or(|p| p.id != d.id)
+                })
+                .take(8)
+                .enumerate()
+            {
+                let Some(&addr) = device.addresses.iter().next() else {
+                    continue;
+                };
+                let id = device.id.clone();
+                body = body.child(divider(dark)).child(
+                    line()
+                        .child(literal_details(dark, device.name.clone(), addr.to_string()))
+                        .child(
+                            button(("extra-connect", i), "添加电脑")
+                                .disabled(disabled || self.saving)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    let current = app.runtime.snapshot();
+                                    if app.file_peer.is_none()
+                                        && current.settings.multi_device
+                                        && current.paired.as_ref().is_none_or(|p| p.id != id)
+                                        && current.nearby.iter().any(|d| {
+                                            d.id == id
+                                                && !d.platform.mobile()
+                                                && d.addresses.contains(&addr)
+                                        })
+                                    {
+                                        app.start_companion(cx);
+                                        app.file_command(Command::Connect(addr), cx);
+                                    }
+                                })),
+                        ),
+                );
+            }
+            return body;
         };
         let peer = runtime.snapshot();
         let epoch = peer.session;
+        let title = extra_title(&peer);
+        let connected = peer.peer.is_some();
+        let updates = runtime.updates.clone();
         body = body.child(
             line()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(i18n::status(&peer.connection)),
-                )
-                .child(
-                    button("stop-file-peer", "关闭连接")
+                .py(px(12.))
+                .child(dot(if connected { good(dark) } else { muted(dark) }, 7.))
+                .child(literal_details(dark, tr(title), i18n::status(&peer.connection)).gap(px(3.)))
+                .when(!peer.tablet || (!connected && peer.code.is_none()), |el| {
+                    el.child(
+                        button(
+                            "stop-file-peer",
+                            if peer.tablet_usb {
+                                "取消"
+                            } else if peer.tablet {
+                                "取消邀请"
+                            } else {
+                                "关闭连接"
+                            },
+                        )
                         .disabled(disabled)
-                        .on_click(cx.listener(|app, _, _, cx| {
+                        .on_click(cx.listener(move |app, _, _, cx| {
                             if app.runtime.snapshot().mode == Mode::Home
-                                && let Some(mut slot) = app.file_peer.take()
+                                && app
+                                    .file_peer
+                                    .as_ref()
+                                    .is_some_and(|r| updates.same_channel(&r.updates))
                             {
-                                if let Some(worker) = slot.shutdown() {
-                                    cx.background_executor()
-                                        .spawn(async move {
-                                            let _ = worker.join();
-                                        })
-                                        .detach();
-                                }
-                                cx.notify();
+                                app.close_extra(cx);
                             }
                         })),
-                ),
+                    )
+                }),
         );
+        let awaiting_invite = show_invite(&peer);
+        if !peer.tablet || peer.code.is_some() || connected || awaiting_invite {
+            body = body.child(divider(dark));
+        }
         let disabled = disabled || peer.port == 0;
         if let Some((name, code)) = peer.code {
             body = body.child(
@@ -571,6 +737,7 @@ impl Desktop {
                 let pause_to = to.clone();
                 body = body.child(
                     line()
+                        .justify_end()
                         .child(
                             button("peer-pause", if paused { "继续" } else { "暂停" })
                                 .disabled(disabled)
@@ -585,12 +752,61 @@ impl Desktop {
                         )),
                 );
             }
+            if peer.tablet {
+                let mut status = div().v_flex().gap(px(4.)).pb(px(10.)).child(hint(
+                    dark,
+                    if peer.tablet_status.is_empty() {
+                        "键鼠需要 Android full 版，并在系统无障碍设置中开启 TwinDesk。"
+                    } else {
+                        &peer.tablet_status
+                    },
+                ));
+                if !peer.clipboard.is_empty() {
+                    status = status.child(literal_hint(dark, i18n::status(&peer.clipboard)));
+                }
+                body = body.child(status);
+                if let Some((progress, _)) = &peer.progress[1] {
+                    let cancel_to = Recipient::Extra(epoch, runtime.updates.clone());
+                    body = body.child(
+                        line()
+                            .child(
+                                literal_hint(dark, sharing::progress_text(progress, true, false))
+                                    .flex_1()
+                                    .min_w_0(),
+                            )
+                            .child(
+                                button("cancel-tablet-receive", "取消传输")
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.control_transfer(&cancel_to, Action::CancelFiles, cx);
+                                    })),
+                            ),
+                    );
+                }
+            }
             if !peer.files.is_empty() {
-                body = body.child(literal_hint(dark, peer.files.clone()));
+                body = body.child(literal_hint(dark, i18n::status(&peer.files)).pb(px(8.)));
             }
             body = body
                 .child(divider(dark))
                 .child(self.companion_controls(dark, &peer, cx));
+        } else if peer.tablet {
+            if awaiting_invite {
+                body = body.child(
+                    line()
+                        .child(
+                            hint(dark, "在平板上打开 TwinDesk，接受名称以「· Tablet」结尾的邀请。首次配对请核对配对码。")
+                                .flex_1().min_w_0(),
+                        )
+                        .child(
+                            button("tablet-resend", "重新邀请")
+                                .disabled(disabled || !peer.tablet_can_resend)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.file_command(Command::ResendTablet, cx)
+                                })),
+                        ),
+                );
+            }
         } else {
             body = body.child(
                 line()
@@ -637,7 +853,7 @@ impl Desktop {
             }
         }
         if !peer.warning.is_empty() {
-            body = body.child(note(peer.warning, true));
+            body = body.child(note(peer.warning, true).mb(px(10.)));
         }
         body
     }
@@ -646,6 +862,25 @@ impl Desktop {
 #[cfg(test)]
 mod layout_tests {
     use super::{Layout, Side, View, edge_blocker, opposite, switch_blocker, through_blocker};
+
+    #[test]
+    fn additional_device_title_distinguishes_tablets_and_connection_type() {
+        let mut view = View {
+            port: 47801,
+            ..Default::default()
+        };
+        assert_eq!(super::extra_title(&view), "额外电脑");
+        assert!(!super::show_invite(&view));
+        view.tablet = true;
+        assert_eq!(super::extra_title(&view), "平板协作");
+        assert!(super::show_invite(&view));
+        view.peer = Some("tablet".into());
+        assert!(!super::show_invite(&view));
+        view.peer = None;
+        view.tablet_usb = true;
+        assert_eq!(super::extra_title(&view), "USB 平板协作");
+        assert!(!super::show_invite(&view));
+    }
 
     #[test]
     fn quick_crossing_requires_shortcut_opposite_sides_and_no_modifier() {

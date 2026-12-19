@@ -64,6 +64,8 @@ struct Desktop {
     runtime: Runtime,
     file_peer: Option<Runtime>,
     file_address: Entity<InputState>,
+    mobile_address: Entity<InputState>,
+    mobile_lookup: Option<(Ipv4Addr, std::time::Instant)>,
     resident: Option<resident::Resident>,
     updates: updates::Updates,
     integration: integration::Integration,
@@ -78,6 +80,7 @@ struct Desktop {
     saving: bool,
     forget: bool,
     forget_phone: bool,
+    forget_tablet: Option<[u8; 32]>,
     discard_outbox: Option<u64>,
     outbox_selection: view::OutboxSelection,
     delivery_selection: Vec<delivery::Recipient>,
@@ -226,6 +229,9 @@ impl Desktop {
                             app.message.clear();
                             app.forget = false;
                         }
+                        if view.tablet_active || view.phone.active {
+                            app.forget_tablet = None;
+                        }
                         if view.phone.session != app.state.phone.session
                             || view.phone.active
                             || view.phone.paired.as_ref().map(|p| &p.id)
@@ -256,6 +262,10 @@ impl Desktop {
         Self {
             runtime,
             file_peer: None,
+            mobile_lookup: None,
+            mobile_address: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(i18n::tr("手机或平板的局域网 IP"))
+            }),
             file_address: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(i18n::tr("输入 IP 地址或 IP:端口"))
             }),
@@ -280,6 +290,7 @@ impl Desktop {
             saving: false,
             forget: false,
             forget_phone: false,
+            forget_tablet: None,
             discard_outbox: None,
             outbox_selection: Default::default(),
             delivery_selection: Vec::new(),

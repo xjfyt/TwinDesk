@@ -121,6 +121,62 @@ pub fn status(text: &str) -> String {
 
 fn english(text: &str) -> Option<&'static str> {
     Some(match text {
+        "USB 平板协作" => "Tablet sharing over USB",
+        "额外电脑" => "Additional computer",
+        "可切换键鼠目标、发送暂存文件。剪贴板仍与主设备同步。" => {
+            "Switch input or send shelf items. The clipboard stays with the primary device."
+        }
+        "取消邀请" => "Cancel invitation",
+        "在平板上打开 TwinDesk，接受名称以「· Tablet」结尾的邀请。首次配对请核对配对码。" => {
+            "Open TwinDesk on your tablet and accept the invitation ending in “· Tablet”. Check the codes the first time you pair."
+        }
+        "平板方位" => "Tablet position",
+        "两台设备方位相同" => "Both devices are on the same side",
+        "两台设备的相对位置" => "Relative positions",
+        "两台设备方位相同，分开后可设置触边。" => {
+            "Choose different sides for the two devices to enable edge switching."
+        }
+        "从主设备快速穿屏可进入平板。从平板退回本机时，请将指针推过进入时的屏幕边缘。" => {
+            "Cross quickly from the primary device to the tablet. To return here, move the pointer past the edge where you entered the tablet."
+        }
+        "从指定侧的屏幕外缘进入额外设备。屏幕接缝不会触发切换。" => {
+            "Cross the outer edge on the selected side. Seams between displays do not trigger a switch."
+        }
+        "要使用互切和快速穿屏，请先开启键盘共享。" => {
+            "Enable keyboard sharing to use shortcuts and quick crossing."
+        }
+        "按 Ctrl+Shift+F12 或 Ctrl+Shift+鼠标中键，全部松开后切换。拖放或按住其他键时不可用。" => {
+            "Press and release Ctrl+Shift+F12 or Ctrl+Shift+middle click to switch. Unavailable while dragging or holding other keys."
+        }
+        "Android 有线连接" => "Android over USB",
+        "普通 USB 数据线即可。电脑需安装 adb，平板需打开 TwinDesk 并授权这台电脑进行 USB 调试。" => {
+            "Use a USB data cable. Install adb on this computer, open TwinDesk on the tablet and authorize USB debugging for this computer."
+        }
+        "查找 USB 平板" => "Find USB tablet",
+        "未发现已授权的 USB 平板。请解锁平板，确认 USB 调试授权后重新查找。" => {
+            "No authorized USB tablet found. Unlock it and approve USB debugging, then try again."
+        }
+        "通过 USB 连接" => "Connect via USB",
+        "CDC 原生" => "Native CDC",
+        "等待已配对平板通过 USB 连接" => "Waiting for the paired tablet over USB",
+        "USB 连接超时，请打开已配对平板上的 TwinDesk" => {
+            "USB timed out. Open TwinDesk on the paired tablet."
+        }
+        "USB · 加密 WSS" => "USB · Encrypted WSS",
+        "未找到 adb，请安装 Android SDK Platform-Tools" => {
+            "adb not found. Install Android SDK Platform-Tools."
+        }
+        "无法读取 USB 设备，请检查 adb 和 USB 调试授权" => {
+            "Cannot list USB devices. Check adb and USB debugging authorization."
+        }
+        "USB 设备已断开或已更换，请重新扫描" => {
+            "USB device disconnected or changed. Scan again."
+        }
+        "平板连接参数无效" => "Invalid tablet connection settings.",
+        "无法创建 USB 转发，请检查数据线并更新 adb" => {
+            "Cannot forward over USB. Check the cable and update adb."
+        }
+        "请先在平板打开 TwinDesk 后重试" => "Open TwinDesk on the tablet, then retry.",
         "影音共享" => "Media sharing",
         "优先应用" => "Priority apps",
         "发送通知预览" => "Send notification previews",
@@ -142,13 +198,96 @@ fn english(text: &str) -> Option<&'static str> {
         "请使用有效的 HTTP 或 HTTPS 链接" => "Enter a valid HTTP or HTTPS link",
         "在浏览器打开" => "Open in browser",
         "忽略" => "Dismiss",
+        "手机与平板" => "Phones & tablets",
+        "平板协作" => "Tablet sharing",
+        "忘记平板配对" => "Forget tablet",
+        "仅传文件" => "Files only",
+        "手动添加电脑" => "Add manually",
+        "已选择平板，键鼠在本机" => "Tablet selected, input is local",
+        "正在控制平板" => "Controlling tablet",
+        "仅允许从本机控制平板" => "Control this tablet from this computer only",
+        "请先移除原平板" => "Forget the other tablet first",
+        "等待平板连接" => "Waiting for tablet",
+        "已重新发送邀请，等待对方连接" => {
+            "Invitation resent. Waiting for connection."
+        }
+        "未能重发，请确认设备仍在同一局域网" => {
+            "Could not resend. Check that both devices are on the same LAN."
+        }
+        "平板邀请已超时" => "Tablet invitation expired",
+        "主连接或共享权限已改变，请重新邀请平板" => {
+            "Main session or sharing permissions changed. Invite the tablet again."
+        }
+        "平板或主连接已改变，请刷新后重试" => {
+            "Tablet or main connection changed. Refresh and try again."
+        }
+        "请先移除原平板配对" => "Forget the previous tablet pairing first",
+        "无法更新平板配对，请关闭平板连接后重试" => {
+            "Close the tablet connection and try again."
+        }
+        "平板连接已关闭" => "Tablet connection closed",
+        "重新邀请" => "Invite again",
+        "多设备连接" => "Multiple devices",
+        "关闭额外连接后可停用。主连接和独立设备分别配对。" => {
+            "Close extra sessions to turn this off. Each device pairs separately."
+        }
+        "自动查找电脑、手机和平板。选择设备后才连接，键鼠需要单独切换。" => {
+            "Find computers, phones and tablets. Select one to connect, then switch input separately."
+        }
+        "手机或平板的局域网 IP" => "Phone or tablet LAN IP",
+        "请输入手机或平板的局域网 IPv4 地址" => {
+            "Enter the LAN IPv4 address of your phone or tablet."
+        }
+        "手机和平板独立配对，保留电脑主连接。Android 平板首次通过局域网配对，之后也可用 USB 数据线。" => {
+            "Keep the desktop connection. Pair an Android tablet over the LAN first, then use a USB data cable if desired."
+        }
+        "请先退出旧的配对提示，在手机或平板上选择名称以「· Mobile」结尾的邀请。" => {
+            "Dismiss old pairing prompts and accept the invitation ending in “· Mobile”."
+        }
+        "请在同一局域网的手机或平板上打开 TwinDesk。未发现时，输入移动设备的 IP 查找。" => {
+            "Open TwinDesk on a phone or tablet on the same LAN. Enter its IP if it does not appear."
+        }
+        "按 IP 查找" => "Find by IP",
+        "正在等待移动设备回应…" => "Waiting for mobile device…",
+        "未收到回应。请检查 IP、移动端的本地网络权限和 Wi-Fi 设备隔离。" => {
+            "No response. Check the IP, local network permission and Wi-Fi client isolation."
+        }
+        "主电脑连接后可启用平板协作。仅传文件可直接邀请。" => {
+            "Connect your main computer to use tablet sharing. Files only is available independently."
+        }
+        "平板协作需退出演示模式，并使用普通桌面连接。" => {
+            "Use a normal desktop session outside presentation mode."
+        }
+        "请先关闭额外电脑连接，再使用平板协作。" => {
+            "Close the extra computer connection before sharing with a tablet."
+        }
+        "平板协作将按本机设置同步剪贴板和收发文件。键鼠需 Android full 版和无障碍授权。" => {
+            "Tablet sharing follows local clipboard and file settings. Input requires Android full with accessibility enabled."
+        }
+        "平板协作独立配对。请在 Android 端接受名称以「· Tablet」结尾的邀请并核对配对码。" => {
+            "On Android, accept the invitation ending in “· Tablet” and verify the pairing code."
+        }
+        "请先退出旧的配对提示，保持平板上的 TwinDesk 在前台。" => {
+            "Dismiss old pairing prompts and keep TwinDesk open on the tablet."
+        }
+        "请在 Android 上将输入方式改为自动或无障碍服务。" => {
+            "Select automatic or accessibility input on Android."
+        }
+        "Android 无障碍服务已就绪，可切换键鼠目标。" => {
+            "Android accessibility is ready. You can switch input targets."
+        }
+        "键鼠需要 Android full 版，并在系统无障碍设置中开启 TwinDesk。" => {
+            "Install Android full and enable TwinDesk in Accessibility settings for input."
+        }
         "手机文件" => "Phone files",
         "已邀请" => "Invited",
         "用作主连接" => "Use as main device",
         "已用作主连接" => "Main device",
-        "仅传文件可用下方「手机文件」" => "For files only, use Phone files below",
-        "请在「手机文件」中连接，保留主配对。" => {
-            "Use Phone files to keep your main pairing."
+        "仅传文件可用下方「手机与平板」" => {
+            "For files only, use Phones & tablets below"
+        }
+        "请在「手机与平板」中连接，保留主配对。" => {
+            "Use Phones & tablets to keep your main pairing."
         }
         "请先处理主连接的配对请求。" => "Respond to the main pairing request first.",
         "请与手机核对六位数字。此配对仅用于文件收发。" => {
@@ -870,14 +1009,14 @@ fn english(text: &str) -> Option<&'static str> {
         "两端选择相同速率。先在一端等待，再从另一端发起连接。" => {
             "Choose the same speed on both computers. Start listening on one, then connect from the other."
         }
-        "无需网络。使用两端均提供串口的 USB 桥接线，普通双头数据线无法连接两台主机。" => {
-            "No network required. Use a USB bridge that exposes a serial port at each end. A passive cable cannot connect two hosts."
+        "支持 USB 2.0 桥接线或已配置的 USB 串口设备模式。普通数据线无法连接两个 USB 主机。" => {
+            "Supports USB 2.0 serial bridges and configured USB serial gadgets. A plain cable cannot link two USB hosts."
         }
-        "未发现 USB 串口。请检查桥接线和驱动，确认两端均已出现串口。" => {
-            "No USB serial ports found. Check the bridge and drivers on both computers."
+        "未发现串口。USB4 电脑请用上方的网络直连，Android 平板请在「手机与平板」配对。" => {
+            "No serial ports found. Use direct networking for USB4 computers. Pair Android under Phones and tablets."
         }
-        "只选连接两台电脑的桥接线。请勿选择调试器、控制板或其他外设。" => {
-            "Select only the bridge between the computers. Avoid debuggers, controllers and other peripherals."
+        "仅原生 USB CDC 两端可选「CDC 原生」。请勿选择调试器、控制板或其他外设。" => {
+            "Select Native CDC only for native USB CDC endpoints. Avoid debuggers, controllers and other peripherals."
         }
         "无法读取 USB 串口列表" => "Unable to list USB serial ports",
         "USB 串口已变化，请重新扫描" => "USB serial port changed. Scan again.",
@@ -904,18 +1043,18 @@ fn english(text: &str) -> Option<&'static str> {
         "切换前请先断开主连接或取消配对。" => {
             "Disconnect the main session or cancel pairing before switching."
         }
-        "用 USB4、雷雳或以太网线连接两台电脑，无需路由器。" => {
-            "Connect two computers with a USB4, Thunderbolt or Ethernet cable. No router needed."
+        "用 USB4、雷雳或网线连接两台电脑。开启后仅用直连地址，自动查找附近设备。" => {
+            "Use a USB4, Thunderbolt or Ethernet cable. Turn on to restrict connections to link-local addresses and find nearby devices."
         }
         "等待 169.254 地址。请检查雷雳网桥或 USB4 网络适配器，普通充电线无法直连。" => {
             "Waiting for a 169.254 address. Check Thunderbolt Bridge or the USB4 network adapter. A charging-only cable will not work."
         }
-        "主连接仅使用 169.254 地址。请选择下方设备，或输入对方的直连地址。" => {
-            "Main session restricted to 169.254 addresses. Select a device below or enter its direct address."
+        "已检测到本机直连地址。请选择下方设备，或在另一台电脑上输入本机地址。" => {
+            "Local link address detected. Choose a device below or enter this address on the other computer."
         }
         "正在查找直连电脑…" => "Looking for a directly connected computer…",
-        "在另一台电脑上打开 TwinDesk。两端都显示 169.254 地址后，可按地址连接。" => {
-            "Open TwinDesk on the other computer. Once both show 169.254 addresses, you can connect by address."
+        "两端都显示 169.254 地址后，可手动连接。若使用 Windows 和 Mac，建议从 Windows 输入 Mac 的地址。" => {
+            "When both computers show 169.254 addresses, connect manually. For Windows and Mac, enter the Mac address on Windows."
         }
         "有线直连仅接受 169.254.x.x 地址" => {
             "Wired direct mode requires a 169.254.x.x address"
