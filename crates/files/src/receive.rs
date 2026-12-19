@@ -970,6 +970,13 @@ impl Queue {
         let Some(b) = self.batches.get_mut(key) else {
             return;
         };
+        // The OS clipboard and frontmost-app handoffs require every verified
+        // path. Retire the grant on the first failure without waiting for a
+        // peer cancellation or accepting later files into an unusable stage.
+        if !ok && b.grant.as_ref().is_some_and(paste::Manifest::requires_all) {
+            self.stop_batch(key, Stop::Local, output);
+            return;
+        }
         b.finished += 1;
         b.last_step = Instant::now();
         b.last_id = Some(id.to_owned());

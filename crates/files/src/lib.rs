@@ -345,6 +345,14 @@ fn settle_disconnect(
 ) -> bool {
     for cmd in commands {
         if revokes_retry(&cmd) {
+            // Clipboard batches never resume. Their replies cannot revoke
+            // the ordinary file held behind that grant. Keep the paste
+            // identity until teardown so a following batch reply also matches.
+            if let Command::Wire(m) = &cmd
+                && sending.paste_reply(m)
+            {
+                continue;
+            }
             return false;
         }
         match cmd {
@@ -585,6 +593,9 @@ pub fn run_with_resume(
                     if m["auto"] == true && m["t"] == "fclip.offer" {
                         continue;
                     }
+                    // Consume a peer withdrawal before stop_auto so a grant
+                    // still waiting for the first offer gets no cancellation echo.
+                    clipboard.wire(&m, &settings, &mut sending, &mut output);
                     if m["t"] == "fclip.gone" && clipboard.auto_id() == m["id"].as_str() {
                         stop_auto(&mut clipboard, &mut receiving, &mut output);
                     }
@@ -593,7 +604,6 @@ pub fn run_with_resume(
                     {
                         receiving.revoke_paste(Some(id), &mut output);
                     }
-                    clipboard.wire(&m, &settings, &mut sending, &mut output)
                 }
                 Some("file.offer") => {
                     if !sending.owns(&m) {

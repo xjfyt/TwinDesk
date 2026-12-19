@@ -867,6 +867,25 @@ impl Queue {
                 .any(|w| matches!(w, Work::Paste(key, ..) if key == id))
     }
 
+    // Used only on disconnect. Never exempt a checkpoint cancellation or
+    // an ambiguous identifier from the conservative teardown rule.
+    pub fn paste_reply(&self, m: &Value) -> bool {
+        if m["checkpoint"] == true
+            || self.stopped_retry(m).is_some()
+            || self
+                .ordinary()
+                .is_some_and(|b| b.owns(m) || m["batch"] == b.id)
+        {
+            return false;
+        }
+        if m["t"] == "files.done" {
+            return m["batch"].as_str().is_some_and(|id| self.is_pasting(id));
+        }
+        self.current.as_ref().is_some_and(|b| {
+            b.kind == "paste" && b.owns(m) && m.get("batch").is_none_or(|id| *id == b.id)
+        })
+    }
+
     pub fn revoke_paste(&mut self, output: &mut Output) {
         self.revoke_grant(None, output);
     }
@@ -1086,8 +1105,12 @@ impl Queue {
             return;
         }
         if message["t"] == "files.done" && message["ok"] == false {
+            let before = self.pending.len();
             self.pending
                 .retain(|w| !matches!(w, Work::Paste(id, ..) if message["batch"] == *id));
+            if self.pending.len() < before {
+                output.paste_status("对方已停止接收此批文件");
+            }
         }
         // A peer cancellation or write failure can still target the held
         // ordinary file. Apply it to that batch without disturbing the paste.
@@ -1591,6 +1614,51 @@ mod tests {
                 assert!(retry.queued.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn disconnect_scopes_paste_refusals_to_their_own_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"abc").unwrap();
+        let (events, _rx) = flume::bounded(32);
+        let mut out = Output::new(events.clone());
+        let mut q = Queue::default();
+        q.enqueue(vec![path.clone()], &out);
+        let regular = read_one(&mut q, &mut out);
+        q.answer(
+            &json!({"t":"file.accept","id":regular["id"],"hold":1}),
+            &mut out,
+        );
+        let plan = Plan::build(vec![path], &events).unwrap();
+        q.paste("clip".into(), plan, &mut out);
+        q.schedule_paste(&mut out);
+        assert_eq!(out.wire.pop_front().unwrap()["on"], true);
+        let paste = read_one(&mut q, &mut out);
+        let reject = json!({"t":"file.refuse","id":paste["id"]});
+        let failed = json!({"t":"files.done","batch":"clip","ok":false,"files":0});
+        for id in [regular["id"].clone(), json!("unknown")] {
+            let cancel = json!({"t":"file.cancel","id":id});
+            assert!(!crate::settle_disconnect(
+                [crate::Command::Wire(cancel)].into_iter(),
+                &mut q,
+                &mut out
+            ));
+        }
+        let commands = [
+            crate::Command::Pause(true),
+            crate::Command::Wire(reject),
+            crate::Command::Wire(failed),
+        ];
+        assert!(crate::settle_disconnect(
+            commands.into_iter(),
+            &mut q,
+            &mut out
+        ));
+        let retry = q.checkpoint(&out).unwrap();
+        assert!(retry.paused);
+        assert_eq!(retry.cont, regular["batch"]);
+        assert_eq!(retry.plan.files.len(), 1);
     }
 
     #[test]

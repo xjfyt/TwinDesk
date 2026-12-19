@@ -815,6 +815,9 @@ fn auto_folder_paste_keeps_top_level_selection_and_revokes_pending_handoff() {
     assert!(
         matches!(output.clipboard, Some(Event::ClipboardFiles(ref items, 7, _)) if items == std::slice::from_ref(&folder))
     );
+    // The final sibling may already be gone when the user copies again.
+    // Coalescing directory cleanup must still remove the empty stage.
+    fs::remove_file(folder.join("b")).unwrap();
     stop_auto(&mut clipboard, &mut receive::Queue::default(), &mut output);
     assert!(output.clipboard.is_none());
     assert!(
@@ -918,5 +921,84 @@ fn priority_paste_preserves_both_streams_and_directory_grants() {
     assert_eq!(fs::read(dst.join("large")).unwrap(), fs::read(src).unwrap());
     assert!(!dst.join("item").exists());
     a.stop();
+    b.stop();
+}
+
+#[test]
+fn withdrawn_auto_paste_cancels_the_waiting_grant_before_offer() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("sample");
+    fs::write(&path, b"abc").unwrap();
+    let a = Worker::start(root.path(), &ResumeStore::default(), "B");
+    let b = Worker::start(&root.path().join("dst"), &ResumeStore::default(), "A");
+    a.command(Command::Send(vec![path.clone()]));
+    let regular = a.next("file.offer");
+    a.command(Command::AutoCopy(vec![path]));
+    let manifest = a.next("fclip.offer");
+    b.command(Command::AutoOffer(manifest.clone(), 1));
+    a.deliver(b.next("fclip.paste"));
+    b.command(Command::ClipboardChanged(Some(2)));
+    // The ordinary offer acts as a barrier. If the old request survives,
+    // the regular file is gratuitously held after its acceptance.
+    b.deliver(regular.clone());
+    let stop = b.next("files.done");
+    assert_eq!(
+        stop,
+        json!({"t":"files.done","batch":manifest["id"],"ok":false,"files":0})
+    );
+    a.deliver(stop);
+    a.deliver(b.next("file.accept"));
+    let data = a.next("file.chunk");
+    assert_eq!(data["id"], regular["id"]);
+    b.deliver(data);
+    b.deliver(a.next("file.end"));
+    a.deliver(b.next("file.done"));
+    a.deliver(b.next("files.done"));
+
+    // If the source already withdrew another waiting grant there is no
+    // request to cancel. Do not echo a negative acknowledgement back.
+    let mut newer = manifest;
+    newer["id"] = "withdrawn".into();
+    b.command(Command::AutoOffer(newer, 3));
+    assert_eq!(b.next("fclip.paste")["id"], "withdrawn");
+    b.deliver(json!({"t":"fclip.gone","id":"withdrawn"}));
+    b.deliver(json!({"t":"file.offer","id":"probe","name":"probe","size":0}));
+    assert_eq!(b.next("file.accept")["id"], "probe");
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn failed_paste_revokes_remaining_offers_without_a_round_trip() {
+    let root = tempdir().unwrap();
+    let b = Worker::start(root.path(), &ResumeStore::default(), "A");
+    let manifest = json!({"t":"fclip.offer","id":"batch","auto":true,
+        "list":[{"rel":"a","size":3},{"rel":"b","size":3},{"rel":"c","size":3}],
+        "files":3,"bytes":9});
+    b.command(Command::AutoOffer(manifest, 2));
+    b.next("fclip.paste");
+    let offer = |i, name| {
+        json!({"t":"file.offer","id":name,"name":name,
+        "rel":name,"size":3,"drop":"paste","batch":"batch","count":3,"index":i})
+    };
+    for (i, name) in ["a", "b"].into_iter().enumerate() {
+        b.deliver(offer(i, name));
+        b.next("file.accept");
+        b.deliver(
+            json!({"t":"file.chunk","id":name,"seq":0,"data":if i==0 {"YWJj"} else {"ZGVm"}}),
+        );
+        b.deliver(json!({"t":"file.end","id":name,
+            "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}));
+        assert_eq!(b.next("file.done")["ok"], i == 0);
+    }
+    // No file.cancel from the peer. A failed middle file must immediately
+    // release the receipt, retire the grant and clean the earlier stage.
+    b.deliver(offer(2, "c"));
+    let summary = b.next("files.done");
+    assert_eq!(summary["ok"], false);
+    assert_eq!(summary["files"], 1);
+    assert_eq!(b.next("file.refuse")["id"], "c");
+    b.wait_for(|e| matches!(e, Event::PasteStatus(s) if s.contains("中断")));
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     b.stop();
 }

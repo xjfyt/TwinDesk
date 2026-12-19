@@ -142,6 +142,10 @@ impl Manifest {
         self.stage.is_some()
     }
 
+    pub fn requires_all(&self) -> bool {
+        self.receipt.is_some()
+    }
+
     pub fn finish(self) {
         if self.saved.len() == self.entries.len()
             && let Some(tx) = self.receipt
@@ -188,13 +192,23 @@ fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
 impl Drop for Stage {
     fn drop(&mut self) {
         let root = &self.root;
-        for (file, original) in self.files.get_mut().unwrap().iter() {
-            if paths::check_parent(root, file).is_err()
-                || file_stamp(file).as_ref() != Some(original)
-            {
+        // Files from a folder normally arrive together. Avoid an rmdir
+        // guaranteed to fail for every sibling but the last one. Recheck
+        // each file independently, even if it shares the previous parent.
+        let files = self.files.get_mut().unwrap();
+        for group in files.chunk_by(|a, b| a.0.parent() == b.0.parent()) {
+            let mut removed = false;
+            let mut parent_ok = false;
+            for (file, original) in group {
+                parent_ok = paths::check_parent(root, file).is_ok();
+                if parent_ok && file_stamp(file).as_ref() == Some(original) {
+                    removed |= fs::remove_file(file).is_ok();
+                }
+            }
+            if !removed || !parent_ok {
                 continue;
             }
-            let _ = fs::remove_file(file);
+            let file = &group[0].0;
             for dir in file.ancestors().skip(1).take_while(|p| *p != root) {
                 if fs::remove_dir(dir).is_err() {
                     break;
@@ -256,18 +270,25 @@ impl Clipboard {
         }
     }
 
+    // The sender may be holding this request behind a long ordinary transfer.
+    // Withdraw locally queued requests silently. For one that already left
+    // our queue, cancel exactly its grant before it can hold another file.
+    fn cancel_request(id: &str, output: &mut Output) {
+        let before = output.wire.len();
+        output
+            .wire
+            .retain(|m| m["t"] != "fclip.paste" || m["id"] != id);
+        if before == output.wire.len() {
+            output.push(json!({"t":"files.done","batch":id,"ok":false,"files":0}));
+        }
+    }
+
     fn revoke(&mut self, expired_only: bool, output: &mut Output) {
         self.grants.retain(|m| {
             if expired_only && m.touched.elapsed() < IDLE {
                 return true;
             }
-            let before = output.wire.len();
-            output
-                .wire
-                .retain(|v| v["t"] != "fclip.paste" || v["id"] != m.id);
-            if before == output.wire.len() {
-                output.push(json!({"t":"files.done","batch":m.id,"ok":false,"files":0}));
-            }
+            Self::cancel_request(&m.id, output);
             if expired_only {
                 output.paste_status("等待剪贴板文件超时");
             }
@@ -535,9 +556,7 @@ impl Clipboard {
     pub fn drop_grant(&mut self, id: &str, output: &mut Output) {
         if let Some(index) = self.grants.iter().position(|m| m.id == id) {
             self.grants.swap_remove(index);
-            output
-                .wire
-                .retain(|v| v["t"] != "fclip.paste" || v["id"] != id);
+            Self::cancel_request(id, output);
         }
     }
 
