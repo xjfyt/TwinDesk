@@ -1,8 +1,9 @@
 use super::{
     Desktop,
+    menu::{Command, ITEMS},
     notifier::{self, Event, Labels},
 };
-use crate::{Page, i18n::tr};
+use crate::i18n::tr;
 use gpui_kit::{AsyncApp, Context, Window};
 use std::{
     cell::Cell,
@@ -16,7 +17,7 @@ pub(super) struct Tray {
 }
 
 fn labels() -> Labels {
-    [tr("显示 TwinDesk"), tr("通用设置…"), tr("退出 TwinDesk")]
+    ITEMS.map(|(_, label, _)| tr(label))
 }
 
 impl Tray {
@@ -74,9 +75,13 @@ pub(super) fn install(window: &Window, cx: &Context<Desktop>) -> Tray {
             let incoming = inbox.recv_async().await;
             let stopped = incoming.is_err();
             let event = incoming.unwrap_or(Event::Ready(false));
-            if event == Event::Quit {
+            if event == Event::Menu(Command::Quit) {
                 AsyncApp::update(cx, |cx| cx.quit());
                 break;
+            }
+            if event == Event::Menu(Command::Home) {
+                let _ = this.update(cx, Desktop::tray_home);
+                continue;
             }
             let _ = this.update_in(cx, |app, window, cx| {
                 let Some(r) = &mut app.resident else { return };
@@ -96,14 +101,13 @@ pub(super) fn install(window: &Window, cx: &Context<Desktop>) -> Tray {
                             r.icon.minimize(window);
                         }
                     }
-                    Event::General | Event::Show => {
+                    Event::Menu(cmd) => {
                         login = None;
-                        if event == Event::General {
-                            app.page = Page::General;
+                        if let Command::Open(page) = cmd {
+                            app.tray_open(page, cx);
                         }
                         window.activate_window();
                     }
-                    Event::Quit => unreachable!(),
                 }
                 cx.notify();
             });

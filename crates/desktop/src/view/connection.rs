@@ -706,6 +706,88 @@ impl Desktop {
             })
     }
 
+    pub(super) fn devices(
+        &self,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Sections {
+        let mut sections = Vec::new();
+        let state = &self.state;
+        let heading = if let Some(peer) = &state.peer {
+            let label = match state.mode {
+                Mode::Home if state.alternate_input => "键鼠已切换到其他连接",
+                Mode::Home => "键鼠在本机",
+                Mode::Driving => "正在控制对方",
+                Mode::Driven => "由对方控制",
+            };
+            let home = state.alternate_input || state.mode != Mode::Home;
+            let epoch = state.session;
+            line()
+                .child(device(dark, self.peer_is_mac(), false))
+                .child(literal_details(dark, peer.clone(), tr(label)))
+                .child(
+                    button(
+                        "devices-primary",
+                        if home { "返回本机" } else { "立即接管" },
+                    )
+                    .disabled(
+                        !home
+                            && (!state.controls.can_take || self.saving || state.professional.busy),
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let action = if home {
+                            Action::Home
+                        } else {
+                            Action::Input(twindesk_runtime::InputAction::Take)
+                        };
+                        app.submit(Command::Act(epoch, action), cx);
+                    })),
+                )
+        } else {
+            row("请先连接主设备。").child(
+                button("devices-connect", "连接")
+                    .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Connection, cx))),
+            )
+        };
+        sections.push(("主设备", card(dark).child(heading)));
+        sections.extend(self.device_sections(dark, window, cx));
+        sections
+    }
+
+    fn device_sections(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Sections {
+        let state = &self.state;
+        let mut sections = Vec::new();
+        let extra = self.file_peer.as_ref().map(|r| r.snapshot());
+        let tablet = extra.as_ref().is_some_and(|v| v.tablet);
+        if state.port != 0 && (state.code.is_none() || state.phone.active || tablet) {
+            let busy = state.phone.active || state.tablet_active || extra.is_some();
+            let help = if busy {
+                "关闭额外连接后可停用。主连接和独立设备分别配对。"
+            } else {
+                "自动查找电脑、手机和平板。选择设备后才连接，键鼠需要单独切换。"
+            };
+            let toggle = card(dark).child(line().child(hint(dark, help).flex_1().min_w_0()).child(
+                self.switch("多设备连接", flag!(multi_device), cx).disabled(
+                    busy || self.saving || state.mode != Mode::Home || state.professional.busy,
+                ),
+            ));
+            sections.push(("多设备连接", toggle));
+            if state.settings.multi_device || busy {
+                let mobile = if tablet {
+                    self.companion(dark, cx)
+                } else {
+                    self.phone_files(dark, window, cx)
+                };
+                sections.push(("手机与平板", mobile));
+                if !tablet {
+                    sections.push(("额外设备", self.companion(dark, cx)));
+                }
+            }
+        }
+        sections
+    }
+
     pub(super) fn connection(
         &self,
         dark: bool,
@@ -735,33 +817,7 @@ impl Desktop {
             },
             first,
         )];
-        let extra = self.file_peer.as_ref().map(|r| r.snapshot());
-        let tablet = extra.as_ref().is_some_and(|v| v.tablet);
-        if state.port != 0 && (state.code.is_none() || state.phone.active || tablet) {
-            let busy = state.phone.active || state.tablet_active || extra.is_some();
-            let help = if busy {
-                "关闭额外连接后可停用。主连接和独立设备分别配对。"
-            } else {
-                "自动查找电脑、手机和平板。选择设备后才连接，键鼠需要单独切换。"
-            };
-            let toggle = card(dark).child(line().child(hint(dark, help).flex_1().min_w_0()).child(
-                self.switch("多设备连接", flag!(multi_device), cx).disabled(
-                    busy || self.saving || state.mode != Mode::Home || state.professional.busy,
-                ),
-            ));
-            sections.push(("多设备连接", toggle));
-            if state.settings.multi_device || busy {
-                let mobile = if tablet {
-                    self.companion(dark, cx)
-                } else {
-                    self.phone_files(dark, window, cx)
-                };
-                sections.push(("手机与平板", mobile));
-                if !tablet {
-                    sections.push(("额外设备", self.companion(dark, cx)));
-                }
-            }
-        }
+        sections.extend(self.device_sections(dark, window, cx));
         if state.port == 0 || state.code.is_some() || state.usb_opening {
             return sections;
         }

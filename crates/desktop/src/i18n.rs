@@ -119,16 +119,93 @@ pub fn status(text: &str) -> String {
     english(text).unwrap_or(text).to_owned()
 }
 
-fn english(text: &str) -> Option<&'static str> {
+pub(crate) fn english(text: &str) -> Option<&'static str> {
     Some(match text {
+        "平板已允许鼠标和键盘。" => {
+            "Mouse and keyboard access is enabled on the tablet."
+        }
+        "平板已允许鼠标。要打字，请在平板的「键盘」页打开共享。" => {
+            "Mouse access is enabled. Turn on sharing under Keyboard on the tablet to type."
+        }
+        "请在平板的「光标」页打开共享，允许这台电脑使用鼠标和键盘。" => {
+            "On the tablet, open Cursor and allow this computer to share its mouse and keyboard."
+        }
+        "请在平板「光标」页选择「受限」或「自动」，并为 TwinDesk 启用无障碍服务。" => {
+            "Under Cursor on the tablet, choose Limited or Auto and enable TwinDesk in Accessibility."
+        }
+        "正在等待平板屏幕信息，请解锁平板并打开 TwinDesk。" => {
+            "Waiting for display details. Unlock the tablet and open TwinDesk."
+        }
+        "请在 Android 系统无障碍设置中开启 TwinDesk，再打开平板的「光标」共享。" => {
+            "Enable TwinDesk in Android Accessibility settings, then turn on Cursor sharing on the tablet."
+        }
+        "正在等待平板报告控制权限…" => "Waiting for tablet permissions…",
+        "平板连接或控制权限已改变，请返回本机后重试。" => {
+            "Tablet connection or permissions changed. Return here and try again."
+        }
+        "请先在鼠标设置中允许对方控制本机。" => {
+            "Allow control of this computer in Mouse settings first."
+        }
+        "请选择已连接的平板" => "Select a connected tablet.",
+        "平板尚未允许键鼠控制，请检查平板上的光标与无障碍设置。" => {
+            "Check Cursor and Accessibility settings on your tablet to enable control."
+        }
+        "请先在「鼠标」中开启共享鼠标和允许对方控制本机。" => {
+            "In Mouse settings, enable sharing and allow control of this computer."
+        }
+        "请解除键鼠锁定、停止手柄直通并使用普通桌面助手。" => {
+            "Unlock input, stop gamepad passthrough and use the regular desktop helper."
+        }
+        "电脑控制平板" => "Computer controls tablet",
+        "控制平板" => "Control tablet",
+        "平板控制本机" => "Tablet controls this computer",
+        "允许后请在 30 秒内打开平板的「遥控 → 触控板与键盘」。退出遥控页即收回授权。" => {
+            "Open Remote → Touchpad and keyboard on the tablet within 30 seconds of granting access. Leaving Remote revokes it."
+        }
+        "允许本次控制" => "Allow once",
+        "平板正在控制本机" => "Tablet is controlling this computer",
+        "等待平板打开「遥控 → 触控板与键盘」…" => {
+            "Waiting for Remote → Touchpad and keyboard on the tablet…"
+        }
+        "键鼠授权与当前设备不匹配，请重新选择目标" => {
+            "Input permission does not match the device. Select the target again."
+        }
+        "平板控制超时，请打开 Android 的遥控页后重新允许" => {
+            "Tablet access timed out. Open Remote on Android and allow control again."
+        }
+        "平板接管超时，请检查 Android 的无障碍服务和光标设置" => {
+            "Could not take control. Check Accessibility and Cursor settings on Android."
+        }
+        "键鼠接管超时，请检查对方是否允许控制" => {
+            "Control timed out. Check permissions on the other device."
+        }
+        "本机暂时无法接受平板控制，请检查键鼠权限和锁定状态" => {
+            "This computer cannot accept tablet input. Check input permissions and locks."
+        }
+        "这是仅传文件的连接。要用键鼠，请先关闭此连接，再选择 Android 设备旁的「平板协作」。" => {
+            "This connection is for files only. Close it and choose Tablet sharing beside your Android device to use input."
+        }
+        "控制平板前，请在平板上打开「光标」共享。" => {
+            "Turn on Cursor sharing on the tablet before taking control."
+        }
         "USB 平板协作" => "Tablet sharing over USB",
         "额外电脑" => "Additional computer",
         "可切换键鼠目标、发送暂存文件。剪贴板仍与主设备同步。" => {
             "Switch input or send shelf items. The clipboard stays with the primary device."
         }
         "取消邀请" => "Cancel invitation",
-        "在平板上打开 TwinDesk，接受名称以「· Tablet」结尾的邀请。首次配对请核对配对码。" => {
-            "Open TwinDesk on your tablet and accept the invitation ending in “· Tablet”. Check the codes the first time you pair."
+        "在平板上打开 TwinDesk，首次配对请核对「· Tablet」邀请和配对码。若已连接另一台电脑，请先释放键鼠，等文件传完，再到平板「连接」页选择本机。" => {
+            "Open TwinDesk on the tablet. Check the “· Tablet” invitation and codes when pairing. If another computer is connected, release input, finish transfers, then select this computer on the tablet’s Connection page."
+        }
+        "平板触边未开启 · 重连后需重新启用" => {
+            "Tablet edge off · Enable again after reconnecting"
+        }
+        "触边已开启 · 从本机左侧进入平板" => "Edge on · Move left to the tablet",
+        "触边已开启 · 从本机右侧进入平板" => "Edge on · Move right to the tablet",
+        "触边已开启 · 从本机上方进入平板" => "Edge on · Move up to the tablet",
+        "触边已开启 · 从本机下方进入平板" => "Edge on · Move down to the tablet",
+        "点「控制平板」可立即使用。想通过屏幕边缘来回移动，请点「启用触边」。" => {
+            "Choose Control tablet to start now, or enable edge switching to move between screens."
         }
         "平板方位" => "Tablet position",
         "两台设备方位相同" => "Both devices are on the same side",
@@ -199,6 +276,7 @@ fn english(text: &str) -> Option<&'static str> {
         "在浏览器打开" => "Open in browser",
         "忽略" => "Dismiss",
         "手机与平板" => "Phones & tablets",
+        "连接到本机" => "Connect here",
         "平板协作" => "Tablet sharing",
         "忘记平板配对" => "Forget tablet",
         "仅传文件" => "Files only",
@@ -227,6 +305,16 @@ fn english(text: &str) -> Option<&'static str> {
         }
         "平板连接已关闭" => "Tablet connection closed",
         "重新邀请" => "Invite again",
+        "多设备" => "Devices",
+        "活动" => "Activity",
+        "关闭窗口" => "Close Window",
+        "前往" => "Go",
+        "管理电脑和平板的连接、屏幕位置与键鼠控制方向。" => {
+            "Connect computers and tablets, arrange displays and choose who controls each device."
+        }
+        "最近的剪贴板、通知和文件传输。" => {
+            "Recent clipboard, notification and file activity."
+        }
         "多设备连接" => "Multiple devices",
         "关闭额外连接后可停用。主连接和独立设备分别配对。" => {
             "Close extra sessions to turn this off. Each device pairs separately."

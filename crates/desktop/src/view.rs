@@ -1,3 +1,4 @@
+mod activity;
 mod appearance;
 mod clipboard;
 mod companion;
@@ -13,6 +14,8 @@ mod outbox;
 pub(super) use outbox::OutboxSelection;
 mod overview;
 mod phone;
+mod search;
+pub(super) use search::Search;
 mod sharing;
 
 use super::{Choose, Desktop, Page};
@@ -38,7 +41,7 @@ use twindesk_session::discovery::Platform;
 
 // TwinDesk 3.3.5 (C) 2026 inukaasith, GPL-3.0: mac/control.js, windows/ui-kit.js
 // and the tab definitions in ui-*.js. The last group sits below a rule.
-const TABS: [(Page, &str, u32, u32, &str); 12] = [
+const TABS: [(Page, &str, u32, u32, &str); 14] = [
     (
         Page::Overview,
         "概览",
@@ -52,6 +55,20 @@ const TABS: [(Page, &str, u32, u32, &str); 12] = [
         0x5ac8fa,
         0x007aff,
         "M8.5 11.5a3.2 3.2 0 0 0 4.5 0l2.5-2.5a3.2 3.2 0 0 0-4.5-4.5l-.8.8 M11.5 8.5a3.2 3.2 0 0 0-4.5 0L4.5 11a3.2 3.2 0 0 0 4.5 4.5l.8-.8",
+    ),
+    (
+        Page::Devices,
+        "多设备",
+        0x5ac8fa,
+        0x007aff,
+        "M1.5 4h11v8h-11z M7 12v3 M4 15h6 M14.5 6h4v10h-4z",
+    ),
+    (
+        Page::Activity,
+        "活动",
+        0x64d2a1,
+        0x28a66a,
+        "M2 10h4l2-6 4 12 2-6h4",
     ),
     (
         Page::Mouse,
@@ -481,7 +498,10 @@ impl Desktop {
         row(label).child(self.switch(label, field, cx))
     }
 
-    fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+    pub(super) fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.search.dismiss() {
+            cx.notify();
+        }
         if self.page != page {
             self.quick_history = false;
             self.page = page;
@@ -591,6 +611,9 @@ impl Desktop {
             }
             let enabled = match page {
                 Page::Overview => !state.device.links.is_empty(),
+                Page::Devices => {
+                    state.tablet_active || state.phone.active || self.file_peer.is_some()
+                }
                 Page::Media => state.media.active || !state.media.streams.is_empty(),
                 Page::Mouse => p.mouse,
                 Page::Keyboard => p.keyboard,
@@ -729,6 +752,8 @@ impl Desktop {
     fn header(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let title = tr(TABS.iter().find(|t| t.0 == self.page).unwrap().1);
         let description = match self.page {
+            Page::Devices => "管理电脑和平板的连接、屏幕位置与键鼠控制方向。",
+            Page::Activity => "最近的剪贴板、通知和文件传输。",
             Page::Mouse => "将指针移出屏幕边缘，切换到另一台电脑。",
             Page::Keyboard => "在指针所在的电脑上输入。",
             Page::Clipboard => "在一台电脑上复制，在另一台电脑上粘贴。",
@@ -774,6 +799,7 @@ impl Desktop {
                         )
                     }),
             )
+            .child(self.search_button(cx))
             .when_some(master, |el, (label, field)| {
                 el.child(self.switch(label, field, cx))
             })
@@ -1010,7 +1036,7 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         if matches!(
             self.page,
-            Page::Connection | Page::Overview | Page::Mouse | Page::Keyboard
+            Page::Connection | Page::Devices | Page::Overview | Page::Mouse | Page::Keyboard
         ) && (self.state.settings.mouse || self.state.settings.keyboard)
             && let Some(reason) = self.access.missing_input()
         {
@@ -1037,10 +1063,13 @@ impl Desktop {
                 ),
             );
         }
+        let jump = self.search.take_jump(self.page);
         let mut file_tab = sharing::Tab::Transfer;
         let sections = match self.page {
             Page::Overview => vec![("", self.overview(dark, window, cx))],
             Page::Connection => self.connection(dark, window, cx),
+            Page::Devices => self.devices(dark, window, cx),
+            Page::Activity => vec![("", self.activity(dark, window, cx))],
             Page::Mouse => self.mouse(dark, window, cx),
             Page::Keyboard => vec![("", self.keyboard(dark, cx))],
             Page::Professional => vec![("", self.professional(dark, cx))],
@@ -1052,6 +1081,9 @@ impl Desktop {
             Page::Files => {
                 let tab =
                     window.use_keyed_state("file-settings", cx, |_, _| sharing::Tab::Transfer);
+                if let Some(target) = jump {
+                    tab.update(cx, |active, _| *active = target.file_tab());
+                }
                 file_tab = *tab.read(cx);
                 content = content.child(self.file_tabs(dark, tab, cx).mx(px(inset)).mb(px(10.)));
                 vec![("", self.files(dark, file_tab, cx))]
@@ -1066,12 +1098,18 @@ impl Desktop {
             .read(cx)
             .clone();
         let mut body = div().flex().flex_1().min_h_0().pl(px(inset));
+        if let Some(target) = jump {
+            scroll.scroll_to_top_of_item(target.section_index(&sections));
+        }
         // Keep a usable card column even with the two translated address actions.
         if width >= px(820.) && sections.len() > 1 {
             let movement = window.use_keyed_state(("section-motion", id), cx, |_, _| {
                 Cell::new(None::<SectionMotion>)
             });
             let current = movement.read(cx);
+            if jump.is_some() {
+                current.set(None);
+            }
             if let Some(motion) = current.take()
                 && sections
                     .get(motion.index)
@@ -1219,6 +1257,7 @@ impl Render for Desktop {
             })
             .child(self.sidebar(dark, window, cx))
             .child(self.content(dark, window, cx))
+            .children(self.search_overlay(dark, cx))
     }
 }
 

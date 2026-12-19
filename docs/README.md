@@ -18,7 +18,7 @@
 | 06 构建 | [本地构建](06-build/01-local-build.md) · [原生助手](06-build/02-native-helper.md) · [应用更新](06-build/03-updates.md) |
 | 07 借鉴 | [MiWork 工程实践](07-inspired/projects/miwork.md) |
 | 08 进度 | [研发摘要](08-progress/01-changelog.md) · [迭代台账](08-progress/04-iteration-ledger.md) |
-| 09 归档 | [计划与规格](09-archive/00-overview.md) · [原版差距和同类产品规划](09-archive/plans/2026-12-18-roadmap.md) |
+| 09 归档 | [计划与规格](09-archive/00-overview.md) · [原版差距和同类产品规划](09-archive/plans/2026-12-18-roadmap.md) · [桌面入口与三端能力迁移盘点](09-archive/plans/2026-12-19-parity.md) |
 | 10 接口 | [桌面命令与事件](10-developer-api/01-desktop.md) |
 | 11 宿主 | [GPUI 桌面](11-hosts/01-desktop/01-overview.md) · [系统文件分享](11-hosts/01-desktop/02-integration.md) |
 

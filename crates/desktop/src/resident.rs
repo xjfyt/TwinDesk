@@ -18,6 +18,8 @@ use windows as platform;
 mod autostart;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod icon;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+mod menu;
 #[cfg(any(target_os = "macos", windows))]
 mod tray;
 #[cfg(target_os = "linux")]
@@ -97,7 +99,9 @@ impl Resident {
         }
     }
 
-    pub(super) fn localize(&self) {
+    pub(super) fn localize(&self, _cx: &Context<Desktop>) {
+        #[cfg(target_os = "macos")]
+        macos::set_menus(_cx);
         #[cfg(target_os = "linux")]
         self.icon.localize();
         #[cfg(any(target_os = "macos", windows))]

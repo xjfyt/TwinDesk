@@ -1,0 +1,462 @@
+//! Window-local settings search, following TwinDesk's shared/ui-search.js.
+//! Index only static UI labels. Never index peers, transfers or clipboard data.
+use super::*;
+use crate::shortcuts::Shortcut;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+
+const KEY: &str = if cfg!(target_os = "macos") {
+    "⌘K"
+} else {
+    "Ctrl+K"
+};
+
+// Label, optional group or file tab, and synonyms not in the displayed label.
+// The page list comes from the sidebar, including platform visibility rules.
+#[rustfmt::skip]
+const SETTINGS: &[(Page, &str, &str, &str)] = &[
+    (Page::Connection, "网线或 USB4 网络直连", "", "有线 雷电 网桥 ethernet direct thunderbolt"),
+    (Page::Connection, "已配对", "已配对", "配对码 解绑 忘记 pair unpair forget"),
+    (Page::Connection, "附近", "", "ip 端口 搜索 局域网 发现 lan discovery port address"),
+    (Page::Devices, "主设备", "主设备", "立即接管 返回本机 take home"),
+    (Page::Devices, "多设备连接", "多设备连接", "多机协作 mesh multi-device"),
+    (Page::Devices, "平板协作", "手机与平板", "android 安卓 反控 触控板 adb usb tablet"),
+    (Page::Devices, "额外设备", "额外设备", "第三台电脑 多设备 键鼠互切 multi device switch"),
+    (Page::Devices, "手机文件", "手机与平板", "相册 手机导入 照片 photo import phone"),
+    #[cfg(windows)]
+    (Page::Mouse, "屏幕", "屏幕", "电脑布局 方位 左右 偏移 多屏 指定显示器 蓝牙键鼠 手柄控制指针 layout arrangement display bluetooth gamepad xinput"),
+    #[cfg(not(windows))]
+    (Page::Mouse, "屏幕", "屏幕", "电脑布局 方位 左右 偏移 多屏 指定显示器 蓝牙键鼠 layout arrangement display bluetooth"),
+    (Page::Mouse, "触边切换", "触边切换", "切屏 穿屏 阻力 停留 边缘 edge delay resistance"),
+    (Page::Mouse, "停留本机", "停留本机", "全屏 排除应用 fullscreen apps"),
+    (Page::Mouse, "操作手感", "操作手感", "指针 滚动 速度 灵敏度 cursor scroll speed sensitivity"),
+    (Page::Mouse, "收回控制", "收回控制", "摇动 返回本机 shake return home"),
+    (Page::Mouse, "允许对方控制本机", "共享", "双向 远程控制 remote control"),
+    (Page::Keyboard, "双击切屏与紧急停止", "", "快捷键 按键 hotkey shortcut escape"),
+    (Page::Keyboard, "修饰键", "", "按键映射 交换 command ctrl alt remap swap"),
+    #[cfg(not(target_os = "linux"))]
+    (Page::Keyboard, "文件快捷键", "", "复制 粘贴 copy paste hotkey"),
+    (Page::Clipboard, "同步系统剪贴板中的文件", "", "文件复制 文件粘贴 文件同步 copy paste files"),
+    (Page::Clipboard, "同步时机", "", "立即同步 切换电脑时 instant switch"),
+    (Page::Clipboard, "同步图片", "", "截图 screenshot image"),
+    (Page::Clipboard, "隐私与记录", "", "最近 历史 收藏 敏感 history favorites privacy"),
+    (Page::Files, "发送文件", "", "文件传输 发送文件夹 send transfer folder"),
+    (Page::Files, "文件暂存架", "", "多设备发送 批量 shelf delivery"),
+    (Page::Files, "离线待发箱", "离线待发箱", "待发送 队列 offline queue"),
+    (Page::Files, "在电脑间拖动文件", "设置", "拖放 拖拽 drag drop"),
+    (Page::Files, "接收对方的文件", "", "接收权限 receive"),
+    (Page::Files, "保存到", "", "选择接收目录 接收文件夹 保存位置 下载路径 receive save directory download"),
+    #[cfg(not(target_os = "linux"))]
+    (Page::Files, "使用自定义文件快捷键", "设置", "启用 快捷键 custom shortcuts"),
+    (Page::Folders, "共享文件夹", "", "目录同步 文件同步 folder sync"),
+    (Page::Media, "影音共享", "", "屏幕共享 摄像头 系统声音 麦克风 投屏 音频 screen share camera audio microphone mirror"),
+    (Page::Activity, "活动", "", "动态 事件 历史记录 recent events activity history"),
+    (Page::Overview, "任务接续", "", "网页 继续 视频链接 browser web handoff resume"),
+    (Page::Overview, "网络唤醒", "", "唤醒电脑 wol wake lan"),
+    (Page::Overview, "本机授权", "", "控制音量 锁屏 休眠 lock sleep"),
+    (Page::Overview, "概览", "", "电量 设备状态 音量 电源 battery status power volume"),
+    (Page::Notifications, "发送通知预览", "", "消息 提醒 messages alerts"),
+    (Page::Diagnostics, "系统权限", "", "原生助手 授权 helper permissions"),
+    #[cfg(target_os = "macos")]
+    (Page::Diagnostics, "输入监控", "", "辅助功能 mac accessibility input monitoring"),
+    (Page::Diagnostics, "诊断", "", "网络诊断 延迟 性能 卡顿 弱网 ping rtt udp latency performance"),
+    (Page::General, "界面语言", "外观", "中文 英文 english chinese"),
+    (Page::General, "外观", "外观", "深色 暗色 浅色 主题 颜色 dark mode light theme color"),
+    (Page::General, "登录时启动 TwinDesk", "启动与窗口", "开机 自启动 后台 托盘 login startup tray"),
+    (Page::General, "自动重新连接", "启动与窗口", "自动重连 reconnect"),
+    (Page::General, "共享触控板手势", "跨屏输入", "trackpad gestures"),
+    (Page::General, "切换对方的输入法", "跨屏输入", "ime input source"),
+    #[cfg(target_os = "macos")]
+    (Page::General, "用 Touch ID 解锁已配对的电脑", "生物识别", "指纹 unlock"),
+    (Page::General, "系统集成", "系统集成", "右键菜单 分享菜单 context menu"),
+    (Page::General, "软件更新", "软件更新", "升级 回退 下载 upgrade rollback releases"),
+    (Page::General, "本机名称", "关于", "改名 设备名称 显示名 device name hostname rename"),
+    (Page::General, "关于", "关于", "版本 version"),
+];
+
+#[derive(Clone, Copy)]
+pub(super) struct Hit {
+    tab: usize,
+    label: &'static str,
+    section: &'static str,
+}
+
+impl Hit {
+    fn page(self) -> Page {
+        TABS[self.tab].0
+    }
+
+    pub(super) fn file_tab(self) -> sharing::Tab {
+        match self.section {
+            "离线待发箱" => sharing::Tab::Outbox,
+            "设置" => sharing::Tab::Settings,
+            _ => sharing::Tab::Transfer,
+        }
+    }
+
+    pub(super) fn section_index(self, sections: &Sections) -> usize {
+        sections
+            .iter()
+            .position(|s| s.0 == self.section)
+            .or_else(|| sections.iter().position(|s| s.0 == "多设备连接"))
+            .unwrap_or(0)
+    }
+}
+
+fn matches(query: &str) -> Vec<Hit> {
+    let query = query.trim().to_lowercase();
+    let mut hits = Vec::new();
+    for (tab, (page, name, ..)) in TABS.into_iter().enumerate() {
+        if !visible_page(page) {
+            continue;
+        }
+        let mut add = |label: &'static str, section, aliases: &str| {
+            let english = i18n::english(label).unwrap_or(label).to_lowercase();
+            let title = label.to_lowercase();
+            let words = format!(
+                "{title} {english} {aliases} {section} {name} {}",
+                i18n::english(name).unwrap_or("")
+            )
+            .to_lowercase();
+            if query.split_whitespace().all(|word| words.contains(word)) {
+                let rank =
+                    if label == name && (query.is_empty() || title == query || english == query) {
+                        0
+                    } else if title.contains(&query) || english.contains(&query) {
+                        1
+                    } else {
+                        2
+                    };
+                hits.push((
+                    rank,
+                    Hit {
+                        tab,
+                        label,
+                        section,
+                    },
+                ));
+            }
+        };
+        let aliases = SETTINGS
+            .iter()
+            .find(|s| s.0 == page && s.1 == name)
+            .map_or("", |s| s.3);
+        add(name, "", aliases);
+        if !query.is_empty() {
+            for &(_, label, section, terms) in
+                SETTINGS.iter().filter(|s| s.0 == page && s.1 != name)
+            {
+                add(label, section, terms);
+            }
+        }
+    }
+    hits.sort_by_key(|(rank, _)| *rank);
+    hits.into_iter().map(|(_, hit)| hit).collect()
+}
+
+struct Panel {
+    input: Entity<InputState>,
+    _changed: Subscription,
+    previous: Option<FocusHandle>,
+    scroll: ScrollHandle,
+    hits: Vec<Hit>,
+    selected: usize,
+}
+
+pub(crate) struct Search {
+    _keys: Subscription,
+    panel: Option<Panel>,
+    jump: Cell<Option<Hit>>,
+}
+
+impl Search {
+    pub(crate) fn new(window: &Window, cx: &mut Context<Desktop>) -> Self {
+        let id = window.window_handle().window_id();
+        let app = cx.weak_entity();
+        // The window can have no focused descendant. Intercept only our own
+        // window's shortcut and palette navigation, never system-wide keys.
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            let key = &event.keystroke;
+            let m = key.modifiers;
+            if window.window_handle().window_id() != id {
+                return;
+            }
+            let toggle = key.key.eq_ignore_ascii_case("k")
+                && m.number_of_modifiers() == 1
+                && m.secondary(cx);
+            let navigate = (!m.modified()
+                && matches!(key.key.as_str(), "down" | "up" | "enter" | "escape" | "tab"))
+                || (key.key == "tab" && m.shift && m.number_of_modifiers() == 1);
+            if !toggle && !navigate {
+                return;
+            }
+            let _ = app.update(cx, |app, cx| {
+                if toggle {
+                    if [Shortcut::Copy, Shortcut::Paste, Shortcut::Emergency]
+                        .iter()
+                        .any(|s| app.shortcuts.recording(*s).is_some())
+                    {
+                        return;
+                    }
+                    app.toggle_search(window, cx);
+                } else if let Some(panel) = app.search.panel.as_mut() {
+                    if panel.input.read(cx).is_composing() {
+                        return;
+                    }
+                    let count = panel.hits.len();
+                    match key.key.as_str() {
+                        "escape" => app.toggle_search(window, cx),
+                        "enter" => {
+                            if let Some(&hit) = panel.hits.get(panel.selected) {
+                                app.open_hit(hit, window, cx);
+                            }
+                        }
+                        _ if count > 0 => {
+                            let step = if key.key == "up" || m.shift {
+                                count - 1
+                            } else {
+                                1
+                            };
+                            panel.selected = (panel.selected + step) % count;
+                            panel.scroll.scroll_to_item(panel.selected);
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                } else {
+                    return;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            });
+        });
+        Self {
+            _keys: keys,
+            panel: None,
+            jump: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn dismiss(&mut self) -> bool {
+        self.panel.take().is_some()
+    }
+
+    pub(super) fn take_jump(&self, page: Page) -> Option<Hit> {
+        self.jump.take().filter(|hit| hit.page() == page)
+    }
+}
+
+impl Desktop {
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.search.panel.take() {
+            if let Some(focus) = panel.previous {
+                focus.focus(window, cx);
+            }
+        } else {
+            let previous = window.focused(cx);
+            let label = if self.state.settings.language == 1 {
+                "Search settings and pages"
+            } else {
+                "搜索设置和页面"
+            };
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(label)
+                    .validate(|s, _| s.len() <= 1024)
+            });
+            let changed = cx.subscribe(&input, |app, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(panel) = app.search.panel.as_mut()
+                    && panel.input == input
+                {
+                    panel.hits = matches(&input.read(cx).value());
+                    panel.selected = 0;
+                    panel.scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+            });
+            input.update(cx, |field, cx| field.focus(window, cx));
+            self.search.panel = Some(Panel {
+                input,
+                _changed: changed,
+                previous,
+                scroll: ScrollHandle::new(),
+                hits: matches(""),
+                selected: 0,
+            });
+        }
+        cx.notify();
+    }
+
+    fn open_hit(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.jump.set(Some(hit));
+        self.quick_history = false;
+        if hit.page() == Page::Files {
+            self.delivery_selection.clear();
+            self.outbox_selection = Default::default();
+            self.discard_outbox = None;
+        }
+        window.blur(cx);
+        self.navigate(hit.page(), cx);
+        cx.notify();
+    }
+
+    pub(super) fn search_button(&self, cx: &mut Context<Self>) -> Button {
+        let label = if self.state.settings.language == 1 {
+            "Search"
+        } else {
+            "搜索"
+        };
+        button("search-settings", format!("{label}  {KEY}"))
+            .on_click(cx.listener(|app, _, window, cx| app.toggle_search(window, cx)))
+    }
+
+    pub(super) fn search_overlay(&self, dark: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let panel = self.search.panel.as_ref()?;
+        let en = self.state.settings.language == 1;
+        let mut list = div()
+            .id("search-results")
+            .v_flex()
+            .min_h_0()
+            .track_scroll(&panel.scroll)
+            .overflow_y_scroll();
+        if panel.hits.is_empty() {
+            list = list.child(
+                hint(
+                    dark,
+                    if en {
+                        "No matches. Try “USB”, “clipboard” or “dark mode”."
+                    } else {
+                        "没有匹配项，试试「USB」「剪贴板」或「深色」。"
+                    },
+                )
+                .p(px(16.)),
+            );
+        }
+        for (i, &hit) in panel.hits.iter().enumerate() {
+            let page = TABS[hit.tab].1;
+            let selected = panel.selected == i;
+            let scope = if page == hit.label {
+                if en { "Page" } else { "页面" }
+            } else {
+                tr(page)
+            };
+            list = list.child(
+                div()
+                    .id(("search-hit", i))
+                    .aria_selected(selected)
+                    .h_flex()
+                    .flex_none()
+                    .h(px(36.))
+                    .rounded(px(7.))
+                    .px(px(10.))
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .when(selected, |el| {
+                        el.bg(rgba(0x0a84ff30)).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |el| el.hover(|s| s.bg(rgba(0x80808020))))
+                    .child(nav_icon(hit.tab, dark))
+                    .child(div().flex_1().min_w_0().truncate().child(tr(hit.label)))
+                    .child(hint(dark, scope))
+                    .on_click(cx.listener(move |app, _, window, cx| app.open_hit(hit, window, cx))),
+            );
+        }
+        let palette =
+            div()
+                .v_flex()
+                .w_full()
+                .max_w(px(510.))
+                .max_h_full()
+                .p(px(12.))
+                .gap(px(8.))
+                .rounded(px(15.))
+                .shadow_lg()
+                .bg(rgb(if dark { 0x272729 } else { 0xffffff }))
+                .on_mouse_down_out(cx.listener(|app, _, window, cx| app.toggle_search(window, cx)))
+                .child(
+                    div()
+                        .h_flex()
+                        .gap(px(10.))
+                        .child(Input::new(&panel.input).cleanable(true).aria_label(if en {
+                            "Search settings"
+                        } else {
+                            "搜索设置"
+                        }))
+                        .child(button("close-search", "Esc").ghost().on_click(
+                            cx.listener(|app, _, window, cx| app.toggle_search(window, cx)),
+                        )),
+                )
+                .child(list)
+                .child(
+                    hint(
+                        dark,
+                        if en {
+                            "↑ ↓  Select     Enter  Open     Esc  Close"
+                        } else {
+                            "↑ ↓  选择     Enter  打开     Esc  关闭"
+                        },
+                    )
+                    .px(px(8.)),
+                );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(66.))
+                .pb(px(28.))
+                .bg(rgba(0x00000050))
+                .child(palette),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Page, SETTINGS, TABS, i18n, matches, sharing, visible_page};
+
+    #[test]
+    fn searches_both_languages_and_ranks_exact_page_names_first() {
+        assert!(matches(" ANDROID 平板 ")[0].page() == Page::Devices);
+        assert_eq!(matches("dark MODE")[0].section, "外观");
+        assert_eq!(
+            matches("文件 粘贴 clipboard")[0].label,
+            "同步系统剪贴板中的文件"
+        );
+        assert_eq!(matches("剪贴板")[0].label, "剪贴板");
+        assert_eq!(matches("clipboard")[0].label, "剪贴板");
+        assert_eq!(matches("hostname")[0].section, "关于");
+        assert!(matches("no such setting 76543210").is_empty());
+    }
+
+    #[test]
+    fn indexes_only_visible_tabs_and_resolves_file_subpages() {
+        let pages = matches(" ");
+        assert_eq!(
+            pages.len(),
+            TABS.iter().filter(|t| visible_page(t.0)).count()
+        );
+        assert_eq!(!matches("UAC").is_empty(), cfg!(windows));
+        assert_eq!(!matches("xinput").is_empty(), cfg!(windows));
+        assert!(matches("拖放")[0].file_tab() == sharing::Tab::Settings);
+        assert!(matches("接收目录")[0].file_tab() == sharing::Tab::Transfer);
+        assert!(matches("offline")[0].file_tab() == sharing::Tab::Outbox);
+        assert!(matches("发送文件")[0].file_tab() == sharing::Tab::Transfer);
+        for &(page, label, ..) in SETTINGS {
+            if visible_page(page) {
+                assert!(
+                    i18n::english(label).is_some(),
+                    "missing translation: {label}"
+                );
+                assert!(
+                    matches(label)
+                        .iter()
+                        .any(|r| r.page() == page && r.label == label)
+                );
+            }
+        }
+    }
+}

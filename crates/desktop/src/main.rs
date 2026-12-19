@@ -37,6 +37,8 @@ use twindesk_runtime::{Action, Command, Preferences, Runtime, View};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Devices,
+    Activity,
     Connection,
     Overview,
     Media,
@@ -87,6 +89,7 @@ struct Desktop {
     history_expanded: bool,
     shelf: Vec<PathBuf>,
     quick_history: bool,
+    search: view::Search,
     usb: view::UsbPanel,
 }
 
@@ -169,7 +172,7 @@ impl Desktop {
                         if view.settings.language != app.state.settings.language {
                             i18n::set(view.settings.language);
                             if let Some(resident) = &app.resident {
-                                resident.localize();
+                                resident.localize(cx);
                             }
                             let address = app.address.clone();
                             let draft = app.draft.clone();
@@ -193,6 +196,7 @@ impl Desktop {
                             });
                         }
                         if !app.state.pairing_loaded && Self::needs_setup(&view) {
+                            app.search.dismiss();
                             app.page = Page::Diagnostics;
                         }
                         #[cfg(windows)]
@@ -207,6 +211,7 @@ impl Desktop {
                             || (app.state.phone.code != view.phone.code
                                 && view.phone.code.is_some())
                         {
+                            app.search.dismiss();
                             app.page = Page::Connection;
                             app.forget = false;
                         }
@@ -215,6 +220,7 @@ impl Desktop {
                             && app.state.unlock.request != view.unlock.request
                             && view.mode == twindesk_core::Mode::Home
                         {
+                            app.search.dismiss();
                             app.page = Page::General;
                         }
                         if view.outbox.revision != app.state.outbox.revision
@@ -297,6 +303,7 @@ impl Desktop {
             history_expanded: false,
             shelf: vec![],
             quick_history: false,
+            search: view::Search::new(window, cx),
             usb: Default::default(),
         }
     }

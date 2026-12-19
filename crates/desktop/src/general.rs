@@ -5,11 +5,15 @@ use super::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    component::{Disableable, StyledExt, button::Button},
+    component::{
+        Disableable, Sizable, StyledExt,
+        button::Button,
+        input::{Input, InputState},
+    },
     *,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
-use twindesk_runtime::{Command, transfer_size};
+use twindesk_runtime::{Command, Preferences, transfer_size};
 
 fn note(dark: bool, text: &'static str) -> Div {
     div()
@@ -19,6 +23,91 @@ fn note(dark: bool, text: &'static str) -> Div {
 }
 
 impl Desktop {
+    fn device_name_editor(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let group = div().v_flex().gap(px(6.)).pb(px(10.)).child(
+            row("本机名称").child(
+                div()
+                    .max_w(relative(0.7))
+                    .truncate()
+                    .child(self.state.name.clone()),
+            ),
+        );
+        if self.state.port == 0 {
+            return group;
+        }
+        let english = self.state.settings.language == 1;
+        let label = |zh, en| if english { en } else { zh };
+        if std::env::var("TWINDESK_NAME").is_ok() {
+            return group.child(note(dark, label(
+                "当前名称由 TWINDESK_NAME 指定。移除该环境变量并重启后即可编辑。",
+                "TWINDESK_NAME overrides this name. Remove the variable and restart to edit it.",
+            )));
+        }
+        let saved = &self.state.settings.device_name;
+        let input = window.use_keyed_state("local-device-name", cx, |window, cx| {
+            InputState::new(window, cx)
+                .default_value(saved.clone())
+                .placeholder(label("使用系统主机名", "Use system hostname"))
+        });
+        let value = input.read(cx).value();
+        let name = value.trim();
+        let valid = Preferences::valid_device_name(name);
+        let editable = self.state.mode == twindesk_core::Mode::Home && !self.state.alternate_input;
+        let save = Button::new("save-device-name")
+            .small()
+            .label(tr("保存"))
+            .disabled(self.saving || !editable || !valid || name == saved)
+            .on_click(cx.listener({
+                let input = input.clone();
+                move |app, _, window, cx| {
+                    let current = app.runtime.snapshot();
+                    let name = input.read(cx).value().trim().to_owned();
+                    if current.mode == twindesk_core::Mode::Home
+                        && !current.alternate_input
+                        && Preferences::valid_device_name(&name)
+                    {
+                        input.update(cx, |field, cx| field.set_value(name.clone(), window, cx));
+                        app.save(|prefs| prefs.device_name = name, cx);
+                    }
+                }
+            }));
+        let help = if !valid {
+            label(
+                "名称最多 54 个字符，不能包含换行、控制字符或方向控制符。",
+                "Use up to 54 characters without line breaks, control characters or direction overrides.",
+            )
+        } else if !editable {
+            label(
+                "请先将键鼠切回本机。",
+                "Return control to this computer to rename it.",
+            )
+        } else if name == saved && !saved.is_empty() && saved != &self.state.name {
+            label(
+                "新名称已保存。退出并重开 TwinDesk 后，附近设备会看到新名称。",
+                "Name saved. Quit and reopen TwinDesk to show it to nearby devices.",
+            )
+        } else {
+            label(
+                "附近设备可以看到此名称。留空使用主机名。保存后退出并重开 TwinDesk 生效。",
+                "Nearby devices see this name. Leave blank to use the hostname. Quit and reopen TwinDesk after saving.",
+            )
+        };
+        group
+            .child(
+                div()
+                    .h_flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&input).small().aria_label(tr("本机名称"))),
+                    )
+                    .child(save),
+            )
+            .child(note(dark, help))
+    }
+
     pub(super) fn language_picker(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         self.choices(
             dark,
@@ -66,7 +155,7 @@ impl Desktop {
         };
         let mut about =
             card(dark)
-                .child(row("本机名称").child(self.state.name.clone()))
+                .child(self.device_name_editor(dark, window, cx))
                 .child(row("TwinDesk").child(
                     option_env!("TWINDESK_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
                 ));

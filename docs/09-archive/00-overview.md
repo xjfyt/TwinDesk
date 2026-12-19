@@ -12,3 +12,5 @@
 - `CURRENT` [2026-12-18 桌面优先级与验收边界](plans/2026-12-18-desktop.md)
 - `DRAFT` [2026-12-18 原版差距与产品规划](plans/2026-12-18-roadmap.md)
 - `SUPERSEDED` [2026-12-17 桌面迭代优先级与后续功能](plans/2026-12-17-desktop-next.md)
+
+- [桌面入口与三端能力迁移盘点](plans/2026-12-19-parity.md)

@@ -220,6 +220,7 @@ impl Shortcuts {
                         if pressed.current(app) {
                             #[cfg(windows)]
                             app.capture_history_target();
+                            app.search.dismiss();
                             app.quick_history = true;
                             app.page = super::Page::Clipboard;
                             app.message.clear();

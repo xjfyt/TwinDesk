@@ -1,8 +1,20 @@
-//! Independently paired file session with an optional outgoing input target.
+//! Independently paired file session with per-session input grants.
 use super::*;
 use crate::delivery::Recipient;
 use gpui_kit::component::input::Input;
 use twindesk_runtime::{Bluetooth, Runtime, View};
+
+fn tablet_hint(peer: &View) -> &'static str {
+    match peer.tablet_reason.as_str() {
+        "ready" if peer.tablet_keyboard => "平板已允许鼠标和键盘。",
+        "ready" => "平板已允许鼠标。要打字，请在平板的「键盘」页打开共享。",
+        "paused" => "请在平板的「光标」页打开共享，允许这台电脑使用鼠标和键盘。",
+        "adb" => "请在平板「光标」页选择「受限」或「自动」，并为 TwinDesk 启用无障碍服务。",
+        "display" => "正在等待平板屏幕信息，请解锁平板并打开 TwinDesk。",
+        "accessibility" => "请在 Android 系统无障碍设置中开启 TwinDesk，再打开平板的「光标」共享。",
+        _ => "正在等待平板报告控制权限…",
+    }
+}
 
 fn extra_title(peer: &View) -> &'static str {
     if peer.tablet_usb {
@@ -119,6 +131,7 @@ impl Layout {
 #[derive(Clone, Copy)]
 enum Selection {
     Manual,
+    Tablet(twindesk_runtime::TabletControl),
     Edge,
     Shortcut,
     Through,
@@ -165,6 +178,10 @@ impl Desktop {
         };
         let target = (slot, epoch, self.state.settings.companion_side);
         let result = match action {
+            Selection::Tablet(direction) => {
+                self.runtime
+                    .control_tablet(layout.session, target, direction)
+            }
             Selection::Manual => self
                 .runtime
                 .select_input_target(layout.session, Some(target)),
@@ -290,7 +307,15 @@ impl Desktop {
                 },
             ))
         };
-        body = body.child(permission("本次连接允许从另一侧触边", !off).child(edge_button));
+        let label = match (tablet, off, state.settings.companion_side) {
+            (false, _, _) => "本次连接允许从另一侧触边",
+            (true, true, _) => "平板触边未开启 · 重连后需重新启用",
+            (_, _, Side::Left) => "触边已开启 · 从本机左侧进入平板",
+            (_, _, Side::Right) => "触边已开启 · 从本机右侧进入平板",
+            (_, _, Side::Top) => "触边已开启 · 从本机上方进入平板",
+            (_, _, Side::Bottom) => "触边已开启 · 从本机下方进入平板",
+        };
+        body = body.child(permission(label, !off).child(edge_button));
 
         if state.alternate_input || state.mode != Mode::Home {
             if state.peer_through {
@@ -301,7 +326,11 @@ impl Desktop {
         if (off || reason.is_some()) && switch_blocker(state).is_none() {
             body = body.child(hint(
                 dark,
-                reason.unwrap_or("从指定侧的屏幕外缘进入额外设备。屏幕接缝不会触发切换。"),
+                reason.unwrap_or(if tablet {
+                    "点「控制平板」可立即使用。想通过屏幕边缘来回移动，请点「启用触边」。"
+                } else {
+                    "从指定侧的屏幕外缘进入额外设备。屏幕接缝不会触发切换。"
+                }),
             ));
         }
         let shortcut = state.peer_shortcut;
@@ -441,7 +470,11 @@ impl Desktop {
                         if app.state.alternate_input
                             || matches!(
                                 app.page,
-                                Page::Overview | Page::Connection | Page::Files | Page::Mouse
+                                Page::Overview
+                                    | Page::Connection
+                                    | Page::Devices
+                                    | Page::Files
+                                    | Page::Mouse
                             )
                         {
                             cx.notify();
@@ -508,8 +541,54 @@ impl Desktop {
             && self.state.port != 0
             && peer.port != 0;
         let blocker = switch_blocker(&self.state);
-        let can_switch = can_edit && !self.saving && blocker.is_none();
+        let can_switch =
+            can_edit && !self.saving && blocker.is_none() && (!peer.tablet || peer.tablet_ready);
 
+        if peer.tablet {
+            use twindesk_runtime::TabletControl;
+            let reason = if !self.state.settings.mouse || !self.state.settings.driven {
+                Some("请先在「鼠标」中开启共享鼠标和允许对方控制本机。")
+            } else if self.state.controls.locked
+                || self.state.controls.direct.exclusive()
+                || self.state.controls.emergency
+                || self.state.via_service
+            {
+                Some("请解除键鼠锁定、停止手柄直通并使用普通桌面助手。")
+            } else {
+                None
+            };
+            if idle {
+                body = body.child(line()
+                    .child(details(dark, "电脑控制平板", blocker.unwrap_or_else(|| tablet_hint(peer))))
+                    .child(primary("tablet-take", "控制平板")
+                        .disabled(!can_switch)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.select_companion(layout, Selection::Tablet(TabletControl::Take), cx)
+                        }))))
+                    .child(divider(dark))
+                    .child(line()
+                        .child(details(dark, "平板控制本机", reason.unwrap_or("允许后请在 30 秒内打开平板的「遥控 → 触控板与键盘」。退出遥控页即收回授权。")))
+                        .child(button("tablet-reverse", "允许本次控制")
+                            .disabled(!can_edit || self.saving || reason.is_some())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.select_companion(layout, Selection::Tablet(TabletControl::AllowRemote), cx)
+                            }))))
+                    .child(divider(dark));
+            } else if peer.tablet_reverse {
+                let status = if peer.mode == Mode::Driven {
+                    "平板正在控制本机"
+                } else {
+                    "等待平板打开「遥控 → 触控板与键盘」…"
+                };
+                return body.child(row(status).child(
+                    button("revoke-tablet", "收回控制").on_click(cx.listener(
+                        move |app, _, _, cx| {
+                            app.submit(Command::Act(layout.session, Action::Home), cx);
+                        },
+                    )),
+                ));
+            }
+        }
         if can_edit {
             body = body.child(self.companion_position(dark, layout, peer.tablet, cx));
             if self.state.edge_enabled {
@@ -519,16 +598,15 @@ impl Desktop {
         if !cfg!(target_os = "linux") && (can_edit || self.state.edge_enabled) {
             body = body.child(self.companion_edges(dark, layout, can_switch, peer.tablet, cx));
         }
+        if idle && peer.tablet {
+            return body;
+        }
         if idle {
             body = body.child(
                 line()
                     .child(details(
                         dark,
-                        if peer.tablet {
-                            "仅允许从本机控制平板"
-                        } else {
-                            "仅允许从本机控制额外电脑"
-                        },
+                        "仅允许从本机控制额外电脑",
                         blocker.unwrap_or("切换目标后，再点按「立即接管」或从对应边缘进入。"),
                     ))
                     .child(
@@ -753,18 +831,9 @@ impl Desktop {
                 );
             }
             if peer.tablet {
-                let mut status = div().v_flex().gap(px(4.)).pb(px(10.)).child(hint(
-                    dark,
-                    if peer.tablet_status.is_empty() {
-                        "键鼠需要 Android full 版，并在系统无障碍设置中开启 TwinDesk。"
-                    } else {
-                        &peer.tablet_status
-                    },
-                ));
                 if !peer.clipboard.is_empty() {
-                    status = status.child(literal_hint(dark, i18n::status(&peer.clipboard)));
+                    body = body.child(literal_hint(dark, i18n::status(&peer.clipboard)).pb(px(8.)));
                 }
-                body = body.child(status);
                 if let Some((progress, _)) = &peer.progress[1] {
                     let cancel_to = Recipient::Extra(epoch, runtime.updates.clone());
                     body = body.child(
@@ -795,7 +864,7 @@ impl Desktop {
                 body = body.child(
                     line()
                         .child(
-                            hint(dark, "在平板上打开 TwinDesk，接受名称以「· Tablet」结尾的邀请。首次配对请核对配对码。")
+                            hint(dark, "在平板上打开 TwinDesk，首次配对请核对「· Tablet」邀请和配对码。若已连接另一台电脑，请先释放键鼠，等文件传完，再到平板「连接」页选择本机。")
                                 .flex_1().min_w_0(),
                         )
                         .child(
@@ -862,6 +931,21 @@ impl Desktop {
 #[cfg(test)]
 mod layout_tests {
     use super::{Layout, Side, View, edge_blocker, opposite, switch_blocker, through_blocker};
+
+    #[test]
+    fn tablet_guidance_distinguishes_service_sharing_and_keyboard() {
+        let mut v = View {
+            tablet_reason: "accessibility".into(),
+            ..Default::default()
+        };
+        assert!(super::tablet_hint(&v).contains("无障碍"));
+        v.tablet_reason = "paused".into();
+        assert!(super::tablet_hint(&v).contains("光标"));
+        v.tablet_reason = "ready".into();
+        assert!(super::tablet_hint(&v).contains("要打字"));
+        v.tablet_keyboard = true;
+        assert_eq!(super::tablet_hint(&v), "平板已允许鼠标和键盘。");
+    }
 
     #[test]
     fn additional_device_title_distinguishes_tablets_and_connection_type() {

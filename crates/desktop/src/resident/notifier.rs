@@ -1,5 +1,7 @@
 //! One StatusNotifierItem and its menu on the desktop session bus. Neither
 //! bus I/O nor image decoding runs inside the GPUI event loop.
+use super::menu::{self, Command, ITEMS};
+use crate::Page;
 use flume::{Receiver, Sender};
 use std::{collections::HashMap, time::Duration};
 use zbus::{
@@ -11,14 +13,12 @@ const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ITEM: &str = "/StatusNotifierItem";
 const MENU: &str = "/MenuBar";
-pub(super) type Labels = [&'static str; 3];
+pub(super) type Labels = [&'static str; ITEMS.len()];
 
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub(super) enum Event {
     Ready(bool),
-    Show,
-    General,
-    Quit,
+    Menu(Command),
 }
 
 type Pixels = Vec<(i32, i32, Vec<u8>)>;
@@ -71,14 +71,16 @@ impl Item {
         ("", Vec::new(), "TwinDesk", "")
     }
     fn activate(&self, _x: i32, _y: i32) {
-        let _ = self.events.try_send(Event::Show);
+        let _ = self.events.try_send(Event::Menu(Command::Show));
     }
     fn secondary_activate(&self, _x: i32, _y: i32) {
-        let _ = self.events.try_send(Event::General);
+        let _ = self
+            .events
+            .try_send(Event::Menu(Command::Open(Page::General)));
     }
     fn context_menu(&self, _x: i32, _y: i32) {
         // For panels without the D-Bus menu renderer.
-        let _ = self.events.try_send(Event::Show);
+        let _ = self.events.try_send(Event::Menu(Command::Show));
     }
     fn scroll(&self, _delta: i32, _orientation: &str) {}
 }
@@ -94,16 +96,12 @@ type Layout = (i32, Props, Vec<Value<'static>>);
 impl Menu {
     fn props(&self, id: i32, names: &[String]) -> Props {
         let mut props = Props::new();
-        match id {
-            0 => {
-                props.insert("children-display".into(), Value::from("submenu"));
-            }
-            1..=3 => {
-                props.insert("label".into(), Value::from(self.labels[(id - 1) as usize]));
-                props.insert("enabled".into(), Value::from(true));
-                props.insert("visible".into(), Value::from(true));
-            }
-            _ => {}
+        if id == 0 {
+            props.insert("children-display".into(), Value::from("submenu"));
+        } else if let Some(index) = ITEMS.iter().position(|item| item.0 == id) {
+            props.insert("label".into(), Value::from(self.labels[index]));
+            props.insert("enabled".into(), Value::from(true));
+            props.insert("visible".into(), Value::from(true));
         }
         if !names.is_empty() {
             props.retain(|key, _| names.contains(key));
@@ -114,13 +112,9 @@ impl Menu {
         if kind != "clicked" {
             return;
         }
-        let action = match id {
-            1 => Event::Show,
-            2 => Event::General,
-            3 => Event::Quit,
-            _ => return,
-        };
-        let _ = self.events.try_send(action);
+        if let Some(cmd) = menu::command(id) {
+            let _ = self.events.try_send(Event::Menu(cmd));
+        }
     }
 }
 
@@ -145,8 +139,9 @@ impl Menu {
 
     fn get_layout(&self, parent: i32, depth: i32, names: Vec<String>) -> (u32, Layout) {
         let children = if parent == 0 && depth != 0 {
-            (1..=3)
-                .map(|id| Value::from((id, self.props(id, &names), Vec::<Value>::new())))
+            ITEMS
+                .into_iter()
+                .map(|(id, _, _)| Value::from((id, self.props(id, &names), Vec::<Value>::new())))
                 .collect()
         } else {
             Vec::new()
@@ -154,7 +149,8 @@ impl Menu {
         (1, (parent, self.props(parent, &names), children))
     }
     fn get_group_properties(&self, ids: Vec<i32>, names: Vec<String>) -> Vec<(i32, Props)> {
-        (0..=3)
+        std::iter::once(0)
+            .chain(ITEMS.into_iter().map(|item| item.0))
             .filter(|id| ids.is_empty() || ids.contains(id))
             .map(|id| (id, self.props(id, &names)))
             .collect()
@@ -267,21 +263,24 @@ mod tests {
     use super::*;
     #[test]
     fn dbus_menu_only_dispatches_known_clicks() {
-        let (events, received) = flume::bounded(4);
+        let (events, received) = flume::bounded(ITEMS.len() + 2);
         let menu = Menu {
-            labels: ["Show", "Settings", "Quit"],
+            labels: ITEMS.map(|item| item.1),
             events,
         };
         let (_, (_, _, children)) = menu.get_layout(0, -1, vec![]);
-        assert_eq!(children.len(), 3);
-        menu.click(3, "hovered");
-        menu.click(4, "clicked");
-        menu.click(1, "clicked");
-        menu.click(2, "clicked");
-        menu.click(3, "clicked");
+        assert_eq!(children.len(), ITEMS.len());
         assert_eq!(
-            received.drain().collect::<Vec<_>>(),
-            [Event::Show, Event::General, Event::Quit]
+            menu.get_group_properties(vec![], vec![]).len(),
+            ITEMS.len() + 1
         );
+        menu.click(3, "hovered");
+        menu.click(i32::MAX, "clicked");
+        assert!(received.is_empty());
+        for (id, label, cmd) in ITEMS {
+            assert_eq!(menu.props(id, &[])["label"], Value::from(label));
+            menu.click(id, "clicked");
+            assert!(received.try_recv().ok() == Some(Event::Menu(cmd)));
+        }
     }
 }

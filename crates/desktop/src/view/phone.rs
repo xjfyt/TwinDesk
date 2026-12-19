@@ -196,6 +196,8 @@ impl Desktop {
         );
         if phone.active {
             let name = phone.peer.as_ref().unwrap_or(&phone.target);
+            body = body.child(hint(dark,
+                "这是仅传文件的连接。要用键鼠，请先关闭此连接，再选择 Android 设备旁的「平板协作」。").pb(px(8.)));
             let close = if phone.peer.is_some() {
                 "断开"
             } else {
@@ -429,6 +431,8 @@ impl Desktop {
                                     ("tablet-connect", index),
                                     if other {
                                         "请先移除原平板"
+                                    } else if state.tablet_paired.is_some() {
+                                        "连接到本机"
                                     } else {
                                         "平板协作"
                                     },
@@ -639,47 +643,50 @@ impl Desktop {
         let epoch = phone.session;
         let ready = self.phone_ready();
         let paused = phone.paused;
-        let mut body = div().v_flex().flex_none().child(
-            line()
-                .when(self.page == Page::Files, |el| {
-                    el.child(div().flex_1().min_w_0().truncate().child(format!(
-                        "{} · {}",
-                        tr("手机文件"),
-                        phone.peer.as_deref().unwrap_or_default()
-                    )))
-                })
-                .when(self.page == Page::Connection, |el| {
-                    el.child(
-                        button("phone-add", "添加文件")
-                            .disabled(!ready || !self.state.settings.send_files)
-                            .on_click(
-                                cx.listener(|app, _, _, cx| app.choose(Choose::ShelfFiles, cx)),
-                            ),
+        let mut body =
+            div().v_flex().flex_none().child(
+                line()
+                    .when(self.page == Page::Files, |el| {
+                        el.child(div().flex_1().min_w_0().truncate().child(format!(
+                            "{} · {}",
+                            tr("手机文件"),
+                            phone.peer.as_deref().unwrap_or_default()
+                        )))
+                    })
+                    .when(
+                        matches!(self.page, Page::Connection | Page::Devices),
+                        |el| {
+                            el.child(
+                                button("phone-add", "添加文件")
+                                    .disabled(!ready || !self.state.settings.send_files)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.choose(Choose::ShelfFiles, cx)
+                                    })),
+                            )
+                            .child(button("phone-shelf", "文件暂存架").on_click(
+                                cx.listener(|app, _, _, cx| app.navigate(Page::Files, cx)),
+                            ))
+                            .child(div().flex_1())
+                        },
                     )
                     .child(
-                        button("phone-shelf", "文件暂存架")
-                            .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Files, cx))),
-                    )
-                    .child(div().flex_1())
-                })
-                .child(
-                    button(
-                        "phone-send",
-                        format!("{} ({})", tr("发送暂存架给手机"), self.shelf.len()),
-                    )
-                    .disabled(
-                        !ready
-                            || self.shelf.is_empty()
-                            || !self.state.settings.send_files
-                            || phone.sending
-                            || paused,
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.phone_command(epoch, Phone::Send(app.shelf.clone()), cx)
-                    })),
-                ),
-        );
-        if self.page == Page::Connection && !self.shelf.is_empty() {
+                        button(
+                            "phone-send",
+                            format!("{} ({})", tr("发送暂存架给手机"), self.shelf.len()),
+                        )
+                        .disabled(
+                            !ready
+                                || self.shelf.is_empty()
+                                || !self.state.settings.send_files
+                                || phone.sending
+                                || paused,
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.phone_command(epoch, Phone::Send(app.shelf.clone()), cx)
+                        })),
+                    ),
+            );
+        if matches!(self.page, Page::Connection | Page::Devices) && !self.shelf.is_empty() {
             body = body
                 .child(hint(dark, "将发送暂存架中的全部项目，请先核对文件和接收设备。").pb(px(8.)));
         }

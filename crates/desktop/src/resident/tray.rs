@@ -1,5 +1,7 @@
-use super::Desktop;
-use crate::Page;
+use super::{
+    Desktop,
+    menu::{self, Command},
+};
 use gpui_kit::{AsyncApp, Context, Window};
 use std::sync::Arc;
 use tray_icon::{
@@ -7,21 +9,21 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 
-enum Command {
-    Show,
-    General,
-    Quit,
-}
-
 pub(super) fn menu() -> Option<Menu> {
-    use crate::i18n::tr;
-    Menu::with_items(&[
-        &MenuItem::with_id("show", tr("显示 TwinDesk"), true, None),
-        &MenuItem::with_id("general", tr("通用设置…"), true, None),
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("quit", tr("退出 TwinDesk"), true, None),
-    ])
-    .ok()
+    let menu = Menu::new();
+    for (id, label, item) in menu::ITEMS {
+        if matches!(item, Command::Open(crate::Page::Connection) | Command::Quit) {
+            menu.append(&PredefinedMenuItem::separator()).ok()?;
+        }
+        menu.append(&MenuItem::with_id(
+            format!("twindesk-{id}"),
+            crate::i18n::tr(label),
+            true,
+            None,
+        ))
+        .ok()?;
+    }
+    Some(menu)
 }
 
 pub(super) fn install(window: &Window, cx: &Context<Desktop>) -> Option<TrayIcon> {
@@ -54,13 +56,15 @@ pub(super) fn install(window: &Window, cx: &Context<Desktop>) -> Option<TrayIcon
     }));
     let icon = builder.build().ok()?;
     MenuEvent::set_event_handler(Some(Arc::new(move |event| {
-        let cmd = match event.id.as_ref() {
-            "show" => Command::Show,
-            "general" => Command::General,
-            "quit" => Command::Quit,
-            _ => return,
-        };
-        let _ = tx.try_send(cmd);
+        if let Some(cmd) = event
+            .id
+            .as_ref()
+            .strip_prefix("twindesk-")
+            .and_then(|id| id.parse().ok())
+            .and_then(menu::command)
+        {
+            let _ = tx.try_send(cmd);
+        }
     })));
     cx.spawn_in(window, async move |this, cx| {
         while let Ok(cmd) = rx.recv_async().await {
@@ -68,10 +72,14 @@ pub(super) fn install(window: &Window, cx: &Context<Desktop>) -> Option<TrayIcon
                 AsyncApp::update(cx, |cx| cx.quit());
                 break;
             }
+            if cmd == Command::Home {
+                // Returning control must not steal focus from the current app.
+                let _ = this.update(cx, Desktop::tray_home);
+                continue;
+            }
             let result = this.update_in(cx, |app, window, cx| {
-                if matches!(cmd, Command::General) {
-                    app.page = Page::General;
-                    cx.notify();
+                if let Command::Open(page) = cmd {
+                    app.tray_open(page, cx);
                 }
                 #[cfg(target_os = "macos")]
                 {

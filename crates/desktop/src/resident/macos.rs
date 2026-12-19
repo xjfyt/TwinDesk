@@ -1,4 +1,8 @@
-use super::Desktop;
+use super::{
+    Desktop,
+    menu::{self, Command},
+};
+use crate::{Page, i18n::tr};
 use gpui_kit::{Context, KeyBinding, Menu, MenuItem, Window, actions, gpui};
 use objc2::{available, rc::autoreleasepool};
 use objc2_foundation::NSBundle;
@@ -6,10 +10,22 @@ use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 actions!(resident, [CloseWindow, Quit]);
 
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = resident, no_json)]
+struct Go(i32);
+
 pub(super) fn app_menu(window: &Window, cx: &mut Context<Desktop>) {
     // Keyboard close must use the same policy as the red window button.
     let desktop = cx.weak_entity();
     let cx: &mut gpui::App = cx;
+    let navigation = desktop.clone();
+    cx.on_action(move |go: &Go, cx| {
+        let _ = navigation.update(cx, |app, cx| match menu::command(go.0) {
+            Some(Command::Open(page)) => app.tray_open(page, cx),
+            Some(Command::Home) => app.tray_home(cx),
+            _ => {}
+        });
+    });
     let close = move |cx: &gpui::App| {
         if desktop
             .read_with(cx, |app, _| app.keep_running())
@@ -30,14 +46,31 @@ pub(super) fn app_menu(window: &Window, cx: &mut Context<Desktop>) {
     cx.on_action(move |_: &CloseWindow, cx| close(cx));
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.bind_keys([
+        KeyBinding::new("cmd-,", Go(menu::GENERAL), None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
-    cx.set_menus([Menu::new("TwinDesk").items([
-        MenuItem::action("关闭窗口", CloseWindow),
-        MenuItem::separator(),
-        MenuItem::action("退出 TwinDesk", Quit),
-    ])]);
+    set_menus(cx);
+}
+
+pub(super) fn set_menus(cx: &gpui::App) {
+    let pages = menu::ITEMS.into_iter().filter_map(|(id, label, cmd)| {
+        if matches!(cmd, Command::Open(page) if page != Page::General) {
+            Some(MenuItem::action(tr(label), Go(id)))
+        } else {
+            None
+        }
+    });
+    cx.set_menus([
+        Menu::new("TwinDesk").items([
+            MenuItem::action(tr("通用设置…"), Go(menu::GENERAL)),
+            MenuItem::action(tr("返回本机"), Go(menu::HOME)),
+            MenuItem::separator(),
+            MenuItem::action(tr("关闭窗口"), CloseWindow),
+            MenuItem::action(tr("退出 TwinDesk"), Quit),
+        ]),
+        Menu::new(tr("前往")).items(pages),
+    ]);
 }
 
 fn with_service<T>(f: impl FnOnce(&SMAppService) -> Result<T, String>) -> Result<T, String> {
