@@ -59,6 +59,7 @@ impl Flow {
         mut data: &[u8],
         v2: bool,
         hold: Option<&watch::Receiver<bool>>,
+        progress: Option<&Progress>,
     ) -> Result<()> {
         while !data.is_empty() {
             let pressure = self.traffic.pressure();
@@ -77,8 +78,11 @@ impl Flow {
             };
             let mut part = &data[..len];
             while !part.is_empty() {
-                let n = gated(hold.cloned(), stream.write(part)).await??;
+                let n = gated_io(hold.cloned(), progress, stream.write(part)).await??;
                 ensure!(n > 0, "文件连接已关闭");
+                if let Some(progress) = progress {
+                    progress.advance();
+                }
                 self.traffic.https(true, n, v2);
                 part = &part[n..];
             }
@@ -125,7 +129,7 @@ mod tests {
         let flow = Flow::new(Arc::default());
         let (mut sender, mut receiver) = tokio::io::duplex(2);
         let (tx, gate) = watch::channel(true);
-        let mut write = std::pin::pin!(flow.write(&mut sender, b"abcdef", true, Some(&gate)));
+        let mut write = std::pin::pin!(flow.write(&mut sender, b"abcdef", true, Some(&gate), None));
         assert!(futures_util::poll!(&mut write).is_pending());
         let mut buf = [0; 6];
         assert!(futures_util::poll!(std::pin::pin!(receiver.read(&mut buf))).is_pending());

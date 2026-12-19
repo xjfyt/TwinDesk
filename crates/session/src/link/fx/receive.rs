@@ -242,10 +242,14 @@ async fn read_chunk(
     hold: Option<&watch::Receiver<bool>>,
     traffic: &Traffic,
     v2: bool,
+    progress: Option<&Progress>,
 ) -> Result<()> {
     while !buf.is_empty() {
-        let n = gated(hold.cloned(), stream.read(buf)).await??;
+        let n = gated_io(hold.cloned(), progress, stream.read(buf)).await??;
         ensure!(n > 0, "文件数据不完整");
+        if let Some(progress) = progress {
+            progress.advance();
+        }
         traffic.https(false, n, v2);
         buf = &mut buf[n..];
     }
@@ -308,6 +312,8 @@ impl<'a> Sink<'a> {
         // exceed the session's reservation. The consumer publishes the very
         // first chunk immediately and never waits for a whole round.
         let mut lanes = Vec::with_capacity(streams.len());
+        let progress = &Progress::new();
+        let spare = &Chunks::default();
         let readers = try_join_all(streams.into_iter().zip(ranges).map(|(mut stream, r)| {
             let (tx, rx) = flume::bounded(step as usize / CHUNK - 2);
             lanes.push(rx);
@@ -317,8 +323,9 @@ impl<'a> Sink<'a> {
                 let mut hash = Hash::new(&SHA256);
                 while remaining > 0 {
                     let n = remaining.min(CHUNK as u64) as usize;
-                    let mut buf = vec![0; n];
-                    read_chunk(&mut stream, &mut buf, hold, traffic, true).await?;
+                    let mut buf = spare.take(n);
+                    buf.resize(n, 0);
+                    read_chunk(&mut stream, &mut buf, hold, traffic, true, Some(progress)).await?;
                     hash.update(&buf);
                     tx.send_async(buf)
                         .await
@@ -338,6 +345,7 @@ impl<'a> Sink<'a> {
                 let buf = lanes[lane].recv_async().await?;
                 self.chunk(&buf, true).await?;
                 offset += buf.len() as u64;
+                spare.recycle(buf);
             }
             Ok::<_, anyhow::Error>(())
         };
@@ -363,6 +371,7 @@ impl<'a> Sink<'a> {
                 self.hold.as_ref(),
                 traffic,
                 range.v2,
+                None,
             )
             .await?;
             self.chunk(&buf[..n], range.v2).await?;
@@ -445,6 +454,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn full_inbox_keeps_wss_release_ahead_of_resumed_https_data() {
+        let (wire, _wire) = flume::bounded(1);
+        let (inbox, data) = flume::bounded(1);
+        let endpoint = Endpoint::Host {
+            ip: Ipv4Addr::LOCALHOST,
+            token: "secret".into(),
+            fx2: true,
+        };
+        let bridge = Bridge::new(Some(endpoint), wire, inbox);
+        let mut downloads = Downloads::default();
+        bridge.track(&json!({"t":"file.offer","id":"x","size":3}), false);
+        bridge.track(&json!({"t":"file.accept","id":"x","hold":1}), true);
+        let gate = bridge.state.borrow().downloads.gate("x").unwrap();
+        let mut sink = Sink::new(&bridge.inbox, "x", Some(gate));
+        let hold = |on: bool| json!({"t":"file.hold","id":"x","on":on});
+        let pause = downloads.incoming(&bridge, hold(true)).unwrap().unwrap();
+        bridge.inbox.try_send(pause).unwrap();
+        let mut chunk = std::pin::pin!(sink.chunk(b"abc", true));
+        assert!(futures_util::poll!(&mut chunk).is_pending());
+        // The single-threaded relay polls the WSS enqueue in the same turn
+        // as incoming(), even if capacity is not immediately available.
+        let release = downloads.incoming(&bridge, hold(false)).unwrap().unwrap();
+        let mut release = std::pin::pin!(bridge.inbox.send_async(release));
+        assert!(futures_util::poll!(&mut release).is_pending());
+        assert!(futures_util::poll!(&mut chunk).is_pending());
+        assert_eq!(data.try_recv().unwrap(), hold(true));
+        release.await.unwrap();
+        assert_eq!(data.try_recv().unwrap(), hold(false));
+        chunk.await.unwrap();
+        assert_eq!(data.try_recv().unwrap()["data"], "YWJj");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn hold_blocks_delivery_and_fx2_requires_ordered_digests() {
         let (tx, rx) = flume::bounded(2);
         let (gate, hold) = watch::channel(true);
@@ -488,8 +530,14 @@ mod tests {
         let traffic = Traffic::default();
         let mut buf = [0; 6];
         {
-            let mut read =
-                std::pin::pin!(read_chunk(&mut rx, &mut buf, Some(&hold), &traffic, true));
+            let mut read = std::pin::pin!(read_chunk(
+                &mut rx,
+                &mut buf,
+                Some(&hold),
+                &traffic,
+                true,
+                None
+            ));
             tx.write_all(b"abc").await.unwrap();
             assert!(futures_util::poll!(&mut read).is_pending());
             gate.send(true).unwrap();
@@ -502,7 +550,7 @@ mod tests {
         tx.write_all(b"short").await.unwrap();
         drop(tx);
         assert!(
-            read_chunk(&mut rx, &mut buf, None, &traffic, true)
+            read_chunk(&mut rx, &mut buf, None, &traffic, true, None)
                 .await
                 .is_err()
         );
@@ -542,6 +590,9 @@ mod tests {
         bridge.track(&json!({"t":"file.offer","id":"x","size":size}), false);
         bridge.track(&json!({"t":"file.accept","id":"x"}), true);
         let transfer = async {
+            // Enforce prompt fallback and progress, not a 12 MiB TLS
+            // throughput benchmark while the other loopbacks run in parallel.
+            let mut deadline = Instant::now() + Duration::from_secs(5);
             // One PUT reached the host before another connection failed.
             let partial = http::connect(&guest, &plan("x", size, true)[0], true)
                 .await
@@ -559,7 +610,11 @@ mod tests {
                 hash.update(&bytes);
                 single.write_all(&bytes).await.unwrap();
                 single.flush().await.unwrap();
-                let frame = data.recv_async().await.unwrap();
+                let frame = tokio::time::timeout_at(deadline, data.recv_async())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                deadline = Instant::now() + Duration::from_secs(5);
                 assert_eq!(frame["t"], "file.chunk");
                 assert_eq!(frame["seq"], seq);
                 assert_eq!(frame["data"], encoded);
@@ -581,7 +636,7 @@ mod tests {
         };
         tokio::select! {
             _ = listener.busy(incoming) => unreachable!(),
-            result = timeout(Duration::from_secs(5), transfer) => result.unwrap(),
+            result = timeout(IDLE, transfer) => result.unwrap(),
         }
     }
 }

@@ -32,12 +32,13 @@ struct Upload {
     seq: u64,
 }
 
-// Each stream owns at most one span in flight and one queued. A windowed
-// upload holds at most 4 * 2 + 1 MiB (including the producer's buffer).
-// A contiguous upload still needs no more than the original file size.
+// One span per lane, including the writer. The producer can hold one
+// additional business chunk. A windowed upload uses <= 4 MiB + 64 KiB,
+// and a contiguous upload still uses at most the original file size.
 struct Parallel {
     lanes: Vec<Sender<Vec<u8>>>,
     writers: JoinSet<Result<()>>,
+    spare: Arc<Chunks>,
     buf: Vec<u8>,
     size: u64,
     submitted: u64,
@@ -57,53 +58,66 @@ impl Parallel {
         let mut writers = JoinSet::new();
         let mut lanes = Vec::with_capacity(streams.len());
         let size = ranges.iter().map(|r| r.len).sum();
+        let step = span(size);
+        let capacity = step as usize / CHUNK - 1;
+        let spare = Arc::new(Chunks::default());
+        let progress = Arc::new(Progress::new());
         for (mut stream, range) in streams.into_iter().zip(ranges) {
             let mut remaining = range.len;
-            let (tx, rx) = flume::bounded::<Vec<u8>>(1);
+            let (tx, rx) = flume::bounded::<Vec<u8>>(capacity);
             lanes.push(tx);
             let flow = flow.clone();
+            let progress = progress.clone();
+            let spare = spare.clone();
             let hold = hold.clone();
             writers.spawn(async move {
                 while remaining != 0 {
                     let buf = rx.recv_async().await?;
                     ensure!(buf.len() as u64 <= remaining, "文件分块超出分段");
                     remaining -= buf.len() as u64;
-                    for part in buf.chunks(CHUNK) {
-                        flow.write(&mut stream, part, true, hold.as_ref()).await?;
-                    }
+                    flow.write(&mut stream, &buf, true, hold.as_ref(), Some(&progress))
+                        .await?;
+                    spare.recycle(buf);
                 }
-                finish_stream(&mut stream, host, hold).await
+                finish_stream(&mut stream, host, hold, Some(&progress)).await
             });
         }
         Self {
             hashes: lanes.iter().map(|_| Hash::new(&SHA256)).collect(),
             lanes,
             writers,
+            spare,
             buf: Vec::new(),
             size,
             submitted: 0,
-            step: span(size),
+            step,
             hash: Hash::new(&SHA256),
         }
     }
 
     async fn push(&mut self, encoded: &mut [u8], n: usize) -> Result<()> {
-        let len = (self.size - self.submitted).min(self.step) as usize;
+        // A span is an integral number of business chunks. Submit the first
+        // 64 KiB immediately, keeping the original range layout on the wire.
+        let len = (self.size - self.submitted).min(CHUNK as u64) as usize;
         let start = self.buf.len();
         let room = len - start;
-        self.buf.reserve_exact(room);
+        if start == 0 {
+            self.buf = self.spare.take(len);
+            self.buf.clear();
+        }
         if n <= room {
             STANDARD.decode_append(encoded, &mut self.buf)?;
             return self.finish_chunk(start, len).await;
         }
 
-        // A short earlier chunk can leave a span boundary inside this one.
+        // An unaligned producer can cross a business chunk or lane boundary.
         let (head, tail) = STANDARD.decode_inplace(encoded)?.split_at(room);
         self.buf.extend_from_slice(head);
         self.finish_chunk(start, len).await?;
-        let next = (self.size - self.submitted).min(self.step) as usize;
+        let next = (self.size - self.submitted).min(CHUNK as u64) as usize;
         ensure!(tail.len() <= next, "文件分块超出分段");
-        self.buf.reserve_exact(next);
+        self.buf = self.spare.take(next);
+        self.buf.clear();
         self.buf.extend_from_slice(tail);
         self.finish_chunk(0, next).await
     }
@@ -130,12 +144,13 @@ async fn finish_stream(
     stream: &mut http::Stream,
     host: bool,
     hold: Option<watch::Receiver<bool>>,
+    progress: Option<&Progress>,
 ) -> Result<()> {
     // A held peer can still have bytes queued when the local TLS stream
     // has already accepted the entire range. Suspend the final ACK as well.
-    gated(hold.clone(), stream.flush()).await??;
+    gated_io(hold.clone(), progress, stream.flush()).await??;
     if !host {
-        gated(hold, http::response(stream, None)).await??;
+        gated_io(hold, progress, http::response(stream, None)).await??;
     }
     Ok(())
 }
@@ -371,7 +386,7 @@ impl Upload {
             parallel.push(&mut encoded, n).await?;
         } else {
             let bytes = STANDARD.decode_inplace(&mut encoded)?;
-            flow.write(&mut self.streams[0], bytes, self.v2, None)
+            flow.write(&mut self.streams[0], bytes, self.v2, None, None)
                 .await?;
         }
         self.remaining -= n as u64;
@@ -399,7 +414,7 @@ impl Upload {
                 .map(|h| hex::encode(h.finish()))
                 .collect()
         } else {
-            finish_stream(&mut self.streams[0], host, None).await?;
+            finish_stream(&mut self.streams[0], host, None, None).await?;
             if !self.v2 {
                 return Ok(());
             }

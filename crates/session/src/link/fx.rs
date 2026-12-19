@@ -19,7 +19,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep_until, timeout},
+};
 
 const MIB: u64 = 1024 * 1024;
 const MAX_SIZE: u64 = 16 * 1024_u64.pow(4);
@@ -121,9 +124,67 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+// Reuse raw chunks only within one file. Taking from the cache before
+// allocating keeps the total bounded by the same queue high-water mark.
+// Limit retained spare chunks after a transient stall to one per lane.
+#[derive(Default)]
+struct Chunks(std::sync::Mutex<Vec<Vec<u8>>>);
+
+impl Chunks {
+    fn take(&self, n: usize) -> Vec<u8> {
+        let spare = self.0.lock().unwrap().pop();
+        spare.unwrap_or_else(|| Vec::with_capacity(n))
+    }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        if buf.len() == CHUNK {
+            let mut spare = self.0.lock().unwrap();
+            if spare.len() < LANES as usize {
+                spare.push(buf);
+            }
+        }
+    }
+}
+
+// A later lane may have to wait for a slower preceding lane before it
+// receives data, or before the peer can acknowledge its PUT. Extend idle
+// deadlines only from successful body I/O on this file, not from heartbeats,
+// queued buffers, other transfers or the passage of time.
+struct Progress(std::sync::Mutex<Instant>);
+
+impl Progress {
+    fn new() -> Self {
+        Self(std::sync::Mutex::new(Instant::now()))
+    }
+
+    fn advance(&self) {
+        *self.0.lock().unwrap() = Instant::now();
+    }
+}
+
+async fn idle(mut deadline: Instant, progress: Option<&Progress>) {
+    loop {
+        sleep_until(deadline).await;
+        let Some(progress) = progress else { return };
+        let next = *progress.0.lock().unwrap() + IDLE;
+        if next <= deadline {
+            return;
+        }
+        deadline = next;
+    }
+}
+
+async fn gated<F: Future>(hold: Option<watch::Receiver<bool>>, op: F) -> Result<F::Output> {
+    gated_io(hold, None, op).await
+}
+
 // A WSS hold can overtake in-flight HTTPS bytes. Suspend the same I/O
 // future until the matching release. Only active time counts toward IDLE.
-async fn gated<F: Future>(mut hold: Option<watch::Receiver<bool>>, op: F) -> Result<F::Output> {
+async fn gated_io<F: Future>(
+    mut hold: Option<watch::Receiver<bool>>,
+    progress: Option<&Progress>,
+    op: F,
+) -> Result<F::Output> {
     let mut op = std::pin::pin!(op);
     while let Some(gate) = hold.as_mut() {
         let paused = *gate.borrow_and_update();
@@ -136,10 +197,14 @@ async fn gated<F: Future>(mut hold: Option<watch::Receiver<bool>>, op: F) -> Res
             biased;
             changed=gate.changed()=> if changed.is_err() { break; },
             result=&mut op, if !paused =>return Ok(result),
-            _=tokio::time::sleep(delay)=>anyhow::bail!("文件传输超时"),
+            _=idle(Instant::now() + delay, progress.filter(|_| !paused))=>anyhow::bail!("文件传输超时"),
         }
     }
-    Ok(timeout(IDLE, op).await?)
+    tokio::select! {
+        biased;
+        result=&mut op=>Ok(result),
+        _=idle(Instant::now() + IDLE, progress)=>anyhow::bail!("文件传输超时"),
+    }
 }
 
 async fn enqueue(q: &Sender<Value>, msg: Value) -> Result<()> {
@@ -338,6 +403,40 @@ async fn collect(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn chunk_cache_reuses_only_full_buffers_and_limits_spares() {
+        let cache = Chunks::default();
+        let bytes = vec![7; CHUNK];
+        let allocation = bytes.as_ptr();
+        cache.recycle(bytes);
+        cache.recycle(vec![1; 8]);
+        let reused = cache.take(CHUNK);
+        assert_eq!(reused.as_ptr(), allocation);
+        assert!(cache.0.lock().unwrap().is_empty());
+        for _ in 0..10 {
+            cache.recycle(vec![3; CHUNK]);
+        }
+        assert_eq!(cache.0.lock().unwrap().len(), LANES as usize);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_sibling_extends_only_its_own_files_idle_deadline() {
+        let expired = Instant::now() - Duration::from_secs(1);
+        let inactive = Progress(std::sync::Mutex::new(expired - IDLE));
+        let active = Progress(std::sync::Mutex::new(expired - IDLE));
+        active.advance();
+        let mut stalled = std::pin::pin!(idle(expired, Some(&active)));
+        assert!(futures_util::poll!(&mut stalled).is_pending());
+        // A distinct transfer and a non-parallel stream still time out.
+        timeout(Duration::from_secs(1), idle(expired, Some(&inactive)))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), idle(expired, None))
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(&mut stalled).is_pending());
+    }
+
     #[test]
     fn aligned_fx2_ranges_and_resume_exclusion() {
         for (n, expected) in [

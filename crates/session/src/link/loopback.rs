@@ -181,10 +181,18 @@ fn transfer_bytes(from: &Session, to: &Session, id: &str, bytes: &[u8]) {
     assert_eq!(to.next("file.offer")["id"], id);
     to.send(json!({"t":"file.accept","id":id,"hold":1}));
     assert_eq!(from.next("file.accept")["id"], id);
+    // Simulate a slow source. Once a full business chunk is available
+    // the peer must be able to consume it without waiting for a whole span.
+    let (first, delivered) = flume::bounded(1);
     thread::scope(|scope| {
         scope.spawn(|| {
             // Offset the producer chunks so a chunk crosses each fx2 range boundary.
             for (seq, b) in bytes.chunks(binary::CHUNK - 1).enumerate() {
+                if seq == 2 {
+                    delivered
+                        .recv_timeout(WAIT)
+                        .expect("first chunk stalled until span completion");
+                }
                 if windowed && seq == 86 {
                     priority_send(from, id);
                 }
@@ -216,6 +224,9 @@ fn transfer_bytes(from: &Session, to: &Session, id: &str, bytes: &[u8]) {
             };
             assert_eq!(msg["seq"], seq);
             assert!(msg["data"] == STANDARD.encode(b));
+            if seq == 0 {
+                first.send(()).unwrap();
+            }
         }
         assert_eq!(handoff, if windowed { 5 } else { 0 });
         let end = to.next("file.end");
