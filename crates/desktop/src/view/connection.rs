@@ -756,7 +756,14 @@ impl Desktop {
             sections.push(("多设备连接", toggle));
             if state.settings.multi_device || busy {
                 let mobile = if tablet {
-                    self.companion(dark, cx)
+                    let panel = self.companion(dark, cx);
+                    if state.tablet_connected || state.phone.active {
+                        stack()
+                            .child(panel)
+                            .child(self.phone_files(dark, window, cx))
+                    } else {
+                        panel
+                    }
                 } else {
                     self.phone_files(dark, window, cx)
                 };
@@ -765,7 +772,7 @@ impl Desktop {
                     None => mobile,
                 };
                 sections.push(("手机与平板", mobile));
-                if self.page == Page::Devices && (tablet || !busy) {
+                if self.page == Page::Devices && (tablet || extra.is_none()) {
                     sections.push(("平板共享范围", self.tablet_sharing(dark, extra, cx)));
                 }
                 if !tablet {

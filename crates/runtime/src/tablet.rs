@@ -60,8 +60,7 @@ fn eligible(v: &View, id: &str) -> bool {
         && !v.via_service
         && v.presentation_until.is_none()
         && v.code.is_none()
-        && !v.phone.active
-        && !v.tablet_active
+        && v.may_add_tablet(id)
         && v.paired.as_ref().is_some_and(|p| p.id != id)
         && v.tablet_paired.as_ref().is_none_or(|p| p.id == id)
 }
@@ -175,7 +174,10 @@ impl Runtime {
 
 impl Drop for Invitation {
     fn drop(&mut self) {
-        self.primary.lock().unwrap().tablet_active = false;
+        let mut main = self.primary.lock().unwrap();
+        main.tablet_active = false;
+        main.tablet_connected = false;
+        drop(main);
         self.notify();
     }
 }
@@ -193,7 +195,6 @@ impl Invitation {
             && v.session == self.session
             && v.peer.is_some()
             && !v.via_service
-            && !v.phone.active
             && v.presentation_until.is_none()
             && (connected || (v.mode == Mode::Home && !v.alternate_input && !v.professional.busy))
             && v.settings.multi_device
@@ -455,6 +456,8 @@ impl Invitation {
                                 }
                                 .into();
                             });
+                            self.primary.lock().unwrap().tablet_connected = true;
+                            self.notify();
                             active = Some(Active::start(
                                 active::Session {
                                     companion: true,
@@ -553,6 +556,32 @@ mod tests {
             change(&mut blocked);
             assert!(!available(&blocked, &id, addr));
         }
+    }
+
+    #[test]
+    fn concurrent_mobile_roles_require_separate_authenticated_devices() {
+        let (mut v, id, addr) = desktop();
+        let mut paired = v.paired.clone().unwrap();
+        paired.id = id.clone();
+        v.phone.active = true;
+        v.phone.paired = Some(paired.clone());
+        assert!(!v.mobile_search_available() && !available(&v, &id, addr));
+        v.phone.peer = Some("Phone".into());
+        assert!(v.mobile_search_available());
+        assert!(!available(&v, &id, addr));
+        v.phone.paired.as_mut().unwrap().id = "phone".into();
+        assert!(available(&v, &id, addr));
+        v.tablet_active = true;
+        v.tablet_paired = Some(paired);
+        assert!(!v.mobile_search_available());
+        v.phone.active = false;
+        assert!(!v.may_add_phone("phone") && !v.mobile_search_available());
+        v.tablet_connected = true;
+        assert!(v.mobile_search_available() && v.may_add_phone("phone"));
+        assert!(!v.may_add_phone(&id));
+        v.phone.active = true;
+        assert!(!v.may_add_phone("phone") && !v.mobile_search_available());
+        assert!(!available(&v, &id, addr));
     }
 
     #[test]

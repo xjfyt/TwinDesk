@@ -62,6 +62,8 @@ pub struct View {
     pub phone: phone::View,
     /// Primary: a tablet has reserved the additional session.
     pub tablet_active: bool,
+    /// A reserved listener is not enough to open a second mobile invitation.
+    pub tablet_connected: bool,
     pub tablet_paired: Option<link::Paired>,
     /// Companion: Android only, with a separate invitation and identity.
     pub tablet: bool,
@@ -128,6 +130,27 @@ pub struct View {
 }
 
 impl View {
+    /// Allow one pending mobile invitation. Once the other role has
+    /// authenticated, only a different device can claim this role.
+    pub fn may_add_phone(&self, id: &str) -> bool {
+        !self.phone.active
+            && (!self.tablet_active
+                || (self.tablet_connected
+                    && self.tablet_paired.as_ref().is_some_and(|p| p.id != id)))
+    }
+
+    pub fn may_add_tablet(&self, id: &str) -> bool {
+        !self.tablet_active
+            && (!self.phone.active
+                || (self.phone.peer.is_some()
+                    && self.phone.paired.as_ref().is_some_and(|p| p.id != id)))
+    }
+
+    pub fn mobile_search_available(&self) -> bool {
+        (!self.tablet_active && (!self.phone.active || self.phone.peer.is_some()))
+            || (!self.phone.active && self.tablet_connected)
+    }
+
     pub fn tablet_edge_binding(&self) -> Option<[[u8; 32]; 2]> {
         Some([
             self.paired.as_ref()?.binding,
@@ -921,8 +944,7 @@ fn supervise(
                         let v = state.view.lock().unwrap();
                         !companion
                             && v.settings.multi_device
-                            && !v.tablet_active
-                            && !v.phone.active
+                            && v.mobile_search_available()
                             && v.mode == Mode::Home
                             && !v.alternate_input
                             && !v.professional.busy

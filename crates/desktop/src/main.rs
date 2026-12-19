@@ -237,7 +237,7 @@ impl Desktop {
                             app.message.clear();
                             app.forget = false;
                         }
-                        if view.tablet_active || view.phone.active {
+                        if view.tablet_active || view.phone.session != app.state.phone.session {
                             app.forget_tablet = None;
                         }
                         if view.phone.session != app.state.phone.session

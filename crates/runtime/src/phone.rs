@@ -258,7 +258,7 @@ impl Manager {
         else {
             return;
         };
-        if view.tablet_active
+        if !view.may_add_phone(&id)
             || !view.settings.multi_device
             || view.paired.as_ref().is_some_and(|p| p.id == id)
             || view.phone.paired.as_ref().is_some_and(|p| p.id != id)
@@ -289,7 +289,7 @@ impl Manager {
         // start a tablet while we join the previous phone worker above.
         let mut claimed = false;
         state.edit(|v| {
-            if v.tablet_active || !v.settings.multi_device {
+            if !v.may_add_phone(&target) || !v.settings.multi_device {
                 return;
             }
             claimed = true;

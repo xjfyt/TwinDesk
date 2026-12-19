@@ -136,7 +136,7 @@ impl Desktop {
     }
 
     fn locate_mobile(&mut self, cx: &mut Context<Self>) {
-        if !self.phone_ready() || self.state.phone.active {
+        if !self.phone_ready() || !self.state.mobile_search_available() {
             return;
         }
         let Ok(ip) = self
@@ -190,14 +190,25 @@ impl Desktop {
         let mut body = card(dark).child(
             hint(
                 dark,
-                "手机和平板独立配对，保留电脑主连接。Android 平板首次通过局域网配对，之后也可用 USB 数据线。",
+                if state.tablet_connected {
+                    "平板已连接。另一台手机可通过「仅传文件」同时在线。"
+                } else {
+                    "手机和平板独立配对，保留电脑主连接。Android 平板首次通过局域网配对，之后也可用 USB 数据线。"
+                },
             )
             .py(px(10.)),
         );
         if phone.active {
             let name = phone.peer.as_ref().unwrap_or(&phone.target);
-            body = body.child(hint(dark,
-                "这是仅传文件的连接。要用键鼠，请先关闭此连接，再选择 Android 设备旁的「平板协作」。").pb(px(8.)));
+            if !state.tablet_active {
+                body = body.child(
+                    hint(
+                        dark,
+                        "本设备仅传文件。另一台 Android 平板可单独连接，使用键鼠和剪贴板。",
+                    )
+                    .pb(px(8.)),
+                );
+            }
             let close = if phone.peer.is_some() {
                 "断开"
             } else {
@@ -237,12 +248,16 @@ impl Desktop {
                         .disabled(!ready || !phone.can_resend)
                         .on_click(cx.listener(move |app,_,_,cx| app.phone_command(epoch, Phone::Resend, cx)))));
             }
-            return body;
+            if phone.peer.is_none() || self.file_peer.is_some() || state.peer.is_none() {
+                return body;
+            }
         }
-        if !phone.status.is_empty() {
+        if !phone.active && !phone.status.is_empty() {
             body = body.child(literal_hint(dark, i18n::status(&phone.status)).pb(px(10.)));
         }
-        if let Some(saved) = &phone.paired {
+        if !phone.active
+            && let Some(saved) = &phone.paired
+        {
             let confirm = self.forget_phone;
             body = body.child(divider(dark)).child(
                 line()
@@ -285,7 +300,10 @@ impl Desktop {
                     ),
             );
         }
-        let tip = if !enabled {
+        if !state.mobile_search_available() {
+            return body;
+        }
+        let tip = if !enabled && state.tablet_active {
             "请先在「文件共享」开启发送或接收文件。"
         } else if state.mode != Mode::Home || state.alternate_input {
             "请先将键鼠切回本机。"
@@ -333,7 +351,9 @@ impl Desktop {
                 },
             ));
         }
-        if let Some(paired) = &state.tablet_paired {
+        if !state.tablet_active
+            && let Some(paired) = &state.tablet_paired
+        {
             let binding = paired.binding;
             let confirm = self.forget_tablet == Some(binding);
             body = body.child(divider(dark)).child(
@@ -378,14 +398,19 @@ impl Desktop {
             body = body.child(divider(dark)).child(self.android_cable(
                 dark,
                 paired.binding,
-                ready && !state.tablet_active && state.presentation_until.is_none(),
+                ready && state.may_add_tablet(&paired.id) && state.presentation_until.is_none(),
                 cx,
             ));
         }
         let mut index = 0usize;
         let mut android_help = false;
         for d in state.nearby.iter().filter(|d| d.platform.mobile()) {
-            if d.platform == Platform::Android && !android_help {
+            if phone.active && (d.platform != Platform::Android || !state.may_add_tablet(&d.id))
+                || state.tablet_active && !state.may_add_phone(&d.id)
+            {
+                continue;
+            }
+            if d.platform == Platform::Android && !android_help && !state.tablet_active {
                 android_help = true;
                 body = body.child(divider(dark)).child(hint(dark, if state.peer.is_none() {
                     "主电脑连接后可启用平板协作。仅传文件可直接邀请。"
@@ -422,52 +447,63 @@ impl Desktop {
                             d.name.clone(),
                             format!("{os} · {}", addr.ip()),
                         ))
-                        .when(d.platform == Platform::Android && !primary, |line| {
-                            let target = id.clone();
-                            let other =
-                                state.tablet_paired.as_ref().is_some_and(|p| p.id != target);
+                        .when(
+                            d.platform == Platform::Android
+                                && !primary
+                                && state.may_add_tablet(&id),
+                            |line| {
+                                let target = id.clone();
+                                let other =
+                                    state.tablet_paired.as_ref().is_some_and(|p| p.id != target);
+                                line.child(
+                                    button(
+                                        ("tablet-connect", index),
+                                        if other {
+                                            "请先移除原平板"
+                                        } else if state.tablet_paired.is_some() {
+                                            "连接到本机"
+                                        } else {
+                                            "平板协作"
+                                        },
+                                    )
+                                    .disabled(
+                                        !ready
+                                            || other
+                                            || state.peer.is_none()
+                                            || state.tablet_active
+                                            || state.via_service
+                                            || state.presentation_until.is_some()
+                                            || self.file_peer.is_some()
+                                            || d.invitation_sent,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |app, _, _, cx| {
+                                            app.invite_tablet(target.clone(), addr, cx)
+                                        },
+                                    )),
+                                )
+                            },
+                        )
+                        .when(!phone.active, |line| {
                             line.child(
-                                button(
-                                    ("tablet-connect", index),
-                                    if other {
-                                        "请先移除原平板"
-                                    } else if state.tablet_paired.is_some() {
-                                        "连接到本机"
-                                    } else {
-                                        "平板协作"
-                                    },
-                                )
-                                .disabled(
-                                    !ready
-                                        || other
-                                        || state.peer.is_none()
-                                        || state.tablet_active
-                                        || state.via_service
-                                        || state.presentation_until.is_some()
-                                        || self.file_peer.is_some()
-                                        || d.invitation_sent,
-                                )
-                                .on_click(cx.listener(
-                                    move |app, _, _, cx| {
-                                        app.invite_tablet(target.clone(), addr, cx)
-                                    },
-                                )),
+                                button(("phone-invite", index), label)
+                                    .disabled(
+                                        !ready
+                                            || !enabled
+                                            || primary
+                                            || other
+                                            || d.invitation_sent
+                                            || self.forget_phone,
+                                    )
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.phone_command(
+                                            epoch,
+                                            Phone::Invite(id.clone(), addr),
+                                            cx,
+                                        )
+                                    })),
                             )
-                        })
-                        .child(
-                            button(("phone-invite", index), label)
-                                .disabled(
-                                    !ready
-                                        || !enabled
-                                        || primary
-                                        || other
-                                        || d.invitation_sent
-                                        || self.forget_phone,
-                                )
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.phone_command(epoch, Phone::Invite(id.clone(), addr), cx)
-                                })),
-                        ),
+                        }),
                 );
                 index += 1;
             }

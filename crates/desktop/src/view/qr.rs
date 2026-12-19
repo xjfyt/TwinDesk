@@ -47,9 +47,11 @@ pub(super) fn invitation<'a>(v: &'a View, extra: Option<&'a View>) -> Option<Inv
         return None;
     }
     let phone = &v.phone;
-    if phone.active {
+    if phone.active && phone.peer.is_none() {
         let (id, name, port) = phone.pairing_address.as_ref()?;
-        if phone.code.is_some() || phone.peer.is_some() || phone.paired.is_some() || v.tablet_active
+        if phone.code.is_some()
+            || phone.paired.is_some()
+            || (v.tablet_active && !v.tablet_connected)
         {
             return None;
         }
@@ -61,6 +63,7 @@ pub(super) fn invitation<'a>(v: &'a View, extra: Option<&'a View>) -> Option<Inv
     }
     let peer = extra?;
     (v.tablet_active
+        && !v.tablet_connected
         && v.peer.is_some()
         && peer.tablet
         && !peer.tablet_usb
@@ -298,6 +301,16 @@ mod tests {
         };
         let invite = invitation(&v, Some(&t)).unwrap();
         assert!(invite.role == Role::Tablet && invite.url().unwrap().contains("id=tablet&"));
+        v.phone.active = true;
+        v.phone.peer = Some("Phone".into());
+        assert!(invitation(&v, Some(&t)).unwrap().role == Role::Tablet);
+        v.phone.peer = None;
+        v.phone.pairing_address = Some(("phone".into(), "Phone".into(), 42345));
+        assert!(invitation(&v, Some(&t)).is_none());
+        v.tablet_connected = true;
+        assert!(invitation(&v, Some(&t)).unwrap().role == Role::Phone);
+        v.phone = Default::default();
+        v.tablet_connected = false;
         t.tablet_usb = true;
         assert!(invitation(&v, Some(&t)).is_none());
         v.presentation_until = Some(super::Instant::now());
