@@ -124,6 +124,24 @@ fn identifier(v: &Value) -> Option<&str> {
     })
 }
 
+// A bounded, per-session replay window. Each entry is a validated batch
+// identifier only. New copies and continuations get fresh wire IDs.
+#[derive(Default)]
+struct RecentBatches(VecDeque<String>);
+
+impl RecentBatches {
+    fn contains(&self, id: &str) -> bool {
+        self.0.iter().any(|key| key == id)
+    }
+
+    fn remember(&mut self, id: &str) {
+        if self.0.len() == 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back(id.to_owned());
+    }
+}
+
 struct Output {
     events: Sender<Event>,
     pending_status: RefCell<Option<Event>>,
@@ -560,9 +578,9 @@ pub fn run_with_resume(
                 }
             }
             Command::AutoOffer(m, sequence) if settings.auto_paste => {
-                // A one-shot offer can be redelivered while its files still
-                // back the OS clipboard. Only a different batch replaces it.
-                if clipboard.auto_id().is_some_and(|id| m["id"] == id) {
+                // A redelivered one-shot offer cannot revoke a newer copy
+                // or reopen an earlier grant after a local clipboard change.
+                if identifier(&m["id"]).is_some_and(|id| clipboard.seen_auto(id)) {
                     continue;
                 }
                 let Some(manifest) = paste::Manifest::automatic(&m) else {

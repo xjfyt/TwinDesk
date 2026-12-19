@@ -2,7 +2,7 @@ use crate::{IDLE, MAX_FILES, MAX_SIZE, Output, paths, resume::MAX_LIVE_PREFIX};
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fs, io,
     path::PathBuf,
     sync::{
@@ -125,7 +125,7 @@ impl Plan {
         parent: &str,
         updates: &Sender<impl Send>,
     ) -> Result<(), &'static str> {
-        let mut used = HashSet::new();
+        let mut used = HashMap::new();
         for path in entries {
             if updates.is_disconnected() {
                 return Err("已取消文件发送");
@@ -214,12 +214,20 @@ impl Plan {
         Ok(plan)
     }
 
-    pub fn manifest(&self, id: &str, auto: bool) -> Value {
+    pub fn manifest(
+        &self,
+        id: &str,
+        auto: bool,
+        updates: &Sender<impl Send>,
+    ) -> Result<Value, &'static str> {
         use std::collections::{BTreeMap, BTreeSet};
         let mut roots = BTreeMap::new();
         let mut dirs = BTreeSet::new();
-        let mut list = Vec::new();
+        let mut list = Vec::with_capacity(self.files.len());
         for file in &self.files {
+            if updates.is_disconnected() {
+                return Err("已取消文件发送");
+            }
             let mut name = file.rel.as_str();
             while let Some((parent, _)) = name.rsplit_once('/') {
                 dirs.insert(parent);
@@ -234,15 +242,18 @@ impl Plan {
             .map(|(name, (dir, size))| json!({"name":name,"dir":dir,"size":size}))
             .collect();
         let mut manifest = json!({
-            "t":"fclip.offer","id":id,"items":items,"dirs":dirs,
-            "list":list,"bytes":self.bytes,"files":self.files.len()
+            "t":"fclip.offer","id":id,"dirs":dirs,
+            "bytes":self.bytes,"files":self.files.len()
         });
+        // Move rather than serializing every item into another JSON tree.
+        manifest["items"] = Value::Array(items);
+        manifest["list"] = Value::Array(list);
         if auto {
             // Ask a peer that understands it to download and put the files
             // on its own clipboard, like a text or picture copy.
             manifest["auto"] = json!(true);
         }
-        manifest
+        Ok(manifest)
     }
 }
 
@@ -603,8 +614,8 @@ impl Batch {
 pub(super) struct Queue {
     pending: VecDeque<Work>,
     current: Option<Batch>,
-    // Only a negotiated ordinary stream can be held behind one paste.
-    // Keep its reader and two-frame buffer, never reopen or re-offer it.
+    // Keep the reader for an unpublished paused selection or a negotiated
+    // ordinary stream behind one paste. Never reopen or re-offer it.
     held: Option<Batch>,
     // Service debt after a paste, cleared on the next ordinary file boundary.
     ordinary_due: u64,
@@ -926,10 +937,13 @@ impl Queue {
             || plan.bytes > PRIORITY_BYTES
             || at.elapsed() >= IDLE - ANSWER
             || (!self.paused && self.ordinary_due > 0)
-            || !self
-                .current
-                .as_ref()
-                .is_some_and(|b| b.kind == "send" && b.phase == Phase::Streaming && b.can_hold)
+            || !self.current.as_ref().is_some_and(|b| {
+                // A manual pause during enumeration leaves the first offer
+                // unread. No stream exists on the peer to hold or release.
+                b.kind == "send"
+                    && (b.phase == Phase::Streaming && b.can_hold
+                        || self.paused && b.phase == Phase::Next && b.last_id.is_none())
+            })
         {
             return;
         }
@@ -1517,6 +1531,43 @@ mod tests {
             .unwrap();
         queue.update(Ok(event), output);
         output.wire.pop_front().unwrap()
+    }
+
+    #[test]
+    fn paused_before_first_offer_still_allows_small_pastes() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = dir.path().join("item");
+        fs::write(&item, "abc").unwrap();
+        let (events, _rx) = flume::bounded(32);
+        let mut out = Output::new(events.clone());
+        let mut q = Queue::default();
+        q.enqueue(vec![item.clone(), item.clone()], &out);
+        // The worker has started its walk but hasn't consumed its first offer.
+        let reader = q.source(&mut out).unwrap().clone();
+        q.pause(true, &mut out);
+        for key in ["first", "second"] {
+            let plan = Plan::build(vec![item.clone()], &events).unwrap();
+            q.paste(key.into(), plan, &mut out);
+            q.schedule_paste(&mut out);
+            assert!(out.wire.is_empty());
+            let paste = read_one(&mut q, &mut out);
+            assert_eq!(paste["batch"], key);
+            q.answer(&json!({"t":"file.accept","id":paste["id"]}), &mut out);
+            assert_eq!(read_one(&mut q, &mut out)["t"], "file.chunk");
+            assert_eq!(read_one(&mut q, &mut out)["t"], "file.end");
+            q.answer(&json!({"t":"files.done","batch":key,"ok":true}), &mut out);
+            q.schedule_paste(&mut out);
+            assert!(q.source(&mut out).is_none());
+            assert_eq!(q.state(), (true, true));
+        }
+        q.pause(false, &mut out);
+        assert!(out.wire.is_empty());
+        assert!(q.source(&mut out).unwrap().same_channel(&reader));
+        drop(reader);
+        let regular = read_one(&mut q, &mut out);
+        assert_eq!(regular["drop"], "send");
+        assert_eq!(regular["index"], 0);
+        assert_eq!(regular["count"], 2);
     }
 
     #[test]

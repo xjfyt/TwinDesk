@@ -5,7 +5,7 @@ use flume::{Receiver, RecvError};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -13,9 +13,74 @@ use std::{
 };
 use uuid::Uuid;
 
-pub type Prepared = Result<(send::Plan, bool), &'static str>;
+pub type Prepared = Result<Selection, &'static str>;
+pub struct Selection {
+    id: String,
+    plan: send::Plan,
+    offer: Value,
+    auto: bool,
+}
+
+// Check the encoded size without buffering a second copy of the manifest.
+struct Budget(usize);
+
+impl io::Write for Budget {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(buf.len())
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn prepare(paths: Vec<PathBuf>, auto: bool, tx: &flume::Sender<Prepared>) -> Prepared {
+    let plan = send::Plan::build(paths, tx)?;
+    let id = Uuid::new_v4().to_string();
+    let offer = plan.manifest(&id, auto, tx)?;
+    serde_json::to_writer(Budget(2_000_000), &offer).map_err(|_| "文件清单过大，请分批复制")?;
+    Ok(Selection {
+        id,
+        plan,
+        offer,
+        auto,
+    })
+}
+
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 const MAX_GRANTS: usize = 8;
+
+#[test]
+fn replacing_an_unsent_offer_keeps_only_the_latest_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    let mut clipboard = Clipboard::default();
+    let mut output = Output::new(flume::bounded(16).0);
+    for name in ["first.txt", "新文件.txt"] {
+        let path = root.path().join(name);
+        fs::write(&path, b"abc").unwrap();
+        clipboard.copy(vec![path], true, &mut output);
+        let result = clipboard.preparing.as_ref().unwrap().recv();
+        clipboard.prepared(result, &mut output);
+        assert_eq!(output.wire.len(), 1);
+        let offer = &output.wire[0];
+        assert_eq!(offer["items"][0]["name"], name);
+        assert_eq!(offer["list"][0]["rel"], name);
+        assert!(Manifest::automatic(offer).is_some());
+        let len = serde_json::to_vec(offer).unwrap().len();
+        assert!(serde_json::to_writer(Budget(len), offer).is_ok());
+        assert!(serde_json::to_writer(Budget(len - 1), offer).is_err());
+    }
+    let sent = output.wire.pop_front().unwrap();
+    clipboard.cancel(&mut output);
+    assert_eq!(
+        output.wire.pop_front().unwrap(),
+        json!({"t":"fclip.gone","id":sent["id"]})
+    );
+}
 
 #[test]
 fn flat_summary_never_substitutes_for_a_directory_or_automatic_grant() {
@@ -236,6 +301,7 @@ pub struct Clipboard {
     remote: Option<Manifest>,
     grants: Vec<Manifest>,
     auto: Option<Auto>,
+    recent_auto: crate::RecentBatches,
     preparing_auto: bool,
     sending_auto: Option<String>,
 }
@@ -257,10 +323,13 @@ impl Clipboard {
     fn clear_local(&mut self, output: &mut Output) {
         self.preparing = None;
         if let Some((id, _, _, _)) = self.local.take() {
+            let before = output.wire.len();
             output
                 .wire
                 .retain(|m| m["t"] != "fclip.offer" || m["id"] != id);
-            output.push(json!({"t":"fclip.gone","id":id}));
+            if before == output.wire.len() {
+                output.push(json!({"t":"fclip.gone","id":id}));
+            }
         }
     }
 
@@ -330,7 +399,9 @@ impl Clipboard {
         if thread::Builder::new()
             .name("file-clipboard".into())
             .spawn(move || {
-                let _ = tx.send(send::Plan::build(paths, &tx).map(|plan| (plan, auto)));
+                // Keep large folder manifests off the session worker so it
+                // can still handle accepts, holds and newer clipboard copies.
+                let _ = tx.send(prepare(paths, auto, &tx));
             })
             .is_ok()
         {
@@ -344,15 +415,15 @@ impl Clipboard {
 
     pub fn prepared(&mut self, result: Result<Prepared, RecvError>, output: &mut Output) {
         self.preparing = None;
-        let (plan, auto) = match result.unwrap_or(Err("复制已中断")) {
+        let Selection {
+            id,
+            plan,
+            offer,
+            auto,
+        } = match result.unwrap_or(Err("复制已中断")) {
             Ok(p) => p,
             Err(e) => return output.paste_status(e),
         };
-        let id = Uuid::new_v4().to_string();
-        let offer = plan.manifest(&id, auto);
-        if serde_json::to_vec(&offer).map_or(true, |data| data.len() > 2_000_000) {
-            return output.paste_status("文件清单过大，请分批复制");
-        }
         output.push(offer);
         self.local = Some((id, plan, Instant::now(), auto));
         output.paste_status(if auto {
@@ -479,6 +550,7 @@ impl Clipboard {
         manifest.directory = Some(root.clone());
         manifest.receipt = Some(tx);
         output.push(json!({"t":"fclip.paste","id":id}));
+        self.recent_auto.remember(&id);
         self.grants.push(manifest);
         self.auto = Some(Auto {
             id,
@@ -551,6 +623,10 @@ impl Clipboard {
 
     pub fn auto_id(&self) -> Option<&str> {
         self.auto.as_ref().map(|a| a.id.as_str())
+    }
+
+    pub fn seen_auto(&self, id: &str) -> bool {
+        self.recent_auto.contains(id)
     }
 
     pub fn drop_grant(&mut self, id: &str, output: &mut Output) {

@@ -969,6 +969,60 @@ fn withdrawn_auto_paste_cancels_the_waiting_grant_before_offer() {
 }
 
 #[test]
+fn late_auto_manifest_cannot_replace_a_newer_copy() {
+    let root = tempdir().unwrap();
+    let b = Worker::start(root.path(), &ResumeStore::default(), "A");
+    let offer = |id| {
+        json!({"t":"fclip.offer","auto":true,"id":id,
+        "list":[{"rel":"item","size":3}],"files":1,"bytes":3})
+    };
+    b.command(Command::AutoOffer(offer("old"), 1));
+    assert_eq!(b.next("fclip.paste")["id"], "old");
+    b.command(Command::AutoOffer(offer("new"), 2));
+    assert_eq!(b.next("files.done")["batch"], "old");
+    assert_eq!(b.next("fclip.paste")["id"], "new");
+    b.command(Command::AutoOffer(offer("old"), 2));
+    b.deliver(
+        json!({"t":"file.offer","id":"item","name":"item","rel":"item",
+        "size":3,"drop":"paste","batch":"new","count":1,"index":0}),
+    );
+    assert_eq!(b.next("file.accept")["id"], "item");
+    b.command(Command::ClipboardChanged(Some(3)));
+    assert_eq!(b.next("file.cancel")["id"], "item");
+    assert_eq!(b.next("files.done")["batch"], "new");
+    b.command(Command::AutoOffer(offer("new"), 3));
+    b.deliver(json!({"t":"file.offer","id":"probe","name":"probe","size":0}));
+    assert_eq!(b.next("file.accept")["id"], "probe");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    b.stop();
+}
+
+#[test]
+fn late_offer_cannot_reopen_a_completed_batch() {
+    let root = tempdir().unwrap();
+    let b = Worker::start(root.path(), &ResumeStore::default(), "A");
+    let offer = |i, name| {
+        json!({"t":"file.offer","id":name,"name":name,
+        "rel":name,"size":0,"drop":"send","batch":"finished","count":2,"index":i})
+    };
+    for (i, name) in ["a", "b"].into_iter().enumerate() {
+        b.deliver(offer(i, name));
+        b.next("file.accept");
+        b.deliver(json!({"t":"file.end","id":name,
+            "sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}));
+        assert_eq!(b.next("file.done")["ok"], true);
+    }
+    assert_eq!(b.next("files.done")["ok"], true);
+    b.deliver(offer(1, "b"));
+    assert_eq!(b.next("file.refuse")["id"], "b");
+    let mut fresh = offer(0, "a");
+    fresh["batch"] = "another".into();
+    b.deliver(fresh);
+    assert_eq!(b.next("file.accept")["id"], "a");
+    b.stop();
+}
+
+#[test]
 fn failed_paste_revokes_remaining_offers_without_a_round_trip() {
     let root = tempdir().unwrap();
     let b = Worker::start(root.path(), &ResumeStore::default(), "A");

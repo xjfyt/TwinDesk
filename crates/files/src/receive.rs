@@ -387,7 +387,9 @@ pub(super) struct Queue {
     // JS pauses end the old batch. Keep only directory mappings, never
     // temporary files or grants, and only within this connection and root.
     kept: VecDeque<(String, paths::Tree)>,
-    stopped: VecDeque<String>,
+    // Completed traffic must not evict the cancellation history.
+    stopped: crate::RecentBatches,
+    finished: crate::RecentBatches,
     reserved: HashSet<PathBuf>,
     activity: Option<Instant>,
 }
@@ -631,8 +633,11 @@ impl Queue {
         let is_batch = m["drop"] == "send" || m["drop"] == "paste";
         let batch = is_batch.then(|| identifier(&m["batch"])).flatten();
         let grant = batch.and_then(|key| clipboard.take_grant(key));
-        // Offers already in transit must not restart a cancelled Mac batch.
-        if batch.is_some_and(|key| self.stopped.iter().any(|s| s == key)) {
+        // Late offers must not restart a cancelled or completed batch.
+        if batch.is_some_and(|key| {
+            !self.batches.contains_key(key)
+                && (self.stopped.contains(key) || self.finished.contains(key))
+        }) {
             output.push(json!({"t":"file.refuse", "id":id, "why":"not_allowed"}));
             return;
         }
@@ -669,7 +674,7 @@ impl Queue {
                     if self.batches.contains_key(key) {
                         self.stop_batch(key, Stop::Local, output);
                     } else {
-                        self.remember_stop(key);
+                        self.stopped.remember(key);
                         output.push(json!({"t":"files.done","batch":key,"ok":false,"files":0}));
                     }
                 }
@@ -985,6 +990,7 @@ impl Queue {
         }
         if b.finished == b.count {
             let b = self.batches.remove(key).unwrap();
+            self.finished.remember(key);
             b.report(key, output);
             if b.saved < b.count {
                 b.tree.cleanup(&b.root);
@@ -1006,19 +1012,12 @@ impl Queue {
         file.batch
     }
 
-    fn remember_stop(&mut self, key: &str) {
-        if self.stopped.len() == MAX_BATCHES {
-            self.stopped.pop_front();
-        }
-        self.stopped.push_back(key.to_owned());
-    }
-
     fn stop_batch(&mut self, key: &str, stop: Stop, output: &mut Output) {
         let Some(mut b) = self.batches.remove(key) else {
             return;
         };
         let report = matches!(stop, Stop::Local);
-        self.remember_stop(key);
+        self.stopped.remember(key);
         let ids: HashSet<_> = self
             .files
             .iter()
@@ -1099,7 +1098,7 @@ impl Queue {
             .wire
             .retain(|m| m["t"] != "file.accept" || m["id"] != id);
         let mut batch = self.batches.remove(&key).unwrap();
-        self.remember_stop(&key);
+        self.stopped.remember(&key);
         if remote.is_none() {
             output.push(json!({"t":"file.cancel", "id":id, "batch":key,
                 "stalled":true, "resumeId":token.to_string()}));
@@ -1189,8 +1188,9 @@ impl Queue {
         }
         let mut previous = std::mem::take(self);
         self.stopped = std::mem::take(&mut previous.stopped);
+        self.finished = std::mem::take(&mut previous.finished);
         for (key, b) in &previous.batches {
-            self.remember_stop(key);
+            self.stopped.remember(key);
             b.report(key, output);
         }
         if !previous.files.is_empty() || !previous.batches.is_empty() {

@@ -1,6 +1,6 @@
 use crate::MAX_FILES;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs::{self, File, Metadata, OpenOptions},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -65,7 +65,7 @@ fn numbered(name: &str, n: usize) -> String {
 
 // Make local names portable before offering them. Resolve collisions within
 // each sibling set, including distinct picked paths with the same basename.
-pub fn portable(path: &Path, used: &mut HashSet<String>) -> Option<String> {
+pub fn portable(path: &Path, used: &mut HashMap<String, usize>) -> Option<String> {
     let raw = path.file_name()?.to_str()?;
     let mut name = raw
         .replace(forbidden, "_")
@@ -75,13 +75,44 @@ pub fn portable(path: &Path, used: &mut HashSet<String>) -> Option<String> {
     if name.is_empty() || device(&name) {
         name.insert(0, '_');
     }
-    for n in 1..=MAX_FILES + 1 {
+    // Remember the next suffix per basename. A large selection containing
+    // the same name in many folders otherwise rescans all earlier siblings.
+    let (key, next) = match used.entry(name.to_lowercase()) {
+        Entry::Vacant(slot) => {
+            slot.insert(2);
+            return Some(name);
+        }
+        Entry::Occupied(slot) => (slot.key().clone(), *slot.get()),
+    };
+    for n in next..=MAX_FILES + 1 {
         let candidate = numbered(&name, n);
-        if used.insert(candidate.to_lowercase()) {
+        if let Entry::Vacant(slot) = used.entry(candidate.to_lowercase()) {
+            slot.insert(2);
+            used.insert(key, n + 1);
             return Some(candidate);
         }
     }
     None
+}
+
+#[test]
+fn repeated_basenames_respect_existing_numbered_selections() {
+    let mut used = HashMap::new();
+    for (raw, expected) in [
+        ("a.txt", "a.txt"),
+        ("A 2.txt", "A 2.txt"),
+        ("A.txt", "A 3.txt"),
+        ("a 3.txt", "a 3 2.txt"),
+        ("a.txt", "a 4.txt"),
+    ] {
+        assert_eq!(portable(Path::new(raw), &mut used).unwrap(), expected);
+    }
+    for n in 5..=1_000 {
+        assert_eq!(
+            portable(Path::new("A.txt"), &mut used).unwrap(),
+            format!("A {n}.txt")
+        );
+    }
 }
 
 pub fn open_source(path: &Path, size: u64) -> io::Result<File> {
