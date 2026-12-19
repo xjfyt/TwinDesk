@@ -3,6 +3,56 @@
 use super::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+/// TD-160. Local wall-clock minutes. Only affects notification banners,
+/// never the offer, authorized app list, previews, or notification history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QuietHours {
+    pub enabled: bool,
+    pub start_minutes: u16,
+    pub end_minutes: u16,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_minutes: 22 * 60,
+            end_minutes: 7 * 60,
+        }
+    }
+}
+
+impl QuietHours {
+    // Evaluate each eligible banner at delivery, including after sleep,
+    // timezone changes and skipped or repeated daylight-saving hours.
+    pub fn active(self) -> Option<bool> {
+        self.active_at(|| {
+            let tz = jiff::tz::TimeZone::try_system().ok()?;
+            let now = jiff::Timestamp::try_from(std::time::SystemTime::now())
+                .ok()?
+                .to_zoned_datetime(tz);
+            Some(now.hour() as u16 * 60 + now.minute() as u16)
+        })
+    }
+
+    fn active_at(self, now: impl FnOnce() -> Option<u16>) -> Option<bool> {
+        let (start, end) = (self.start_minutes, self.end_minutes);
+        if !self.enabled || start == end {
+            return Some(false);
+        }
+        if start >= 1440 || end >= 1440 {
+            return None;
+        }
+        let minute = now()?;
+        Some(if start < end {
+            (start..end).contains(&minute)
+        } else {
+            minute >= start || minute < end
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Notice {
     pub app: String,
@@ -141,9 +191,13 @@ impl Session {
         // Only full Rust desktop sessions have system notification access.
         if self.view.ready
             && !self.settings.quiet
+            && !self.settings.quiet_apps.contains(app)
             && self
                 .popup_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+            // If the local timezone is unavailable, keep the notice in
+            // the window without risking a late-night pop-up.
+            && self.settings.quiet_hours.active() == Some(false)
         {
             self.popup_at = Some(Instant::now());
             self.view.notice = if native::popup(self.helper.as_ref()) {
@@ -178,6 +232,70 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_hours_cover_local_midnight_and_exclude_end() {
+        let mut q = QuietHours::default();
+        assert_eq!(
+            q.active_at(|| panic!("disabled schedule must skip the clock")),
+            Some(false)
+        );
+        q.enabled = true;
+        for (minute, active) in [
+            (1319, false),
+            (1320, true),
+            (1439, true),
+            (0, true),
+            (419, true),
+            (420, false),
+        ] {
+            assert_eq!(q.active_at(|| Some(minute)), Some(active));
+        }
+        q.start_minutes = 374;
+        for (minute, active) in [(373, false), (374, true), (419, true), (420, false)] {
+            assert_eq!(q.active_at(|| Some(minute)), Some(active));
+        }
+        assert_eq!(q.active_at(|| None), None);
+        q.end_minutes = 374;
+        assert_eq!(q.active_at(|| Some(374)), Some(false));
+        q.end_minutes = 1440;
+        assert_eq!(q.active_at(|| Some(374)), None);
+    }
+
+    #[test]
+    fn banner_controls_are_local_and_do_not_grant_receive_or_preview() {
+        let p: Settings =
+            serde_json::from_value(json!({"receiveNotifications":true,"receiveApps":["chat"]}))
+                .unwrap();
+        assert_eq!(p.quiet_hours, QuietHours::default());
+        assert!(p.quiet_apps.is_empty());
+        let (tx, rx) = flume::bounded(8);
+        let mut session = Session::new(p.clone(), tx);
+        session.view.ready = true;
+        session.view.offered = ["chat".to_string(), "other".to_string()].into();
+        let mut p = p;
+        p.quiet_hours.enabled = true;
+        p.quiet_apps = session.view.offered.clone();
+        assert_eq!(
+            serde_json::from_value::<Settings>(serde_json::to_value(&p).unwrap()).unwrap(),
+            p
+        );
+        session.configure(p).unwrap();
+        assert!(rx.is_empty());
+        assert!(!session.settings.quiet_apps.contains("other"));
+        for (app, seq) in [("other", 1), ("chat", 2)] {
+            session
+                .wire(json!({"t":"notify.item","seq":seq,"app":app,"preview":"hidden"}))
+                .unwrap();
+        }
+        assert_eq!(session.view.received, 1);
+        assert_eq!(session.view.recent[0].app, "chat");
+        assert!(session.view.recent[0].body.is_empty() && session.popup_at.is_none());
+        let mut revoked = session.settings.clone();
+        revoked.receive_apps.clear();
+        session.configure(revoked).unwrap();
+        assert!(session.settings.quiet_apps.is_empty() && session.view.recent.is_empty());
+    }
 
     #[test]
     fn visible_notices_recheck_policy_while_worker_snapshot_is_stale() {

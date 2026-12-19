@@ -15,7 +15,7 @@ mod notifications;
 pub(crate) mod system;
 pub use browser::{BROWSERS, Browser, video_at};
 pub use handoff::{Handoff, Link, web_link};
-pub use notifications::Notice;
+pub use notifications::{Notice, QuietHours};
 pub use system::{probe, wake};
 
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
@@ -38,6 +38,8 @@ pub struct Settings {
     pub send_preview: bool,
     pub receive_preview: bool,
     pub quiet: bool,
+    pub quiet_hours: QuietHours,
+    pub quiet_apps: Apps,
     pub priority_only: bool,
     pub priority_apps: Apps,
     pub receive_links: bool,
@@ -61,6 +63,8 @@ impl Default for Settings {
             send_preview: false,
             receive_preview: false,
             quiet: false,
+            quiet_hours: QuietHours::default(),
+            quiet_apps: Apps::new(),
             priority_only: false,
             priority_apps: Apps::new(),
             receive_links: false,
@@ -198,6 +202,12 @@ fn filter(settings: &mut Settings) {
     settings.priority_apps.retain(|id| {
         (settings.receive_apps.contains(id) || settings.original_apps.contains(id)) && app_id(id)
     });
+    settings
+        .quiet_apps
+        .retain(|id| settings.receive_apps.contains(id) && app_id(id));
+    if settings.quiet_apps.len() > MAX_APPS {
+        settings.quiet_apps.clear();
+    }
     if settings.priority_apps.len() > MAX_APPS {
         settings.priority_apps.clear();
     }
@@ -298,6 +308,14 @@ impl Session {
 
     fn configure(&mut self, mut next: Settings) -> Result<()> {
         filter(&mut next);
+        // Banner preferences are private to this computer. Editing the
+        // schedule must not republish status or renegotiate app permissions.
+        self.settings.quiet = next.quiet;
+        self.settings.quiet_hours = next.quiet_hours;
+        self.settings.quiet_apps.clone_from(&next.quiet_apps);
+        if self.settings == next {
+            return Ok(());
+        }
         let old = std::mem::replace(&mut self.settings, next);
         let p = &self.settings;
         if !p.send_notifications {

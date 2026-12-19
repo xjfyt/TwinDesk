@@ -1,3 +1,5 @@
+mod quiet;
+
 use super::*;
 use twindesk_runtime::device;
 
@@ -5,7 +7,7 @@ impl Desktop {
     pub(super) fn notifications(
         &self,
         dark: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let state = &self.state;
@@ -85,6 +87,9 @@ impl Desktop {
             }
         }
         let mut body = stack().child(directions).child(rows(dark, options));
+        if can_receive && device::SUPPORTED && !original {
+            body = body.child(self.quiet_hours(dark, window, cx));
+        }
         if original {
             body = body.child(note("原版客户端可能发送所有通知正文。请先在对方设备排除敏感应用。这里只显示已选应用的新通知，不发送本机通知。", true));
         } else {
@@ -249,6 +254,9 @@ impl Desktop {
                                 set.remove(&app_id);
                                 if !sending {
                                     prefs.device.priority_apps.remove(&app_id);
+                                    if !original {
+                                        prefs.device.quiet_apps.remove(&app_id);
+                                    }
                                 }
                             } else if set.len() < device::MAX_APPS {
                                 set.insert(app_id.clone());
@@ -259,6 +267,9 @@ impl Desktop {
                 }));
             let mut item = line().child(div().flex_1().min_w_0().child(id.clone()));
             if !sending && on {
+                if device::SUPPORTED && !original {
+                    item = item.flex_wrap().child(self.mute_app(id, index, cx));
+                }
                 let priority = p.priority_apps.contains(id);
                 let app_id = id.clone();
                 item = item.child(
