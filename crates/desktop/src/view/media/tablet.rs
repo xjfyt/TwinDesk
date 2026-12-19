@@ -5,7 +5,7 @@ use twindesk_runtime::{
     tablet_playback::{Button as Key, Status},
 };
 
-fn local(primary: &Device, extra: &Device) -> bool {
+pub(in crate::view) fn local(primary: &Device, extra: &Device) -> bool {
     primary.tablet_active
         && primary.settings.multi_device
         && primary.peer.is_some()
@@ -24,16 +24,16 @@ fn local(primary: &Device, extra: &Device) -> bool {
 impl Desktop {
     pub(super) fn tablet_player(
         &self,
+        tablet: &twindesk_runtime::View,
         dark: bool,
         lang: Language,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let session = &self.state;
         let worker = self.file_peer.as_ref().filter(|_| session.tablet_active)?;
-        let tablet = worker.snapshot();
         let name = tablet.peer.as_ref().filter(|_| tablet.tablet)?;
         let player = &tablet.tablet_playback;
-        let enabled = local(session, &tablet);
+        let enabled = local(session, tablet);
         let title = lang.text("平板正在播放", "Tablet playback");
         let epoch = tablet.session;
         let primary = session.session;

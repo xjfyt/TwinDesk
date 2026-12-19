@@ -54,11 +54,13 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     #[cfg(not(target_os = "linux"))]
     (Page::Files, "使用自定义文件快捷键", "设置", "启用 快捷键 custom shortcuts"),
     (Page::Folders, "共享文件夹", "", "目录同步 文件同步 folder sync"),
+    (Page::Media, "平板屏幕预览", "", "投屏 安卓 平板 只读 镜像 录屏 android tablet screen mirror preview"),
+    (Page::Media, "平板 Deck · 本机音量", "", "平板 音量 静音 快捷键 快捷面板 android tablet deck volume mute"),
     (Page::Media, "平板正在播放", "", "安卓 媒体 切歌 播放 暂停 上一首 下一首 android now playing playback track"),
     (Page::Media, "影音共享", "", "屏幕共享 摄像头 系统声音 麦克风 投屏 音频 screen share camera audio microphone mirror"),
     #[cfg(any(target_os = "macos", windows))]
     (Page::Notifications, "定时勿扰", "", "quiet hours dnd schedule 夜间 暂停横幅 应用静音"),
-    (Page::Chat, "随手发", "", "Drop 消息 聊天 短消息 文字 文本 链接 chat messages text links"),
+    (Page::Chat, "随手发", "", "Drop 平板 android tablet 消息 聊天 短消息 文字 文本 链接 chat messages text links"),
     (Page::Activity, "活动", "", "动态 事件 历史记录 时间线 预览与搜索 recent events activity history timeline preview"),
     (Page::Overview, "任务接续", "", "网页 继续 视频链接 browser web handoff resume"),
     (Page::Overview, "网络唤醒", "", "唤醒电脑 wol wake lan"),

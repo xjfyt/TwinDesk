@@ -564,6 +564,7 @@ impl Desktop {
         // Only a fresh, locally invited session can consume the saved choice.
         // Never re-arm on an ordinary state update after a local revocation.
         let mut restore = self.state.settings.tablet_edge.is_some();
+        let mut badge = (false, 0);
         self.file_peer = Some(peer);
         cx.spawn(async move |this, cx| {
             while updates.recv_async().await.is_ok() {
@@ -603,7 +604,15 @@ impl Desktop {
                                 }
                             }
                         }
-                        if app.state.alternate_input
+                        let current = app
+                            .file_peer
+                            .as_ref()
+                            .filter(|w| updates.same_channel(&w.updates))
+                            .map(|w| w.tablet_chat_badge())
+                            .unwrap_or_default();
+                        let changed = std::mem::replace(&mut badge, current) != current;
+                        if changed
+                            || app.state.alternate_input
                             || matches!(
                                 app.page,
                                 Page::Overview
@@ -611,6 +620,7 @@ impl Desktop {
                                     | Page::Devices
                                     | Page::Files
                                     | Page::Mouse
+                                    | Page::Chat
                                     | Page::Media
                             )
                         {

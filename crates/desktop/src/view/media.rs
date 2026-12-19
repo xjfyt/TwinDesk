@@ -1,5 +1,8 @@
+mod deck;
+mod preview;
 mod tablet;
 use super::*;
+pub(super) use tablet::local as tablet_local;
 use twindesk_runtime::{
     InputAction,
     media::{Action as Media, AudioCodec, DisplayStatus, Frame, Kind, Notice, Quality, View},
@@ -77,7 +80,17 @@ fn picture(view: &View, lang: Language, window: &mut Window, cx: &mut App) -> Di
             .text_color(rgb(0xf0f1f3))
             .child(lang.waiting_for_frame());
     };
-    let texture = window.use_keyed_state("media-texture", cx, |_, cx| {
+    frame_picture(panel, frame, "media-texture", window, cx)
+}
+
+fn frame_picture(
+    panel: Div,
+    frame: &Arc<Frame>,
+    key: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let texture = window.use_keyed_state(key, cx, |_, cx| {
         cx.on_release(|state: &mut Option<Texture>, cx| {
             if let Some(Texture(_, previous)) = state.take() {
                 cx.drop_image(previous, None);
@@ -391,7 +404,16 @@ impl Desktop {
         let state = &self.state;
         let media = &state.media;
         let lang = Language(state.settings.language == 1);
-        let mut body = stack().children(self.tablet_player(dark, lang, cx));
+        let mut body = stack();
+        // Keep all three cards on one revision without repeatedly cloning the
+        // tablet's transfer and chat state on every preview frame.
+        if let Some(worker) = self.file_peer.as_ref().filter(|_| state.tablet_active) {
+            let tablet = worker.snapshot();
+            body = body
+                .children(self.tablet_preview(&tablet, dark, lang, window, cx))
+                .children(self.tablet_player(&tablet, dark, lang, cx))
+                .children(self.tablet_deck(&tablet, dark, lang, cx));
+        }
         if cfg!(windows)
             && (state.peer.is_none() || (media.ready && media.local_helper))
             && media.streams.is_empty()

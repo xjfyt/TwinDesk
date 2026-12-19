@@ -314,6 +314,8 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "隐藏完整路径" => "Hide full paths",
         "文件已接收" => "File received.",
         "手机或平板" => "Phone or tablet",
+        "平板屏幕预览" => "Tablet screen preview",
+        "平板 Deck · 本机音量" => "Tablet Deck · Computer volume",
         "平板正在播放" => "Tablet playback",
         "扫码配对" => "Pair with a QR code",
         "收起二维码" => "Hide QR code",
@@ -616,8 +618,6 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "通过文件共享直接发送给主设备，独立于文字消息。" => {
             "Send directly to the primary computer through File Sharing, separately from the text."
         }
-        "随手发" => "Drop",
-        "与主连接电脑互发文字和链接，不改动剪贴板。" => {
         "虚线表示未连接设备的预设方位，不占用触边。" => {
             "Dashed outlines show saved positions. Disconnected devices do not reserve an edge."
         }
@@ -627,7 +627,9 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "主设备未连接，额外设备的键鼠切换暂不可用。" => {
             "Connect the primary device before switching input to an extra device."
         }
-            "Exchange text and links with your primary computer without changing either clipboard."
+        "随手发" => "Drop",
+        "选择主设备或平板，分别互发文字和链接。" => {
+            "Choose the primary computer or tablet to exchange text and links privately."
         }
         "先连接一台支持随手发的电脑。手机、平板和额外设备不会收到消息。" => {
             "Connect a computer that supports Drop. Messages stay between the two primary computers."

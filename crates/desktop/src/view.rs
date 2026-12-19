@@ -609,6 +609,12 @@ impl Desktop {
                 app.navigate(pages[i], cx);
                 cx.stop_propagation();
             }));
+        let (tablet_chat, tablet_unread) = self
+            .file_peer
+            .as_ref()
+            .filter(|_| state.tablet_active && chat::local(state))
+            .map(|w| w.tablet_chat_badge())
+            .unwrap_or_default();
         for (index, (page, label, ..)) in TABS.into_iter().enumerate() {
             if !visible_page(page) {
                 continue;
@@ -619,7 +625,7 @@ impl Desktop {
                 nav = nav.child(divider(dark).m(px(8.)));
             }
             let enabled = match page {
-                Page::Chat => state.chat.invited() || state.chat.open(),
+                Page::Chat => tablet_chat || state.chat.invited() || state.chat.open(),
                 Page::Overview => !state.device.links.is_empty(),
                 Page::Devices => {
                     state.tablet_active || state.phone.active || self.file_peer.is_some()
@@ -645,7 +651,7 @@ impl Desktop {
             let pending = match page {
                 Page::Files => state.outbox.items.paths.len(),
                 Page::Clipboard => state.outbox.items.texts.len(),
-                Page::Chat if chat::local(state) => state.chat.unread,
+                Page::Chat if chat::local(state) => state.chat.unread + tablet_unread,
                 Page::Overview => state.device.links.len(),
                 _ => 0,
             };
@@ -764,7 +770,7 @@ impl Desktop {
         let title = tr(TABS.iter().find(|t| t.0 == self.page).unwrap().1);
         let description = match self.page {
             Page::Devices => "管理电脑和平板的连接、屏幕位置与键鼠控制方向。",
-            Page::Chat => "与主连接电脑互发文字和链接，不改动剪贴板。",
+            Page::Chat => "选择主设备或平板，分别互发文字和链接。",
             Page::Activity => "最近的剪贴板、通知和文件传输。",
             Page::Mouse => "将指针移出屏幕边缘，切换到另一台电脑。",
             Page::Keyboard => "在指针所在的电脑上输入。",
