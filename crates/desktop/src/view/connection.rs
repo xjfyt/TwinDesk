@@ -714,57 +714,67 @@ impl Desktop {
     ) -> Sections {
         let mut sections = Vec::new();
         let state = &self.state;
-        let heading = if let Some(peer) = &state.peer {
-            let label = match state.mode {
-                Mode::Home if state.alternate_input => "键鼠已切换到其他连接",
-                Mode::Home => "键鼠在本机",
-                Mode::Driving => "正在控制对方",
-                Mode::Driven => "由对方控制",
-            };
+        let extra = self.file_peer.as_ref().map(|runtime| runtime.snapshot());
+        let heading = if let Some(target) = companion::targets::input_target(state, extra.as_ref())
+        {
             let home = state.alternate_input || state.mode != Mode::Home;
             let epoch = state.session;
-            line()
-                .child(device(dark, self.peer_is_mac(), false))
-                .child(literal_details(dark, peer.clone(), tr(label)))
+            let line = line()
+                .child(device(dark, !target.extra && self.peer_is_mac(), false))
+                .child(literal_details(
+                    dark,
+                    target.name.to_owned(),
+                    tr(target.status),
+                ))
                 .child(
-                    button(
-                        "devices-primary",
-                        if home { "返回本机" } else { "立即接管" },
-                    )
-                    .disabled(
-                        !home
-                            && (!state.controls.can_take || self.saving || state.professional.busy),
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let action = if home {
-                            Action::Home
-                        } else {
-                            Action::Input(twindesk_runtime::InputAction::Take)
-                        };
-                        app.submit(Command::Act(epoch, action), cx);
-                    })),
-                )
+                    button("devices-primary", target.action)
+                        .disabled(
+                            !home
+                                && (!state.controls.can_take
+                                    || self.saving
+                                    || state.professional.busy),
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let action = if home {
+                                Action::Home
+                            } else {
+                                Action::Input(twindesk_runtime::InputAction::Take)
+                            };
+                            app.submit(Command::Act(epoch, action), cx);
+                        })),
+                );
+            div()
+                .v_flex()
+                .child(line)
+                .when(!target.help.is_empty(), |el| {
+                    el.child(literal_hint(dark, target.help).pb(px(8.)))
+                })
         } else {
             row("请先连接主设备。").child(
                 button("devices-connect", "连接")
                     .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Connection, cx))),
             )
         };
-        sections.push(("主设备", card(dark).child(heading)));
-        sections.extend(self.device_sections(dark, window, cx));
+        sections.push(("当前键鼠目标", card(dark).child(heading)));
+        sections.extend(self.device_sections(dark, extra.as_ref(), window, cx));
         sections
     }
 
-    fn device_sections(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Sections {
+    fn device_sections(
+        &self,
+        dark: bool,
+        extra: Option<&twindesk_runtime::View>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Sections {
         let state = &self.state;
         let mut sections = Vec::new();
-        let extra = self.file_peer.as_ref().map(|r| r.snapshot());
         if self.page == Page::Devices
-            && let Some(matrix) = self.sharing_directions(dark, extra.as_ref(), cx)
+            && let Some(matrix) = self.sharing_directions(dark, extra, cx)
         {
             sections.push(("共享方向", matrix));
         }
-        let tablet = extra.as_ref().is_some_and(|v| v.tablet);
+        let tablet = extra.is_some_and(|v| v.tablet);
         if state.port != 0 && (state.code.is_none() || state.phone.active || tablet) {
             let busy = state.phone.active || state.tablet_active || extra.is_some();
             let help = if busy {
@@ -822,7 +832,8 @@ impl Desktop {
             },
             first,
         )];
-        sections.extend(self.device_sections(dark, window, cx));
+        let extra = self.file_peer.as_ref().map(|runtime| runtime.snapshot());
+        sections.extend(self.device_sections(dark, extra.as_ref(), window, cx));
         if state.port == 0 || state.code.is_some() || state.usb_opening {
             return sections;
         }

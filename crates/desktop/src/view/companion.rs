@@ -5,6 +5,8 @@ use gpui_kit::component::input::Input;
 use twindesk_runtime::{Bluetooth, Runtime, View};
 
 mod directions;
+pub(super) mod targets;
+use targets::{Position, same_worker, selection_blocker, side_label};
 
 fn tablet_hint(peer: &View) -> &'static str {
     match peer.tablet_reason.as_str() {
@@ -66,6 +68,8 @@ fn switch_blocker(state: &View) -> Option<&'static str> {
         Some("请先返回本机再切换目标。")
     } else if state.professional.busy {
         Some("请等待服务操作完成。")
+    } else if state.controls.emergency {
+        Some("紧急停止会中断控制。要恢复，请关闭鼠标和键盘共享后再开启。")
     } else if !state.settings.mouse || !state.settings.drive {
         Some("在「鼠标」中开启共享鼠标和使用本机控制对方。")
     } else if state.controls.locked {
@@ -206,6 +210,26 @@ impl Desktop {
         cx.notify();
     }
 
+    // Closing and reopening this slot can reuse the same session counter
+    // and pairing. A click queued for the old worker must never arm its replacement.
+    fn target_button(
+        &self,
+        button: Button,
+        layout: Layout,
+        action: Selection,
+        cx: &Context<Self>,
+    ) -> Button {
+        let updates = self.file_peer.as_ref().map(|peer| peer.updates.clone());
+        button.on_click(cx.listener(move |app, _, _, cx| {
+            if !same_worker(updates.as_ref(), app.file_peer.as_ref().map(|r| &r.updates)) {
+                app.message = "布局或连接已改变，请重新操作。".into();
+                cx.notify();
+                return;
+            }
+            app.select_companion(layout, action, cx);
+        }))
+    }
+
     fn companion_position(
         &self,
         dark: bool,
@@ -214,26 +238,25 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = &self.state.settings;
-        let mut directions = segments(dark);
-        for (label, side) in [
-            ("左侧", Side::Left),
-            ("右侧", Side::Right),
-            ("上方", Side::Top),
-            ("下方", Side::Bottom),
-        ] {
-            directions = directions.child(
-                segment(
-                    ("layout-extra", side as usize),
-                    label,
-                    p.companion_side == side,
-                    dark,
-                )
-                .disabled(self.saving)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.edit_layout(layout, |p| p.companion_side = side, cx)
-                })),
-            );
-        }
+        let positions = |device: Position, cx: &mut Context<Self>| {
+            let mut directions = segments(dark);
+            let selected = device.side(p);
+            for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+                directions = directions.child(
+                    segment(
+                        (device.id(), side as usize),
+                        side_label(side),
+                        selected == side,
+                        dark,
+                    )
+                    .disabled(self.saving)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.edit_layout(layout, |p| device.place(p, side), cx)
+                    })),
+                );
+            }
+            directions
+        };
         let same = p.side == p.companion_side;
         let actions = row(if same {
             "两台设备方位相同"
@@ -264,15 +287,20 @@ impl Desktop {
         });
         div()
             .v_flex()
+            .child(row("主设备方位").child(positions(Position::Primary, cx)))
             .child(
                 row(if tablet {
                     "平板方位"
                 } else {
                     "第三台方位"
                 })
-                .child(directions),
+                .child(positions(Position::Extra, cx)),
             )
             .child(actions)
+            .child(hint(
+                dark,
+                "方位以本机为中心。选择另一台设备所在的方位会交换位置。",
+            ))
     }
 
     fn companion_edges(
@@ -299,9 +327,7 @@ impl Desktop {
                 .child(div().flex_1().min_w_0().child(tr(label)))
         };
         let select = |id: &'static str, label: &'static str, action: Selection, enabled: bool| {
-            button(id, label).disabled(!enabled).on_click(
-                cx.listener(move |app, _, _, cx| app.select_companion(layout, action, cx)),
-            )
+            self.target_button(button(id, label).disabled(!enabled), layout, action, cx)
         };
         let off = !state.edge_enabled;
         let key = state.tablet_edge_binding().filter(|key| {
@@ -331,7 +357,8 @@ impl Desktop {
             ))
         };
         let label = match (tablet, off, state.settings.companion_side) {
-            (false, _, _) => "本次连接允许从另一侧触边",
+            (false, true, _) => "本次连接尚未启用额外触边",
+            (false, false, _) => "已允许触边进入额外电脑",
             (true, true, _) => "本次连接尚未启用平板触边",
             (_, _, Side::Left) => "触边已开启 · 从本机左侧进入平板",
             (_, _, Side::Right) => "触边已开启 · 从本机右侧进入平板",
@@ -451,7 +478,7 @@ impl Desktop {
         body
     }
 
-    fn control_transfer(&mut self, recipient: &Recipient, action: Action, cx: &mut Context<Self>) {
+    fn control_extra(&mut self, recipient: &Recipient, action: Action, cx: &mut Context<Self>) {
         if let Some(peer) = &self.file_peer
             && let Some(epoch) = recipient.extra_session(&peer.updates)
         {
@@ -624,7 +651,6 @@ impl Desktop {
         peer: &View,
         cx: &mut Context<Self>,
     ) -> Div {
-        let epoch = peer.session;
         let mut body = div().v_flex().pb(px(8.));
         let layout = Layout::read(&self.state, Some(peer));
         let idle = !self.state.alternate_input && peer.mode == Mode::Home && !peer.alternate_input;
@@ -633,7 +659,7 @@ impl Desktop {
             && !self.state.professional.busy
             && self.state.port != 0
             && peer.port != 0;
-        let blocker = switch_blocker(&self.state);
+        let blocker = selection_blocker(&self.state, peer);
         let can_switch =
             can_edit && !self.saving && blocker.is_none() && (!peer.tablet || peer.tablet_ready);
 
@@ -653,19 +679,13 @@ impl Desktop {
             if idle {
                 body = body.child(line()
                     .child(details(dark, "电脑控制平板", blocker.unwrap_or_else(|| tablet_hint(peer))))
-                    .child(primary("tablet-take", "控制平板")
-                        .disabled(!can_switch)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.select_companion(layout, Selection::Tablet(TabletControl::Take), cx)
-                        }))))
+                    .child(self.target_button(primary("tablet-take", "控制平板")
+                        .disabled(!can_switch), layout, Selection::Tablet(TabletControl::Take), cx)))
                     .child(divider(dark))
                     .child(line()
                         .child(details(dark, "平板控制本机", reason.unwrap_or("允许后请在 30 秒内打开平板的「遥控 → 触控板与键盘」。退出遥控页即收回授权。")))
-                        .child(button("tablet-reverse", "允许本次控制")
-                            .disabled(!can_edit || self.saving || reason.is_some())
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.select_companion(layout, Selection::Tablet(TabletControl::AllowRemote), cx)
-                            }))))
+                        .child(self.target_button(button("tablet-reverse", "允许本次控制")
+                            .disabled(!can_edit || self.saving || reason.is_some()), layout, Selection::Tablet(TabletControl::AllowRemote), cx)))
                     .child(divider(dark));
             } else if peer.tablet_reverse {
                 let status = if peer.mode == Mode::Driven {
@@ -702,13 +722,12 @@ impl Desktop {
                         "仅允许从本机控制额外电脑",
                         blocker.unwrap_or("切换目标后，再点按「立即接管」或从对应边缘进入。"),
                     ))
-                    .child(
-                        button("alternate-input", "切换键鼠目标")
-                            .disabled(!can_switch)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.select_companion(layout, Selection::Manual, cx)
-                            })),
-                    ),
+                    .child(self.target_button(
+                        button("alternate-input", "切换键鼠目标").disabled(!can_switch),
+                        layout,
+                        Selection::Manual,
+                        cx,
+                    )),
             );
         } else if self.state.alternate_input && peer.alternate_input {
             if self.state.peer_shortcut {
@@ -717,6 +736,10 @@ impl Desktop {
                     "按下并松开 Ctrl+Shift+F12 或 Ctrl+Shift+鼠标中键可直接控制主设备。",
                 ));
             }
+            let target = self
+                .file_peer
+                .as_ref()
+                .map(|r| Recipient::Extra(peer.session, r.updates.clone()));
             body = body.child(
                 row(if peer.tablet && peer.mode == Mode::Driving {
                     "正在控制平板"
@@ -731,13 +754,13 @@ impl Desktop {
                     button("alternate-take", "立即接管")
                         .disabled(!peer.controls.can_take || peer.mode != Mode::Home)
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.file_command(
-                                Command::Act(
-                                    epoch,
+                            if let Some(target) = &target {
+                                app.control_extra(
+                                    target,
                                     Action::Input(twindesk_runtime::InputAction::Take),
-                                ),
-                                cx,
-                            )
+                                    cx,
+                                )
+                            }
                         })),
                 ),
             );
@@ -913,12 +936,12 @@ impl Desktop {
                             button("peer-pause", if paused { "继续" } else { "暂停" })
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.control_transfer(&pause_to, Action::PauseFiles(!paused), cx)
+                                    app.control_extra(&pause_to, Action::PauseFiles(!paused), cx)
                                 })),
                         )
                         .child(button("peer-stop", "取消传输").disabled(disabled).on_click(
                             cx.listener(move |app, _, _, cx| {
-                                app.control_transfer(&to, Action::CancelFiles, cx)
+                                app.control_extra(&to, Action::CancelFiles, cx)
                             }),
                         )),
                 );
@@ -940,7 +963,7 @@ impl Desktop {
                                 button("cancel-tablet-receive", "取消传输")
                                     .disabled(disabled)
                                     .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.control_transfer(&cancel_to, Action::CancelFiles, cx);
+                                        app.control_extra(&cancel_to, Action::CancelFiles, cx);
                                     })),
                             ),
                     );

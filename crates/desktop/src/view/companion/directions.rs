@@ -196,7 +196,17 @@ fn cell(dark: bool, access: Access) -> Div {
         .child(tr(label))
 }
 
-fn device_row(dark: bool, role: &'static str, name: &str, features: [Pair; 3]) -> Div {
+fn device_row(
+    dark: bool,
+    role: &'static str,
+    name: &str,
+    side: Option<Side>,
+    features: [Pair; 3],
+) -> Div {
+    let label = match side {
+        Some(side) => format!("{} · {}", tr(role), tr(side_label(side))),
+        None => tr(role).to_owned(),
+    };
     line()
         .gap(px(4.))
         .text_size(px(12.))
@@ -207,7 +217,7 @@ fn device_row(dark: bool, role: &'static str, name: &str, features: [Pair; 3]) -
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.))
-                .child(div().truncate().child(tr(role)))
+                .child(div().truncate().child(label))
                 .child(literal_hint(dark, name.to_owned()).truncate()),
         )
         .child(
@@ -239,6 +249,7 @@ impl Desktop {
                 dark,
                 "主设备",
                 name,
+                (!v.controls.edges.iter().any(Option::is_some)).then_some(v.settings.side),
                 [primary_input(v), clipboard(v, v), files(v, Some(v))],
             ));
         }
@@ -253,11 +264,12 @@ impl Desktop {
                     "额外电脑"
                 },
                 name,
+                Some(v.settings.companion_side),
                 extra_features(v, peer),
             ));
         }
         if let Some(name) = &v.phone.peer {
-            rows.push(device_row(dark, "手机文件", name, phone_features(v)));
+            rows.push(device_row(dark, "手机文件", name, None, phone_features(v)));
         }
         if rows.is_empty() {
             return None;
