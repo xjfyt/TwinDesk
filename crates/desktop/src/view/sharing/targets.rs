@@ -17,8 +17,9 @@ impl Target {
     pub(super) fn key(&self) -> u64 {
         match self.to {
             Recipient::Primary(session) => session << 2,
-            Recipient::Extra(session, _) => (session << 2) | 1,
+            Recipient::Extra(session, ..) => (session << 2) | 1,
             Recipient::Phone(session) => (session << 2) | 2,
+            Recipient::SecondaryPc(session, ..) => (session << 2) | 3,
             Recipient::Group(_) => unreachable!("only individual destinations have rows"),
         }
     }
@@ -26,6 +27,14 @@ impl Target {
     fn selected(&self, selection: &[Recipient]) -> bool {
         selection.iter().any(|r| self.to.matches(r))
     }
+}
+
+pub(super) fn same_order(current: &[Target], saved: &[Recipient]) -> bool {
+    current.len() == saved.len()
+        && current
+            .iter()
+            .zip(saved)
+            .all(|(target, to)| target.to.matches(to))
 }
 
 pub(super) fn same_selection(left: &[Recipient], right: &[Recipient]) -> bool {
@@ -42,9 +51,13 @@ pub(super) fn selected(targets: &[Target], selection: &[Recipient]) -> Option<Ve
 }
 
 impl Desktop {
-    pub(super) fn transfer_targets(&self, extra: Option<&twindesk_runtime::View>) -> Vec<Target> {
+    pub(super) fn transfer_targets(
+        &self,
+        extra: Option<&twindesk_runtime::View>,
+        secondary: Option<&twindesk_runtime::View>,
+    ) -> Vec<Target> {
         let state = &self.state;
-        let mut targets = Vec::with_capacity(3);
+        let mut targets = Vec::with_capacity(4);
         let mut add = |name: &str, to: Recipient, sending: bool| {
             targets.push(Target {
                 role: if matches!(to, Recipient::Extra(..)) && extra.is_some_and(|v| v.tablet) {
@@ -53,7 +66,7 @@ impl Desktop {
                     to.role()
                 },
                 name: name.to_owned(),
-                disabled: to.disabled(self, extra),
+                disabled: to.disabled(self, extra, secondary),
                 sending,
                 to,
             });
@@ -66,7 +79,16 @@ impl Desktop {
         {
             add(
                 name,
-                Recipient::Extra(v.session, runtime.updates.clone()),
+                Recipient::Extra(v.session, runtime.updates.clone(), self.pc_revision),
+                v.sending,
+            );
+        }
+        if let (Some(runtime), Some(v)) = (&self.secondary_pc, secondary)
+            && let Some(name) = &v.peer
+        {
+            add(
+                name,
+                Recipient::SecondaryPc(v.session, runtime.updates.clone(), self.pc_revision),
                 v.sending,
             );
         }
@@ -113,12 +135,14 @@ impl Desktop {
             );
         }
         choices.when(!self.delivery_selection.is_empty(), |el| {
-            el.child(button((id, 3u64), "清除选择").ghost().on_click(cx.listener(
-                |app, _, _, cx| {
-                    app.delivery_selection.clear();
-                    cx.notify();
-                },
-            )))
+            el.child(
+                button(("clear-recipients", usize::from(shelf)), "清除选择")
+                    .ghost()
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.delivery_selection.clear();
+                        cx.notify();
+                    })),
+            )
         })
     }
 }
@@ -222,7 +246,9 @@ fn shelf_matches(paths: &[PathBuf], current: &[PathBuf], all: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PathBuf, Recipient, ShelfPlan, Target, same_selection, selected, shelf_matches};
+    use super::{
+        PathBuf, Recipient, ShelfPlan, Target, same_order, same_selection, selected, shelf_matches,
+    };
 
     fn target(to: Recipient) -> Target {
         Target {
@@ -262,9 +288,30 @@ mod tests {
     }
 
     #[test]
+    fn four_targets_remain_explicit_after_a_role_change() {
+        let channel = flume::bounded(1).1;
+        let selected = [
+            Recipient::Primary(1),
+            Recipient::Extra(1, flume::bounded(1).1, 0),
+            Recipient::SecondaryPc(1, channel.clone(), 0),
+            Recipient::Phone(1),
+        ];
+        let mut targets = selected.clone().map(target);
+        assert!(same_order(&targets, &selected));
+        targets.swap(1, 2);
+        assert!(!same_order(&targets, &selected));
+        targets.swap(1, 2);
+        let plan = ShelfPlan::new(&targets, &selected);
+        assert!(matches!(plan.to,Some(Recipient::Group(g)) if g.len()==4));
+        targets[2] = target(Recipient::SecondaryPc(1, channel, 2));
+        assert!(!same_order(&targets, &selected));
+        assert!(!ShelfPlan::new(&targets, &selected).ready());
+    }
+
+    #[test]
     fn companion_epoch_reuse_and_shelf_edits_require_review() {
-        let original = Recipient::Extra(1, flume::bounded(1).1);
-        let replacement = target(Recipient::Extra(1, flume::bounded(1).1));
+        let original = Recipient::Extra(1, flume::bounded(1).1, 0);
+        let replacement = target(Recipient::Extra(1, flume::bounded(1).1, 0));
         assert!(!ShelfPlan::new(&[replacement], &[original]).ready());
         let paths = [PathBuf::from("a"), PathBuf::from("b")];
         assert!(shelf_matches(&paths, &paths, true));

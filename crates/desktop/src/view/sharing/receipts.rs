@@ -1,5 +1,6 @@
 //! Local, session-bound file receipts. Never infer a path from the persisted
 //! transfer log, a remote filename, a guessed directory or matching file sizes.
+mod forward;
 use super::*;
 use std::{
     hash::{BuildHasher, RandomState},

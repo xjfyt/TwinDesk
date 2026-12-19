@@ -678,8 +678,8 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "拖入文件" => "Drop files here",
         "拖入文件 · 最多 64 项" => "Drop files · 64 max",
         "暂不可发" => "Unavailable",
-        "请将两台远端放在同一侧，或分别放在左右、上下两侧。" => {
-            "Place both devices on the same edge or on opposite edges."
+        "两台设备位于相邻方向。快速穿屏会将指针移到目标屏幕中央。" => {
+            "These devices are on adjacent edges. Fast crossing places the pointer in the center of the destination screen."
         }
         "两台设备共用一条边。快速穿屏会将指针移到目标屏幕中央。" => {
             "Both devices share one edge. Fast crossing places the pointer in the center of the destination screen."
@@ -719,6 +719,36 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "按原有权限自动发送，切换目标后请重新复制。文件剪贴板仅支持主设备。" => {
             "Existing permissions apply. Copy again after switching destinations. Clipboard files are only supported on the primary device."
         }
+        "额外电脑当前仅用于发送文件" => {
+            "The extra computer is currently a file destination only."
+        }
+        "恢复键鼠位置" => "Restore input slot",
+        "保留文件连接" => "Keep file connection",
+        "电脑可继续接收本机文件。断开平板后可恢复电脑的键鼠位置。" => {
+            "You can still send files to this computer. Disconnect the tablet to restore this computer as an input target."
+        }
+        "请先将键鼠切回本机并撤销触边和互切。" => {
+            "Return control here and disable edge switching and shortcuts first."
+        }
+        "请等待文件传输完成。" => "Wait for file transfers to finish.",
+        "恢复后仍需单独启用触边或切换键鼠目标。" => {
+            "After restoring, enable edge switching or select the input target again."
+        }
+        "保留这台电脑的文件连接，腾出键鼠位置给平板。" => {
+            "Keep this computer connected for files and use the tablet as an input target."
+        }
+        "平板使用键鼠位置，仍可添加一台电脑发送文件。" => {
+            "The tablet is an input target. You can still add a computer for sending files."
+        }
+        "额外电脑 · 仅发送文件" => "Extra computer · Send files only",
+        "转发各设备最近收到的一份文件。请核对文件名和接收设备。" => {
+            "Forward the latest file received from each device. Check the filename and destination before sending."
+        }
+        "转发到…" => "Forward to…",
+        "接收的文件已更改或无法访问，请重新选择。" => {
+            "The received file changed or is inaccessible. Select it again."
+        }
+        "确认发送" => "Confirm send",
         "同侧分区" => "Split one edge",
         "在「平板共享范围」中允许这个方向。" => {
             "Enable this direction in Tablet sharing."
@@ -814,8 +844,8 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "平板协作需退出演示模式，并使用普通桌面连接。" => {
             "Use a normal desktop session outside presentation mode."
         }
-        "请先关闭额外电脑连接，再使用平板协作。" => {
-            "Close the extra computer connection before sharing with a tablet."
+        "请在额外电脑卡片点「保留文件连接」或关闭连接，再使用平板协作。" => {
+            "Choose Keep file connection on the extra computer card or close its connection before sharing with a tablet."
         }
         "平板协作将按本机设置同步剪贴板和收发文件。键鼠需 Android full 版和无障碍授权。" => {
             "Tablet sharing follows local clipboard and file settings. Input requires Android full with accessibility enabled."

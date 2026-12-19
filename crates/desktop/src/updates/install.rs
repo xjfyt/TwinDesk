@@ -104,7 +104,11 @@ fn launch(path: &Path, _guard: File) -> Result<()> {
 
 impl Desktop {
     pub(super) fn install_gate(&self, version: Version) -> Gate {
-        Gate::check(&self.runtime.snapshot(), self.file_peer.is_some(), version)
+        Gate::check(
+            &self.runtime.snapshot(),
+            self.file_peer.is_some() || self.secondary_pc.is_some() || self.pc_closing,
+            version,
+        )
     }
     pub(super) fn install_package(&mut self, cx: &mut Context<Self>) {
         let Some((path, hash, version)) = self.updates.downloaded.clone() else {

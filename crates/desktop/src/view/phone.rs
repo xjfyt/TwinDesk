@@ -417,7 +417,7 @@ impl Desktop {
                 } else if state.via_service || state.presentation_until.is_some() {
                     "平板协作需退出演示模式，并使用普通桌面连接。"
                 } else if self.file_peer.is_some() {
-                    "请先关闭额外电脑连接，再使用平板协作。"
+                    "请在额外电脑卡片点「保留文件连接」或关闭连接，再使用平板协作。"
                 } else {
                     "平板协作将按本机设置同步剪贴板和收发文件。键鼠需 Android full 版和无障碍授权。"
                 }));

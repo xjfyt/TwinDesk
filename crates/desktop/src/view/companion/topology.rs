@@ -587,7 +587,7 @@ impl Desktop {
                 && !peer.tablet_reverse
                 && let Some(worker) = map.worker
             {
-                let selected = Recipient::Extra(peer.session, worker.clone());
+                let selected = Recipient::Extra(peer.session, worker.clone(), self.pc_revision);
                 actions = actions.child(
                     button("devices-extra-take", "立即接管")
                         .disabled(!peer.controls.can_take || self.saving)

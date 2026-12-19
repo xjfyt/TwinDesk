@@ -8,15 +8,21 @@ use twindesk_runtime::phone;
 #[derive(Clone)]
 pub(super) enum Recipient {
     Primary(u64),
-    Extra(u64, flume::Receiver<()>),
+    // The same worker may be demoted to a file-only slot and restored.
+    // Pin both its role and the revision at which the user selected it.
+    Extra(u64, flume::Receiver<()>, u64),
+    SecondaryPc(u64, flume::Receiver<()>, u64),
     Phone(u64),
     Group(Vec<Self>),
 }
+
+pub(super) type PeerSlot<'a> = (&'a View, &'a flume::Receiver<()>, u64);
 
 enum Dispatch<'a> {
     Normal,
     Batch(&'a mut Vec<String>),
     DeviceRow,
+    Forward(twindesk_runtime::SavedFile),
 }
 
 const CHANGED: &str = "连接已改变，请核对接收设备后再发送";
@@ -35,6 +41,7 @@ impl Recipient {
             Self::Primary(_) => "主设备",
             Self::Extra(..) => "额外设备",
             Self::Phone(_) => "手机文件",
+            Self::SecondaryPc(..) => "额外电脑",
             Self::Group(_) => "多设备发送",
         }
     }
@@ -42,7 +49,10 @@ impl Recipient {
     pub(super) fn matches(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Primary(a), Self::Primary(b)) | (Self::Phone(a), Self::Phone(b)) => a == b,
-            (Self::Extra(a, channel), Self::Extra(..)) => other.extra_session(channel) == Some(*a),
+            (Self::Extra(a, channel, revision), Self::Extra(..))
+            | (Self::SecondaryPc(a, channel, revision), Self::SecondaryPc(..)) => {
+                other.file_session(channel, *revision) == Some(*a)
+            }
             _ => false,
         }
     }
@@ -55,19 +65,40 @@ impl Recipient {
         }
     }
 
-    // Session numbers restart when an extra runtime is recreated.
-    pub(super) fn extra_session(&self, current: &flume::Receiver<()>) -> Option<u64> {
+    pub(super) fn file_session(&self, current: &flume::Receiver<()>, revision: u64) -> Option<u64> {
         match self {
-            Self::Extra(epoch, original) if original.same_channel(current) => Some(*epoch),
+            Self::Extra(epoch, original, saved) | Self::SecondaryPc(epoch, original, saved)
+                if *saved == revision && original.same_channel(current) =>
+            {
+                Some(*epoch)
+            }
             _ => None,
         }
     }
 
-    fn validate(
+    pub(super) fn worker<'a>(&self, app: &'a Desktop) -> Option<&'a Runtime> {
+        match self {
+            Self::Extra(..) => app.file_peer.as_ref(),
+            Self::SecondaryPc(..) => app.secondary_pc.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn file_slot<'a>(
         &self,
-        state: &View,
-        extra: Option<(&View, &flume::Receiver<()>)>,
-    ) -> Result<(), &'static str> {
+        app: &'a Desktop,
+        extra: Option<&'a View>,
+        secondary: Option<&'a View>,
+    ) -> Option<PeerSlot<'a>> {
+        let view = if matches!(self, Self::SecondaryPc(..)) {
+            secondary?
+        } else {
+            extra?
+        };
+        Some((view, &self.worker(app)?.updates, app.pc_revision))
+    }
+
+    fn validate(&self, state: &View, extra: Option<PeerSlot<'_>>) -> Result<(), &'static str> {
         if !local(state) {
             return Err("请先返回本机并完成连接操作");
         }
@@ -83,13 +114,31 @@ impl Recipient {
                     Ok(())
                 }
             }
-            Self::Extra(..) => {
-                let (v, current) = extra.ok_or(CHANGED)?;
-                if self.extra_session(current) != Some(v.session) || v.peer.is_none() || !local(v) {
+            Self::Extra(..) | Self::SecondaryPc(..) => {
+                let (v, current, revision) = extra.ok_or(CHANGED)?;
+                if self.file_session(current, revision) != Some(v.session)
+                    || v.peer.is_none()
+                    || !local(v)
+                    || !state.settings.multi_device
+                    || (matches!(self, Self::SecondaryPc(..)) && v.tablet)
+                {
                     return Err(CHANGED);
                 }
                 if !v.settings.send_files {
                     return Err("请先开启发送文件");
+                }
+                if v.tablet {
+                    if !state.tablet_active
+                        || state.peer.is_none()
+                        || state.via_service
+                        || state.presentation_until.is_some()
+                    {
+                        return Err(CHANGED);
+                    }
+                    // The tablet worker can still hold an older settings snapshot.
+                    if !state.settings.tablet_sharing.send_files {
+                        return Err("文件发送已关闭");
+                    }
                 }
                 Ok(())
             }
@@ -98,35 +147,15 @@ impl Recipient {
     }
 
     // The devices matrix is a one-shot drop, never an addition to a queue.
-    // Leave the file page's explicit queueing and group sends unchanged.
     pub(super) fn validate_row(
         &self,
         state: &View,
-        extra: Option<(&View, &flume::Receiver<()>)>,
+        extra: Option<PeerSlot<'_>>,
     ) -> Result<(), &'static str> {
         self.validate(state, extra)?;
         let peer = match self {
             Self::Primary(_) => state,
-            Self::Extra(..) => {
-                let (peer, _) = extra.ok_or(CHANGED)?;
-                if !state.settings.multi_device {
-                    return Err(CHANGED);
-                }
-                if peer.tablet {
-                    if !state.tablet_active
-                        || state.peer.is_none()
-                        || state.via_service
-                        || state.presentation_until.is_some()
-                    {
-                        return Err(CHANGED);
-                    }
-                    // The tablet worker can still hold the previous settings snapshot.
-                    if !state.settings.tablet_sharing.send_files {
-                        return Err("文件发送已关闭");
-                    }
-                }
-                peer
-            }
+            Self::Extra(..) | Self::SecondaryPc(..) => extra.ok_or(CHANGED)?.0,
             Self::Phone(_) if state.phone.active && state.phone.code.is_none() => return Ok(()),
             _ => return Err(CHANGED),
         };
@@ -144,13 +173,15 @@ impl Recipient {
         }
     }
 
-    pub(super) fn disabled(&self, app: &Desktop, extra: Option<&View>) -> bool {
+    pub(super) fn disabled(
+        &self,
+        app: &Desktop,
+        extra: Option<&View>,
+        secondary: Option<&View>,
+    ) -> bool {
         app.saving
             || self
-                .validate(
-                    &app.state,
-                    extra.zip(app.file_peer.as_ref().map(|p| &p.updates)),
-                )
+                .validate(&app.state, self.file_slot(app, extra, secondary))
                 .is_err()
     }
 }
@@ -176,8 +207,17 @@ impl Desktop {
         self.dispatch_files(to, paths.into(), Dispatch::DeviceRow)
     }
 
+    pub(super) fn forward_receipt(
+        &self,
+        to: &Recipient,
+        receipt: twindesk_runtime::SavedFile,
+    ) -> Result<(), String> {
+        let paths = vec![receipt.path().to_path_buf()];
+        self.dispatch_files(to, paths.into(), Dispatch::Forward(receipt))
+    }
+
     fn distribute(&self, targets: &[Recipient], paths: Vec<PathBuf>) -> Result<(), String> {
-        if !(2..=3).contains(&targets.len())
+        if !(2..=4).contains(&targets.len())
             || targets.iter().any(|r| matches!(r, Recipient::Group(_)))
         {
             return Err(CHANGED.into());
@@ -214,7 +254,7 @@ impl Desktop {
         &self,
         to: &Recipient,
         paths: Cow<'_, [PathBuf]>,
-        source: Dispatch<'_>,
+        mut source: Dispatch<'_>,
     ) -> Result<(), String> {
         if self.saving {
             return Err(CHANGED.into());
@@ -231,43 +271,54 @@ impl Desktop {
             return Err("请选择本机文件或文件夹".into());
         }
         let current = self.runtime.snapshot();
-        let extra = self
-            .file_peer
-            .as_ref()
-            .filter(|_| matches!(to, Recipient::Extra(..)));
+        let extra = to.worker(self);
         let extra_view = extra.map(Runtime::snapshot);
-        let slot = extra_view.as_ref().zip(extra.map(|r| &r.updates));
+        let slot = extra
+            .zip(extra_view.as_ref())
+            .map(|(r, v)| (v, &r.updates, self.pc_revision));
         for state in [&self.state, &current] {
-            if matches!(source, Dispatch::DeviceRow) {
+            if matches!(source, Dispatch::DeviceRow | Dispatch::Forward(_)) {
                 to.validate_row(state, slot)?;
             } else {
                 to.validate(state, slot)?;
             }
         }
-        if let Dispatch::Batch(seen) = source {
+        if let Dispatch::Batch(ref mut seen) = source {
             let peer = match to {
                 Recipient::Primary(_) => current.paired.as_ref(),
                 Recipient::Phone(_) => current.phone.paired.as_ref(),
-                Recipient::Extra(..) => extra_view.as_ref().and_then(|v| v.paired.as_ref()),
+                Recipient::Extra(..) | Recipient::SecondaryPc(..) => {
+                    extra_view.as_ref().and_then(|v| v.paired.as_ref())
+                }
                 Recipient::Group(_) => None,
             }
             .ok_or(CHANGED)?;
             claim_device(seen, &peer.id)?;
         }
-        let paths = paths.into_owned();
-        match to {
-            Recipient::Group(_) => return Err(CHANGED.into()),
-            Recipient::Primary(epoch) => self
+        if let Recipient::Phone(epoch) = to {
+            let operation = match source {
+                Dispatch::Forward(file) => phone::Action::Forward(file),
+                _ => phone::Action::Send(paths.into_owned()),
+            };
+            return self
                 .runtime
-                .submit(Command::Act(*epoch, Action::Send(paths))),
-            Recipient::Phone(epoch) => self
-                .runtime
-                .submit(Command::Phone(*epoch, phone::Action::Send(paths))),
-            Recipient::Extra(epoch, _) => extra
-                .ok_or(CHANGED)?
-                .submit(Command::Act(*epoch, Action::Send(paths))),
+                .submit(Command::Phone(*epoch, operation))
+                .map_err(|e| e.to_string());
         }
-        .map_err(|e| e.to_string())
+        let (runtime, epoch) = match to {
+            Recipient::Primary(epoch) => (&self.runtime, *epoch),
+            Recipient::Extra(epoch, ..) | Recipient::SecondaryPc(epoch, ..) => {
+                (extra.ok_or(CHANGED)?, *epoch)
+            }
+            _ => return Err(CHANGED.into()),
+        };
+        let action = match source {
+            Dispatch::Forward(file) => Action::Forward(file),
+            _ => Action::Send(paths.into_owned()),
+        };
+        runtime
+            .submit(Command::Act(epoch, action))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -301,19 +352,42 @@ mod tests {
         let (_, new) = flume::bounded(1);
         let mut selected = Vec::new();
         Recipient::Primary(7).toggle(&mut selected);
-        Recipient::Extra(7, old).toggle(&mut selected);
+        Recipient::Extra(7, old, 0).toggle(&mut selected);
         Recipient::Phone(1).toggle(&mut selected);
         assert!(
             !selected
                 .iter()
-                .any(|r| Recipient::Extra(7, new.clone()).matches(r))
+                .any(|r| Recipient::Extra(7, new.clone(), 0).matches(r))
         );
         assert!(!selected.iter().any(|r| Recipient::Primary(8).matches(r)));
-        Recipient::Extra(7, new).toggle(&mut selected);
+        Recipient::Extra(7, new, 0).toggle(&mut selected);
         assert_eq!(selected.len(), 3);
         Recipient::Phone(1).toggle(&mut selected);
         assert_eq!(selected.len(), 2);
         assert!(!selected.iter().any(|r| Recipient::Phone(1).matches(r)));
+    }
+
+    #[test]
+    fn independent_pc_cannot_inherit_input_or_follow_a_round_trip() {
+        let v = online();
+        let (_, channel) = flume::bounded(1);
+        let to = Recipient::SecondaryPc(7, channel.clone(), 5);
+        let restored = Recipient::Extra(7, channel.clone(), 5);
+        assert!(!to.matches(&restored));
+        assert_eq!(to.file_session(&channel, 5), Some(7));
+        assert!(to.validate_row(&v, Some((&v, &channel, 5))).is_ok());
+        assert!(to.validate_row(&v, Some((&v, &channel, 7))).is_err());
+        assert!(
+            to.validate_row(&v, Some((&v, &flume::bounded(1).1, 5)))
+                .is_err()
+        );
+        let mut tablet = online();
+        tablet.tablet = true;
+        assert!(to.validate_row(&v, Some((&tablet, &channel, 5))).is_err());
+        let mut selection = vec![Recipient::Primary(1), Recipient::Phone(1)];
+        to.toggle(&mut selection);
+        restored.toggle(&mut selection);
+        assert_eq!(selection.len(), 4);
     }
 
     #[test]
@@ -331,11 +405,11 @@ mod tests {
         let v = online();
         let (_, initial) = flume::bounded(1);
         let (_, replacement) = flume::bounded(1);
-        let to = Recipient::Extra(7, initial.clone());
-        assert_eq!(to.extra_session(&initial), Some(7));
-        assert_eq!(to.extra_session(&replacement), None);
-        assert!(to.validate(&v, Some((&v, &initial))).is_ok());
-        assert!(to.validate(&v, Some((&v, &replacement))).is_err());
+        let to = Recipient::Extra(7, initial.clone(), 0);
+        assert_eq!(to.file_session(&initial, 0), Some(7));
+        assert_eq!(to.file_session(&replacement, 0), None);
+        assert!(to.validate(&v, Some((&v, &initial, 0))).is_ok());
+        assert!(to.validate(&v, Some((&v, &replacement, 0))).is_err());
         assert!(to.validate(&v, None).is_err());
     }
 
@@ -345,7 +419,7 @@ mod tests {
         let mut extra = online();
         let (_, worker) = flume::bounded(1);
         let desktop = Recipient::Primary(7);
-        let companion = Recipient::Extra(7, worker.clone());
+        let companion = Recipient::Extra(7, worker.clone(), 0);
         let phone = Recipient::Phone(3);
         v.phone.active = true;
         v.phone.session = 3;
@@ -353,11 +427,19 @@ mod tests {
         v.sending = true;
         assert!(desktop.validate_row(&v, None).is_err());
         assert!(desktop.validate(&v, None).is_ok());
-        assert!(companion.validate_row(&v, Some((&extra, &worker))).is_ok());
+        assert!(
+            companion
+                .validate_row(&v, Some((&extra, &worker, 0)))
+                .is_ok()
+        );
         assert!(phone.validate_row(&v, None).is_ok());
         extra.paused = true;
         v.phone.sending = true;
-        assert!(companion.validate_row(&v, Some((&extra, &worker))).is_err());
+        assert!(
+            companion
+                .validate_row(&v, Some((&extra, &worker, 0)))
+                .is_err()
+        );
         assert!(phone.validate_row(&v, None).is_err());
         v.sending = false;
         assert!(desktop.validate_row(&v, None).is_ok());
@@ -373,8 +455,8 @@ mod tests {
         tablet.tablet = true;
         v.tablet_active = true;
         let (_, worker) = flume::bounded(1);
-        let to = Recipient::Extra(7, worker.clone());
-        let allowed = |v: &View, peer: &View| to.validate_row(v, Some((peer, &worker))).is_ok();
+        let to = Recipient::Extra(7, worker.clone(), 0);
+        let allowed = |v: &View, peer: &View| to.validate_row(v, Some((peer, &worker, 0))).is_ok();
         assert!(allowed(&v, &tablet));
         Arc::make_mut(&mut v.settings).tablet_sharing.send_files = false;
         assert!(!allowed(&v, &tablet));

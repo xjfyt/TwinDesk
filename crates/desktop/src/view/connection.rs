@@ -742,7 +742,11 @@ impl Desktop {
         }
         let tablet = extra.is_some_and(|v| v.tablet);
         if state.port != 0 && (state.code.is_none() || state.phone.active || tablet) {
-            let busy = state.phone.active || state.tablet_active || extra.is_some();
+            let busy = state.phone.active
+                || state.tablet_active
+                || extra.is_some()
+                || self.secondary_pc.is_some()
+                || self.pc_closing;
             let help = if busy {
                 "关闭额外连接后可停用。主连接和独立设备分别配对。"
             } else {
@@ -759,7 +763,7 @@ impl Desktop {
             }
             if state.settings.multi_device || busy {
                 let mobile = if tablet {
-                    let panel = self.companion(dark, cx);
+                    let panel = self.companion(dark, false, cx);
                     if state.tablet_connected || state.phone.active {
                         stack()
                             .child(panel)
@@ -778,9 +782,10 @@ impl Desktop {
                 if self.page == Page::Devices && (tablet || extra.is_none()) {
                     sections.push(("平板共享范围", self.tablet_sharing(dark, extra, cx)));
                 }
-                if !tablet {
-                    sections.push(("额外设备", self.companion(dark, cx)));
-                }
+                sections.push((
+                    "额外设备",
+                    self.companion(dark, tablet || self.secondary_pc.is_some(), cx),
+                ));
             }
         }
         sections

@@ -2,7 +2,7 @@
 //! collapsing row redirect a file to a different recipient under the pointer.
 use super::*;
 
-type Roster = [Option<Recipient>; 3];
+type Roster = [Option<Recipient>; 4];
 
 const CHANGED: &str = "连接已改变，请核对接收设备后再发送";
 const UNAVAILABLE: &str = "暂时无法发送，请检查输入归属与传输状态";
@@ -17,23 +17,38 @@ fn same_rows(left: &Roster, right: &Roster) -> bool {
 
 pub(super) struct Zone {
     index: usize,
+    pub(super) file_only_pc: bool,
     target: Result<Recipient, &'static str>,
 }
 
 pub(super) fn zones<'a>(
     app: &Desktop,
     extra: Option<&'a View>,
+    secondary: Option<&'a View>,
     window: &mut Window,
     cx: &mut Context<Desktop>,
-) -> [Option<(Role<'a>, Zone)>; 3] {
+) -> [Option<(Role<'a>, Zone)>; 4] {
     let main = &app.state;
     let slot = extra.zip(app.file_peer.as_ref().map(|r| &r.updates));
     let rows = [
         main.peer
             .as_ref()
             .map(|_| (Role::Primary, Recipient::Primary(main.session))),
-        slot.filter(|(p, _)| p.peer.is_some())
-            .map(|(p, channel)| (Role::Extra(p), Recipient::Extra(p.session, channel.clone()))),
+        slot.filter(|(p, _)| p.peer.is_some()).map(|(p, channel)| {
+            (
+                Role::Extra(p),
+                Recipient::Extra(p.session, channel.clone(), app.pc_revision),
+            )
+        }),
+        secondary
+            .zip(app.secondary_pc.as_ref())
+            .filter(|(p, _)| p.peer.is_some() && !p.tablet)
+            .map(|(p, r)| {
+                (
+                    Role::Extra(p),
+                    Recipient::SecondaryPc(p.session, r.updates.clone(), app.pc_revision),
+                )
+            }),
         main.phone
             .peer
             .as_ref()
@@ -51,14 +66,23 @@ pub(super) fn zones<'a>(
     let mut rows = rows.into_iter();
     std::array::from_fn(|index| {
         let (role, to) = rows.next().flatten()?;
+        let file_only_pc = matches!(to, Recipient::SecondaryPc(..));
         let target = if stale {
             Err(CHANGED)
         } else if app.saving {
             Err(UNAVAILABLE)
         } else {
-            to.validate_row(main, slot).map(|_| to)
+            to.validate_row(main, to.file_slot(app, extra, secondary))
+                .map(|_| to)
         };
-        Some((role, Zone { index, target }))
+        Some((
+            role,
+            Zone {
+                index,
+                target,
+                file_only_pc,
+            },
+        ))
     })
 }
 
@@ -110,17 +134,21 @@ mod tests {
         let (_, replacement) = flume::bounded(1);
         let before = [
             Some(Recipient::Primary(8)),
-            Some(Recipient::Extra(9, old)),
+            Some(Recipient::Extra(9, old, 2)),
+            Some(Recipient::SecondaryPc(9, flume::bounded(1).1, 2)),
             Some(Recipient::Phone(4)),
         ];
         let mut current = before.clone();
         assert!(same_rows(&before, &current));
-        current[1] = Some(Recipient::Extra(9, replacement));
+        current[1] = Some(Recipient::Extra(9, replacement, 2));
         assert!(!same_rows(&before, &current));
         current[1] = None;
         assert!(!same_rows(&before, &current));
         current = before.clone();
-        current[2] = Some(Recipient::Phone(5));
+        current[2] = None;
+        assert!(!same_rows(&before, &current));
+        current = before.clone();
+        current[3] = Some(Recipient::Phone(5));
         assert!(!same_rows(&before, &current));
     }
 }

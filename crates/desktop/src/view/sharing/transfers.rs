@@ -3,7 +3,7 @@
 use super::*;
 use twindesk_runtime::{View, phone};
 
-type Extra<'a> = (&'a View, &'a flume::Receiver<()>);
+use crate::delivery::PeerSlot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
@@ -33,7 +33,7 @@ fn local(v: &View) -> bool {
 impl<'a> Transfer<'a> {
     // Read permissions and task state from the same snapshot. Never use
     // the primary connection's progress as a fallback for another role.
-    fn resolve(main: &'a View, extra: Option<Extra<'a>>, to: &Recipient) -> Option<Self> {
+    fn resolve(main: &'a View, extra: Option<PeerSlot<'a>>, to: &Recipient) -> Option<Self> {
         let mut row = Self {
             allowed: [main.settings.send_files, main.settings.receive_files],
             sending: false,
@@ -49,14 +49,21 @@ impl<'a> Transfer<'a> {
                 row.folder_busy = main.folders.busy;
                 Some(main)
             }
-            Recipient::Extra(..) => {
-                let (v, channel) = extra?;
-                if to.extra_session(channel) != Some(v.session) || v.peer.is_none() {
+            Recipient::Extra(..) | Recipient::SecondaryPc(..) => {
+                let (v, channel, revision) = extra?;
+                if to.file_session(channel, revision) != Some(v.session)
+                    || v.peer.is_none()
+                    || (matches!(to, Recipient::SecondaryPc(..)) && v.tablet)
+                {
                     return None;
                 }
                 row.allowed[0] &= v.settings.send_files;
                 row.allowed[1] &= v.tablet && v.settings.receive_files;
-                row.local &= local(v);
+                if v.tablet {
+                    row.allowed[0] &= main.settings.tablet_sharing.send_files;
+                    row.allowed[1] &= main.settings.tablet_sharing.receive_files;
+                }
+                row.local &= local(v) && main.settings.multi_device;
                 Some(v)
             }
             Recipient::Phone(epoch)
@@ -129,12 +136,11 @@ impl<'a> Transfer<'a> {
 impl Desktop {
     fn file_control(&mut self, to: &Recipient, action: Control, cx: &mut Context<Self>) {
         let main = self.runtime.snapshot();
-        let runtime = self
-            .file_peer
-            .as_ref()
-            .filter(|_| matches!(to, Recipient::Extra(..)));
+        let runtime = to.worker(self);
         let peer = runtime.map(|r| r.snapshot());
-        let extra = peer.as_ref().zip(runtime.map(|r| &r.updates));
+        let extra = runtime
+            .zip(peer.as_ref())
+            .map(|(r, v)| (v, &r.updates, self.pc_revision));
         if self.saving
             || ![&self.state, &main]
                 .into_iter()
@@ -168,7 +174,7 @@ impl Desktop {
                     cx,
                 );
             }
-            Recipient::Extra(epoch, _) => {
+            Recipient::Extra(epoch, ..) | Recipient::SecondaryPc(epoch, ..) => {
                 if let Some(r) = runtime {
                     self.message = r
                         .submit(desktop(*epoch))
@@ -187,15 +193,16 @@ impl Desktop {
         dark: bool,
         targets: &[Target],
         extra: Option<&View>,
+        secondary: Option<&View>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let peer = extra.zip(self.file_peer.as_ref().map(|r| &r.updates));
         let mut panel = card(dark);
         if targets.is_empty() {
             return panel.child(row("主设备未连接"));
         }
         for (index, target) in targets.iter().enumerate() {
+            let peer = target.to.file_slot(self, extra, secondary);
             let Some(transfer) = Transfer::resolve(&self.state, peer, &target.to) else {
                 continue;
             };
@@ -204,9 +211,14 @@ impl Desktop {
             }
             panel = panel.child(self.transfer_row(dark, target, &transfer, window, cx));
         }
-        panel.when_some(self.receipts(dark, window, cx), |card, items| {
-            card.child(divider(dark)).child(items)
-        })
+        panel
+            .when_some(
+                self.forward_panel((targets, extra, secondary), dark, window, cx),
+                |card, items| card.child(divider(dark)).child(items),
+            )
+            .when_some(self.receipts(dark, window, cx), |card, items| {
+                card.child(divider(dark)).child(items)
+            })
     }
 
     fn transfer_row(
@@ -442,6 +454,22 @@ mod tests {
     }
 
     #[test]
+    fn file_only_pc_control_expires_after_reassignment() {
+        let main = online(1);
+        let mut pc = online(8);
+        pc.sending = true;
+        let channel = flume::bounded(1).1;
+        let recipient = Recipient::SecondaryPc(8, channel.clone(), 5);
+        let task = Transfer::resolve(&main, Some((&pc, &channel, 5)), &recipient).unwrap();
+        assert!(task.permits(Control::Pause(true)));
+        assert!(task.permits(Control::Cancel));
+        assert_eq!(task.allowed, [true, false]);
+        assert!(Transfer::resolve(&main, Some((&pc, &channel, 6)), &recipient).is_none());
+        pc.tablet = true;
+        assert!(Transfer::resolve(&main, Some((&pc, &channel, 5)), &recipient).is_none());
+    }
+
+    #[test]
     fn fresh_channel_and_both_file_grants_are_required_for_resuming() {
         let mut v = online(1);
         let mut extra = online(7);
@@ -450,24 +478,24 @@ mod tests {
         extra.paused = true;
         let (_, current) = flume::bounded(1);
         let (_, replacement) = flume::bounded(1);
-        let to = Recipient::Extra(7, current.clone());
-        assert!(Transfer::resolve(&v, Some((&extra, &replacement)), &to).is_none());
-        let task = Transfer::resolve(&v, Some((&extra, &current)), &to).unwrap();
+        let to = Recipient::Extra(7, current.clone(), 0);
+        assert!(Transfer::resolve(&v, Some((&extra, &replacement, 0)), &to).is_none());
+        let task = Transfer::resolve(&v, Some((&extra, &current, 0)), &to).unwrap();
         assert!(task.permits(Control::Pause(false)));
         Arc::make_mut(&mut extra.settings).receive_files = false;
         Arc::make_mut(&mut v.settings).send_files = false;
-        let task = Transfer::resolve(&v, Some((&extra, &current)), &to).unwrap();
+        let task = Transfer::resolve(&v, Some((&extra, &current, 0)), &to).unwrap();
         assert_eq!(task.status(), "已关闭");
         assert!(!task.permits(Control::Pause(false)));
         Arc::make_mut(&mut extra.settings).receive_files = true;
         Arc::make_mut(&mut extra.settings).send_files = false;
         Arc::make_mut(&mut v.settings).send_files = true;
-        let task = Transfer::resolve(&v, Some((&extra, &current)), &to).unwrap();
+        let task = Transfer::resolve(&v, Some((&extra, &current, 0)), &to).unwrap();
         assert_eq!(task.status(), "仅接收");
         assert!(!task.permits(Control::Pause(false)));
         Arc::make_mut(&mut v.settings).receive_files = false;
         assert_eq!(
-            Transfer::resolve(&v, Some((&extra, &current)), &to)
+            Transfer::resolve(&v, Some((&extra, &current, 0)), &to)
                 .unwrap()
                 .status(),
             "已关闭"
@@ -475,13 +503,13 @@ mod tests {
         Arc::make_mut(&mut v.settings).receive_files = true;
         extra.tablet = false;
         assert_eq!(
-            Transfer::resolve(&v, Some((&extra, &current)), &to)
+            Transfer::resolve(&v, Some((&extra, &current, 0)), &to)
                 .unwrap()
                 .status(),
             "已关闭"
         );
         extra.session += 1;
-        assert!(Transfer::resolve(&v, Some((&extra, &current)), &to).is_none());
+        assert!(Transfer::resolve(&v, Some((&extra, &current, 0)), &to).is_none());
     }
 
     #[test]

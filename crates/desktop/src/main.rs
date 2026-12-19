@@ -66,6 +66,9 @@ enum Choose {
 struct Desktop {
     runtime: Runtime,
     file_peer: Option<Runtime>,
+    secondary_pc: Option<Runtime>,
+    pc_revision: u64,
+    pc_closing: bool,
     chat_jump: std::cell::Cell<Option<view::ChatJump>>,
     file_address: Entity<InputState>,
     mobile_address: Entity<InputState>,
@@ -129,9 +132,10 @@ impl Desktop {
         let runtime = Runtime::start();
         cx.on_app_quit(|app, cx| {
             let peer = app.file_peer.as_mut().and_then(Runtime::shutdown);
+            let secondary = app.secondary_pc.as_mut().and_then(Runtime::shutdown);
             let worker = app.runtime.shutdown();
             cx.background_executor().spawn(async move {
-                if let Some(worker) = peer {
+                for worker in [peer, secondary].into_iter().flatten() {
                     let _ = worker.join();
                 }
                 if let Some(worker) = worker {
@@ -250,11 +254,8 @@ impl Desktop {
                         if view.save_revision != app.state.save_revision || view.port == 0 {
                             app.saving = false;
                         }
-                        if app.state.settings.send_files
-                            && !view.settings.send_files
-                            && let Some(peer) = &app.file_peer
-                        {
-                            let _ = peer.submit(Command::Disconnect);
+                        if app.state.settings.send_files && !view.settings.send_files {
+                            app.stop_file_peers(cx);
                         }
                         app.shortcuts.sync(&view);
                         app.state = view;
@@ -270,6 +271,9 @@ impl Desktop {
         Self {
             runtime,
             file_peer: None,
+            secondary_pc: None,
+            pc_revision: 0,
+            pc_closing: false,
             chat_jump: Default::default(),
             mobile_lookup: None,
             mobile_address: cx.new(|cx| {

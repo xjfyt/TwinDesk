@@ -263,6 +263,16 @@ fn device_row(
             (!v.controls.edges.iter().any(Option::is_some)).then_some(v.settings.side),
             [primary_input(v), clipboard(v), files(v, Some(v))],
         ),
+        Role::Extra(peer) if zone.file_only_pc => (
+            "额外电脑",
+            peer.peer.as_ref()?,
+            None,
+            [
+                [Unsupported; 2],
+                [Unsupported; 2],
+                [files(v, Some(peer))[0], Unsupported],
+            ],
+        ),
         Role::Extra(peer) => (
             if peer.tablet {
                 "平板"
@@ -353,7 +363,8 @@ impl Desktop {
     ) -> Option<Div> {
         let v = &self.state;
         let split = split_edge(v, extra);
-        let rows: Vec<_> = file_drop::zones(self, extra, window, cx)
+        let secondary = self.secondary_pc.as_ref().map(|r| r.snapshot());
+        let rows: Vec<_> = file_drop::zones(self, extra, secondary.as_ref(), window, cx)
             .into_iter()
             .flatten()
             .filter_map(|(role, zone)| device_row(self, role, zone, split, dark, cx))

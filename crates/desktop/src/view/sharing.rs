@@ -203,7 +203,22 @@ impl Desktop {
         div().h_flex().flex_none().child(bar)
     }
 
-    fn send_zone(&self, dark: bool, targets: &[Target], cx: &mut Context<Self>) -> Div {
+    fn send_zone(
+        &self,
+        dark: bool,
+        targets: &[Target],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        // An external drag may outlive the row under the pointer. Freeze
+        // the roster until it ends, including when a parked PC is restored.
+        let capture = || targets.iter().map(|t| t.to.clone()).collect::<Vec<_>>();
+        let roster = window.use_keyed_state("send-zone-targets", cx, |_, _| capture());
+        let changed = !targets::same_order(targets, roster.read(cx));
+        let stale = changed && cx.has_active_drag();
+        if changed && !stale {
+            roster.update(cx, |saved, _| *saved = capture());
+        }
         let state = &self.state;
         if targets.is_empty() {
             return card(dark).pb(px(12.)).child(self.offline_zone(dark, cx));
@@ -268,7 +283,7 @@ impl Desktop {
             if index > 0 {
                 panel = panel.child(divider(dark));
             }
-            let disabled = target.disabled;
+            let disabled = stale || target.disabled;
             let role = target.role;
             let name = &target.name;
             let to = target.to.clone();
@@ -323,7 +338,10 @@ impl Desktop {
                     }
                 })
                 .on_drop(cx.listener(move |app, paths: &ExternalPaths, _, cx| {
-                    if !disabled {
+                    if stale {
+                        app.message = "连接已改变，请核对接收设备后再发送".into();
+                        cx.notify();
+                    } else if !disabled {
                         app.send_to(&to, paths.paths().to_vec(), cx);
                     }
                 }))
@@ -626,11 +644,11 @@ impl Desktop {
                 return note("请先配对主设备，再使用离线待发箱。", false);
             }
             Tab::Outbox => {
-                let mut targets = self.transfer_targets(None);
+                let mut targets = self.transfer_targets(None, None);
                 targets.retain(|t| matches!(t.to, Recipient::Primary(_)));
                 return stack().child(self.file_outbox(dark, cx)).child(titled(
                     "传输",
-                    self.transfers(dark, &targets, None, window, cx),
+                    self.transfers(dark, &targets, None, None, window, cx),
                 ));
             }
             Tab::Transfer => (),
@@ -683,7 +701,14 @@ impl Desktop {
             .child(self.sharing_direction(dark, true, outgoing))
             .child(self.sharing_direction(dark, false, incoming));
         let extra = self.file_peer.as_ref().map(|r| r.snapshot());
-        let targets = self.transfer_targets(extra.as_ref());
+        let secondary = self.secondary_pc.as_ref().map(|r| r.snapshot());
+        let pc_parked = secondary.is_some() || extra.as_ref().is_some_and(|v| v.tablet);
+        let pc = if pc_parked {
+            secondary.as_ref()
+        } else {
+            extra.as_ref()
+        };
+        let targets = self.transfer_targets(extra.as_ref(), secondary.as_ref());
         let managing = line()
             .child(
                 div()
@@ -703,17 +728,24 @@ impl Desktop {
                         .v_flex()
                         .flex_none()
                         .child(managing)
-                        .child(self.transfers(dark, &targets, extra.as_ref(), window, cx)),
+                        .child(self.transfers(
+                            dark,
+                            &targets,
+                            extra.as_ref(),
+                            secondary.as_ref(),
+                            window,
+                            cx,
+                        )),
                 )
             })
-            .child(self.send_zone(dark, &targets, cx))
+            .child(self.send_zone(dark, &targets, window, cx))
             .child(titled("文件暂存架", self.shelf(dark, &targets, window, cx)))
             // Retain pairing and invitation controls until the extra peer
             // connects. The live transfer controls are already shown above.
             .when(
-                (state.settings.multi_device || extra.is_some())
-                    && extra.as_ref().is_none_or(|v| v.peer.is_none()),
-                |el| el.child(titled("额外设备", self.companion(dark, cx))),
+                (state.settings.multi_device || pc.is_some())
+                    && pc.is_none_or(|v| v.peer.is_none()),
+                |el| el.child(titled("额外设备", self.companion(dark, pc_parked, cx))),
             )
             .child(self.file_clipboard(dark, cx))
             .child(directions)

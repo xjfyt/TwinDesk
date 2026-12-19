@@ -6,6 +6,7 @@ use twindesk_runtime::{Bluetooth, Runtime, View};
 
 mod directions;
 mod limits;
+mod pc;
 mod restore;
 use restore::Restore;
 pub(super) mod targets;
@@ -229,8 +230,11 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Button {
         let updates = self.file_peer.as_ref().map(|peer| peer.updates.clone());
+        let revision = self.pc_revision;
         button.on_click(cx.listener(move |app, _, _, cx| {
-            if !same_worker(updates.as_ref(), app.file_peer.as_ref().map(|r| &r.updates)) {
+            if revision != app.pc_revision
+                || !same_worker(updates.as_ref(), app.file_peer.as_ref().map(|r| &r.updates))
+            {
                 app.message = "布局或连接已改变，请重新操作。".into();
                 cx.notify();
                 return;
@@ -514,17 +518,21 @@ impl Desktop {
     }
 
     fn control_extra(&mut self, recipient: &Recipient, action: Action, cx: &mut Context<Self>) {
-        if let Some(peer) = &self.file_peer
-            && let Some(epoch) = recipient.extra_session(&peer.updates)
+        if let Some(peer) = recipient.worker(self)
+            && let Some(epoch) = recipient.file_session(&peer.updates, self.pc_revision)
         {
-            self.file_command(Command::Act(epoch, action), cx);
+            self.file_command(
+                matches!(recipient, Recipient::SecondaryPc(..)),
+                Command::Act(epoch, action),
+                cx,
+            );
         } else {
             self.message = "连接已改变，请重新操作".into();
             cx.notify();
         }
     }
 
-    fn file_command(&mut self, command: Command, cx: &mut Context<Self>) {
+    fn file_command(&mut self, secondary: bool, command: Command, cx: &mut Context<Self>) {
         let primary = self.runtime.snapshot();
         if primary.mode != Mode::Home || primary.port == 0 || primary.professional.busy {
             return;
@@ -537,7 +545,7 @@ impl Desktop {
         {
             return;
         }
-        if let Some(runtime) = &self.file_peer {
+        if let Some(runtime) = self.extra_slot(secondary) {
             self.message = runtime
                 .submit(command)
                 .err()
@@ -547,14 +555,27 @@ impl Desktop {
         }
     }
 
-    fn start_companion(&mut self, cx: &mut Context<Self>) {
-        if self.file_peer.is_some() || self.runtime.snapshot().mode != Mode::Home {
-            return;
+    fn start_companion(&mut self, secondary: bool, cx: &mut Context<Self>) -> bool {
+        let main = self.runtime.snapshot();
+        if self.saving
+            || self.pc_closing
+            || self.secondary_pc.is_some()
+            || !can_arrange(&main, None)
+            || !main.settings.multi_device
+            || secondary != self.file_peer.is_some()
+            || self
+                .file_peer
+                .as_ref()
+                .is_some_and(|w| !w.snapshot().tablet)
+        {
+            return false;
         }
-        if !self.state.settings.multi_device {
-            return;
+        let mut pc = Runtime::start_file_peer();
+        if secondary && !pc.set_pc_file_only(true) {
+            return false;
         }
-        self.watch_extra(Runtime::start_file_peer(), cx);
+        self.watch_slot(pc, secondary, cx);
+        true
     }
 
     pub(super) fn invite_tablet(
@@ -579,12 +600,19 @@ impl Desktop {
     }
 
     pub(super) fn watch_extra(&mut self, peer: Runtime, cx: &mut Context<Self>) {
+        self.watch_slot(peer, false, cx);
+    }
+    fn watch_slot(&mut self, peer: Runtime, secondary: bool, cx: &mut Context<Self>) {
         let updates = peer.updates.clone();
         // Only a fresh, locally invited session can consume the saved choice.
         // Never re-arm on an ordinary state update after a local revocation.
         let mut restore = Restore::new(&self.state);
         let mut badge = (false, 0);
-        self.file_peer = Some(peer);
+        if secondary {
+            self.secondary_pc = Some(peer);
+        } else {
+            self.file_peer = Some(peer);
+        }
         cx.spawn(async move |this, cx| {
             while updates.recv_async().await.is_ok() {
                 cx.background_executor()
@@ -656,24 +684,11 @@ impl Desktop {
                             i18n::status(&peer.connection)
                         );
                     }
-                    app.close_extra(cx);
+                    app.close_slot(false, cx);
                 }
             });
         })
         .detach();
-        cx.notify();
-    }
-
-    fn close_extra(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut slot) = self.file_peer.take()
-            && let Some(worker) = slot.shutdown()
-        {
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = worker.join();
-                })
-                .detach();
-        }
         cx.notify();
     }
 
@@ -767,7 +782,7 @@ impl Desktop {
             let target = self
                 .file_peer
                 .as_ref()
-                .map(|r| Recipient::Extra(peer.session, r.updates.clone()));
+                .map(|r| Recipient::Extra(peer.session, r.updates.clone(), self.pc_revision));
             body = body.child(
                 row(if peer.tablet && peer.mode == Mode::Driving {
                     "正在控制平板"
@@ -801,11 +816,11 @@ impl Desktop {
         body
     }
 
-    pub(super) fn companion(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn companion(&self, dark: bool, secondary: bool, cx: &mut Context<Self>) -> Div {
         let disabled =
             self.state.mode != Mode::Home || self.state.port == 0 || self.state.professional.busy;
         let mut body = card(dark);
-        let Some(runtime) = &self.file_peer else {
+        let Some(runtime) = self.extra_slot(secondary) else {
             body = body.child(
                 line()
                     .py(px(12.))
@@ -813,14 +828,25 @@ impl Desktop {
                         details(
                             dark,
                             "额外电脑",
-                            "可切换键鼠目标、发送暂存文件。剪贴板仍与主设备同步。",
+                            if secondary {
+                                "平板使用键鼠位置，仍可添加一台电脑发送文件。"
+                            } else {
+                                "可切换键鼠目标、发送暂存文件。剪贴板仍与主设备同步。"
+                            },
                         )
                         .gap(px(4.)),
                     )
                     .child(
                         button("start-file-peer", "手动添加电脑")
-                            .disabled(disabled || self.saving)
-                            .on_click(cx.listener(|app, _, _, cx| app.start_companion(cx))),
+                            .disabled(
+                                disabled
+                                    || self.saving
+                                    || self.pc_closing
+                                    || self.state.alternate_input,
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.start_companion(secondary, cx);
+                            })),
                     ),
             );
             for (i, device) in self
@@ -842,10 +868,15 @@ impl Desktop {
                         .child(literal_details(dark, device.name.clone(), addr.to_string()))
                         .child(
                             button(("extra-connect", i), "添加电脑")
-                                .disabled(disabled || self.saving)
+                                .disabled(
+                                    disabled
+                                        || self.saving
+                                        || self.pc_closing
+                                        || self.state.alternate_input,
+                                )
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     let current = app.runtime.snapshot();
-                                    if app.file_peer.is_none()
+                                    if app.extra_slot(secondary).is_none()
                                         && current.settings.multi_device
                                         && current.paired.as_ref().is_none_or(|p| p.id != id)
                                         && current.nearby.iter().any(|d| {
@@ -853,9 +884,9 @@ impl Desktop {
                                                 && !d.platform.mobile()
                                                 && d.addresses.contains(&addr)
                                         })
+                                        && app.start_companion(secondary, cx)
                                     {
-                                        app.start_companion(cx);
-                                        app.file_command(Command::Connect(addr), cx);
+                                        app.file_command(secondary, Command::Connect(addr), cx);
                                     }
                                 })),
                         ),
@@ -865,9 +896,14 @@ impl Desktop {
         };
         let peer = runtime.snapshot();
         let epoch = peer.session;
-        let title = extra_title(&peer);
+        let title = if secondary {
+            "额外电脑 · 仅发送文件"
+        } else {
+            extra_title(&peer)
+        };
         let connected = peer.peer.is_some();
-        let updates = runtime.updates.clone();
+        let slot = pc::Slot::new(self, secondary, runtime, &peer);
+        let key = |s: &'static str| (s, usize::from(secondary));
         body = body.child(
             line()
                 .py(px(12.))
@@ -875,27 +911,25 @@ impl Desktop {
                 .child(literal_details(dark, tr(title), i18n::status(&peer.connection)).gap(px(3.)))
                 .when(!peer.tablet || (!connected && peer.code.is_none()), |el| {
                     el.child(
-                        button(
-                            "stop-file-peer",
-                            if peer.tablet_usb {
-                                "取消"
-                            } else if peer.tablet {
-                                "取消邀请"
-                            } else {
-                                "关闭连接"
+                        slot.on(
+                            button(
+                                key("stop-file-peer"),
+                                if peer.tablet_usb {
+                                    "取消"
+                                } else if peer.tablet {
+                                    "取消邀请"
+                                } else {
+                                    "关闭连接"
+                                },
+                            )
+                            .disabled(disabled),
+                            cx,
+                            move |app, _, cx| {
+                                if app.runtime.snapshot().mode == Mode::Home {
+                                    app.close_slot(secondary, cx);
+                                }
                             },
-                        )
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if app.runtime.snapshot().mode == Mode::Home
-                                && app
-                                    .file_peer
-                                    .as_ref()
-                                    .is_some_and(|r| updates.same_channel(&r.updates))
-                            {
-                                app.close_extra(cx);
-                            }
-                        })),
+                        ),
                     )
                 }),
         );
@@ -909,27 +943,35 @@ impl Desktop {
                 line()
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .child(code.clone())
-                    .child(
-                        button("peer-confirm", "配对码一致")
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.file_command(Command::Confirm(code.clone()), cx)
-                            })),
-                    )
-                    .child(button("peer-cancel", "取消").disabled(disabled).on_click(
-                        cx.listener(|app, _, _, cx| app.file_command(Command::Cancel, cx)),
+                    .child(slot.on(
+                        button(key("peer-confirm"), "配对码一致").disabled(disabled),
+                        cx,
+                        move |app, p, cx| {
+                            if p.code.as_ref().is_some_and(|v| v.1 == code) {
+                                app.file_command(secondary, Command::Confirm(code.clone()), cx)
+                            }
+                        },
+                    ))
+                    .child(slot.on(
+                        button(key("peer-cancel"), "取消").disabled(disabled),
+                        cx,
+                        move |app, _, cx| app.file_command(secondary, Command::Cancel, cx),
                     )),
             );
         } else if let Some(name) = &peer.peer {
             let paused = peer.paused;
-            let to = Recipient::Extra(epoch, runtime.updates.clone());
+            let to = if secondary {
+                Recipient::SecondaryPc(epoch, runtime.updates.clone(), self.pc_revision)
+            } else {
+                Recipient::Extra(epoch, runtime.updates.clone(), self.pc_revision)
+            };
             let send_to = to.clone();
             // Keep the peer name in sight before any transfer or input grant.
             body = body.child(
                 line()
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .child(
-                        button("peer-send", "发送暂存架")
+                        button(key("peer-send"), "发送暂存架")
                             .disabled(
                                 disabled
                                     || peer.sending
@@ -941,13 +983,11 @@ impl Desktop {
                                 app.send_to(&send_to, app.shelf.clone(), cx)
                             })),
                     )
-                    .child(
-                        button("peer-disconnect", "断开")
-                            .disabled(disabled)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.file_command(Command::Disconnect, cx)
-                            })),
-                    ),
+                    .child(slot.on(
+                        button(key("peer-disconnect"), "断开").disabled(disabled),
+                        cx,
+                        move |app, _, cx| app.file_command(secondary, Command::Disconnect, cx),
+                    )),
             );
             if let Some((progress, _)) = &peer.progress[0] {
                 body = body.child(literal_hint(
@@ -961,17 +1001,19 @@ impl Desktop {
                     line()
                         .justify_end()
                         .child(
-                            button("peer-pause", if paused { "继续" } else { "暂停" })
+                            button(key("peer-pause"), if paused { "继续" } else { "暂停" })
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     app.control_extra(&pause_to, Action::PauseFiles(!paused), cx)
                                 })),
                         )
-                        .child(button("peer-stop", "取消传输").disabled(disabled).on_click(
-                            cx.listener(move |app, _, _, cx| {
-                                app.control_extra(&to, Action::CancelFiles, cx)
-                            }),
-                        )),
+                        .child(
+                            button(key("peer-stop"), "取消传输")
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.control_extra(&to, Action::CancelFiles, cx)
+                                })),
+                        ),
                 );
             }
             if peer.tablet {
@@ -979,7 +1021,8 @@ impl Desktop {
                     body = body.child(literal_hint(dark, i18n::status(&peer.clipboard)).pb(px(8.)));
                 }
                 if let Some((progress, _)) = &peer.progress[1] {
-                    let cancel_to = Recipient::Extra(epoch, runtime.updates.clone());
+                    let cancel_to =
+                        Recipient::Extra(epoch, runtime.updates.clone(), self.pc_revision);
                     body = body.child(
                         line()
                             .child(
@@ -1000,9 +1043,16 @@ impl Desktop {
             if !peer.files.is_empty() {
                 body = body.child(literal_hint(dark, i18n::status(&peer.files)).pb(px(8.)));
             }
-            body = body
-                .child(divider(dark))
-                .child(self.companion_controls(dark, &peer, cx));
+            if !peer.tablet {
+                body = body
+                    .child(divider(dark))
+                    .child(slot.role_row(self, &peer, dark, cx));
+            }
+            if !secondary {
+                body = body
+                    .child(divider(dark))
+                    .child(self.companion_controls(dark, &peer, cx));
+            }
         } else if peer.tablet {
             if awaiting_invite {
                 body = body.child(
@@ -1012,11 +1062,10 @@ impl Desktop {
                                 .flex_1().min_w_0(),
                         )
                         .child(
-                            button("tablet-resend", "重新邀请")
-                                .disabled(disabled || !peer.tablet_can_resend)
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.file_command(Command::ResendTablet, cx)
-                                })),
+                            slot.on(button("tablet-resend", "重新邀请")
+                                .disabled(disabled || !peer.tablet_can_resend),cx, |app, _, cx| {
+                                    app.file_command(false, Command::ResendTablet, cx)
+                                }),
                         ),
                 );
             }
@@ -1029,17 +1078,19 @@ impl Desktop {
                             .min_w_0()
                             .child(Input::new(&self.file_address).small().cleanable(true)),
                     )
-                    .child(button("peer-connect", "连接").disabled(disabled).on_click(
-                        cx.listener(|app, _, _, cx| {
+                    .child(slot.on(
+                        button("peer-connect", "连接").disabled(disabled),
+                        cx,
+                        move |app, _, cx| {
                             if let Some(addr) =
                                 Self::parse_address(&app.file_address.read(cx).value())
                             {
-                                app.file_command(Command::Connect(addr), cx);
+                                app.file_command(secondary, Command::Connect(addr), cx);
                             } else {
                                 app.message = "请输入有效的 IPv4 地址，例如 192.168.1.8".into();
                                 cx.notify();
                             }
-                        }),
+                        },
                     )),
             );
             if let Some(saved) = peer.paired {
@@ -1047,21 +1098,19 @@ impl Desktop {
                     line()
                         .child(div().flex_1().min_w_0().truncate().child(saved.name))
                         .when_some(saved.address, |el, addr| {
-                            el.child(
-                                button("peer-redial", "重新连接")
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.file_command(Command::Connect(addr), cx)
-                                    })),
-                            )
+                            el.child(slot.on(
+                                button("peer-redial", "重新连接").disabled(disabled),
+                                cx,
+                                move |app, _, cx| {
+                                    app.file_command(secondary, Command::Connect(addr), cx)
+                                },
+                            ))
                         })
-                        .child(
-                            button("peer-forget", "忘记设备")
-                                .disabled(disabled)
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.file_command(Command::Forget, cx)
-                                })),
-                        ),
+                        .child(slot.on(
+                            button("peer-forget", "忘记设备").disabled(disabled),
+                            cx,
+                            move |app, _, cx| app.file_command(secondary, Command::Forget, cx),
+                        )),
                 );
             }
         }

@@ -630,7 +630,10 @@ impl Desktop {
                 Page::Chat => tablet_chat || state.chat.invited() || state.chat.open(),
                 Page::Overview => !state.device.links.is_empty(),
                 Page::Devices => {
-                    state.tablet_active || state.phone.active || self.file_peer.is_some()
+                    state.tablet_active
+                        || state.phone.active
+                        || self.file_peer.is_some()
+                        || self.secondary_pc.is_some()
                 }
                 Page::Media => state.media.active || !state.media.streams.is_empty(),
                 Page::Mouse => p.mouse,
