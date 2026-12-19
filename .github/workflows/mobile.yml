@@ -14,11 +14,17 @@ concurrency:
 jobs:
   mobile:
     uses: ./.github/workflows/mobile-build.yml
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
 
   release:
+    concurrency: publish-android-${{ github.repository }}
     needs: mobile
     env:
       MOBILE_VERSION: ${{ needs.mobile.outputs.version }}
+      ANDROID_VERSION_CODE: ${{ needs.mobile.outputs.android_code }}
+      ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
       UPSTREAM_SHA: ${{ needs.mobile.outputs.upstream_sha }}
       BUILD_NUMBER: ${{ github.run_number }}
     if: github.repository == 'xjfyt/TwinDesk' && github.ref == 'refs/heads/rust'
@@ -35,6 +41,13 @@ jobs:
           pattern: mobile-*-${{ github.run_id }}
           merge-multiple: true
           path: packages
+      - name: Check Android release identity and reject stale builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          python3 -B mobile/check_release.py packages "$(dirname "$signer")" --publish
       - name: Verify all packages and write checksums
         run: python3 mobile/verify.py
       - name: Publish an independent mobile prerelease
@@ -49,10 +62,13 @@ jobs:
           由 [TwinDesk $MOBILE_VERSION 原生客户端源码](https://github.com/InukaAsith/TwinDesk/tree/$UPSTREAM_SHA) 编译，附对应源码和许可。移动端版本独立于桌面版。[构建记录]($run)
 
           - 电脑端请在「连接 → 手机与平板」发起邀请。平板协作选择「· Tablet」，仅传文件选择「· Mobile」，请在两端核对配对码。[跨端使用说明](https://github.com/xjfyt/TwinDesk/blob/rust/docs/04-modules/02-link.md)
-          - Android 10+ 只提供 Android-full.apk 完整包。平板键鼠需手动启用 TwinDesk 无障碍服务，无需开启通知读取或短信权限。测试包使用临时签名，可能无法覆盖以前的安装。卸载会丢失本地数据。
+          - Android 10+ 只提供 Android-full.apk 完整包。平板键鼠需手动启用 TwinDesk 无障碍服务，无需开启通知读取或短信权限。从本仓库首个固定签名版本起，较新构建可覆盖同签名安装。旧临时签名版本可能需要先备份再重装一次，卸载会清除本地数据。
           - iPhone 和 iPad 需要 iOS/iPadOS 16+。IPA 未签名，需要自行签名后安装。
-          - 沿用上游应用标识和更新地址。上游更新包签名可能不同，测试包请从本仓库下载。
+          - Android 应用内检查本仓库正式版。预发布包请从本页手动下载。
           - 已有电脑配对时请使用独立的「手机与平板」入口。直接选择电脑主连接会占用主配对。
+
+          Android versionCode: $ANDROID_VERSION_CODE
+          Android certificate SHA-256: $ANDROID_CERT_SHA256
           EOF
           if gh release view "$tag" --json isDraft,targetCommitish,body > "$RUNNER_TEMP/existing.json"; then
             jq -e --arg sha "$GITHUB_SHA" --arg run "$run" \

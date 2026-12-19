@@ -173,9 +173,17 @@ jobs:
     needs: version
     if: needs.version.outputs.published != 'true'
     uses: ./.github/workflows/mobile-build.yml
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
 
   release:
+    concurrency: publish-android-${{ github.repository }}
     needs: [version, desktop, mobile]
+    env:
+      MOBILE_VERSION: ${{ needs.mobile.outputs.version }}
+      ANDROID_VERSION_CODE: ${{ needs.mobile.outputs.android_code }}
+      ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
     if: github.ref == 'refs/heads/rust' && github.repository == 'xjfyt/TwinDesk' && needs.version.outputs.published != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -195,12 +203,18 @@ jobs:
           pattern: mobile-*-${{ github.run_id }}
           merge-multiple: true
           path: packages/mobile
+      - name: Check Android release identity and reject stale builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          python3 -B mobile/check_release.py packages/mobile "$(dirname "$signer")" --publish
       - name: Verify desktop and mobile packages before staging a single release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.version }}
-          MOBILE_VERSION: ${{ needs.mobile.outputs.version }}
           UPSTREAM_SHA: ${{ needs.mobile.outputs.upstream_sha }}
           BUILD_NUMBER: ${{ github.run_number }}
         run: python3 scripts/desktop-beta.py publish

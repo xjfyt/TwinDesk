@@ -1,0 +1,127 @@
+diff --git a/android/app/src/main/assets/i18n/zh-CN.json b/android/app/src/main/assets/i18n/zh-CN.json
+index 314d1ebc..08da2f1b 100644
+--- a/android/app/src/main/assets/i18n/zh-CN.json
++++ b/android/app/src/main/assets/i18n/zh-CN.json
+@@ -1,4 +1,22 @@
+ {
++  "Control this tablet from {name}": "用 {name} 控制此平板",
++  "Open Accessibility → Downloaded apps or services → TwinDesk. Turn on the service and return here. This lets TwinDesk tap and type on the tablet.": "打开系统无障碍设置 → 已下载的应用或服务 → TwinDesk，开启服务后返回。此权限允许 TwinDesk 模拟点击和输入。",
++  "Open Accessibility": "打开无障碍设置",
++  "Accessibility is enabled, but the service is not running. If it stays stopped, turn TwinDesk off and back on in Accessibility.": "系统开关已打开，但服务尚未运行。若一直没有恢复，请在无障碍设置里关闭再重新开启 TwinDesk。",
++  "Use Limited": "改用受限模式",
++  "This connection uses Accessibility. Choose Limited or Auto in Cursor.": "这条连接通过无障碍控制，请在光标页选择受限或自动。",
++  "Accessibility is running. Turn on Cursor for this computer.": "无障碍服务正常。请为这台电脑开启光标共享。",
++  "Ready. On the computer, choose Control tablet or enable edge switching for this connection.": "已就绪。在电脑上点「控制平板」，或为本次连接点「启用触边」。",
++  "Allow this computer to move the pointer and tap.": "允许这台电脑移动指针和点击。",
++  "Allow physical keys while this computer controls the pointer.": "允许这台电脑控制指针时同步按键。",
++  "Use Home to leave TwinDesk open. Exit stops the connection. Remote control of a computer only works on the Remote page.": "按主屏幕键可让 TwinDesk 留在后台。点「退出」会断开。反向控制电脑时需保持「遥控」页在前台。",
++  "Swiping TwinDesk away disconnects it. Turn this on to keep it running and start it at boot.": "从最近任务划掉应用会断开连接。开启后允许后台运行并随系统启动。",
++  "Keep the computer connected": "保持电脑连接",
++  "If the tablet disconnects in the background, check battery and background restrictions in App info. After reconnecting, enable edge switching again on the computer.": "若切到后台后断开，请在应用信息中检查省电与后台限制。重连后，需要在电脑上再次启用触边。",
++  "App info": "应用信息",
++  "Restart service": "重启连接服务",
++  "The connection service is stopped.": "后台连接服务已停止。",
++  "Open Accessibility in system settings.": "请在系统设置中手动打开无障碍。",
+   "Invited · Tap Switch to leave your current computer": "已邀请 · 点按切换会断开当前电脑",
+   "Finish transfers and release control before switching computers.": "请先完成文件传输并释放键鼠控制，再切换电脑。",
+   "Use mouse": "立即接管",
+diff --git a/android/app/src/main/java/com/twindesk/android/Input.kt b/android/app/src/main/java/com/twindesk/android/Input.kt
+index 3cda8e7d..f67558a6 100644
+--- a/android/app/src/main/java/com/twindesk/android/Input.kt
++++ b/android/app/src/main/java/com/twindesk/android/Input.kt
+@@ -404,7 +404,22 @@ class Input(core: Core) : Feature(core) {
+     }
+
+     // The Accessibility settings (the person finds TwinDesk there and switches it on).
++    // The system switch can remain on after a service has been stopped.
++    val serviceEnabled: Boolean get() = runCatching {
++        val component = android.content.ComponentName(core.ctx, InputService::class.java)
++        val services = Settings.Secure.getString(core.ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
++        services?.split(':')?.any { android.content.ComponentName.unflattenFromString(it) == component } == true
++    }.getOrDefault(false)
++
++    var refreshCount = 0; private set
++    fun refresh() {
++        refreshCount++
++        told = null
++        changed()
++    }
++
+     fun openSettings() {
+         runCatching { core.ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
++            .onFailure { android.widget.Toast.makeText(core.ctx, tr("Open Accessibility in system settings."), android.widget.Toast.LENGTH_LONG).show() }
+     }
+ }
+diff --git a/android/app/src/main/java/com/twindesk/android/MainActivity.kt b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+index 5d893eff..90cfd15d 100644
+--- a/android/app/src/main/java/com/twindesk/android/MainActivity.kt
++++ b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+@@ -114,6 +114,7 @@ class MainActivity : ComponentActivity() {
+         super.onResume()
+         shown = true
+         resumed.value++ // permissions may have changed in Settings
++        Core.get(this).input.refresh()
+         Core.get(this).foreground() // a look at the session; one put off by Reconnect in the background
+         Core.get(this).adb.check() // back from Settings: is wireless debugging on now?
+         Core.get(this).hub.let { if (it.callsOn || it.messagesOn || it.mediaOn || it.filesOn) it.permsChanged() }
+@@ -608,6 +609,51 @@ private fun NotConnected(core: Core, v: Int) {
+
+ // ---- Overview ----
+
++@Composable
++private fun TabletSetup(core: Core, host: Host, v: Int) {
++    @Suppress("UNUSED_EXPRESSION") v
++    val input = core.input
++    val pair = core.sync.tabletHost == host.id
++    if (!pair && !host.name.endsWith("· Tablet")) return
++    val ctx = LocalContext.current
++    val service = input.on
++    val cursor = input.cursorEnabled
++    val enabled = remember(service, input.refreshCount) { !service && input.serviceEnabled }
++    MacCard(tr("Control this tablet from {name}", "name" to host.name)) {
++        when {
++            !service -> MacRow(tr("Accessibility"), if (enabled) tr("Accessibility is enabled, but the service is not running. If it stays stopped, turn TwinDesk off and back on in Accessibility.") else tr("Open Accessibility → Downloaded apps or services → TwinDesk. Turn on the service and return here. This lets TwinDesk tap and type on the tablet."), first = true) {
++                Primary(tr("Open Accessibility")) { input.openSettings() }
++            }
++            input.via == "adb" -> MacRow(tr("Control method"), tr("This connection uses Accessibility. Choose Limited or Auto in Cursor."), first = true) {
++                Primary(tr("Use Limited")) { input.setVia("phone") }
++            }
++            else -> MacRow(tr("Accessibility"), if (cursor) tr("Ready. On the computer, choose Control tablet or enable edge switching for this connection.") else tr("Accessibility is running. Turn on Cursor for this computer."), first = true)
++        }
++        if (pair) {
++            SwitchRow(tr("Cursor"), tr("Allow this computer to move the pointer and tap."), cursor) { on ->
++                if (core.host?.id == host.id && core.sync.tabletHost == host.id) {
++                    if (on) core.sync.set("cursor", "in", true)
++                    core.kvm.setLinked(on)
++                }
++            }
++            SwitchRow(tr("Keyboard"), tr("Allow physical keys while this computer controls the pointer."), core.sync.value("keyboard") == "true") { on ->
++                if (core.host?.id == host.id && core.sync.tabletHost == host.id) core.sync.setValue("keyboard", on)
++            }
++        }
++        if (!TwinService.running) MacRow(tr("Keep the computer connected"), tr("The connection service is stopped.")) {
++            Secondary(tr("Restart service")) { TwinService.start(ctx) }
++        }
++        SwitchRow(tr("Run in the background"), if (core.background) tr("Use Home to leave TwinDesk open. Exit stops the connection. Remote control of a computer only works on the Remote page.") else tr("Swiping TwinDesk away disconnects it. Turn this on to keep it running and start it at boot."), core.background) { core.background = it }
++        if (core.background) SwitchRow(tr("Reconnect in the background"),
++            tr("Restores a dropped connection while TwinDesk is closed"), core.reconnectBg) { core.reconnectBg = it }
++        MacRow(tr("Keep the computer connected"), tr("If the tablet disconnects in the background, check battery and background restrictions in App info. After reconnecting, enable edge switching again on the computer.")) {
++            Secondary(tr("App info")) {
++                runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + ctx.packageName))) }
++            }
++        }
++    }
++}
++
+ @Composable
+ // One page, two halves: Connection (pairing, the link, Nearby, Switch to, Bluetooth, Scan QR code)
+ // and Overview (the link, the computer's controls, every feature's switches; only while connected).
+@@ -621,6 +667,8 @@ private fun OverviewPage(core: Core, v: Int, connection: Boolean) {
+     else if (LocalConfiguration.current.screenWidthDp >= 600) PageHead(tr("Connection"), listOf(me, ip).filter { it.isNotEmpty() }.joinToString(" · "))
+     else PageHead(tr("Connection"), listOf(me, ip).filter { it.isNotEmpty() }.joinToString(" · "))
+
++    if (host != null) TabletSetup(core, host, v)
++
+     // The computer rang this phone: Stop here too (and on its notification).
+     if (core.dev.ringing) Row(
+         Modifier.fillMaxWidth().padding(bottom = 16.dp).clip(RoundedCornerShape(12.dp)).background(pal.bad.copy(alpha = 0.12f)).padding(horizontal = 14.dp, vertical = 10.dp),

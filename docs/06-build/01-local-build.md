@@ -1,9 +1,9 @@
 # 本地构建
 
-> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/inno/`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`mobile/verify.py`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
+> **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/inno/`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`.github/workflows/mobile-build.yml`、`mobile/verify.py`、`mobile/prepare_android.py`、`mobile/check_release.py`、`mobile/patches/`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-19（TD-123 合并构建脚本和模拟附件校验。TD-076、TD-080 文件模块新增直接依赖并核对锁文件。TD-054 核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
+> **最后验证** — 2026-12-19（TD-128 核对 Android 补丁、源码归档、模拟升级校验与工作流语法，未使用发行密钥，未真机安装。TD-123 合并构建脚本和模拟附件校验。TD-076、TD-080 文件模块新增直接依赖并核对锁文件。TD-054 核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
 
 ## 一、环境
 
@@ -125,14 +125,38 @@ cargo clippy --locked --workspace -- -D warnings
 cargo test --locked --workspace
 ```
 
-## 八、移动端构建（TD-051、TD-123）
+## 八、移动端构建（TD-051、TD-123、TD-128）
 
-[Desktop build](../../.github/workflows/desktop.yml) 同时调用[移动端构建](../../.github/workflows/mobile-build.yml)，包括推送移动工作流或 `mobile/**` 变更。若只需独立移动预发布，手动运行 [Mobile build](../../.github/workflows/mobile.yml)。两种入口均检出 [TwinDesk 3.3.5 固定提交](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，沿用原生客户端、应用标识和更新地址。编译任务只读，只有本仓库 `rust` 分支的发布任务获得写权限。
+[Desktop build](../../.github/workflows/desktop.yml) 同时调用[移动端构建](../../.github/workflows/mobile-build.yml)，包括推送移动工作流或 `mobile/**` 变更。若只需独立移动预发布，手动运行 [Mobile build](../../.github/workflows/mobile.yml)。两种入口均检出 [TwinDesk 3.3.5 固定提交](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，保留原生客户端和应用标识。编译与签名任务只有仓库读取权限，只有本仓库 `rust` 分支的发布任务获得写权限。
+
+### 1、构建与源码
+
+[准备脚本](../../mobile/prepare_android.py) 仅在固定版本的临时检出目录中调整 Gradle 发行配置，并按文件名顺序应用 [Android 补丁](../../mobile/patches/)。构建前按 Git 跟踪文件生成源码归档，逐个核对修改和新增的源码以及 Gradle 设置。归档保留原许可和上游基线记录。iOS 也从应用补丁后的目录读取共享网页资源。使用发布中的源码归档编译时无需重复打补丁。
 
 - Android 在 Ubuntu 24.04 使用 JDK 21、Android SDK 37 和上游 Gradle Wrapper。在源码的 `android/` 执行 `./gradlew --no-daemon assembleFullRelease`。依赖解析失败时切换到 Google 托管的 Maven Central 镜像重试一次。用 apksigner 和 aapt 检查签名、包名、版本、无障碍输入与通知服务、短信权限声明。
-- Android 仅提供一个完整包 `com.twindesk.android`。使用运行器生成的临时调试签名，可能无法覆盖其他轮次或上游安装，卸载前应保留数据。
+- Android 仅提供一个完整包 `com.twindesk.android`。Gradle 只生成未签名的 `app-full-release-unsigned.apk`。独立的签名任务生成 `Android-full.apk` 并核对证书、应用标识、版本号和源码。
 - iOS 在 macOS 26 使用 Xcode、XcodeGen。在上游根目录执行 `BUILD_NUMBER=1 bash ios/build.sh` 即可本地编译，CI 将构建号换成工作流运行序号。保留 Android 工程下的共享网页资源，不能只取 `ios/`。所得 `ios/dist/TwinDesk.ipa` 包含 Broadcast 与 Share 两项扩展，需自行签名后安装。
 
 两端均成功后，[校验脚本](../../mobile/verify.py)检查 ZIP 完整性、资源、应用与扩展版本、构建号、标识与可执行文件，核对源码许可与构建入口。合并发布的 `SHA256SUMS.txt` 列出九份文件。手动单独发布为 `mobile-v3.3.5-build.<运行序号>`，清单只包含 APK、未签名 IPA 和移动源码。
+
+### 2、Android 原地升级（TD-128）
+
+Android 安装更新会[核对应用签名证书](https://developer.android.com/studio/publish/app-signing#considerations)。0.1.2 及以前的工作流随运行器生成临时调试签名，原私钥若未保留，就无法用新密钥覆盖旧安装。首次迁移前请备份需要保留的数据。证书不匹配时，需卸载旧版、安装固定签名版并重新配对和授权。以后使用同一签名和更高版本号在原安装上更新即可，个别系统可能仍要求确认敏感权限。
+
+Android 关于页显示上游版本和独立的[构建号](https://developer.android.com/studio/publish/versioning)。检查更新时读取本仓库最新正式版中的 `Android versionCode`，只选择版本号更高且有 GitHub SHA-256 摘要的完整 APK。预发布版可从本仓库手动下载安装。不要用上游、第三方或调试包覆盖正式包。
+
+首次发布前，维护者应在仓库外保管并离线备份专用 PKCS12 密钥库，别名为 `twindesk`，密钥和密钥库使用相同密码。只在 GitHub Actions 设置中配置以下值，不得将密钥库、密码或 Base64 文本提交或写入日志。
+
+| 类别 | 名称 | 内容 |
+|---|---|---|
+| Secret | `ANDROID_KEYSTORE_BASE64` | PKCS12 文件的单行 Base64 |
+| Secret | `ANDROID_KEYSTORE_PASSWORD` | 密钥库密码 |
+| Variable | `ANDROID_CERT_SHA256` | 签名证书 SHA-256，64 位小写十六进制，无冒号 |
+
+两个入口均仅按名称向复用工作流传入上述机密。只有 `xjfyt/TwinDesk` 的 `rust` 分支推送或手动构建能进入签名任务。独立运行器上的签名步骤仅用 [apksigner](https://developer.android.com/tools/apksigner) 处理同一工作流的构建结果，用完移除临时密钥库，不执行上游脚本。配置缺失或证书不一致时停止发布。其他仓库和分支仍可编译验证，不上传可发布的 Android 包。
+
+两个工作流共用自 2025-01-01 UTC 起的秒数加 1,000,000 作为 Android 构建号。两个发布任务串行检查所有已发布版本与草稿。发现同号、版本倒退或签名变化时停止，避免旧任务后完成而发布低版本。同一运行重试上传时应复用已生成的 APK，仅重试失败任务。手动公开草稿前也要核对构建号，不晚于现有公开包时重新构建。发布说明需保留 `Android versionCode` 和 `Android certificate SHA-256` 两行。
+
+运行 `python3 -B mobile/test_android.py` 可用模拟数据核对版本顺序和签名校验。真机验收时先安装较早的固定签名 APK，完成配对和无障碍授权，再直接安装下一构建，核对配对、设置及服务状态。
 
 移动端安装与[手机配对](../04-modules/02-link.md)需要真机另行验证。建议在独立配置进行，不要清除在用的电脑配对。

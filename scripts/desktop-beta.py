@@ -170,11 +170,14 @@ Windows 和 macOS 新配置默认同步剪贴板中的文本、图片和文件�
 
 **手机和平板测试包**（[原生客户端 {os.environ['MOBILE_VERSION']}](https://github.com/InukaAsith/TwinDesk/tree/{os.environ['UPSTREAM_SHA']})，附对应源码及许可）
 
-- Android 10+ 只提供 **Android-full.apk** 完整包。平板键鼠需手动启用 TwinDesk 无障碍服务，无需开启通知读取或短信权限。测试包使用临时签名，可能无法覆盖以前的安装。卸载会丢失本地数据。
+- Android 10+ 只提供 **Android-full.apk** 完整包。平板键鼠需手动启用 TwinDesk 无障碍服务，无需开启通知读取或短信权限。从本仓库首个固定签名版本起，较新构建可覆盖同签名安装。旧临时签名版本可能需要先备份再重装一次，卸载会清除本地数据。
 - iPhone 和 iPad 需要 iOS/iPadOS 16+。IPA 未签名，需要自行签名后安装。
-- 移动端沿用上游应用标识和更新地址。上游更新包签名可能不同，请从本页下载。
+- Android 应用内检查本仓库正式版。预发布包请从本页手动下载。
 - 保留电脑主连接，在「连接 → 手机与平板」选择「平板协作」，核对「· Tablet」邀请与配对码。剪贴板和文件遵循共享设置，切换键鼠目标后可控制 Android。若只需文件，选「仅传文件」。
 - Android 平板首次通过局域网完成「平板协作」配对后，也可通过普通 USB 数据线重连。电脑需安装 adb，平板需手动授权 USB 调试。[跨端使用说明]({repo}/blob/{sha}/docs/04-modules/02-link.md)
+
+Android versionCode: {os.environ.get("ANDROID_VERSION_CODE", "")}
+Android certificate SHA-256: {os.environ.get("ANDROID_CERT_SHA256", "")}
 
 首次使用请在同一局域网内连接并核对配对码。双机、Android 平板协作、登录屏幕和 Touch ID 仍需实测。
 

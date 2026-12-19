@@ -1,0 +1,359 @@
+diff --git a/android/app/src/main/assets/i18n/zh-CN.json b/android/app/src/main/assets/i18n/zh-CN.json
+index 9ab6013..710646f 100644
+--- a/android/app/src/main/assets/i18n/zh-CN.json
++++ b/android/app/src/main/assets/i18n/zh-CN.json
+@@ -232,6 +232,9 @@
+   "Couldn’t update": "无法更新",
+   "Crafted with ☕ and ❤️ in Sri Lanka 🇱🇰": "在斯里兰卡用 ☕ 和 ❤️ 打造 🇱🇰",
+   "Cursor": "光标",
++  "Choose Limited for this connection, then allow TwinDesk in Accessibility.": "本次连接请选择「受限」，然后在系统无障碍设置中开启 TwinDesk。",
++  "Turn on Cursor above to let this computer control the tablet. Turn on Keyboard separately to type.": "打开上方的光标共享，这台电脑才能控制平板。要用电脑打字，请另行打开「键盘」页的共享开关。",
++  "Set the tablet’s edge in TwinDesk on the computer when choosing the input target.": "请在电脑的 TwinDesk 中选择键鼠目标并设置平板方位。",
+   "Cursor sharing is off. Double-tap {hotkey} on {name} to turn it on.": "光标共享已关闭。在 {name} 上双击 {hotkey} 即可开启。",
+   "Cursor sharing is paused over Bluetooth. It resumes on Wi-Fi, or double-tap {hotkey} on {name} to turn it on.": "通过蓝牙时光标共享已暂停。连上 Wi-Fi 后会恢复，或在 {name} 上双击 {hotkey} 开启。",
+   "D-pad": "方向键",
+diff --git a/android/app/src/main/java/com/twindesk/android/Input.kt b/android/app/src/main/java/com/twindesk/android/Input.kt
+index ef33df4..3cda8e7 100644
+--- a/android/app/src/main/java/com/twindesk/android/Input.kt
++++ b/android/app/src/main/java/com/twindesk/android/Input.kt
+@@ -84,6 +84,8 @@ class InputService : AccessibilityService() {
+     private val path = ArrayList<FloatArray>() // x, y
+     private var downAt = 0L
+
++    fun cancelTouch() { path.clear() }
++
+     fun touch(a: String, x: Float, y: Float) {
+         when (a) {
+             "d" -> { path.clear(); path.add(floatArrayOf(x, y)); downAt = System.currentTimeMillis() }
+@@ -304,6 +306,30 @@ class Input(core: Core) : Feature(core) {
+     val effective get() = if (via == "auto") (if (core.adb.wifiDebugging || core.adb.paired) "adb" else "phone") else via
+     private var told: String? = null
+
++    // Desktop tablet mode uses the Accessibility bridge. Share this pair’s
++    // current choices only after a policy request, never enable them here.
++    val tabletPolicy: Boolean get() = core.sync.tabletHost != null
++    val cursorEnabled: Boolean get() = core.kvm.linked && core.sync.get("cursor", "in")
++    private val keyboardEnabled: Boolean get() = core.sync.value("keyboard") == "true"
++    val tabletReady: Boolean get() = cursorEnabled && via != "adb" && on
++
++    fun cancelPointer() {
++        InputService.running?.cancelTouch()
++        core.pointer.hide()
++    }
++
++    private fun report() {
++        val state = msg(Proto.T.PHONE_INPUT, "on" to on, "via" to via, "tabletPolicy" to true)
++        if (tabletPolicy) {
++            val speed = core.sync.value("speed").toDoubleOrNull()?.takeIf { it in 0.25..4.0 } ?: 1.0
++            state.put("linked", core.kvm.linked).put("cursor", core.sync.get("cursor", "in"))
++                .put("keyboard", keyboardEnabled).put("speed", speed)
++                .put("reverseScroll", core.sync.value("reverseScroll") == "true")
++            if (!tabletReady) cancelPointer()
++        }
++        core.link.send(state)
++    }
++
+     fun setVia(v: String) {
+         if (v != "adb" && v != "phone" && v != "auto" || v == via) return
+         core.store.setPrefsString("inputVia", v)
+@@ -313,7 +339,7 @@ class Input(core: Core) : Feature(core) {
+     fun changed() {
+         if (core.link.connected && told != "$on/$via") {
+             told = "$on/$via"
+-            core.link.send(msg(Proto.T.PHONE_INPUT, "on" to on, "via" to via))
++            report()
+         }
+         if (on) Notify.cancelInput(core.ctx)
+         core.changed()
+@@ -331,11 +357,21 @@ class Input(core: Core) : Feature(core) {
+         InputService.running?.resend() // the app in front, for Enter in a chat app there
+     }
+
+-    override fun onClosed() { told = null; InputService.running?.softKeyboard(false) }
++    override fun onClosed() {
++        told = null
++        InputService.running?.cancelTouch()
++        InputService.running?.softKeyboard(false)
++    }
+
+     override fun onMessage(t: String, m: JSONObject): Boolean {
+         when (t) {
+             Proto.T.PHONE_IN -> {
++                // A legacy desktop may keep sending after a local opt-out.
++                // Screen mirroring has its own independent control session.
++                if (tabletPolicy || !core.mirror.on) {
++                    if (!tabletReady) return true
++                    if (m.optString("a") == "k" && !keyboardEnabled && m.optInt("k") !in 3..4) return true
++                }
+                 val s = InputService.running ?: return true
+                 val x = m.optDouble("x", 0.0).toFloat()
+                 val y = m.optDouble("y", 0.0).toFloat()
+@@ -346,8 +382,18 @@ class Input(core: Core) : Feature(core) {
+                     "k" -> s.key(m.optInt("d") == 1, m.optInt("k"), m.optInt("m"))
+                 }
+             }
+-            Proto.T.PHONE_INPUT_ASK -> if (!on) Notify.input(core.ctx, core.host?.name ?: tr("Your computer"), supported) else changed()
++            Proto.T.PHONE_INPUT_ASK -> {
++                if (m.optBoolean("tabletPolicy")) {
++                    core.sync.tabletHost = core.host?.id ?: return true
++                    report()
++                    core.changed()
++                } else changed()
++                if (!on && !m.optBoolean("checkOnly")) {
++                    Notify.input(core.ctx, core.host?.name ?: tr("Your computer"), supported)
++                }
++            }
+             Proto.T.PHONE_INPUT_VIA -> {
++                if (tabletPolicy) return true
+                 val v = m.optString("via")
+                 if (v == "adb" || v == "phone" || v == "auto") { core.store.setPrefsString("inputVia", v); told = "$on/$v"; core.changed() }
+             }
+diff --git a/android/app/src/main/java/com/twindesk/android/Kvm.kt b/android/app/src/main/java/com/twindesk/android/Kvm.kt
+index d4f487f..03f129e 100644
+--- a/android/app/src/main/java/com/twindesk/android/Kvm.kt
++++ b/android/app/src/main/java/com/twindesk/android/Kvm.kt
+@@ -25,6 +25,10 @@ class Kvm(core: Core) : Feature(core) {
+
+     fun setLinked(on: Boolean) {
+         linked = on
++        if (!on) {
++            if (core.input.tabletPolicy) core.sync.set("cursor", "in", false)
++            else core.input.cancelPointer()
++        }
+         core.send(msg("kvm.link", "on" to on))
+         core.changed()
+     }
+@@ -32,7 +36,7 @@ class Kvm(core: Core) : Feature(core) {
+     override fun onMessage(t: String, m: JSONObject): Boolean {
+         when (t) {
+             "kvm.layout" -> opposite[m.optString("pcSide")]?.let { core.store.setPrefsString("kvm.macSide", it) }
+-            "kvm.link" -> linked = m.optBoolean("on", true)
++            "kvm.link" -> if (!core.input.tabletPolicy) linked = m.optBoolean("on", true)
+             "phone.mac" -> hotkey = m.optString("hotkey").ifEmpty { hotkey }
+             "kvm.take", "kvm.release", "k.mm", "k.md", "k.mu", "k.wh", "k.kd", "k.ku", "k.ge" -> Unit // the Mac injects through adb
+             else -> return false
+diff --git a/android/app/src/main/java/com/twindesk/android/MainActivity.kt b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+index d7e3a81..3527581 100644
+--- a/android/app/src/main/java/com/twindesk/android/MainActivity.kt
++++ b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+@@ -1332,7 +1332,7 @@ private fun CursorPage(core: Core, v: Int) {
+     if (host == null) return NotConnected(core, v)
+     // Accessibility (chosen, or a session on Bluetooth): no wireless debugging needed, only the service.
+     // ADB reached without wireless debugging (its TCP mode, on a direct Wi-Fi link) counts as there.
+-    val adbOn = core.adb.wifiDebugging || core.adb.paired
++    val adbOn = !core.input.tabletPolicy && (core.adb.wifiDebugging || core.adb.paired)
+     val viaPhone = core.input.via == "phone" || (core.input.via == "auto" || core.link.ble) && !adbOn
+     val adbMissing = !viaPhone && !adbOn
+     Note(
+@@ -1340,19 +1340,24 @@ private fun CursorPage(core: Core, v: Int) {
+             viaPhone && !core.input.supported -> tr("This version of TwinDesk can’t use Accessibility, as Play Protect restricts downloaded apps. ") +
+                 tr("Use wireless debugging instead, or install the full version of TwinDesk from the Phone page on {name}.", "name" to name)
+             viaPhone && !core.input.on -> tr("Allow TwinDesk in Accessibility settings so {name} can tap and type on this device.", "name" to name)
++            core.input.tabletPolicy && adbMissing -> tr("Choose Limited for this connection, then allow TwinDesk in Accessibility.")
++            core.input.tabletPolicy && !shared -> tr("Turn on Cursor above to let this computer control the tablet. Turn on Keyboard separately to type.")
+             adbMissing -> tr("{name} controls this device through wireless debugging, which is off. You can also choose Limited below.", "name" to name)
+             !core.pointer.allowed -> tr("Allow “Show the pointer” in General to see the pointer from {name}.", "name" to name)
+             !core.kvm.linked -> tr("Cursor sharing is off. Double-tap {hotkey} on {name} to turn it on.", "hotkey" to core.kvm.hotkey, "name" to name)
+             paused -> tr("Cursor sharing is paused over Bluetooth. It resumes on Wi-Fi, or double-tap {hotkey} on {name} to turn it on.", "hotkey" to core.kvm.hotkey, "name" to name)
+             else -> tr("Move the pointer on {name} past the edge of its screen to control this device. Double-tap {hotkey} to return.", "name" to name, "hotkey" to core.kvm.hotkey)
+         },
+-        if (adbMissing || viaPhone && !core.input.on || !core.pointer.allowed) "warn" else "info",
++        if (adbMissing || viaPhone && !core.input.on || !core.pointer.allowed || core.input.tabletPolicy && !shared) "warn" else "info",
+     )
+     if (viaPhone && !core.input.supported) Row(Modifier.padding(bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+         if (!adbOn) Primary(tr("Turn on wireless debugging")) { core.adb.turnOn() }
+         if (core.adb.setupNeeded) Secondary(tr("Set up")) { Guide.open.value = true }
+     }
+     else if (viaPhone && !core.input.on) Row(Modifier.padding(bottom = 14.dp)) { Primary(tr("Allow")) { core.input.openSettings() } }
++    else if (core.input.tabletPolicy && adbMissing) Row(Modifier.padding(bottom = 14.dp)) {
++        Primary(tr("Limited")) { core.input.setVia("phone") }
++    }
+     else if (adbMissing || !viaPhone && core.adb.setupNeeded) Row(Modifier.padding(bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+         if (adbMissing) Primary(tr("Turn on wireless debugging")) { core.adb.turnOn() }
+         if (core.adb.setupNeeded) Secondary(tr("Set up")) { Guide.open.value = true }
+@@ -1362,6 +1367,7 @@ private fun CursorPage(core: Core, v: Int) {
+         DirHead(name, false, me, true)
+         SwitchRow(tr("Use {name}’s mouse and keyboard on {me}", "name" to name, "me" to me), tr("Move the pointer past the edge of the screen"), core.sync.get("cursor", "in"), first = true) { core.sync.set("cursor", "in", it) }
+         MacRow(tr("Control method"), when {
++            core.input.tabletPolicy -> tr("Limited: taps and types through Accessibility, over Wi-Fi, Wi-Fi Direct and Bluetooth, without developer options")
+             core.input.via == "auto" && core.input.effective == "adb" -> tr("Auto: Full (ADB), wireless debugging is on")
+             core.input.via == "auto" -> tr("Auto: Limited until wireless debugging is on")
+             core.input.via == "phone" -> tr("Limited: taps and types through Accessibility, over Wi-Fi, Wi-Fi Direct and Bluetooth, without developer options")
+@@ -1369,6 +1375,7 @@ private fun CursorPage(core: Core, v: Int) {
+         }) {
+             SingleChoiceSegmentedButtonRow {
+                 val ways = listOf("auto" to tr("Auto"), "adb" to tr("Full (ADB)"), "phone" to tr("Limited"))
++                    .filterNot { core.input.tabletPolicy && it.first == "adb" }
+                 ways.forEachIndexed { i, (w, label) ->
+                     SegmentedButton(selected = via == w, onClick = { core.input.setVia(w); core.changed() }, shape = SegmentedButtonDefaults.itemShape(i, ways.size)) { Text(label, maxLines = 1) }
+                 }
+@@ -1377,7 +1384,8 @@ private fun CursorPage(core: Core, v: Int) {
+     }
+     MacCard(tr("Where {name} is", "name" to name)) {
+         @Suppress("UNUSED_EXPRESSION") v // capture the revision in this remembered content
+-        LayoutPicker(me, name, core.kvm.macSide) { core.kvm.setMacSide(it) }
++        LayoutPicker(me, name, core.kvm.macSide, enabled = !core.input.tabletPolicy) { core.kvm.setMacSide(it) }
++        if (core.input.tabletPolicy) Note(tr("Set the tablet’s edge in TwinDesk on the computer when choosing the input target."))
+     }
+     MacCard(tr("Pointer")) {
+         @Suppress("UNUSED_EXPRESSION") v // capture the revision in this remembered content
+diff --git a/android/app/src/main/java/com/twindesk/android/PairSync.kt b/android/app/src/main/java/com/twindesk/android/PairSync.kt
+index 947b6b2..dd7a0da 100644
+--- a/android/app/src/main/java/com/twindesk/android/PairSync.kt
++++ b/android/app/src/main/java/com/twindesk/android/PairSync.kt
+@@ -21,11 +21,21 @@ class PairSync(core: Core) : Feature(core) {
+     // keyboard: off on a fresh install, like every feature.
+     private val valueDefaults = mapOf("keyboard" to "false", "speed" to "1", "reverseScroll" to "false", "gestures" to "true", "pace" to "fast", "ble" to "true", "res" to "1080") // res: the screen's Resolution (the computer's Share screen › Resolution)
+
+-    fun value(key: String): String = core.store.prefsString("value.$key", valueDefaults[key] ?: "")
++    // The Rust tablet listener has an independent identity. Do not inherit
++    // this grant from a different pairing or the original global defaults.
++    @Volatile var tabletHost: String? = null
++    override fun onClosed() { tabletHost = null }
++
++    fun value(key: String): String {
++        if (key == "keyboard") tabletHost?.let { return core.store.flag("tablet.keyboard.$it", false).toString() }
++        return core.store.prefsString("value.$key", valueDefaults[key] ?: "")
++    }
+
+     // The person changed a value here: the computer follows.
+     fun setValue(key: String, v: Any) {
+-        core.store.setPrefsString("value.$key", v.toString())
++        val id = tabletHost
++        if (id != null && key == "keyboard") core.store.setFlag("tablet.keyboard.$id", v == true)
++        else core.store.setPrefsString("value.$key", v.toString())
+         core.send(msg(Proto.T.PAIR_SYNC, "key" to key, "value" to v))
+         core.changed()
+     }
+@@ -42,6 +52,7 @@ class PairSync(core: Core) : Feature(core) {
+     }
+
+     fun get(feature: String, dir: String): Boolean {
++        if (feature == "cursor" && dir == "in") tabletHost?.let { return core.store.flag("tablet.cursor.$it", false) }
+         if (feature == "rezume") return core.rezume.opt(if (dir == "out") "send" else "receive")
+         val (o, i) = keys.getValue(feature)
+         return core.store.flag(if (dir == "out") o else i, false) // on only when saved on
+@@ -49,7 +60,12 @@ class PairSync(core: Core) : Feature(core) {
+
+     // The person flipped a switch here: tell the computer, which follows.
+     fun set(feature: String, dir: String, on: Boolean) {
+-        apply(feature, dir, on)
++        val id = tabletHost
++        if (id != null && feature == "cursor" && dir == "in") {
++            core.store.setFlag("tablet.cursor.$id", on)
++            core.changed()
++        } else apply(feature, dir, on)
++        if (feature == "cursor" && dir == "in" && !on) core.input.cancelPointer()
+         core.send(msg(Proto.T.PAIR_SYNC, "feature" to feature, "dir" to dir, "on" to on))
+         remember()
+     }
+@@ -73,6 +89,7 @@ class PairSync(core: Core) : Feature(core) {
+     }
+
+     override fun onWelcome(host: Host) {
++        tabletHost = null
+         core.store.pairSync(host.id)?.let { saved ->
+             // ReZume isn't restored: the computer hosts, and its values come right after this.
+             for (f in keys.keys - "rezume") saved.optJSONObject(f)?.let { v ->
+@@ -84,6 +101,7 @@ class PairSync(core: Core) : Feature(core) {
+
+     override fun onMessage(t: String, m: JSONObject): Boolean {
+         if (t != Proto.T.PAIR_SYNC) return false
++        if (core.input.tabletPolicy && (m.has("all") || m.optString("feature") == "cursor" || m.optString("key") == "keyboard")) return true
+         if (m.has("key")) {
+             adoptValue(m.optString("key"), m.opt("value"))
+             core.changed()
+@@ -124,7 +142,10 @@ class PairSync(core: Core) : Feature(core) {
+     private fun remember() {
+         val h = core.host ?: return
+         val o = JSONObject()
+-        for (f in keys.keys) o.put(f, JSONObject().put("out", get(f, "out")).put("in", get(f, "in")))
++        for (f in keys.keys) {
++            if (f == "cursor" && tabletHost != null) continue
++            o.put(f, JSONObject().put("out", get(f, "out")).put("in", get(f, "in")))
++        }
+         core.store.setPairSync(h.id, o)
+     }
+ }
+diff --git a/android/app/src/main/java/com/twindesk/android/Pointer.kt b/android/app/src/main/java/com/twindesk/android/Pointer.kt
+index e065785..9e98ee7 100644
+--- a/android/app/src/main/java/com/twindesk/android/Pointer.kt
++++ b/android/app/src/main/java/com/twindesk/android/Pointer.kt
+@@ -33,7 +33,11 @@ class Pointer(core: Core) : Feature(core) {
+
+     override fun onMessage(t: String, m: JSONObject): Boolean {
+         if (t != Proto.T.PHONE_POINTER) return false
+-        if (!m.optBoolean("on", true)) hide() else show(m.optInt("x"), m.optInt("y"))
++        if (!m.optBoolean("on", true) || !core.input.cursorEnabled ||
++            (core.input.tabletPolicy && !core.input.tabletReady)) {
++            InputService.running?.cancelTouch()
++            remove()
++        } else show(m.optInt("x"), m.optInt("y"))
+         return true
+     }
+
+@@ -73,8 +77,15 @@ class Pointer(core: Core) : Feature(core) {
+             view = nv
+         }
+         val p = lp ?: return
+-        p.x = x + 1
+-        p.y = y + 1
++        // Near the right/bottom edge keep the arrow visible on the inside
++        // of the screen without moving the touch target under its tip.
++        val metrics = core.ctx.resources.displayMetrics
++        val flipX = x + size >= metrics.widthPixels
++        val flipY = y + size >= metrics.heightPixels
++        v.scaleX = if (flipX) -1f else 1f
++        v.scaleY = if (flipY) -1f else 1f
++        p.x = if (flipX) x - size - 1 else x + 1
++        p.y = if (flipY) y - size - 1 else y + 1
+         runCatching { wm?.updateViewLayout(v, p) }
+     }
+
+diff --git a/android/app/src/main/java/com/twindesk/android/Store.kt b/android/app/src/main/java/com/twindesk/android/Store.kt
+index 05df0f2..522d8a2 100644
+--- a/android/app/src/main/java/com/twindesk/android/Store.kt
++++ b/android/app/src/main/java/com/twindesk/android/Store.kt
+@@ -76,14 +76,20 @@ class Store(private val ctx: Context) {
+
+     fun saveHosts(list: List<Host>, key: String = "hosts") = prefs.edit().putString(key, jsonArray(list.map { it.json() }).toString()).apply()
+
++    private fun clearTabletGrants(id: String) {
++        prefs.edit().remove("tablet.cursor.$id").remove("tablet.keyboard.$id").apply()
++    }
++
+     fun putHost(h: Host, key: String = "hosts") {
+         val old = hosts(key)
+         if (key == "hosts" && old.any { it.id == h.id && it.fp != h.fp }) prefs.edit().remove("taskAlerts.${h.id}").apply()
++        if (key == "hosts" && old.none { it.id == h.id && it.fp == h.fp && it.token == h.token }) clearTabletGrants(h.id)
+         saveHosts(listOf(h) + old.filter { it.id != h.id }, key)
+     }
+
+     fun forgetHost(id: String, key: String = "hosts") {
+         if (key == "hosts") prefs.edit().remove("taskAlerts.$id").apply()
++        if (key == "hosts") clearTabletGrants(id)
+         saveHosts(hosts(key).filter { it.id != id }, key)
+     }
+
+diff --git a/android/app/src/main/java/com/twindesk/android/Ui.kt b/android/app/src/main/java/com/twindesk/android/Ui.kt
+index 795d22e..4451ab6 100644
+--- a/android/app/src/main/java/com/twindesk/android/Ui.kt
++++ b/android/app/src/main/java/com/twindesk/android/Ui.kt
+@@ -484,7 +484,7 @@ fun MacSlider(value: Float, range: ClosedFloatingPointRange<Float>, steps: Int,
+ // The layout picker (the Mac's Cursor page): this device in the middle, a slot on each side for
+ // the computer; tap a side to move it there.
+ @Composable
+-fun LayoutPicker(me: String, other: String, side: String, onPick: (String) -> Unit) {
++fun LayoutPicker(me: String, other: String, side: String, enabled: Boolean = true, onPick: (String) -> Unit) {
+     @Composable
+     fun Slot(s: String, modifier: Modifier) {
+         val on = side == s
+@@ -492,7 +492,7 @@ fun LayoutPicker(me: String, other: String, side: String, onPick: (String) -> Un
+             modifier.clip(RoundedCornerShape(8.dp))
+                 .background(if (on) pal.accentSoft else Color.Transparent)
+                 .border(BorderStroke(if (on) 2.dp else 1.dp, if (on) pal.accent else pal.faint.copy(alpha = 0.6f)), RoundedCornerShape(8.dp))
+-                .clickable { onPick(s) },
++                .clickable(enabled = enabled) { onPick(s) },
+             contentAlignment = Alignment.Center,
+         ) { if (on) Text(other, color = pal.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, textAlign = TextAlign.Center, modifier = Modifier.padding(4.dp)) }
+     }

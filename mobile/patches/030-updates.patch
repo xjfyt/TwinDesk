@@ -1,0 +1,101 @@
+diff --git a/android/app/src/main/java/com/twindesk/android/MainActivity.kt b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+index d7e3a817..cd4a9a10 100644
+--- a/android/app/src/main/java/com/twindesk/android/MainActivity.kt
++++ b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+@@ -2299,7 +2299,7 @@ private fun AboutPage(core: Core, v: Int) {
+     Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+         Logo(110)
+         Text("TwinDesk", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = pal.text, modifier = Modifier.padding(top = 10.dp))
+-        Text(tr("Version {version}", "version" to BuildConfig.VERSION_NAME), color = pal.muted)
++        Text(tr("Version {version}", "version" to BuildConfig.VERSION_NAME) + " · " + BuildConfig.VERSION_CODE, color = pal.muted)
+         Text(tr("Use your computer and phone together as one workspace."), color = pal.muted, modifier = Modifier.padding(top = 6.dp, bottom = 20.dp))
+     }
+     val ctx = LocalContext.current
+@@ -2341,7 +2341,7 @@ private fun AboutPage(core: Core, v: Int) {
+     MacCard(tr("Made by")) {
+         MacRow("Inuka Asith", "inukaasith.vercel.app", first = true) { Secondary(tr("Portfolio")) { open("https://inukaasith.vercel.app") } }
+         MacRow(tr("Source code"), "github.com/InukaAsith/TwinDesk") { Secondary("GitHub") { open("https://github.com/InukaAsith/TwinDesk") } }
+-        MacRow(tr("Releases"), tr("New versions for every platform")) { Secondary(tr("Open")) { open("https://github.com/InukaAsith/TwinDesk/releases") } }
++        MacRow(tr("Releases"), tr("New versions for every platform")) { Secondary(tr("Open")) { open(Updates.RELEASES) } }
+     }
+     MacCard(tr("License")) {
+         MacRow(tr("GNU General Public License v3"), tr("Free and open source. Copyright © 2026 inukaasith"), first = true) {
+diff --git a/android/app/src/main/java/com/twindesk/android/Updates.kt b/android/app/src/main/java/com/twindesk/android/Updates.kt
+index df45bfdd..e8e9859f 100644
+--- a/android/app/src/main/java/com/twindesk/android/Updates.kt
++++ b/android/app/src/main/java/com/twindesk/android/Updates.kt
+@@ -45,7 +45,7 @@ class Updates(private val core: Core) {
+     private var file: File? = null
+     private var fileFor = ""
+
+-    val current: String get() = BuildConfig.VERSION_NAME
++    val current: String get() = BuildConfig.VERSION_NAME + " · " + BuildConfig.VERSION_CODE
+     var auto: Boolean
+         get() = core.store.flag("updates.auto", true)
+         set(on) { core.store.setFlag("updates.auto", on); start(); core.changed() }
+@@ -75,7 +75,7 @@ class Updates(private val core: Core) {
+         try {
+             val req = Request.Builder().url(API)
+                 .header("Accept", "application/vnd.github+json")
+-                .header("User-Agent", "TwinDesk/$current")
++                .header("User-Agent", "TwinDesk/${BuildConfig.VERSION_NAME}")
+                 .build()
+             http.newCall(req).execute().use { res ->
+                 if (res.code == 404) {
+@@ -87,9 +87,14 @@ class Updates(private val core: Core) {
+                 val r = JSONObject(res.body.string())
+                 val tag = r.optString("tag_name").ifEmpty { r.optString("name") }.removePrefix("v").removePrefix("V")
+                 if (parse(tag) == null) throw Exception(tr("The latest release has no version number"))
+-                latest = tag
+-                available = compare(tag, current) > 0
+-                download = pickApk(r.optJSONArray("assets"), BuildConfig.NOTIF_LISTENER)
++                // xjfyt/TwinDesk uses desktop tags and an independent Android build number.
++                val code = Regex("""(?m)^Android versionCode: ([1-9][0-9]{0,9})\s*$""")
++                    .find(r.optString("body"))?.groupValues?.get(1)?.toIntOrNull()
++                val apk = pickApk(r.optJSONArray("assets"), BuildConfig.NOTIF_LISTENER)
++                val version = apk?.name?.removePrefix("TwinDesk-")?.removeSuffix("-Android-full.apk")
++                latest = if (version != null && code != null) "$version · $code" else tag
++                download = apk
++                available = code != null && code > BuildConfig.VERSION_CODE && apk != null
+                 releaseUrl = r.optString("html_url").ifEmpty { RELEASES }
+                 noReleases = false
+                 checkedAt = System.currentTimeMillis()
+@@ -155,7 +160,7 @@ class Updates(private val core: Core) {
+         stage = "downloading"; progress = 0f; installError = ""; core.changed()
+         val sha = MessageDigest.getInstance("SHA-256")
+         var got = 0L
+-        http.newCall(Request.Builder().url(d.url).header("User-Agent", "TwinDesk/$current").build()).execute().use { res ->
++        http.newCall(Request.Builder().url(d.url).header("User-Agent", "TwinDesk/${BuildConfig.VERSION_NAME}").build()).execute().use { res ->
+             if (!res.isSuccessful) throw Exception(tr("The download failed ({code})", "code" to res.code))
+             val total = res.body.contentLength().takeIf { it > 0 } ?: d.size
+             var said = 0L
+@@ -221,7 +226,7 @@ class Updates(private val core: Core) {
+     }
+
+     companion object {
+-        private const val REPO = "InukaAsith/TwinDesk"
++        private const val REPO = "xjfyt/TwinDesk"
+         private const val API = "https://api.github.com/repos/$REPO/releases/latest"
+         const val RELEASES = "https://github.com/$REPO/releases"
+         private const val FIRST_DELAY = 15_000L
+@@ -249,15 +254,17 @@ class Updates(private val core: Core) {
+             return x.pre.compareTo(y.pre)
+         }
+
+-        // TwinDesk-2.0.0-full.apk for the full build; the other .apk (TwinDesk-2.0.0.apk) for the standard one.
++        // Install only the full APK from this fork, with a GitHub SHA-256 digest.
+         private fun pickApk(assets: org.json.JSONArray?, full: Boolean): Apk? {
+             if (assets == null) return null
+             for (i in 0 until assets.length()) {
+                 val a = assets.optJSONObject(i) ?: continue
+                 val name = a.optString("name")
+                 val url = a.optString("browser_download_url")
+-                if (!name.endsWith(".apk", true) || url.isEmpty()) continue
+-                if (name.contains("full", true) == full) return Apk(name, url, a.optLong("size"), a.optString("digest"))
++                if (!full || !Regex("""TwinDesk-[0-9]+\.[0-9]+\.[0-9]+-Android-full\.apk""").matches(name)) continue
++                if (!url.startsWith("$RELEASES/download/") || !url.endsWith("/$name")) continue
++                val digest = a.optString("digest")
++                if (Regex("sha256:[a-fA-F0-9]{64}").matches(digest)) return Apk(name, url, a.optLong("size"), digest)
+             }
+             return null
+         }

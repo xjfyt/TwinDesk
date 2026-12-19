@@ -1,0 +1,95 @@
+diff --git a/android/app/src/main/assets/i18n/zh-CN.json b/android/app/src/main/assets/i18n/zh-CN.json
+index 6f3dc2bd..314d1ebc 100644
+--- a/android/app/src/main/assets/i18n/zh-CN.json
++++ b/android/app/src/main/assets/i18n/zh-CN.json
+@@ -1,4 +1,6 @@
+ {
++  "Invited · Tap Switch to leave your current computer": "已邀请 · 点按切换会断开当前电脑",
++  "Finish transfers and release control before switching computers.": "请先完成文件传输并释放键鼠控制，再切换电脑。",
+   "Use mouse": "立即接管",
+   "Enable edge": "启用触边",
+   "Disable edge": "关闭触边",
+diff --git a/android/app/src/main/java/com/twindesk/android/Core.kt b/android/app/src/main/java/com/twindesk/android/Core.kt
+index 8101a44c..60e3a5ca 100644
+--- a/android/app/src/main/java/com/twindesk/android/Core.kt
++++ b/android/app/src/main/java/com/twindesk/android/Core.kt
+@@ -365,6 +365,7 @@ class Core private constructor(val ctx: Context) : Link.Events {
+     // WiredReceiver): take the session through the cable, also from a Wi-Fi session with it. Not
+     // paired with it yet: pair through the cable (no Wi-Fi needed), then the session follows.
+     fun connectWired(id: String, port: Int, nonce: String, name: String) {
++        if ((link.connected || link.state == "connecting") && (link.host?.id != id || switchBusy())) return
+         if (link.host?.id == id && link.wired && link.state in setOf("connected", "connecting")) return
+         if (peer.connected) { Log.i("TwinDesk", "USB: ${name.ifEmpty { id }} found, but another phone is connected"); return }
+         val h = store.hosts().find { it.id == id }
+@@ -425,12 +426,26 @@ class Core private constructor(val ctx: Context) : Link.Events {
+     }
+
+     // Another paired computer, while connected: this one is let go (bye), then that one.
++    // Recheck the saved pairing on tap. Never move an active transfer or input grant.
++    private fun switchBusy() = files.moving || remote.active || pointer.visible || link.pair != null || peer.connected
++
+     fun switchTo(h: Host) {
++        val target = store.hosts().find { it.id == h.id && it.fp == h.fp } ?: return
++        if (host == null || host?.id == target.id) return
++        if (switchBusy()) {
++            android.widget.Toast.makeText(ctx, tr("Finish transfers and release control before switching computers."), android.widget.Toast.LENGTH_LONG).show()
++            return
++        }
++        discovery.clearInvite(target.id)
+         disconnect()
+-        connect(h)
++        connect(target)
+     }
+
+     fun pair(f: Found) {
++        if (link.connected && switchBusy()) {
++            android.widget.Toast.makeText(ctx, tr("Finish transfers and release control before switching computers."), android.widget.Toast.LENGTH_LONG).show()
++            return
++        }
+         if (f.address.isBlank() || (!f.address.startsWith("blp:") && !f.address.startsWith("ble:") && f.port !in 1..65535)) return
+         invite = null
+         discovery.clearInvite(f.id)
+@@ -481,10 +496,12 @@ class Core private constructor(val ctx: Context) : Link.Events {
+     private fun onInvite(f: Found) {
+         val h = store.hosts().find { it.id == f.id }
+         if (h != null) {
++            // Discovery retains the invitation on the Switch row. A second computer
++            // must not take a connected tablet back on a repeated network invitation.
++            if (link.connected || link.state == "connecting" || link.pair != null) return
+             // A phone holds the session (one at a time): the computer waits; Connect here takes it back.
+             if (peer.connected) { Log.i("TwinDesk", "invite from ${f.name}: a phone holds the session"); return }
+             Log.i("TwinDesk", "invite from ${f.name}: connecting")
+-            if (link.host?.id == h.id && (link.state == "connected" || link.state == "connecting")) return
+             if (!f.address.startsWith("ble:") && !f.address.startsWith("blp:")) {
+                 h.address = f.address
+                 h.port = f.port
+diff --git a/android/app/src/main/java/com/twindesk/android/MainActivity.kt b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+index f159cffc..5d893eff 100644
+--- a/android/app/src/main/java/com/twindesk/android/MainActivity.kt
++++ b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+@@ -693,8 +693,9 @@ private fun OverviewPage(core: Core, v: Int, connection: Boolean) {
+         if (others.isNotEmpty()) MacCard(tr("Switch to")) {
+             others.forEachIndexed { i, h ->
+                 val near = core.isNear(h.id)
+-                MacRow(h.name, if (near && !core.discovery.found.containsKey(h.id)) tr("Paired · Nearby over Bluetooth") else if (near) tr("Paired · Nearby") else tr("Paired · Not nearby"), i == 0) {
+-                    Secondary(if (near) tr("Take over") else tr("Switch")) { core.switchTo(h) }
++                val requested = core.discovery.found[h.id]?.invited == true
++                MacRow(h.name, if (requested) tr("Invited · Tap Switch to leave your current computer") else if (near && !core.discovery.found.containsKey(h.id)) tr("Paired · Nearby over Bluetooth") else if (near) tr("Paired · Nearby") else tr("Paired · Not nearby"), i == 0) {
++                    Secondary(if (near && !requested) tr("Take over") else tr("Switch")) { core.switchTo(h) }
+                 }
+             }
+         }
+diff --git a/android/app/src/main/java/com/twindesk/android/Pointer.kt b/android/app/src/main/java/com/twindesk/android/Pointer.kt
+index 9e98ee7a..a999ba8e 100644
+--- a/android/app/src/main/java/com/twindesk/android/Pointer.kt
++++ b/android/app/src/main/java/com/twindesk/android/Pointer.kt
+@@ -25,7 +25,8 @@ import org.json.JSONObject
+
+ class Pointer(core: Core) : Feature(core) {
+     private val main = Handler(Looper.getMainLooper())
+-    private var view: View? = null
++    @Volatile private var view: View? = null
++    val visible get() = view != null
+     private var lp: WindowManager.LayoutParams? = null
+     private var host: Context? = null // whose window the view is in: the service, or the app
+     private var wm: WindowManager? = null

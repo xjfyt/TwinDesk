@@ -1,0 +1,452 @@
+diff --git a/android/app/src/main/assets/i18n/zh-CN.json b/android/app/src/main/assets/i18n/zh-CN.json
+index 9ab6013..2eebf78 100644
+--- a/android/app/src/main/assets/i18n/zh-CN.json
++++ b/android/app/src/main/assets/i18n/zh-CN.json
+@@ -1,4 +1,12 @@
+ {
++  "Use mouse": "立即接管",
++  "Enable edge": "启用触边",
++  "Disable edge": "关闭触边",
++  "Return to tablet": "返回平板",
++  "Controlling {name} · Esc to return": "正在控制 {name} · 按 Esc 返回",
++  "Move to the middle of this edge {arrow}": "将鼠标移到此侧边缘中部 {arrow}",
++  "External mouse and keyboard": "外接键鼠",
++  "External mouse only": "仅外接鼠标",
+   " (optional)": "（可选）",
+   " and {count} more": " 等另外 {count} 个",
+   " · It connected to this phone": " · 对方连接到了这台手机",
+diff --git a/android/app/src/main/assets/web/remote.css b/android/app/src/main/assets/web/remote.css
+index 4ad8ead..1d31ffe 100644
+--- a/android/app/src/main/assets/web/remote.css
++++ b/android/app/src/main/assets/web/remote.css
+@@ -21,6 +21,12 @@ body:not(.pad):not(.air) .kbd-only, body:not(.pad) .pad-only, body:not(.gamepad)
+
+ /* ---- touchpad ---- */
+ #pad-view { position: fixed; top: calc(48px + var(--st)); left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px calc(12px + var(--sr)) calc(14px + var(--sb)) calc(12px + var(--sl)); box-sizing: border-box; }
++#physicalMouse:not([hidden]) { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px; }
++#physicalMouse button { height: 40px; padding: 0 12px; }
++#physical-hint { flex: 1 1 120px; font-size: 13px; color: var(--muted); }
++#physical-now, #physical-stop { background: var(--accent); border-color: var(--accent); }
++#physicalMouse.captured { position: absolute; inset: 0; z-index: 4; background: var(--bg); flex-direction: column; justify-content: center; gap: 22px; }
++#physicalMouse.captured #physical-hint { flex: none; font-size: 17px; color: var(--text); padding: 0 16px; text-align: center; }
+ #keys { flex: none; display: flex; gap: 6px; overflow-x: auto; touch-action: pan-x; scrollbar-width: none; }
+ #keys::-webkit-scrollbar { display: none; }
+ #keys button { flex: none; min-width: 46px; height: 40px; padding: 0 10px; font-size: 14px; }
+diff --git a/android/app/src/main/assets/web/remote.html b/android/app/src/main/assets/web/remote.html
+index fdd95d2..0369243 100644
+--- a/android/app/src/main/assets/web/remote.html
++++ b/android/app/src/main/assets/web/remote.html
+@@ -21,6 +21,12 @@
+
+   <!-- Touchpad and keyboard -->
+   <section id="pad-view" class="pad-only">
++    <div id="physicalMouse" hidden>
++      <span id="physical-hint" role="status"></span>
++      <button id="physical-now" data-i18n>Use mouse</button>
++      <button id="physical-edge" data-i18n>Enable edge</button>
++      <button id="physical-stop" hidden data-i18n>Return to tablet</button>
++    </div>
+     <div id="keys" dir="ltr"></div>
+     <div id="pad"><span><span data-i18n>Slide to move · tap to click · hold to right click</span><br><span data-i18n>two fingers to scroll · two-finger tap to right click</span></span></div>
+     <div id="clicks" dir="ltr">
+diff --git a/android/app/src/main/assets/web/remote.js b/android/app/src/main/assets/web/remote.js
+index 7a86d21..86a1f11 100644
+--- a/android/app/src/main/assets/web/remote.js
++++ b/android/app/src/main/assets/web/remote.js
+@@ -135,7 +135,28 @@
+   $('map-done').onclick = () => { $('map').hidden = true; };
+   $('map-reset').onclick = () => TD.event('padReset');
+
++  // Only the Android foreground activity can grant this page a native capture.
++  $('physical-now').onclick = () => { releaseAll(); TD.event('physicalMouse'); };
++  $('physical-edge').onclick = () => TD.event('physicalEdge');
++  $('physical-stop').onclick = () => TD.event('physicalStop');
++  function physicalMouse(m) {
++    const panel = $('physicalMouse');
++    panel.hidden = !m.available;
++    panel.classList.toggle('captured', m.on);
++    $('physical-stop').hidden = !m.on;
++    $('physical-now').hidden = $('physical-edge').hidden = m.on;
++    $('physical-edge').classList.toggle('on', !!m.edge);
++    $('physical-edge').textContent = m.edge ? t('Disable edge') : t('Enable edge');
++    const arrow = { left: '←', right: '→', top: '↑', bottom: '↓' }[m.edge];
++    if (m.on) releaseAll();
++    $('physical-hint').textContent = m.on
++      ? t('Controlling {name} · Esc to return', { name: opts.name })
++      : arrow ? t('Move to the middle of this edge {arrow}', { arrow })
++      : m.keyboard ? t('External mouse and keyboard') : t('External mouse only');
++  }
++
+   window.tdRecv = (m) => {
++    if (m.t === 'physicalMouse') { physicalMouse(m); return; }
+     if (m.t === 'opts') {
+       if ((m.bt === true) !== (opts.bt === true)) releaseAll(); // what's held goes the old way
+       opts = { ...opts, ...m };
+diff --git a/android/app/src/main/java/com/twindesk/android/Core.kt b/android/app/src/main/java/com/twindesk/android/Core.kt
+index d0e1180..8101a44 100644
+--- a/android/app/src/main/java/com/twindesk/android/Core.kt
++++ b/android/app/src/main/java/com/twindesk/android/Core.kt
+@@ -536,6 +536,10 @@ class Core private constructor(val ctx: Context) : Link.Events {
+             return
+         }
+         main.post {
++            if (t == Proto.T.REMOTE_STATE) {
++                if (link.accepts(route)) runCatching { remote.state(m, route) }.onFailure { Log.e("TwinDesk", "remote state", it) }
++                return@post
++            }
+             if (t == "rtc.offer") {
+                 screen.onOffer(m, route)
+                 return@post
+diff --git a/android/app/src/main/java/com/twindesk/android/PhysicalRemote.kt b/android/app/src/main/java/com/twindesk/android/PhysicalRemote.kt
+new file mode 100644
+index 0000000..8dcfe0e
+--- /dev/null
++++ b/android/app/src/main/java/com/twindesk/android/PhysicalRemote.kt
+@@ -0,0 +1,238 @@
++// TwinDesk — GPL-3.0, see LICENSE.
++package com.twindesk.android
++
++import android.view.InputDevice
++import android.view.KeyEvent
++import android.view.MotionEvent
++import org.json.JSONObject
++
++// Only the foreground touchpad can ask Android for pointer capture. Never bind
++// a previous grant to a replacement connection, even if its peer is the same.
++internal class PhysicalRemote(private val core: Core, private val host: WebHost) {
++    private val view get() = host.view
++    private var route: Link.TrustedRoute? = null
++    private var keyboard = false
++    private var edge: String? = null
++    private var requested = false
++    private var captured = false
++    private var buttons = 0
++    private var dx = 0.0
++    private var dy = 0.0
++    private var queued = false
++    private var speed = 1.0
++    private var wheel = 40.0
++    private val moves = Runnable { flush() }
++    private val timeout = Runnable { if (requested && !captured) stop() }
++
++    init {
++        view.setOnCapturedPointerListener { _, event ->
++            if (requested && !captured && view.hasPointerCapture()) captureChanged(true)
++            if (captured && valid()) pointer(event) else stop()
++            true
++        }
++    }
++
++    private fun valid() = view.hasWindowFocus() && core.link.accepts(route)
++    private fun show() {
++        host.post(msg("physicalMouse", "available" to (route != null),
++            "edge" to edge, "on" to captured, "keyboard" to keyboard))
++    }
++
++    fun policy(m: JSONObject, source: Link.TrustedRoute?) {
++        if (m.opt("allowed") != true || m.opt("physical") != true || !core.link.accepts(source)) {
++            stop(false)
++            return
++        }
++        if (!core.link.accepts(route)) stop(false)
++        route = source
++        keyboard = m.opt("keyboard") == true
++        show()
++    }
++
++    fun start(atEdge: Boolean) {
++        if (requested || !valid()) return
++        host.keyboard(false)
++        if (atEdge) {
++            edge = if (edge == null) core.kvm.macSide else null
++            show()
++        } else capture()
++    }
++
++    fun hover(e: MotionEvent): Boolean {
++        val side = edge ?: return false
++        if (e.actionMasked != MotionEvent.ACTION_HOVER_MOVE || e.buttonState != 0 ||
++            !e.isFromSource(InputDevice.SOURCE_MOUSE) || !valid()) return false
++        // Ignore corners and leave the top bar controls reachable.
++        val x = e.x / view.width.coerceAtLeast(1)
++        val y = e.y / view.height.coerceAtLeast(1)
++        val hit = when (side) {
++            "left" -> e.x <= 2 && y in 0.2f..0.8f
++            "right" -> e.x >= view.width - 3 && y in 0.2f..0.8f
++            "top" -> e.y <= 2 && x in 0.2f..0.8f
++            "bottom" -> e.y >= view.height - 3 && x in 0.2f..0.8f
++            else -> false
++        }
++        if (hit) capture()
++        return hit
++    }
++
++    private fun capture() {
++        if (requested || !valid() || !view.requestFocus()) return
++        speed = core.remote.speed.toDouble()
++        wheel = if (core.remote.flipScroll) -40.0 else 40.0
++        requested = true
++        edge = null
++        view.requestPointerCapture()
++        view.postDelayed(timeout, 1000)
++    }
++
++    fun captureChanged(on: Boolean) {
++        if (!on) {
++            if (requested) stop()
++        } else if (requested && valid()) {
++            view.removeCallbacks(timeout)
++            captured = true
++            show()
++        } else view.releasePointerCapture()
++    }
++
++    fun lostFocus() {
++        if (requested || edge != null) stop()
++    }
++
++    fun stop(notify: Boolean = true) {
++        val target = route
++        route = null
++        val wasActive = requested
++        requested = false
++        captured = false
++        keyboard = false
++        edge = null
++        view.removeCallbacks(timeout)
++        view.removeCallbacks(moves)
++        queued = false
++        dx = 0.0
++        dy = 0.0
++        buttons = 0
++        if (wasActive || view.hasPointerCapture()) view.releasePointerCapture()
++        if (notify && target != null && core.link.sendFor(target, msg(Proto.T.REMOTE_RELEASE))) {
++            // The activity is still open. A fresh desktop grant is required.
++            core.link.sendFor(target, msg(Proto.T.REMOTE_HELLO))
++        }
++        if (target != null) show()
++    }
++
++    private fun send(m: JSONObject): Boolean {
++        if (valid() && core.link.sendFor(route, m)) return true
++        stop()
++        return false
++    }
++
++    private fun flush() {
++        if (!queued) return
++        queued = false
++        view.removeCallbacks(moves)
++        if (dx != 0.0 || dy != 0.0) send(msg("remote.mm", "dx" to dx, "dy" to dy, "smooth" to false))
++        dx = 0.0
++        dy = 0.0
++    }
++
++    private fun pointer(e: MotionEvent) {
++        if (e.actionMasked == MotionEvent.ACTION_CANCEL) return stop()
++        if (e.actionMasked == MotionEvent.ACTION_MOVE) {
++            // Captured mice report relative X/Y. For other sources use
++            // only explicit relative axes, never absolute screen positions.
++            val relative = e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
++            val ax = if (relative) MotionEvent.AXIS_X else MotionEvent.AXIS_RELATIVE_X
++            val ay = if (relative) MotionEvent.AXIS_Y else MotionEvent.AXIS_RELATIVE_Y
++            var x = e.getAxisValue(ax).toDouble()
++            var y = e.getAxisValue(ay).toDouble()
++            for (i in 0 until e.historySize) {
++                x += e.getHistoricalAxisValue(ax, i)
++                y += e.getHistoricalAxisValue(ay, i)
++            }
++            dx = (dx + x * speed).coerceIn(-4000.0, 4000.0)
++            dy = (dy + y * speed).coerceIn(-4000.0, 4000.0)
++            if (!queued) {
++                queued = true
++                view.postDelayed(moves, 4)
++            }
++        }
++        // Android may send DOWN and BUTTON_PRESS for one physical press.
++        val next = e.buttonState and 7
++        if (buttons != next || e.actionMasked == MotionEvent.ACTION_SCROLL) flush()
++        for (b in 0..2) {
++            val mask = 1 shl b
++            if (((next xor buttons) and mask) != 0) {
++                val t = if ((next and mask) != 0) "remote.md" else "remote.mu"
++                if (!send(msg(t, "b" to b))) return
++            }
++        }
++        buttons = next
++        if (e.actionMasked == MotionEvent.ACTION_SCROLL) {
++            send(msg("remote.wh", "dx" to -wheel * e.getAxisValue(MotionEvent.AXIS_HSCROLL),
++                "dy" to wheel * e.getAxisValue(MotionEvent.AXIS_VSCROLL)))
++        }
++    }
++
++    fun key(e: KeyEvent): Boolean {
++        if (!requested && edge == null) return false
++        if (e.keyCode == KeyEvent.KEYCODE_ESCAPE || e.keyCode == KeyEvent.KEYCODE_BACK) {
++            if (e.action == KeyEvent.ACTION_DOWN) stop()
++            return true
++        }
++        if (!captured || !e.isFromSource(InputDevice.SOURCE_KEYBOARD)) return false
++        if (e.keyCode in KeyEvent.KEYCODE_VOLUME_UP..KeyEvent.KEYCODE_VOLUME_DOWN) return false
++        if (!keyboard || e.repeatCount != 0) return true
++        val code = keyCode(e.keyCode) ?: return true
++        val t = when (e.action) {
++            KeyEvent.ACTION_DOWN -> "remote.kd"
++            KeyEvent.ACTION_UP -> "remote.ku"
++            else -> return true
++        }
++        flush()
++        send(msg(t, "code" to code))
++        return true
++    }
++
++    // Physical US positions, matching the touchpad's KeyboardEvent.code.
++    private fun keyCode(key: Int): String? = when (key) {
++        in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> "Key" + ('A' + (key - KeyEvent.KEYCODE_A))
++        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> "Digit" + (key - KeyEvent.KEYCODE_0)
++        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> "F" + (1 + key - KeyEvent.KEYCODE_F1)
++        KeyEvent.KEYCODE_CTRL_LEFT -> "ControlLeft"
++        KeyEvent.KEYCODE_CTRL_RIGHT -> "ControlRight"
++        KeyEvent.KEYCODE_SHIFT_LEFT -> "ShiftLeft"
++        KeyEvent.KEYCODE_SHIFT_RIGHT -> "ShiftRight"
++        KeyEvent.KEYCODE_ALT_LEFT -> "AltLeft"
++        KeyEvent.KEYCODE_ALT_RIGHT -> "AltRight"
++        KeyEvent.KEYCODE_META_LEFT -> "MetaLeft"
++        KeyEvent.KEYCODE_META_RIGHT -> "MetaRight"
++        KeyEvent.KEYCODE_DPAD_UP -> "ArrowUp"
++        KeyEvent.KEYCODE_DPAD_DOWN -> "ArrowDown"
++        KeyEvent.KEYCODE_DPAD_LEFT -> "ArrowLeft"
++        KeyEvent.KEYCODE_DPAD_RIGHT -> "ArrowRight"
++        KeyEvent.KEYCODE_TAB -> "Tab"
++        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "Enter"
++        KeyEvent.KEYCODE_SPACE -> "Space"
++        KeyEvent.KEYCODE_DEL -> "Backspace"
++        KeyEvent.KEYCODE_FORWARD_DEL -> "Delete"
++        KeyEvent.KEYCODE_INSERT -> "Insert"
++        KeyEvent.KEYCODE_MOVE_HOME -> "Home"
++        KeyEvent.KEYCODE_MOVE_END -> "End"
++        KeyEvent.KEYCODE_PAGE_UP -> "PageUp"
++        KeyEvent.KEYCODE_PAGE_DOWN -> "PageDown"
++        KeyEvent.KEYCODE_MINUS -> "Minus"
++        KeyEvent.KEYCODE_EQUALS -> "Equal"
++        KeyEvent.KEYCODE_LEFT_BRACKET -> "BracketLeft"
++        KeyEvent.KEYCODE_RIGHT_BRACKET -> "BracketRight"
++        KeyEvent.KEYCODE_BACKSLASH -> "Backslash"
++        KeyEvent.KEYCODE_SEMICOLON -> "Semicolon"
++        KeyEvent.KEYCODE_APOSTROPHE -> "Quote"
++        KeyEvent.KEYCODE_GRAVE -> "Backquote"
++        KeyEvent.KEYCODE_COMMA -> "Comma"
++        KeyEvent.KEYCODE_PERIOD -> "Period"
++        KeyEvent.KEYCODE_SLASH -> "Slash"
++        else -> null
++    }
++}
+diff --git a/android/app/src/main/java/com/twindesk/android/Remote.kt b/android/app/src/main/java/com/twindesk/android/Remote.kt
+index 593f404..81a1ea2 100644
+--- a/android/app/src/main/java/com/twindesk/android/Remote.kt
++++ b/android/app/src/main/java/com/twindesk/android/Remote.kt
+@@ -89,7 +89,11 @@ class Remote(core: Core) : Feature(core) {
+
+     private fun hello() { if (core.link.connected) core.send(msg(Proto.T.REMOTE_HELLO)) }
+
+-    fun attach(h: WebHost, mode: String) {
++    private var physical: PhysicalRemote? = null
++
++    internal fun attach(h: WebHost, mode: String, mouse: PhysicalRemote?) {
++        physical?.stop(false)
++        physical = mouse
+         host = h
+         this.mode = mode
+         active = true
+@@ -101,6 +105,8 @@ class Remote(core: Core) : Feature(core) {
+
+     fun detach(h: WebHost) {
+         if (host !== h) return
++        physical?.stop(false)
++        physical = null
+         host = null
+         active = false
+         if (core.link.connected) core.send(msg(Proto.T.REMOTE_RELEASE))
+@@ -114,17 +120,17 @@ class Remote(core: Core) : Feature(core) {
+     }
+
+     override fun onClosed() {
++        physical?.stop(false)
+         allowed = null
+         host?.post(opts())
+     }
+
+-    override fun onMessage(t: String, m: JSONObject): Boolean {
+-        if (t != Proto.T.REMOTE_STATE) return false
++    internal fun state(m: JSONObject, route: Link.TrustedRoute?) {
++        physical?.policy(m, route)
+         allowed = m.optBoolean("allowed", false)
+         why = m.optString("why")
+         host?.post(m)
+         core.changed()
+-        return true
+     }
+
+     companion object {
+@@ -171,6 +177,7 @@ class Remote(core: Core) : Feature(core) {
+
+ // Full screen: the touchpad and keyboard (any way up), the gamepad (held sideways), or voice typing.
+ class RemoteActivity : ComponentActivity() {
++    private var physical: PhysicalRemote? = null
+     private var host: WebHost? = null
+     private var mode = "pad"
+
+@@ -192,6 +199,9 @@ class RemoteActivity : ComponentActivity() {
+         val h = WebHost(this, "remote.html", Core.get(this)) { ev, _ ->
+             when (ev) {
+                 "close" -> finish()
++                "physicalMouse" -> physical?.start(false)
++                "physicalEdge" -> physical?.start(true)
++                "physicalStop" -> physical?.stop()
+                 // The touchpad's Rotate: sideways and back (the gamepad is always sideways).
+                 "rotate" -> requestedOrientation =
+                     if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+@@ -202,6 +212,7 @@ class RemoteActivity : ComponentActivity() {
+             }
+         }
+         host = h
++        if (mode == "pad") physical = PhysicalRemote(Core.get(this), h)
+         if (mode == "voice") {
+             val frame = android.widget.FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.rgb(11, 11, 13)) }
+             frame.addView(h.view, android.widget.FrameLayout.LayoutParams(-1, -1))
+@@ -214,8 +225,26 @@ class RemoteActivity : ComponentActivity() {
+         } else setContentView(h.view)
+     }
+
++    override fun dispatchGenericMotionEvent(e: android.view.MotionEvent): Boolean =
++        physical?.hover(e) == true || super.dispatchGenericMotionEvent(e)
++
++    override fun onPointerCaptureChanged(hasCapture: Boolean) {
++        physical?.captureChanged(hasCapture)
++    }
++
++    override fun onWindowFocusChanged(hasFocus: Boolean) {
++        super.onWindowFocusChanged(hasFocus)
++        if (!hasFocus) physical?.lostFocus()
++    }
++
++    override fun onPause() {
++        physical?.lostFocus()
++        super.onPause()
++    }
++
+     // The presentation remote: the volume keys go back (up) and forward (down) a slide, as on a clicker.
+     override fun dispatchKeyEvent(e: android.view.KeyEvent): Boolean {
++        if (physical?.key(e) == true) return true
+         val dir = when (e.keyCode) { android.view.KeyEvent.KEYCODE_VOLUME_UP -> 1; android.view.KeyEvent.KEYCODE_VOLUME_DOWN -> -1; else -> 0 }
+         if (mode != "present" || dir == 0) return super.dispatchKeyEvent(e)
+         if (e.action == android.view.KeyEvent.ACTION_DOWN && e.repeatCount == 0) host?.post(JSONObject().put("t", "volkey").put("dir", dir))
+@@ -224,7 +253,7 @@ class RemoteActivity : ComponentActivity() {
+
+     override fun onStart() {
+         super.onStart()
+-        host?.let { Core.get(this).remote.attach(it, mode) }
++        host?.let { Core.get(this).remote.attach(it, mode, physical) }
+     }
+
+     override fun onStop() {
