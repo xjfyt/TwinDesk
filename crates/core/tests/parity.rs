@@ -115,6 +115,24 @@ fn cancelled_or_unverified_transfer_leaves_no_files_and_never_overwrites() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     fs::write(&target, "existing").unwrap();
     assert!(partial().receive(end(valid)).is_err());
+    let outside = dir.path().join("other");
+    fs::create_dir(&outside).unwrap();
+    assert!(
+        partial()
+            .receive_resolving(end(valid), || Ok(Some(outside.join("other-file"))))
+            .is_err()
+    );
+    assert!(fs::read_dir(outside).unwrap().next().is_none());
+    let mut attempts = 0;
+    assert!(
+        partial()
+            .receive_resolving(end(valid), || {
+                attempts += 1;
+                Ok(Some(target.clone()))
+            })
+            .is_err()
+    );
+    assert_eq!(attempts, 4);
     assert_eq!(fs::read_to_string(target).unwrap(), "existing");
 }
 

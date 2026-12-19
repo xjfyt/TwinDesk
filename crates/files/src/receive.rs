@@ -908,6 +908,7 @@ impl Queue {
         };
         let Writing { target, sink, .. } = writing;
         let mut bytes = 0;
+        let mut renamed = None;
         let result = serde_json::from_value::<Frame>(message)
             .ok()
             .and_then(|frame| {
@@ -918,7 +919,13 @@ impl Queue {
                     }
                     Frame::End { .. } => paths::check_parent(&file.root, &target).ok()?,
                 }
-                sink.receive(frame).ok()
+                sink.receive_resolving(frame, || {
+                    let candidate =
+                        paths::available_sibling(&file.root, &target, &file.rel, &self.reserved)?;
+                    renamed = Some(candidate.clone());
+                    Ok(Some(candidate))
+                })
+                .ok()
             });
         let now = Instant::now();
         self.activity = Some(now);
@@ -942,8 +949,12 @@ impl Queue {
             }
             Some(None) => {
                 self.reserved.remove(&target);
+                let target = renamed.unwrap_or(target);
                 output.push(json!({"t":"file.done","id":id,"ok":true}));
-                output.complete(file.rel.to_string_lossy().into_owned(), true, file.size);
+                let saved = target
+                    .strip_prefix(file.root.as_path())
+                    .unwrap_or(&file.rel);
+                output.complete(saved.to_string_lossy().into_owned(), true, file.size);
                 let staged = file
                     .batch
                     .as_ref()
@@ -1285,6 +1296,61 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_sessions_publish_same_name_without_losing_a_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            directory: dir.path().to_owned(),
+            receive: true,
+            send: false,
+            copy: false,
+            paste: false,
+            auto_copy: false,
+            auto_paste: false,
+        };
+        let mut sessions = [Queue::default(), Queue::default(), Queue::default()];
+        let mut output = Output::new(flume::bounded(64).0);
+        for q in &mut sessions {
+            q.offer(
+                &json!({"t":"file.offer", "id":"one", "batch":"batch",
+                    "name":"note.txt", "size":3, "drop":"send", "count":1}),
+                &settings,
+                &mut paste::Clipboard::default(),
+                &mut output,
+            );
+            q.data(
+                json!({"t":"file.chunk","id":"one","seq":0,"data":"YWJj"}),
+                &mut output,
+            );
+            assert_eq!(q.reserved.len(), 1);
+        }
+        std::fs::write(dir.path().join("note.txt"), "local").unwrap();
+        for (index, q) in sessions.iter_mut().enumerate() {
+            q.data(
+                json!({"t":"file.end","id":"one",
+                "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}),
+                &mut output,
+            );
+            assert!(
+                matches!(output.completed.pop_front(), Some(Event::Completed { name, received: true, bytes: 3 }) if name == format!("note {}.txt", index + 2))
+            );
+            let Some(Event::Done(path, _)) = output.completed.pop_front() else {
+                panic!("missing receipt")
+            };
+            assert_eq!(
+                path.file_name().unwrap().to_str().unwrap(),
+                format!("note {}.txt", index + 2)
+            );
+            assert_eq!(std::fs::read(path).unwrap(), b"abc");
+            assert!(q.reserved.is_empty());
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("note.txt")).unwrap(),
+            b"local"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+    }
 
     #[test]
     fn stalled_receive_resumes_from_verified_bytes_only_after_a_new_offer() {

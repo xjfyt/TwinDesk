@@ -254,7 +254,17 @@ impl Incoming {
     }
 
     /// Some = awaiting another frame; None = verified and published.
-    pub fn receive(mut self, frame: Frame) -> io::Result<Option<Self>> {
+    pub fn receive(self, frame: Frame) -> io::Result<Option<Self>> {
+        self.receive_resolving(frame, || Ok(None))
+    }
+
+    /// Another session may publish the same name while this file is in flight.
+    /// Keep the verified temp file and only accept a sibling from local policy.
+    pub fn receive_resolving(
+        mut self,
+        frame: Frame,
+        mut next_name: impl FnMut() -> io::Result<Option<PathBuf>>,
+    ) -> io::Result<Option<Self>> {
         match frame {
             Frame::Chunk { id, seq, data } => {
                 if id != self.id || seq != self.seq || data.len() > CHUNK.div_ceil(3) * 4 {
@@ -280,10 +290,24 @@ impl Incoming {
                     return Err(invalid("file verification failed"));
                 }
                 self.file.as_file().sync_all()?;
-                self.file
-                    .persist_noclobber(self.target)
-                    .map_err(|e| e.error)?;
-                Ok(None)
+                let mut retries = 0;
+                loop {
+                    let Err(e) = self.file.persist_noclobber(&self.target) else {
+                        return Ok(None);
+                    };
+                    if e.error.kind() != io::ErrorKind::AlreadyExists || retries >= 4 {
+                        return Err(e.error);
+                    }
+                    let Some(next) = next_name()? else {
+                        return Err(e.error);
+                    };
+                    if next.parent() != self.target.parent() || next.file_name().is_none() {
+                        return Err(invalid("destination directory changed"));
+                    }
+                    self.file = e.file;
+                    self.target = next;
+                    retries += 1;
+                }
             }
         }
     }

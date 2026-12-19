@@ -317,6 +317,20 @@ impl Tree {
     }
 }
 
+pub fn available_sibling(
+    root: &Path,
+    target: &Path,
+    original: &Path,
+    reserved: &HashSet<PathBuf>,
+) -> io::Result<PathBuf> {
+    check_parent(root, target)?;
+    let name = original
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("无效的接收文件名"))?;
+    unique(target.parent().unwrap(), name, reserved, false)
+}
+
 fn unique(
     parent: &Path,
     name: &str,
