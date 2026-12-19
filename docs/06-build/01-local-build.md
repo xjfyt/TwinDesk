@@ -3,7 +3,7 @@
 > **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/inno/`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`mobile/verify.py`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-18（TD-076、TD-080 文件模块新增直接依赖并核对锁文件。TD-054 核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
+> **最后验证** — 2026-12-19（TD-123 合并构建脚本和模拟附件校验。TD-076、TD-080 文件模块新增直接依赖并核对锁文件。TD-054 核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
 
 ## 一、环境
 
@@ -110,9 +110,9 @@ sh scripts/package-linux.sh
 
 仅 `xjfyt/TwinDesk` 的 `rust` 分支自动发布。`desktop-beta.py` 用 Python 3.11+ 和 GitHub CLI 分页读取标签和发布记录。工作区使用三段正式版本。推送触发 Beta 时按这一系列选择下一个 Beta 号，已发布正式版后转到下一补丁版本。用 `TWINDESK_BUILD_VERSION` 统一各端窗口、包名和标签。本地默认使用 Cargo 版本。macOS 构建号在 CI 使用工作流运行序号，Windows 正式版安装器和程序资源的第四段为 65535，高于同系列 Beta。
 
-正式发布需明确授权。从 `rust` 分支手动运行 Desktop build，选择 `stable`，或运行 `gh workflow run desktop.yml -R xjfyt/TwinDesk --ref rust -f channel=stable`。确认草稿对应预期提交、版本、六个安装包和校验清单，核对升级说明后再发布并标为最新正式版。
+正式发布需明确授权。从 `rust` 分支手动运行 Desktop build，选择 `stable`，或运行 `gh workflow run desktop.yml -R xjfyt/TwinDesk --ref rust -f channel=stable`。确认草稿对应预期提交和版本，核对六份桌面包、APK、IPA、移动源码与统一校验清单后再公开并标为最新正式版。
 
-六个任务全部成功后，发布任务检查 EXE 文件头、ZIP 完整性、包内 Mach-O 和 ELF 架构及 Linux 可执行权限，生成 `SHA256SUMS.txt`。六个包和校验清单全部上传草稿后，Beta 通道才公开一条 [TwinDesk Beta 预发布](https://github.com/xjfyt/TwinDesk/releases)，标签指向构建提交。根据发布说明中的完整构建链接识别 `github.run_id`：已发布则跳过，同一轮同一提交的草稿可重新上传。若只重跑失败任务而旧版本已被其他轮次使用，请检查草稿并重跑全部任务以重新分配版本。安装、启动和双机交互仍需单独验收。
+六个桌面目标与移动构建全部成功后，发布任务检查 EXE 文件头、ZIP 完整性、包内 Mach-O 和 ELF 架构及 Linux 可执行权限，生成 `SHA256SUMS.txt`。九份文件和校验清单全部上传草稿后，Beta 通道才公开一条 [TwinDesk Beta 预发布](https://github.com/xjfyt/TwinDesk/releases)，标签指向构建提交。根据发布说明中的完整构建链接识别 `github.run_id`：已发布则跳过，同一轮同一提交的草稿可重新上传。若只重跑失败任务而旧版本已被其他轮次使用，请检查草稿并重跑全部任务以重新分配版本。安装、启动和双机交互仍需单独验收。
 
 ## 七、维护命令
 
@@ -125,14 +125,14 @@ cargo clippy --locked --workspace -- -D warnings
 cargo test --locked --workspace
 ```
 
-## 八、移动端独立构建（TD-051）
+## 八、移动端构建（TD-051、TD-123）
 
-[Mobile build](../../.github/workflows/mobile.yml) 可在 [Actions](https://github.com/xjfyt/TwinDesk/actions/workflows/mobile.yml) 手动运行。向 `rust` 推送该工作流或 `mobile/**` 变更也会触发。桌面版与移动端各自发布，互不等待。移动端直接检出 [TwinDesk 3.3.5 固定提交](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，沿用原生客户端、应用标识和更新地址。检出后先核对提交与版本。编译任务只读，只有本仓库 `rust` 分支的发布任务获得写权限。
+[Desktop build](../../.github/workflows/desktop.yml) 同时调用[移动端构建](../../.github/workflows/mobile-build.yml)，包括推送移动工作流或 `mobile/**` 变更。若只需独立移动预发布，手动运行 [Mobile build](../../.github/workflows/mobile.yml)。两种入口均检出 [TwinDesk 3.3.5 固定提交](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，沿用原生客户端、应用标识和更新地址。编译任务只读，只有本仓库 `rust` 分支的发布任务获得写权限。
 
-- Android 在 Ubuntu 24.04 使用 JDK 21、Android SDK 37 和上游 Gradle Wrapper。在源码的 `android/` 执行 `./gradlew --no-daemon assembleStandardRelease assembleFullRelease`。依赖解析失败时切换到 Google 托管的 Maven Central 镜像重试一次。工作流用 apksigner 和 aapt 检查两包签名一致、包名、版本及短信读取权限差异。
-- 两种 APK 都使用 `com.twindesk.android`。标准版适合日常测试，完整版另含通知访问、短信与无障碍服务。使用运行器生成的临时调试签名，不能保证覆盖其他轮次或上游安装，卸载前应保留数据。
+- Android 在 Ubuntu 24.04 使用 JDK 21、Android SDK 37 和上游 Gradle Wrapper。在源码的 `android/` 执行 `./gradlew --no-daemon assembleFullRelease`。依赖解析失败时切换到 Google 托管的 Maven Central 镜像重试一次。用 apksigner 和 aapt 检查签名、包名、版本、无障碍输入与通知服务、短信权限声明。
+- Android 仅提供一个完整包 `com.twindesk.android`。使用运行器生成的临时调试签名，可能无法覆盖其他轮次或上游安装，卸载前应保留数据。
 - iOS 在 macOS 26 使用 Xcode、XcodeGen。在上游根目录执行 `BUILD_NUMBER=1 bash ios/build.sh` 即可本地编译，CI 将构建号换成工作流运行序号。保留 Android 工程下的共享网页资源，不能只取 `ios/`。所得 `ios/dist/TwinDesk.ipa` 包含 Broadcast 与 Share 两项扩展，需自行签名后安装。
 
-两端均成功后，[校验脚本](../../mobile/verify.py)检查 ZIP 完整性、必要资源、应用与扩展的版本、构建号、标识及可执行文件，核对配套源码归档中的许可与构建入口，再用 Python 3.11+ 生成四个文件的 SHA-256 清单。发布任务将两份 APK、一份未签名 IPA、上游移动端源码包和 `SHA256SUMS.txt` 上传草稿后公开为 `mobile-v3.3.5-build.<运行序号>`。不要使用桌面 Beta 的清单校验移动端文件。
+两端均成功后，[校验脚本](../../mobile/verify.py)检查 ZIP 完整性、资源、应用与扩展版本、构建号、标识与可执行文件，核对源码许可与构建入口。合并发布的 `SHA256SUMS.txt` 列出九份文件。手动单独发布为 `mobile-v3.3.5-build.<运行序号>`，清单只包含 APK、未签名 IPA 和移动源码。
 
 移动端安装与[手机配对](../04-modules/02-link.md)需要真机另行验证。建议在独立配置进行，不要清除在用的电脑配对。

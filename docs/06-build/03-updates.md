@@ -55,7 +55,7 @@
 
 ## 三、发布匹配与下载边界
 
-[移动端构建](01-local-build.md)使用独立的 `mobile-v` 标签，桌面端检查更新和回退时都会跳过。
+[移动端构建](01-local-build.md)随桌面版发布。桌面更新器只选择当前系统与架构对应的安装包，跳过同页移动附件及独立的 `mobile-v` 标签。
 
 [TD-059](../08-progress/04-iteration-ledger.md) 按页读取 [GitHub Releases 列表](https://api.github.com/repos/xjfyt/TwinDesk/releases?per_page=30)，每页 30 条，最多 4 页。前页只有移动版本时继续查找。若已找到不低于本机版本的正式版，并取得适合当前通道的旧包，可提前停止。首个桌面版本 Beta.1 无需查找旧包。若当前最高版本为 Beta，会继续在页数和大小预算内查找相同版本号的正式版。遇到不足 30 条的页面即结束。页码由本机生成，列表请求不跟随重定向。
 
