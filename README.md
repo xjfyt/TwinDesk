@@ -3,7 +3,7 @@
 > **对应代码** — `crates/desktop/`、`crates/runtime/`、`scripts/build-helper.*`、`scripts/package-windows.ps1`、`scripts/package-linux.sh`、`.github/workflows/mobile.yml`
 >
 > **维护提示** — 派生来源、默认共享行为、平台范围、构建入口或交付状态变化时更新本文
-> **最后验证** — 2026-12-19（0.1.2 桌面与移动端发布包及校验清单已核对，跨机实测待完成）
+> **最后验证** — 2026-12-20（0.1.3 正式版已公开，九份附件已核对 SHA-256，多机实测待完成）
 
 本项目是开源项目 [TwinDesk](https://github.com/InukaAsith/TwinDesk.git) 的 Rust 重写与衍生版本：上游版本 3.3.5，固定提交 `3f1671592f6dd94fff7ad9b9904aca481a447766`，本项目与其派生的上游部分均按 GNU GPL v3 授权，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
@@ -101,7 +101,7 @@ Windows x64 与 ARM64 安装包均内置 Full KVM 组件：
 
 ## 四、下载与安装
 
-[0.1.2 正式版与移动端下载](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.2) · [首次连接](docs/02-getting-started/01-first-connection.md) · [平板协作与 USB](docs/04-modules/02-link.md)
+[0.1.3 正式版与移动端下载](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.3) · [首次连接](docs/02-getting-started/01-first-connection.md) · [平板协作与 USB](docs/04-modules/02-link.md)
 
 [![桌面构建](https://github.com/xjfyt/TwinDesk/actions/workflows/desktop.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk/actions/workflows/desktop.yml)
 
@@ -141,9 +141,9 @@ Windows 新安装默认使用 `%ProgramFiles%\TwinDesk`。程序名、开始菜�
 | Android 10+ | 只需下载 `Android-full.apk` 结尾的完整包。平板键鼠需要手动启用 TwinDesk 无障碍服务，无需授予短信或通知权限。 |
 | iPhone / iPad 16+ | 下载 `iOS-unsigned.ipa` 结尾的包，自行签名后安装。 |
 
-0.1.2 及更早的 Android 包使用临时证书。开发版已改用长期发布证书和递增版本号。首次迁移可能要重新安装和授权，卸载前请备份数据。今后请从本仓库更新。参见[移动端构建说明](docs/06-build/01-local-build.md)。
+0.1.2 及更早的 Android 包使用临时证书。0.1.3 起使用长期发布证书和递增版本号。首次迁移可能要重新安装和授权，卸载前请备份数据。今后请从本仓库更新。参见[移动端构建说明](docs/06-build/01-local-build.md)。
 
-两台电脑和一台 Android 平板可同时在线。先连接两台电脑，打开「连接 → 手机与平板」，选「平板协作」并核对「· Tablet」邀请。按本机设置同步新复制的文字和图片、收发普通文件，点「切换键鼠目标」再点「立即接管」。已配对平板可通过普通 USB 数据线重连，需在电脑安装 adb 并在平板授权 USB 调试。详见[使用步骤及限制](docs/04-modules/02-link.md)。
+两台电脑和一台 Android 平板可同时在线，还可再连接一台仅接收文件的电脑和一台仅传文件的手机。先连接两台电脑，打开「连接 → 手机与平板」，选「平板协作」并核对「· Tablet」邀请。按本机设置同步新复制的文字和图片、收发普通文件，点「控制平板」或在「多设备」启用触边。已配对平板可通过普通 USB 数据线重连，需在电脑安装 adb 并在平板授权 USB 调试。详见[使用步骤及限制](docs/04-modules/02-link.md)。
 
 ## 五、从源码构建与运行
 
