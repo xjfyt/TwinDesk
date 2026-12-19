@@ -415,9 +415,6 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "本机暂时无法接受平板控制，请检查键鼠权限和锁定状态" => {
             "This computer cannot accept tablet input. Check input permissions and locks."
         }
-        "这是仅传文件的连接。要用键鼠，请先关闭此连接，再选择 Android 设备旁的「平板协作」。" => {
-            "This connection is for files only. Close it and choose Tablet sharing beside your Android device to use input."
-        }
         "控制平板前，请在平板上打开「光标」共享。" => {
             "Turn on Cursor sharing on the tablet before taking control."
         }
@@ -452,9 +449,6 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "两台设备的相对位置" => "Relative positions",
         "两台设备方位相同，分开后可设置触边。" => {
             "Choose different sides for the two devices to enable edge switching."
-        }
-        "从主设备快速穿屏可进入平板。从平板退回本机时，请将指针推过进入时的屏幕边缘。" => {
-            "Cross quickly from the primary device to the tablet. To return here, move the pointer past the edge where you entered the tablet."
         }
         "从指定侧的屏幕外缘进入额外设备。屏幕接缝不会触发切换。" => {
             "Cross the outer edge on the selected side. Seams between displays do not trigger a switch."
@@ -671,10 +665,61 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "将取消这台设备的全部文件收发，并清除续传断点。" => {
             "This cancels file transfers with this device and clears its resume data."
         }
-        "同侧分区" => "Split one edge",
-        "启用触边后两台设备共用一条边。需要快速穿屏时，请移到对面。" => {
-            "Enable edge switching to split one edge. Move the extra device opposite the primary one for fast crossing."
+        "平板已连接。另一台手机可通过「仅传文件」同时在线。" => {
+            "Tablet connected. Use Files only to connect a separate phone at the same time."
         }
+        "本设备仅传文件。另一台 Android 平板可单独连接，使用键鼠和剪贴板。" => {
+            "This device shares files only. Connect a separate Android tablet for mouse, keyboard and clipboard sharing."
+        }
+        "拖动设备可调整方位。" => "Drag a device to reposition it.",
+        "拖到空位可移动，拖到另一台设备上可选择交换方位或同侧分区。" => {
+            "Drag to an empty position to move. Drop on another device to swap positions or split the edge."
+        }
+        "拖入文件" => "Drop files here",
+        "拖入文件 · 最多 64 项" => "Drop files · 64 max",
+        "暂不可发" => "Unavailable",
+        "请将两台远端放在同一侧，或分别放在左右、上下两侧。" => {
+            "Place both devices on the same edge or on opposite edges."
+        }
+        "两台设备共用一条边。快速穿屏会将指针移到目标屏幕中央。" => {
+            "Both devices share one edge. Fast crossing places the pointer in the center of the destination screen."
+        }
+        "松开按键，快速推过返回边的中间三分之一，可在主设备和平板间互切。慢推或从其他位置退出可返回本机。" => {
+            "Release all keys and buttons. Push quickly across the middle third of the return edge to switch between the primary device and tablet. Move slowly or cross elsewhere to return here."
+        }
+        "要使用互切和快速穿屏，请先在平板上允许键盘输入。" => {
+            "Allow keyboard input on the tablet to use switching shortcuts and fast crossing."
+        }
+        "剪贴板发送目标" => "Clipboard destinations",
+        "主设备和平板" => "Primary and tablet",
+        "仅主设备" => "Primary only",
+        "仅平板" => "Tablet only",
+        "自动发送到" => "Automatically send to",
+        "文件剪贴板仅支持主设备，请检查「剪贴板发送目标」。" => {
+            "Clipboard files can only go to the primary device. Check Clipboard destinations."
+        }
+        "在「剪贴板发送目标」中选中这台设备。" => {
+            "Select this device in Clipboard destinations."
+        }
+        "正在更新平板设置，请稍后再复制。" => {
+            "Updating tablet settings. Wait until the update finishes before copying."
+        }
+        "已暂停自动发送。接收、手动发送和文件传输不受影响。" => {
+            "Automatic sending is paused. You can still receive, send manually and transfer files."
+        }
+        "自动发送已关闭。请先在「剪贴板」中开启共享本机剪贴板。" => {
+            "Automatic sending is off. Enable local sharing in Clipboard."
+        }
+        "平板发送受限，请检查「多设备连接」和「平板共享范围」。" => {
+            "Sending to the tablet is restricted. Check multiple device connections and tablet sharing permissions."
+        }
+        "平板未连接，复制的内容不会改发给主设备。" => {
+            "Tablet disconnected. Copied content will not be redirected to the primary device."
+        }
+        "按原有权限自动发送，切换目标后请重新复制。文件剪贴板仅支持主设备。" => {
+            "Existing permissions apply. Copy again after switching destinations. Clipboard files are only supported on the primary device."
+        }
+        "同侧分区" => "Split one edge",
         "在「平板共享范围」中允许这个方向。" => {
             "Enable this direction in Tablet sharing."
         }
@@ -2295,9 +2340,6 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         }
         "松开按键，朝本机快速推过远端屏幕边缘的中间三分之一，直达另一台电脑。慢推或从边缘其他位置返回本机。" => {
             "Release all buttons and keys. Push quickly toward this computer across the middle third of the peer’s edge to reach the other peer. Move slowly or cross elsewhere on that edge to return here."
-        }
-        "请将两台远端分别放在本机的左右或上下两侧。" => {
-            "Place the two peers on opposite sides, left and right or above and below."
         }
         "请在「触边切换」中将「按住键跨屏」设为「无」。" => {
             "In Edge switching, set Hold to cross to None."
