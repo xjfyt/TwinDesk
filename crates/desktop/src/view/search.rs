@@ -56,6 +56,9 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Folders, "共享文件夹", "", "目录同步 文件同步 folder sync"),
     (Page::Media, "平板正在播放", "", "安卓 媒体 切歌 播放 暂停 上一首 下一首 android now playing playback track"),
     (Page::Media, "影音共享", "", "屏幕共享 摄像头 系统声音 麦克风 投屏 音频 screen share camera audio microphone mirror"),
+    #[cfg(any(target_os = "macos", windows))]
+    (Page::Notifications, "定时勿扰", "", "quiet hours dnd schedule 夜间 暂停横幅 应用静音"),
+    (Page::Chat, "随手发", "", "Drop 消息 聊天 短消息 文字 文本 链接 chat messages text links"),
     (Page::Activity, "活动", "", "动态 事件 历史记录 时间线 预览与搜索 recent events activity history timeline preview"),
     (Page::Overview, "任务接续", "", "网页 继续 视频链接 browser web handoff resume"),
     (Page::Overview, "网络唤醒", "", "唤醒电脑 wol wake lan"),
@@ -469,6 +472,11 @@ mod tests {
         assert_eq!(matches("主设备 立即接管")[0].section, "当前键鼠目标");
         assert_eq!(matches("共享方向")[0].section, "共享方向");
         assert!(matches("timeline")[0].page() == Page::Activity);
+        assert!(matches("drop messages")[0].page() == Page::Chat);
+        assert_eq!(
+            !matches("quiet hours").is_empty(),
+            cfg!(any(target_os = "macos", windows))
+        );
         assert!(matches("no such setting 76543210").is_empty());
     }
 

@@ -1,9 +1,9 @@
 # 设备概览、快捷操作与通知同步
 
-> **对应代码** — `crates/runtime/src/device.rs`、`crates/runtime/src/device/`、`crates/desktop/src/view/overview.rs`、`crates/desktop/src/view/overview/handoff.rs`、`crates/desktop/src/view/notifications.rs`、`crates/runtime/src/active/presentation.rs`、`crates/desktop/src/view/overview/permissions.rs`
+> **对应代码** — `crates/runtime/src/device.rs`、`crates/runtime/src/device/`、`crates/runtime/src/chat.rs`、`crates/desktop/src/view/chat.rs`、`crates/desktop/src/view/overview.rs`、`crates/desktop/src/view/overview/handoff.rs`、`crates/desktop/src/view/notifications.rs`、`crates/runtime/src/active/presentation.rs`、`crates/desktop/src/view/overview/permissions.rs`
 >
 > **维护提示** — TD-007、TD-015、TD-065、TD-073、TD-083、TD-094，变更桌面握手、授权范围、助手命令、应用过滤或唤醒地址保存方式时同步
-> **最后验证** — 2026-12-19（TD-148 在 macOS 测试通知权限撤回和时间线筛选。Windows 运行 runtime 库测试与设备模块测试，TD-065 在 macOS 完成设备模块测试与桌面编译检查，TD-073 和 TD-094 在 macOS 运行模块测试，未做双机验收）
+> **最后验证** — 2026-12-19（TD-160、TD-162 在 macOS ARM64 验证时段边界、会话授权与送达。TD-148 在 macOS 测试通知权限撤回和时间线筛选。Windows 运行 runtime 库测试与设备模块测试，TD-065 在 macOS 完成设备模块测试与桌面编译检查，TD-073 和 TD-094 在 macOS 运行模块测试，未做双机验收）
 
 ## 一、概览与授权
 
@@ -54,6 +54,12 @@ TD-148 将本机接收时间附在现有最近 8 条通知上，供[活动页](.
 
 助手的原始 JSON 行可能包含正文，读取线程默认仅向业务队列交付应用标识。开启预览时只取标题和正文，过滤控制字符、限制长度，不写入日志或本机历史。两端各方向最多选择 48 个标识，限 128 字节的字母、数字和少量分隔符。过滤路径、TwinDesk 自身和脚本通知提供者。macOS 使用固定 AppleScript 请求横幅，Windows 使用助手 `toastDone`；系统通知权限、专注模式、Windows 应用标识注册等都可能使横幅不可见。以应用内收到的记录为准。
 
+**定时勿扰和应用静音（TD-160）**
+
+在 macOS 或 Windows 的「通知 → 定时勿扰」开启并保存本机时间段。默认关闭，预设 22:00 至次日 07:00。开始时刻起生效，结束时刻恢复。收到通知时按本机当前时区判断。手动勿扰和演示设置继续有效。若已开启但无法取得本机时间，暂停弹出横幅。
+
+也可在已勾选的接收应用旁单独静音。静音只影响本机横幅，通知仍按原有应用清单、优先规则和预览权限出现在窗口中。撤销应用接收授权会一并清除该项静音设置。Linux 接收端和来自原版的通知仍只在窗口内展示。
+
 ### 1、接收原版客户端的通知（TD-073）
 
 1. 在原版桌面或 Android 客户端开启通知发送，按需排除敏感应用。原版的接收意愿只有全局开关，**开启后对方可能在本机筛选之前传来完整标题和正文**。本机关闭预览仅控制接收后的保留和展示。
@@ -93,6 +99,15 @@ TD-065 保留 Windows 与 macOS Rust 桌面之间的 `notify.policy.links` 和 `
 
 读取只从本机窗口发起。每次仅向固定脚本提供所选浏览器名称，不遍历网页正文、不查看浏览历史或播放器状态。查询最长 10 秒，应用切页、连接变化、键鼠移交或输入框已有新内容时丢弃返回结果。只接受单个合法的网页地址，本地文件和内部设置页面不能用于接续。
 
-## 六、验证
+## 六、随手发（TD-162）
+
+1. 在两台支持此功能的桌面电脑上建立主连接。打开侧栏或托盘的「随手发」（英文 Drop），两边分别点「开启本次会话」。对方不支持时不提供发送操作。
+2. 输入文字或链接，每条最多 8 KiB，点「发送」。对方应用接收后显示「已送达」。这不表示用户阅读过消息。不会自动打开链接或替换剪贴板。队列忙时保留输入框内容，消息不会在后台自动重发。
+3. 最新消息在上，默认显示 8 条，最多保留 64 条。可以展开长文字、标为已读或只复制到本机。清空本机消息不会删除另一端的记录。「选择文件」通过独立授权的文件共享发送到当前主设备，与文字分开发送。
+4. 演示、远程控制或切换额外设备时隐藏会话，恢复后可继续查看。任一端结束会话或主连接断开时清理本次消息。不会写入持久历史、转发到其他设备或在重连时补发。
+
+当前范围是 Rust 桌面主连接内的双向文字，不使用原版 Drop 的群组、附件、转发或离线历史同步协议。
+
+## 七、验证
 
 运行 `cargo test --locked -p twindesk-runtime active::presentation` 使用模拟时间与本地队列检查演示勿扰的到期、提前结束、授权变更和会话重置。运行 `cargo test --locked -p twindesk-runtime device::` 检查默认开启只读状态共享、关闭后拒绝、握手隔离、应用协商与撤销、固定动作、通知脱敏、电池解析、魔术包、ReZume 网页协商与撤回、链接队列及过期点击隔离。原版通知默认拒收、应用发现与选择、撤回、预览清理和独立通知通道隔离已纳入同一组测试。标签链接解析和视频进度用构造数据检查，不读取真实浏览器。浏览器自动化授权、地址栏识别、多窗口顺序、原版桌面、Android 和 Linux 的网页接续和通知仍待实机互测。实际验收还需在两台设备上核对系统权限拒绝与恢复、两方向各应用的新通知、音量与锁屏、睡眠断连、网卡唤醒，以及登录节点无数据交换。Windows 完整交叉检查在当前 macOS 主机上受 Windows SDK 头文件缺失限制。

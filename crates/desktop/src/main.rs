@@ -39,6 +39,7 @@ use twindesk_runtime::{Action, Command, Preferences, Runtime, View};
 enum Page {
     Devices,
     Activity,
+    Chat,
     Connection,
     Overview,
     Media,

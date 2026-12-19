@@ -352,9 +352,6 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "使用中" => "In use",
         "仅手动" => "Manual only",
         "已暂停" => "Paused",
-        "显示本机权限，实际收发还需对方允许。「—」表示此连接不支持。" => {
-            "These are local permissions. The other device must also allow sharing. A dash means this connection does not support that direction."
-        }
         "平板已允许鼠标和键盘。" => {
             "Mouse and keyboard access is enabled on the tablet."
         }
@@ -553,6 +550,111 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "平板连接已关闭" => "Tablet connection closed",
         "重新邀请" => "Invite again",
         "多设备" => "Devices",
+        "定时勿扰" => "Quiet hours",
+        "按本机时间暂停横幅，已允许的通知仍会出现在最近通知中。" => {
+            "Pause banners on a local schedule. Allowed notifications still appear in Recent."
+        }
+        "手动勿扰已开启，时段结束后仍会静音。" => {
+            "Manual Do Not Disturb stays on after quiet hours end."
+        }
+        "当前在勿扰时段内" => "Quiet hours active",
+        "当前不在勿扰时段内" => "Outside quiet hours",
+        "无法确认本地时间或时段，已暂停横幅。" => {
+            "Local time or schedule unavailable. Banners are paused."
+        }
+        "开始时间" => "Start time",
+        "结束时间" => "End time",
+        "保存时段" => "Save schedule",
+        "次日" => "Next day",
+        "请用 24 小时制填写时间，例如 22:00。" => {
+            "Enter a 24-hour time such as 22:00."
+        }
+        "开始和结束时间不能相同。全天静音请使用上方的勿扰开关。" => {
+            "Choose different start and end times. For all-day silence, turn on Do Not Disturb above."
+        }
+        "恢复横幅" => "Allow banners",
+        "仅在窗口显示" => "Window only",
+        "对方关闭" => "Peer off",
+        "切换时" => "On switch",
+        "不收图片" => "No images",
+        "先选择这台设备，再切换键鼠。" => {
+            "Select this device before switching input."
+        }
+        "切换键鼠时才发送。需要复制后就发送，请选择「立即同步」。" => {
+            "Clipboard updates are sent when you switch input. Choose Instant to send them as soon as you copy."
+        }
+        "平板反控需在本机单独允许，每次连接都要重新授权。" => {
+            "To let the tablet control this computer, grant access here for each connection."
+        }
+        "手机文件连接只收发文件。Android 平板可改用「平板协作」。" => {
+            "Phone files supports file transfers only. For an Android tablet, use Tablet sharing."
+        }
+        "本机允许后仍需对方同意。「—」表示不支持。悬停查看限制原因，点按可前往对应设置。" => {
+            "Both devices must allow sharing. A dash means unsupported. Hover over a restriction to see why, or click it to open the relevant settings."
+        }
+        "本机只切换键盘。要移动指针，请开启共享鼠标。" => {
+            "Only the keyboard switches. Turn on mouse sharing to move the pointer."
+        }
+        "本机未开启键盘共享。" => "Keyboard sharing is off on this computer.",
+        "演示勿扰暂停剪贴板自动发送。可在概览结束勿扰。" => {
+            "Presentation mode pauses automatic clipboard sending. End it in Overview."
+        }
+        "请在诊断页检查键鼠助手和系统权限。" => {
+            "Check the input helper and system permissions in Diagnostics."
+        }
+        "请开启「接收对方的剪贴板」。" => "Turn on Receive clipboard.",
+        "请开启「接收对方的文件」。" => "Turn on Receive files.",
+        "请检查额外设备的控制权限和键鼠助手状态。" => {
+            "Check control permissions and the input helper for the additional device."
+        }
+        "额外电脑只接收本机发出的文件和键鼠操作。" => {
+            "The additional computer can only receive files and input from this computer."
+        }
+        "对方尚未声明随手发能力。请在两台电脑使用支持此功能的桌面版。" => {
+            "Drop is not available yet. Use a supported desktop version on both computers."
+        }
+        "通过文件共享直接发送给主设备，独立于文字消息。" => {
+            "Send directly to the primary computer through File Sharing, separately from the text."
+        }
+        "随手发" => "Drop",
+        "与主连接电脑互发文字和链接，不改动剪贴板。" => {
+            "Exchange text and links with your primary computer without changing either clipboard."
+        }
+        "先连接一台支持随手发的电脑。手机、平板和额外设备不会收到消息。" => {
+            "Connect a computer that supports Drop. Messages stay between the two primary computers."
+        }
+        "演示或远程控制期间隐藏消息。结束演示并将键鼠切回本机后再操作。" => {
+            "Messages are hidden during presentations or remote control. End the presentation and return control here."
+        }
+        "双方开启后即可发送。仅本次连接有效，任一端关闭或断线后清空。" => {
+            "Both computers must enable Drop. Messages disappear when either side closes it or disconnects."
+        }
+        "对方已开启，确认后即可互发文字。" => {
+            "The other computer is ready. Enable Drop here to exchange text."
+        }
+        "等待对方在「随手发」中开启。两台电脑都需要支持此功能。" => {
+            "Waiting for the other computer to enable Drop. Both computers need this feature."
+        }
+        "本次会话已开启，最多保留 64 条。关闭或断线后清空。" => {
+            "Active for this session. Keeps up to 64 messages until closed or disconnected."
+        }
+        "开启本次会话" => "Enable for this session",
+        "结束会话" => "End chat",
+        "输入文字或链接，最多 8 KiB" => "Text or link, up to 8 KiB",
+        "仅发送文字，链接不会自动打开。" => {
+            "Text only. Links never open automatically."
+        }
+        "发送队列繁忙，消息未发出，请重试。" => {
+            "Send queue busy. Message was not sent. Please retry."
+        }
+        "请输入 8 KiB 以内的有效文字或链接。" => {
+            "Enter valid text or a link up to 8 KiB."
+        }
+        "标为已读" => "Mark as read",
+        "清空本机消息" => "Clear here",
+        "显示更早消息" => "Show older messages",
+        "我 · 已送达" => "Me · Delivered",
+        "我 · 等待送达" => "Me · Awaiting delivery",
         "活动" => "Activity",
         "关闭窗口" => "Close Window",
         "前往" => "Go",

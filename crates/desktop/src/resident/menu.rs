@@ -18,7 +18,7 @@ pub(super) enum Command {
 // positions have changed. Menu labels are localized on the GPUI thread.
 pub(super) const GENERAL: i32 = 2;
 pub(super) const HOME: i32 = 4;
-pub(super) const ITEMS: [(i32, &str, Command); 12] = [
+pub(super) const ITEMS: [(i32, &str, Command); 13] = [
     (1, "显示 TwinDesk", Command::Show),
     (HOME, "返回本机", Command::Home),
     (5, "连接", Command::Open(Page::Connection)),
@@ -26,6 +26,7 @@ pub(super) const ITEMS: [(i32, &str, Command); 12] = [
     (7, "鼠标", Command::Open(Page::Mouse)),
     (8, "键盘", Command::Open(Page::Keyboard)),
     (9, "剪贴板", Command::Open(Page::Clipboard)),
+    (13, "随手发", Command::Open(Page::Chat)),
     (10, "文件共享", Command::Open(Page::Files)),
     (11, "活动", Command::Open(Page::Activity)),
     (12, "诊断", Command::Open(Page::Diagnostics)),

@@ -1,5 +1,6 @@
 mod activity;
 mod appearance;
+mod chat;
 mod clipboard;
 mod companion;
 mod connection;
@@ -42,7 +43,7 @@ use twindesk_session::discovery::Platform;
 
 // TwinDesk 3.3.5 (C) 2026 inukaasith, GPL-3.0: mac/control.js, windows/ui-kit.js
 // and the tab definitions in ui-*.js. The last group sits below a rule.
-const TABS: [(Page, &str, u32, u32, &str); 14] = [
+const TABS: [(Page, &str, u32, u32, &str); 15] = [
     (
         Page::Overview,
         "概览",
@@ -91,6 +92,13 @@ const TABS: [(Page, &str, u32, u32, &str); 14] = [
         0x64d2ff,
         0x30b0c7,
         "M6 4h8v13H6z M8 3h4v2.5H8z M8 9h4 M8 12h4",
+    ),
+    (
+        Page::Chat,
+        "随手发",
+        0xffb340,
+        0xff9500,
+        "M3 4h14v10H9l-5 3v-3H3z M6 8h8 M6 11h5",
     ),
     (
         Page::Media,
@@ -611,6 +619,7 @@ impl Desktop {
                 nav = nav.child(divider(dark).m(px(8.)));
             }
             let enabled = match page {
+                Page::Chat => state.chat.invited() || state.chat.open(),
                 Page::Overview => !state.device.links.is_empty(),
                 Page::Devices => {
                     state.tablet_active || state.phone.active || self.file_peer.is_some()
@@ -636,6 +645,7 @@ impl Desktop {
             let pending = match page {
                 Page::Files => state.outbox.items.paths.len(),
                 Page::Clipboard => state.outbox.items.texts.len(),
+                Page::Chat if chat::local(state) => state.chat.unread,
                 Page::Overview => state.device.links.len(),
                 _ => 0,
             };
@@ -754,6 +764,7 @@ impl Desktop {
         let title = tr(TABS.iter().find(|t| t.0 == self.page).unwrap().1);
         let description = match self.page {
             Page::Devices => "管理电脑和平板的连接、屏幕位置与键鼠控制方向。",
+            Page::Chat => "与主连接电脑互发文字和链接，不改动剪贴板。",
             Page::Activity => "最近的剪贴板、通知和文件传输。",
             Page::Mouse => "将指针移出屏幕边缘，切换到另一台电脑。",
             Page::Keyboard => "在指针所在的电脑上输入。",
@@ -1070,6 +1081,7 @@ impl Desktop {
             Page::Overview => vec![("", self.overview(dark, window, cx))],
             Page::Connection => self.connection(dark, window, cx),
             Page::Devices => self.devices(dark, window, cx),
+            Page::Chat => vec![("", self.chat(dark, window, cx))],
             Page::Activity => vec![("", self.activity(dark, window, cx))],
             Page::Mouse => self.mouse(dark, window, cx),
             Page::Keyboard => vec![("", self.keyboard(dark, cx))],
