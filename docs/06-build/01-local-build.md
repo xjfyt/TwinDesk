@@ -7,7 +7,7 @@
 
 ## 一、环境
 
-Rustup 从根目录读取 `1.100.1`。工作区使用 edition 2024、resolver 3，默认包是 `twindesk-desktop`，固定 `gpui-kit = 1.0.0`。桌面扫码配对使用 `qrcode 0.14.1`（关闭默认功能）生成码点，复用现有 PNG 编码器。自定义文件快捷键使用 [global-hotkey 0.11.0](https://crates.io/crates/global-hotkey/0.11.0)。macOS 安装 Xcode 命令行工具；Windows 安装 MSVC C++ 工具和 Windows SDK。准备 CMake 用于编译 TLS 原生依赖 AWS-LC。数据分片使用 `base64-simd`，按运行时处理器能力选用实现，无需设置 `target-cpu=native`。Node.js 24 用于文档校验、提交说明和 macOS 打包时读取版本，不参与桌面运行。
+Rustup 从根目录读取 `1.100.1`。工作区使用 edition 2024、resolver 3，默认包是 `twindesk-desktop`，固定 `gpui-kit = 1.0.0`。桌面扫码配对使用 `qrcode 0.14.1`（关闭默认功能）生成码点，复用现有 PNG 编码器。TD-160 使用工作区已锁定的 `jiff 1.1.1` 读取本机时间和时区。自定义文件快捷键使用 [global-hotkey 0.11.0](https://crates.io/crates/global-hotkey/0.11.0)。macOS 安装 Xcode 命令行工具；Windows 安装 MSVC C++ 工具和 Windows SDK。准备 CMake 用于编译 TLS 原生依赖 AWS-LC。数据分片使用 `base64-simd`，按运行时处理器能力选用实现，无需设置 `target-cpu=native`。Node.js 24 用于文档校验、提交说明和 macOS 打包时读取版本，不参与桌面运行。
 
 `twindesk-files` 直接使用锁文件中的 `notify 9.0.0` 接收本机目录变化，无额外服务或驱动。无法监听时继续定时比对，见[共享文件夹](../04-modules/06-folders.md)。
 

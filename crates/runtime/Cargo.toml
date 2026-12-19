@@ -25,6 +25,7 @@ base64 = "0.22"
 base64-simd.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 uuid = { version = "1", features = ["v4"] }
+jiff = "1.1.1"
 
 [target.'cfg(windows)'.dependencies]
 aws-lc-rs = "1"

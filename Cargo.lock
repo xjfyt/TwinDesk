@@ -7641,6 +7641,7 @@ dependencies = [
  "flume 0.11.1",
  "hostname",
  "image",
+ "jiff 1.1.1",
  "serde",
  "serde_json",
  "tempfile",
