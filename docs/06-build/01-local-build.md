@@ -3,7 +3,7 @@
 > **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/inno/`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`.github/workflows/mobile-build.yml`、`mobile/verify.py`、`mobile/prepare_android.py`、`mobile/check_release.py`、`mobile/patches/`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-19（TD-128 核对 Android 补丁、源码归档、模拟升级校验与工作流语法，未使用发行密钥，未真机安装。TD-123 合并构建脚本和模拟附件校验。TD-076、TD-080 文件模块新增直接依赖并核对锁文件。TD-054 核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
+> **最后验证** — 2026-12-19（TD-155、TD-156 在 macOS ARM64 核对 Android 源码归档并构建未签名完整版。TD-128 核对 Android 补丁、源码归档、模拟升级校验与工作流语法，未使用发行密钥，未真机安装。TD-123 合并构建脚本和模拟附件校验。TD-076、TD-080 文件模块新增直接依赖并核对锁文件。TD-054 核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
 
 ## 一、环境
 
