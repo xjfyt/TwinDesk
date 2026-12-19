@@ -1,6 +1,7 @@
 //! Freeze the destination when rendering a drop area or opening a picker.
 //! The extra runtime may be stopped and recreated with the same session number.
 use super::*;
+use std::borrow::Cow;
 use twindesk_core::Mode;
 use twindesk_runtime::phone;
 
@@ -10,6 +11,12 @@ pub(super) enum Recipient {
     Extra(u64, flume::Receiver<()>),
     Phone(u64),
     Group(Vec<Self>),
+}
+
+enum Dispatch<'a> {
+    Normal,
+    Batch(&'a mut Vec<String>),
+    DeviceRow,
 }
 
 const CHANGED: &str = "连接已改变，请核对接收设备后再发送";
@@ -90,6 +97,45 @@ impl Recipient {
         }
     }
 
+    // The devices matrix is a one-shot drop, never an addition to a queue.
+    // Leave the file page's explicit queueing and group sends unchanged.
+    pub(super) fn validate_row(
+        &self,
+        state: &View,
+        extra: Option<(&View, &flume::Receiver<()>)>,
+    ) -> Result<(), &'static str> {
+        self.validate(state, extra)?;
+        let peer = match self {
+            Self::Primary(_) => state,
+            Self::Extra(..) => {
+                let (peer, _) = extra.ok_or(CHANGED)?;
+                if !state.settings.multi_device {
+                    return Err(CHANGED);
+                }
+                if peer.tablet {
+                    if !state.tablet_active
+                        || state.peer.is_none()
+                        || state.via_service
+                        || state.presentation_until.is_some()
+                    {
+                        return Err(CHANGED);
+                    }
+                    // The tablet worker can still hold the previous settings snapshot.
+                    if !state.settings.tablet_sharing.send_files {
+                        return Err("文件发送已关闭");
+                    }
+                }
+                peer
+            }
+            Self::Phone(_) if state.phone.active && state.phone.code.is_none() => return Ok(()),
+            _ => return Err(CHANGED),
+        };
+        if peer.sending || peer.paused {
+            return Err("暂时无法发送，请检查输入归属与传输状态");
+        }
+        Ok(())
+    }
+
     pub(super) fn limit(&self) -> usize {
         if matches!(self, Self::Phone(_)) {
             64
@@ -120,10 +166,14 @@ impl Desktop {
         }
         let result = match to {
             Recipient::Group(targets) => self.distribute(targets, paths),
-            _ => self.dispatch_files(to, paths, None),
+            _ => self.dispatch_files(to, paths.into(), Dispatch::Normal),
         };
         self.message = result.err().unwrap_or_default();
         cx.notify();
+    }
+
+    pub(super) fn send_row(&self, to: &Recipient, paths: &[PathBuf]) -> Result<(), String> {
+        self.dispatch_files(to, paths.into(), Dispatch::DeviceRow)
     }
 
     fn distribute(&self, targets: &[Recipient], paths: Vec<PathBuf>) -> Result<(), String> {
@@ -144,7 +194,7 @@ impl Desktop {
             } else {
                 original.clone()
             };
-            let outcome = match self.dispatch_files(to, batch, Some(&mut seen)) {
+            let outcome = match self.dispatch_files(to, batch.into(), Dispatch::Batch(&mut seen)) {
                 Ok(()) => i18n::tr("已提交").to_owned(),
                 Err(e) => {
                     failed = true;
@@ -163,8 +213,8 @@ impl Desktop {
     fn dispatch_files(
         &self,
         to: &Recipient,
-        paths: Vec<PathBuf>,
-        seen: Option<&mut Vec<String>>,
+        paths: Cow<'_, [PathBuf]>,
+        source: Dispatch<'_>,
     ) -> Result<(), String> {
         if self.saving {
             return Err(CHANGED.into());
@@ -177,7 +227,7 @@ impl Desktop {
             }
             .into());
         }
-        if paths.iter().any(|path| !path.is_absolute()) {
+        if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
             return Err("请选择本机文件或文件夹".into());
         }
         let current = self.runtime.snapshot();
@@ -187,9 +237,14 @@ impl Desktop {
             .filter(|_| matches!(to, Recipient::Extra(..)));
         let extra_view = extra.map(Runtime::snapshot);
         let slot = extra_view.as_ref().zip(extra.map(|r| &r.updates));
-        to.validate(&self.state, slot)?;
-        to.validate(&current, slot)?;
-        if let Some(seen) = seen {
+        for state in [&self.state, &current] {
+            if matches!(source, Dispatch::DeviceRow) {
+                to.validate_row(state, slot)?;
+            } else {
+                to.validate(state, slot)?;
+            }
+        }
+        if let Dispatch::Batch(seen) = source {
             let peer = match to {
                 Recipient::Primary(_) => current.paired.as_ref(),
                 Recipient::Phone(_) => current.phone.paired.as_ref(),
@@ -199,6 +254,7 @@ impl Desktop {
             .ok_or(CHANGED)?;
             claim_device(seen, &peer.id)?;
         }
+        let paths = paths.into_owned();
         match to {
             Recipient::Group(_) => return Err(CHANGED.into()),
             Recipient::Primary(epoch) => self
@@ -281,6 +337,54 @@ mod tests {
         assert!(to.validate(&v, Some((&v, &initial))).is_ok());
         assert!(to.validate(&v, Some((&v, &replacement))).is_err());
         assert!(to.validate(&v, None).is_err());
+    }
+
+    #[test]
+    fn file_drop_busy_state_is_per_recipient() {
+        let mut v = online();
+        let mut extra = online();
+        let (_, worker) = flume::bounded(1);
+        let desktop = Recipient::Primary(7);
+        let companion = Recipient::Extra(7, worker.clone());
+        let phone = Recipient::Phone(3);
+        v.phone.active = true;
+        v.phone.session = 3;
+        v.phone.peer = Some("Phone".into());
+        v.sending = true;
+        assert!(desktop.validate_row(&v, None).is_err());
+        assert!(desktop.validate(&v, None).is_ok());
+        assert!(companion.validate_row(&v, Some((&extra, &worker))).is_ok());
+        assert!(phone.validate_row(&v, None).is_ok());
+        extra.paused = true;
+        v.phone.sending = true;
+        assert!(companion.validate_row(&v, Some((&extra, &worker))).is_err());
+        assert!(phone.validate_row(&v, None).is_err());
+        v.sending = false;
+        assert!(desktop.validate_row(&v, None).is_ok());
+        v.alternate_input = true;
+        assert!(desktop.validate_row(&v, None).is_err());
+    }
+
+    #[test]
+    fn file_drop_rechecks_tablet_limits_before_worker_refresh() {
+        use std::sync::Arc;
+        let mut v = online();
+        let mut tablet = online();
+        tablet.tablet = true;
+        v.tablet_active = true;
+        let (_, worker) = flume::bounded(1);
+        let to = Recipient::Extra(7, worker.clone());
+        let allowed = |v: &View, peer: &View| to.validate_row(v, Some((peer, &worker))).is_ok();
+        assert!(allowed(&v, &tablet));
+        Arc::make_mut(&mut v.settings).tablet_sharing.send_files = false;
+        assert!(!allowed(&v, &tablet));
+        assert!(Recipient::Primary(7).validate_row(&v, None).is_ok());
+        Arc::make_mut(&mut v.settings).tablet_sharing.send_files = true;
+        Arc::make_mut(&mut tablet.settings).send_files = false;
+        assert!(!allowed(&v, &tablet));
+        Arc::make_mut(&mut tablet.settings).send_files = true;
+        v.tablet_active = false;
+        assert!(!allowed(&v, &tablet));
     }
 
     #[test]

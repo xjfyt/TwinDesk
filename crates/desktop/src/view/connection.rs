@@ -736,7 +736,7 @@ impl Desktop {
         let state = &self.state;
         let mut sections = Vec::new();
         if self.page == Page::Devices
-            && let Some(matrix) = self.sharing_directions(dark, extra, cx)
+            && let Some(matrix) = self.sharing_directions(dark, extra, window, cx)
         {
             sections.push(("共享方向", matrix));
         }

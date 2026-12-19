@@ -2,6 +2,7 @@
 //! Only live peers have rows. Invitations and remembered pairings are not routes.
 use super::*;
 mod drop_status;
+mod file_drop;
 mod help;
 use help::{Feature, Guide, Role, guide};
 
@@ -246,6 +247,7 @@ fn half(side: Side, primary: bool) -> &'static str {
 fn device_row(
     app: &Desktop,
     role: Role,
+    zone: file_drop::Zone,
     split: bool,
     dark: bool,
     cx: &mut Context<Desktop>,
@@ -295,7 +297,8 @@ fn device_row(
                 .min_w_0()
                 .flex_1()
                 .truncate(),
-        );
+        )
+        .child(zone.badge(dark, features[2][0]));
     let mut channels = div().h_flex().gap(px(4.)).child(
         div()
             .v_flex()
@@ -326,16 +329,15 @@ fn device_row(
                 )),
         );
     }
-    Some(
-        div()
-            .v_flex()
-            .gap(px(3.))
-            .py(px(6.))
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .child(identity)
-            .child(channels.child(drop_status::cell(app, role, cx))),
-    )
+    let row = div()
+        .v_flex()
+        .gap(px(3.))
+        .py(px(6.))
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .child(identity)
+        .child(channels.child(drop_status::cell(app, role, cx)));
+    Some(zone.wrap(row, cx))
 }
 
 impl Desktop {
@@ -343,19 +345,16 @@ impl Desktop {
         &self,
         dark: bool,
         extra: Option<&View>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let v = &self.state;
         let split = split_edge(v, extra);
-        let rows: Vec<_> = [
-            Some(Role::Primary),
-            extra.map(Role::Extra),
-            Some(Role::Phone),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|role| device_row(self, role, split, dark, cx))
-        .collect();
+        let rows: Vec<_> = file_drop::zones(self, extra, window, cx)
+            .into_iter()
+            .flatten()
+            .filter_map(|(role, zone)| device_row(self, role, zone, split, dark, cx))
+            .collect();
         if rows.is_empty() {
             return None;
         }
