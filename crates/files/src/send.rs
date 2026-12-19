@@ -22,7 +22,52 @@ const PRIORITY_FILES: usize = 16;
 const PRIORITY_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) type Prepared = Result<Plan, &'static str>;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+/// Only the local completion path creates this capability. No deserialization
+/// and no reconstruction from the file history, clipboard or a remote path.
+#[derive(Clone)]
+pub struct SavedFile(Arc<Source>);
+
+impl std::fmt::Debug for SavedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SavedFile")
+    }
+}
+
+impl SavedFile {
+    pub(super) fn capture(path: &std::path::Path, file: &fs::File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        let rel = paths::portable(path, &mut HashMap::new())?;
+        paths::relative(&rel)?;
+        Some(Self(Arc::new(Source {
+            // A fresh transfer ID is only needed on explicit submission.
+            resume_id: Uuid::nil(),
+            path: path.to_owned(),
+            rel,
+            size: meta.len(),
+            modified: Some(meta.modified().ok()?),
+            #[cfg(unix)]
+            identity: Source::identity(&meta),
+            #[cfg(windows)]
+            identity: Some(Source::identity(file).ok()?),
+            #[cfg(windows)]
+            created: std::os::windows::fs::MetadataExt::creation_time(&meta),
+        })))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0.path
+    }
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn unchanged(&self) -> bool {
+        paths::open_source(self.path(), self.0.size)
+            .and_then(|f| self.0.check_version(&f))
+            .is_ok()
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Source {
     resume_id: Uuid,
     path: PathBuf,
@@ -837,6 +882,23 @@ impl Queue {
             self.current = None;
             output.status("已暂停，对方使用旧版协议，继续时将重发当前文件");
         }
+    }
+
+    pub fn forward(&mut self, receipt: SavedFile, output: &Output) {
+        if self.pending.len() >= MAX_BATCHES {
+            return output.status("发送队列已满或选择的文件过多");
+        }
+        // A receipt is always one file. Do not walk the path again. The
+        // transfer worker rechecks its identity on open and before file.end.
+        let mut source = (*receipt.0).clone();
+        source.resume_id = Uuid::new_v4();
+        let plan = Plan {
+            bytes: source.size,
+            entries: 1,
+            files: vec![source],
+        };
+        self.pending.push_back(Work::Planned(Arc::new(plan), None));
+        output.status("文件已加入发送队列");
     }
 
     pub fn enqueue(&mut self, paths: Vec<PathBuf>, output: &Output) {

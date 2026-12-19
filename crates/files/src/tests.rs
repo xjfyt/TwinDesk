@@ -327,7 +327,7 @@ fn interrupted_batch(restart: bool, live: bool) {
             if *received == direction && *bytes == data.len() as u64 && name.ends_with('b'))
         });
     }
-    b.wait_for(|e| matches!(e, Event::Done(path, Some(_)) if path.ends_with("src/b")));
+    b.wait_for(|e| matches!(e, Event::Done(path, Some(_), _) if path.ends_with("src/b")));
     assert_eq!(fs::read(dst.join("src/b")).unwrap(), data);
     assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
     a.stop();
@@ -1055,4 +1055,30 @@ fn failed_paste_revokes_remaining_offers_without_a_round_trip() {
     b.wait_for(|e| matches!(e, Event::PasteStatus(s) if s.contains("中断")));
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     b.stop();
+}
+
+#[test]
+fn forwarding_is_bound_to_one_verified_file_and_rejects_replacement() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("item.txt");
+    fs::write(&path, b"abc").unwrap();
+    let file = fs::File::open(&path).unwrap();
+    let receipt = SavedFile::capture(&path, &file).unwrap();
+    assert!(receipt.unchanged());
+    assert!(!receipt.same(&SavedFile::capture(&path, &file).unwrap()));
+    let a = Worker::start(&root, &ResumeStore::default(), "receiver");
+    a.command(Command::Forward(receipt.clone()));
+    let offer = a.next("file.offer");
+    assert_eq!(offer["count"], 1);
+    assert_eq!(offer["name"], "item.txt");
+    fs::rename(&path, root.join("kept")).unwrap();
+    fs::write(&path, b"xyz").unwrap();
+    assert!(!receipt.unchanged());
+    a.deliver(json!({"t":"file.accept","id":offer["id"]}));
+    a.next("file.cancel");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(!receipt.unchanged());
+    a.stop();
 }

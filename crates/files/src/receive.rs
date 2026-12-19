@@ -909,6 +909,7 @@ impl Queue {
         let Writing { target, sink, .. } = writing;
         let mut bytes = 0;
         let mut renamed = None;
+        let mut receipt = None;
         let result = serde_json::from_value::<Frame>(message)
             .ok()
             .and_then(|frame| {
@@ -919,12 +920,29 @@ impl Queue {
                     }
                     Frame::End { .. } => paths::check_parent(&file.root, &target).ok()?,
                 }
-                sink.receive_resolving(frame, || {
-                    let candidate =
-                        paths::available_sibling(&file.root, &target, &file.rel, &self.reserved)?;
-                    renamed = Some(candidate.clone());
-                    Ok(Some(candidate))
-                })
+                sink.receive_with_receipt(
+                    frame,
+                    || {
+                        let candidate = paths::available_sibling(
+                            &file.root,
+                            &target,
+                            &file.rel,
+                            &self.reserved,
+                        )?;
+                        renamed = Some(candidate.clone());
+                        Ok(Some(candidate))
+                    },
+                    |path, handle| {
+                        // Clipboard and paste grants have their own lifetime.
+                        if !file.batch.as_ref().is_some_and(|key| {
+                            self.batches
+                                .get(key)
+                                .is_some_and(|batch| batch.grant.is_some())
+                        }) {
+                            receipt = crate::SavedFile::capture(path, handle);
+                        }
+                    },
+                )
                 .ok()
             });
         let now = Instant::now();
@@ -964,7 +982,7 @@ impl Queue {
                 if !staged {
                     output
                         .completed
-                        .push_back(Event::Done(target, file.batch.clone()));
+                        .push_back(Event::Done(target, file.batch.clone(), receipt));
                 }
                 self.step(&id, file.batch.as_deref(), true, output);
             }
@@ -1335,13 +1353,15 @@ mod tests {
             assert!(
                 matches!(output.completed.pop_front(), Some(Event::Completed { name, received: true, bytes: 3 }) if name == format!("note {}.txt", index + 2))
             );
-            let Some(Event::Done(path, _)) = output.completed.pop_front() else {
+            let Some(Event::Done(path, _, Some(receipt))) = output.completed.pop_front() else {
                 panic!("missing receipt")
             };
             assert_eq!(
                 path.file_name().unwrap().to_str().unwrap(),
                 format!("note {}.txt", index + 2)
             );
+            assert_eq!(receipt.path(), path);
+            assert!(receipt.unchanged() && receipt.same(&receipt.clone()));
             assert_eq!(std::fs::read(path).unwrap(), b"abc");
             assert!(q.reserved.is_empty());
         }

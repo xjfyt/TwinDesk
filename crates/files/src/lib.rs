@@ -6,6 +6,7 @@ mod paths;
 mod receive;
 mod resume;
 mod send;
+pub use send::SavedFile;
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +49,7 @@ pub enum Command {
     Settings(Settings),
     Wire(Value),
     Send(Vec<PathBuf>),
+    Forward(SavedFile),
     /// An explicit local copy (shortcut or UI) of selected files.
     Copy(Vec<PathBuf>),
     /// Files copied with the system clipboard (Ctrl+C in Explorer).
@@ -98,7 +100,7 @@ pub enum Event {
     },
     /// A verified local receive path, never a path supplied by the peer.
     /// Optional batch is correlation metadata only, never a local path.
-    Done(PathBuf, Option<String>),
+    Done(PathBuf, Option<String>, Option<SavedFile>),
     /// Verified paths of files received for the system clipboard.
     ClipboardFiles(Vec<PathBuf>, u64, std::sync::Weak<()>),
 }
@@ -565,7 +567,8 @@ pub fn run_with_resume(
                 output.status("已取消文件传输");
             }
             Command::Send(paths) if settings.send => sending.enqueue(paths, &output),
-            Command::Send(_) => output.status("文件发送已关闭"),
+            Command::Forward(receipt) if settings.send => sending.forward(receipt, &output),
+            Command::Send(_) | Command::Forward(_) => output.status("文件发送已关闭"),
             Command::Copy(paths) if settings.copy => clipboard.copy(paths, false, &mut output),
             Command::AutoCopy(paths) if settings.auto_copy => {
                 clipboard.copy(paths, true, &mut output)

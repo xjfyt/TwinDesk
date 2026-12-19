@@ -261,9 +261,20 @@ impl Incoming {
     /// Another session may publish the same name while this file is in flight.
     /// Keep the verified temp file and only accept a sibling from local policy.
     pub fn receive_resolving(
+        self,
+        frame: Frame,
+        next_name: impl FnMut() -> io::Result<Option<PathBuf>>,
+    ) -> io::Result<Option<Self>> {
+        self.receive_with_receipt(frame, next_name, |_, _| ())
+    }
+
+    /// Bind local actions to the actual published handle, even if another
+    /// process replaces the name immediately after publication.
+    pub fn receive_with_receipt(
         mut self,
         frame: Frame,
         mut next_name: impl FnMut() -> io::Result<Option<PathBuf>>,
+        saved: impl FnOnce(&Path, &File),
     ) -> io::Result<Option<Self>> {
         match frame {
             Frame::Chunk { id, seq, data } => {
@@ -292,8 +303,12 @@ impl Incoming {
                 self.file.as_file().sync_all()?;
                 let mut retries = 0;
                 loop {
-                    let Err(e) = self.file.persist_noclobber(&self.target) else {
-                        return Ok(None);
+                    let e = match self.file.persist_noclobber(&self.target) {
+                        Ok(file) => {
+                            saved(&self.target, &file);
+                            return Ok(None);
+                        }
+                        Err(e) => e,
                     };
                     if e.error.kind() != io::ErrorKind::AlreadyExists || retries >= 4 {
                         return Err(e.error);

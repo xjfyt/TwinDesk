@@ -70,6 +70,7 @@ pub struct View {
     pub code: Option<(String, String)>,
     pub status: String,
     pub files: String,
+    pub saved_file: Option<files::SavedFile>,
     pub sending: bool,
     pub paused: bool,
     pub receiving: bool,
@@ -86,6 +87,7 @@ pub enum Action {
     Close,
     Forget,
     Send(Vec<PathBuf>),
+    Forward(files::SavedFile),
     Pause(bool),
     CancelFiles,
     Gallery(u64, GalleryAction),
@@ -195,6 +197,7 @@ impl Manager {
                 }
                 Action::Confirm(code) if view.phone.code.as_ref().is_some_and(|p| p.1 == *code) => {
                 }
+                Action::Forward(_) if view.phone.peer.is_some() && view.settings.send_files => {}
                 Action::Send(items)
                     if view.phone.peer.is_some()
                         && view.settings.send_files
@@ -578,6 +581,7 @@ fn serve(
             }
             let cmd = match next {
                 Next::Stop => break,
+                Next::Ui(Action::Forward(receipt)) => files::Command::Forward(receipt),
                 Next::Ui(Action::Send(items)) => files::Command::Send(items),
                 Next::Ui(Action::Pause(on)) => files::Command::Pause(on),
                 Next::Ui(Action::CancelFiles) => {
@@ -654,7 +658,7 @@ fn serve(
                     continue;
                 }
                 Next::File(event) => {
-                    if let files::Event::Done(path, Some(batch)) = &event
+                    if let files::Event::Done(path, Some(batch), _) = &event
                         && backup.done(batch, path, dir, &outgoing)
                     {
                         backup.publish(state);
@@ -698,7 +702,10 @@ impl View {
                 self.files.clear();
             }
             files::Event::Status(text) | files::Event::PasteStatus(text) => self.files = text,
-            files::Event::Done(path, _) => self.files = format!("已接收：{}", path.display()),
+            files::Event::Done(path, _, receipt) => {
+                self.saved_file = receipt;
+                self.files = format!("已接收：{}", path.display());
+            }
             files::Event::Completed { received, .. } => {
                 let i = usize::from(received);
                 self.progress[i] = None;

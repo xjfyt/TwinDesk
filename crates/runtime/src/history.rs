@@ -114,6 +114,7 @@ fn filename(name: &str) -> String {
 impl View {
     pub(super) fn clear_received(&mut self) {
         self.last_received = None;
+        self.saved_file = None;
         self.recent_received = Arc::default();
     }
 

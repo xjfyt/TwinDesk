@@ -931,6 +931,9 @@ fn serve(
                         }
                         router.drag.push(drag::Command::Cancel)?;
                     }
+                    Action::Forward(receipt) => {
+                        router.files.push(files::Command::Forward(receipt))?
+                    }
                     Action::Send(paths) => router.files.push(files::Command::Send(paths))?,
                     Action::CopyFiles(paths) => router.files.push(files::Command::Copy(paths))?,
                     Action::PasteFiles(token) => router.files.push(files::Command::Paste(token))?,
@@ -1067,7 +1070,10 @@ fn file_event(state: &State, meters: &mut [Meter; 2], e: files::Event, primary: 
                 }
                 return;
             }
-            files::Event::Done(path, _) => {
+            files::Event::Done(path, _, receipt) => {
+                if (primary || v.tablet) && v.settings.receive_files {
+                    v.saved_file = receipt;
+                }
                 if primary {
                     v.received_path(path);
                 }
@@ -1468,7 +1474,12 @@ fn serve_companion(
                         files.push(files::Command::Rearm(epoch))?;
                     }
                     prefs = *next;
-                    state.edit(|v| v.settings = std::sync::Arc::new(prefs.clone()));
+                    state.edit(|v| {
+                        if !prefs.receive_files {
+                            v.saved_file = None;
+                        }
+                        v.settings = std::sync::Arc::new(prefs.clone());
+                    });
                 }
                 Next::Wire(m) => {
                     let t = m["t"].as_str().unwrap_or_default();
@@ -1525,6 +1536,9 @@ fn serve_companion(
                     meters[0] = Meter::default();
                 }),
                 Next::Files(e) => file_event(state, &mut meters, e, false),
+                Next::Request(Request::Act(Action::Forward(receipt), _)) if prefs.send_files => {
+                    files.push(files::Command::Forward(receipt))?
+                }
                 Next::Request(Request::Act(Action::Send(paths), _))
                     if prefs.send_files && !paths.is_empty() && paths.len() <= 10000 =>
                 {

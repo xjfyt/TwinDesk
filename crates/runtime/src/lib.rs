@@ -9,6 +9,7 @@ mod machine;
 pub mod media;
 pub mod outbox;
 pub mod phone;
+pub use twindesk_files::SavedFile;
 mod settings;
 mod tablet;
 pub mod tablet_deck;
@@ -119,6 +120,7 @@ pub struct View {
     pub sending: bool,
     pub paused: bool,
     pub last_received: Option<PathBuf>,
+    pub saved_file: Option<SavedFile>,
     /// Local paths for the active primary session only. Never serialized.
     pub recent_received: Arc<std::collections::VecDeque<PathBuf>>,
     pub can_drag_to_peer: bool,
@@ -269,6 +271,7 @@ pub enum Action {
     #[cfg(windows)]
     ManageTouchId(Option<String>),
     Send(Vec<PathBuf>),
+    Forward(SavedFile),
     CopyFiles(Vec<PathBuf>),
     PasteFiles(String),
     PasteTo(String, PathBuf),
