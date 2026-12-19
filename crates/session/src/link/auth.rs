@@ -165,6 +165,9 @@ pub(super) async fn host(
     }
     let mut welcome =
         json!({"t":"welcome","v":1,"macId":store.id(),"macName":control.name,"os":OS});
+    if control.phone.is_some_and(|p| p.tablet) {
+        welcome["tdTablet"] = 1.into();
+    }
     let binary = if control.phone.is_some() {
         Format::Text
     } else {

@@ -525,6 +525,12 @@ fn message_limit(t: &str) -> Option<usize> {
     Some(match t {
         "clip.image" => MAX_PNG_BASE64 + MAX_AUTH,
         "phone.info" => 1024 * 1024,
+        // Android JSONObject may escape each slash in base64. The tablet
+        // router caps the unescaped payload at 256 KiB (192 KiB JPEG).
+        "td.preview.frame" => 2 * super::MAX_PREVIEW_BASE64 + 1024,
+        "td.preview.state" | "td.chat.ready" | "td.chat.hello" | "td.chat.ack" | "deck.run"
+        | "deck.hello" => MAX_AUTH,
+        "td.chat.text" => 6 * 8192 + 1024,
         "remote.hello" | "remote.release" | "remote.mm" | "remote.md" | "remote.mu"
         | "remote.wh" | "remote.kd" | "remote.ku" | "pair.sync" => MAX_AUTH,
         "media.hello" | "media.offer" | "media.accept" | "media.stop" | "media.ack" => MAX_AUTH,

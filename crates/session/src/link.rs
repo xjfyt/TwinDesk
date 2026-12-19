@@ -731,11 +731,55 @@ fn local_network(ip: std::net::Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local()
 }
 
+const MAX_PREVIEW_BASE64: usize = 256 * 1024;
+
 // Android remote.* is an offer to the tablet adapter, never a direct
 // input command. Raw desktop k.* and kvm.take are intentionally excluded.
 fn tablet_message(msg: &Value) -> bool {
     let t = kind(msg);
+    let exact = |count| msg.as_object().is_some_and(|fields| fields.len() == count);
+    let id = |key: &str| {
+        msg[key].as_str().is_some_and(|s| {
+            s.len() == 32
+                && s.bytes().all(|b| matches!(b,b'0'..=b'9' | b'a'..=b'f'))
+                && s.bytes().any(|b| b != b'0')
+        })
+    };
+    let seq = || msg["seq"].as_i64().is_some_and(|n| n > 0);
     match t {
+        "td.chat.hello" => exact(2) && msg["version"] == 1,
+        "td.chat.ready" => exact(2) && (msg.get("id") == Some(&Value::Null) || id("id")),
+        "td.chat.text" | "td.chat.ack" => {
+            id("from")
+                && id("to")
+                && seq()
+                && if t == "td.chat.text" {
+                    exact(5)
+                        && msg["text"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s.len() <= 8192)
+                } else {
+                    exact(4)
+                }
+        }
+        "deck.hello" => exact(1),
+        "deck.run" => exact(2) && id("id"),
+        "td.preview.state" => {
+            exact(3)
+                && id("id")
+                && matches!(
+                    msg["state"].as_str(),
+                    Some("waiting" | "started" | "ended" | "denied" | "error")
+                )
+        }
+        "td.preview.frame" => {
+            exact(4)
+                && id("id")
+                && seq()
+                && msg["data"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= MAX_PREVIEW_BASE64)
+        }
         "pair.sync" => {
             (msg["feature"] == "cursor" && msg["dir"] == "in" && msg["on"].is_boolean())
                 || matches!(
@@ -766,6 +810,37 @@ fn tablet_message(msg: &Value) -> bool {
         "clip" | "phone.info" | "phone.input" | "remote.hello" | "remote.release" | "remote.mm"
         | "remote.wh" | "remote.md" | "remote.mu" | "remote.kd" | "remote.ku" => true,
         _ => t.starts_with("files.") || t.starts_with("clip."),
+    }
+}
+
+#[test]
+fn tablet_channels_reject_unrelated_fields_and_wrong_directions() {
+    let id = "ab".repeat(16);
+    for mut message in [
+        json!({"t":"deck.hello"}),
+        json!({"t":"deck.run","id":id}),
+        json!({"t":"td.chat.hello","version":1}),
+        json!({"t":"td.chat.ready","id":null}),
+        json!({"t":"td.chat.text","from":id,"to":id,"seq":1,"text":"你好"}),
+        json!({"t":"td.chat.ack","from":id,"to":id,"seq":1}),
+        json!({"t":"td.preview.state","id":id,"state":"started"}),
+        json!({"t":"td.preview.frame","id":id,"seq":1,"data":"AQID"}),
+    ] {
+        assert!(tablet_message(&message));
+        message["command"] = "extra".into();
+        assert!(!tablet_message(&message));
+    }
+    for message in [
+        json!({"t":"deck.run","id":"volume"}),
+        json!({"t":"td.chat.ready","other":null}),
+        json!({"t":"td.chat.text","from":id,"to":id,"seq":1,"text":"x".repeat(8193)}),
+        json!({"t":"td.preview.open","id":id}),
+        json!({"t":"td.preview.close","id":id}),
+        json!({"t":"td.preview.ack","id":id,"seq":1}),
+        json!({"t":"td.preview.frame","id":id,"seq":0,"data":"AQID"}),
+        json!({"t":"td.preview.frame","id":id,"seq":2,"data":"x".repeat(256*1024+1)}),
+    ] {
+        assert!(!tablet_message(&message));
     }
 }
 
@@ -933,6 +1008,7 @@ async fn relay(
                                 ready.push(msg);
                             }
                         }
+                        "td.preview.frame" | "td.preview.state" | "deck.hello" | "deck.run" | "td.chat.hello" => {}
                         // The mobile gallery is a narrow file import protocol.
                         // Never route arbitrary media.*, hub.* or desktop actions.
                         t if control.phone.is_some() && business(t) => {

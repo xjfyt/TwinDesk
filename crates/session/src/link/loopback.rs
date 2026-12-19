@@ -541,6 +541,7 @@ async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
         let welcome = wire::recv(&mut socket, false).await.unwrap();
         assert_eq!(welcome["t"], "welcome");
         assert_eq!(welcome["macId"], ok["macId"]);
+        assert_eq!(welcome.get("tdTablet"), tablet.then_some(&json!(1)));
         assert!(welcome.get("fxPlain").is_none() && welcome.get("rustBin").is_none());
         assert!(welcome.get("il").is_none());
         let session = loop {
@@ -565,6 +566,18 @@ async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
         if tablet {
             for kind in ["k.kd", "kvm.take", "phone.in", "hub.state", "media.albums"] {
                 wire::send(&mut socket, &json!({"t":kind})).await.unwrap();
+            }
+            let ticket = "ab".repeat(16);
+            for frame in [
+                json!({"t":"td.chat.hello","version":1}),
+                json!({"t":"td.chat.text","from":ticket,"to":"cd".repeat(16),"seq":1,"text":"中文".repeat(1362)}),
+                json!({"t":"deck.hello"}),
+                json!({"t":"deck.run","id":ticket}),
+                json!({"t":"td.preview.state","id":ticket,"state":"started"}),
+                json!({"t":"td.preview.frame","id":ticket,"seq":1,"data":"A".repeat(256*1024)}),
+            ] {
+                wire::send(&mut socket, &frame).await.unwrap();
+                assert_eq!(session.next(kind(&frame)), frame);
             }
             let metrics = json!({"w":1920,"h":1080,"dpi":240,"rot":0});
             wire::send(
