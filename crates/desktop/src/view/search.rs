@@ -305,6 +305,27 @@ impl Desktop {
     }
 
     fn open_hit(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        self.jump_to_section(hit.page(), hit.section, cx);
+    }
+
+    pub(super) fn jump_to_section(
+        &mut self,
+        page: Page,
+        section: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if !visible_page(page) {
+            return;
+        }
+        let Some(tab) = TABS.iter().position(|item| item.0 == page) else {
+            return;
+        };
+        let hit = Hit {
+            tab,
+            label: TABS[tab].1,
+            section,
+        };
         self.search.jump.set(Some(hit));
         self.quick_history = false;
         if hit.page() == Page::Files {
@@ -312,8 +333,7 @@ impl Desktop {
             self.outbox_selection = Default::default();
             self.discard_outbox = None;
         }
-        window.blur(cx);
-        self.navigate(hit.page(), cx);
+        self.navigate(page, cx);
         cx.notify();
     }
 

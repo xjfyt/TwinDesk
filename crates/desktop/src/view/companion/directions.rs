@@ -1,6 +1,8 @@
 //! Local permissions and observed activity, never a claim about remote consent.
 //! Only live peers have rows. Invitations and remembered pairings are not routes.
 use super::*;
+mod help;
+use help::{Feature, Guide, Role, guide};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Access {
@@ -15,6 +17,9 @@ enum Access {
     Keyboard,
     Active,
     Manual,
+    Declined,
+    OnSwitch,
+    NoImages,
     Paused,
 }
 
@@ -109,8 +114,17 @@ fn clipboard(v: &View, peer: &View) -> Pair {
     let on = p.clipboard && q.clipboard;
     let send = if !on || !p.send_clip || !q.send_clip {
         Off
+    } else if !peer.tablet && peer.recent.peer_accepts == Some(false) {
+        Declined
     } else if !peer.tablet && v.presentation_until.is_some() {
         Manual
+    } else if !peer.tablet && peer.recent.peer_accepts.is_none() {
+        // Only the main worker publishes the remote clipboard policy.
+        Waiting
+    } else if !q.instant {
+        OnSwitch
+    } else if !peer.tablet && p.pictures && !peer.recent.peer_images {
+        NoImages
     } else {
         Allowed
     };
@@ -172,7 +186,12 @@ fn column() -> Div {
     div().v_flex().flex_1().min_w_0().items_center().gap(px(2.))
 }
 
-fn cell(dark: bool, access: Access) -> Div {
+fn cell(
+    id: (&'static str, usize),
+    access: Access,
+    help: Option<Guide>,
+    cx: &mut Context<Desktop>,
+) -> Div {
     let label = match access {
         Unsupported => "—",
         Off => "已关闭",
@@ -185,54 +204,97 @@ fn cell(dark: bool, access: Access) -> Div {
         Keyboard => "仅键盘",
         Active => "使用中",
         Manual => "仅手动",
+        Declined => "对方关闭",
+        OnSwitch => "切换时",
+        NoImages => "不收图片",
         Paused => "已暂停",
     };
-    div()
+    let frame = div().h(px(20.)).max_w_full();
+    if let Some((page, section, reason)) = help {
+        return frame.child(
+            button(id, label)
+                .ghost()
+                .h(px(20.))
+                .px(px(3.))
+                .tooltip(tr(reason))
+                .on_click(cx.listener(move |app, _, _, cx| app.jump_to_section(page, section, cx))),
+        );
+    }
+    frame
         .truncate()
-        .when(matches!(access, Unsupported | Off | NotReady), |el| {
-            el.text_color(muted(dark))
-        })
         .when(access == Active, |el| el.font_weight(FontWeight::SEMIBOLD))
         .child(tr(label))
 }
 
-fn device_row(
-    dark: bool,
-    role: &'static str,
-    name: &str,
-    side: Option<Side>,
-    features: [Pair; 3],
-) -> Div {
-    let label = match side {
-        Some(side) => format!("{} · {}", tr(role), tr(side_label(side))),
-        None => tr(role).to_owned(),
+fn device_row(v: &View, role: Role, dark: bool, cx: &mut Context<Desktop>) -> Option<Div> {
+    let (title, name, side, features) = match role {
+        Role::Primary => (
+            "主设备",
+            v.peer.as_ref()?,
+            (!v.controls.edges.iter().any(Option::is_some)).then_some(v.settings.side),
+            [primary_input(v), clipboard(v, v), files(v, Some(v))],
+        ),
+        Role::Extra(peer) => (
+            if peer.tablet {
+                "平板"
+            } else {
+                "额外电脑"
+            },
+            peer.peer.as_ref()?,
+            Some(v.settings.companion_side),
+            extra_features(v, peer),
+        ),
+        Role::Phone => ("手机文件", v.phone.peer.as_ref()?, None, phone_features(v)),
     };
-    line()
-        .gap(px(4.))
-        .text_size(px(12.))
-        .line_height(px(18.))
-        .child(
-            div()
-                .v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(div().truncate().child(label))
-                .child(literal_hint(dark, name.to_owned()).truncate()),
-        )
-        .child(
-            div()
-                .v_flex()
-                .flex_none()
-                .w(px(62.))
-                .gap(px(2.))
-                .child(format!("{} →", tr("发送")))
-                .child(format!("{} ←", tr("接收"))),
-        )
-        .children(
-            features
-                .map(|[out, incoming]| column().child(cell(dark, out)).child(cell(dark, incoming))),
-        )
+    let label = match side {
+        Some(side) => format!("{} · {}", tr(title), tr(side_label(side))),
+        None => tr(title).to_owned(),
+    };
+    Some(
+        line()
+            .gap(px(4.))
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(div().truncate().child(label))
+                    .child(literal_hint(dark, name.to_owned()).truncate()),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_none()
+                    .w(px(62.))
+                    .gap(px(2.))
+                    .child(format!("{} →", tr("发送")))
+                    .child(format!("{} ←", tr("接收"))),
+            )
+            .children(
+                [Feature::Input, Feature::Clipboard, Feature::Files]
+                    .into_iter()
+                    .zip(features)
+                    .map(|(feature, [out, incoming])| {
+                        let index = feature as usize * 2;
+                        column()
+                            .child(cell(
+                                (title, index),
+                                out,
+                                guide(v, role, feature, true, out),
+                                cx,
+                            ))
+                            .child(cell(
+                                (title, index + 1),
+                                incoming,
+                                guide(v, role, feature, false, incoming),
+                                cx,
+                            ))
+                    }),
+            ),
+    )
 }
 
 impl Desktop {
@@ -243,34 +305,15 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let v = &self.state;
-        let mut rows = Vec::new();
-        if let Some(name) = &v.peer {
-            rows.push(device_row(
-                dark,
-                "主设备",
-                name,
-                (!v.controls.edges.iter().any(Option::is_some)).then_some(v.settings.side),
-                [primary_input(v), clipboard(v, v), files(v, Some(v))],
-            ));
-        }
-        if let Some(peer) = extra
-            && let Some(name) = &peer.peer
-        {
-            rows.push(device_row(
-                dark,
-                if peer.tablet {
-                    "平板"
-                } else {
-                    "额外电脑"
-                },
-                name,
-                Some(v.settings.companion_side),
-                extra_features(v, peer),
-            ));
-        }
-        if let Some(name) = &v.phone.peer {
-            rows.push(device_row(dark, "手机文件", name, None, phone_features(v)));
-        }
+        let rows: Vec<_> = [
+            Some(Role::Primary),
+            extra.map(Role::Extra),
+            Some(Role::Phone),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|role| device_row(v, role, dark, cx))
+        .collect();
         if rows.is_empty() {
             return None;
         }
@@ -284,13 +327,10 @@ impl Desktop {
             ("directions-clipboard", "剪贴板", Page::Clipboard),
             ("directions-files", "文件", Page::Files),
         ] {
-            header = header.child(
-                column().child(
-                    button(id, label)
-                        .ghost()
-                        .on_click(cx.listener(move |app, _, _, cx| app.navigate(page, cx))),
-                ),
-            );
+            header =
+                header.child(column().child(button(id, label).ghost().on_click(
+                    cx.listener(move |app, _, _, cx| app.jump_to_section(page, "", cx)),
+                )));
         }
         let mut panel = card(dark).child(header);
         for row in rows {
@@ -300,7 +340,7 @@ impl Desktop {
             panel.child(divider(dark)).child(
                 hint(
                     dark,
-                    "显示本机权限，实际收发还需对方允许。「—」表示此连接不支持。",
+                    "本机允许后仍需对方同意。「—」表示不支持。悬停查看限制原因，点按可前往对应设置。",
                 )
                 .py(px(8.)),
             ),
@@ -311,8 +351,8 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{
-        Access::*, Arc, Instant, Mode, View, clipboard, extra_features, extra_input, files,
-        phone_features, primary_input,
+        Access::*, Arc, Feature, Instant, Mode, Page, Role, View, clipboard, extra_features,
+        extra_input, files, guide, phone_features, primary_input,
     };
 
     fn connected() -> View {
@@ -395,5 +435,68 @@ mod tests {
         peer.tablet_reverse = false;
         peer.mode = Mode::Driving;
         assert_eq!(extra_input(&v, &peer), [Active, NotReady]);
+    }
+
+    #[test]
+    fn only_primary_clipboard_considers_remote_policy() {
+        let mut v = connected();
+        let mut tablet = connected();
+        tablet.tablet = true;
+        assert_eq!(clipboard(&v, &v), [Waiting, Allowed]);
+        v.recent.peer_accepts = Some(false);
+        assert_eq!(clipboard(&v, &v), [Declined, Allowed]);
+        assert_eq!(clipboard(&v, &tablet), [Allowed, Allowed]);
+        v.recent.peer_accepts = Some(true);
+        assert_eq!(clipboard(&v, &v), [NoImages, Allowed]);
+        v.recent.peer_images = true;
+        assert_eq!(clipboard(&v, &v), [Allowed, Allowed]);
+        Arc::make_mut(&mut v.settings).instant = false;
+        assert_eq!(clipboard(&v, &v), [OnSwitch, Allowed]);
+        Arc::make_mut(&mut v.settings).send_clip = false;
+        assert_eq!(clipboard(&v, &v), [Off, Allowed]);
+    }
+
+    #[test]
+    fn restriction_links_follow_current_input_owner_and_permissions() {
+        let mut v = connected();
+        let reason = |v: &View| guide(v, Role::Primary, Feature::Input, true, primary_input(v)[0]);
+        assert!(reason(&v).is_none());
+        v.controls.locked = true;
+        assert!(matches!(reason(&v), Some((Page::Mouse, "共享", _))));
+        v.controls.locked = false;
+        v.controls.helper_ready = false;
+        assert!(matches!(reason(&v), Some((Page::Diagnostics, "", _))));
+        v.alternate_input = true;
+        assert!(matches!(
+            reason(&v),
+            Some((Page::Devices, "当前键鼠目标", _))
+        ));
+        let out = files(&v, None)[0];
+        assert!(matches!(
+            guide(&v, Role::Phone, Feature::Files, true, out),
+            Some((Page::Devices, "当前键鼠目标", _))
+        ));
+        Arc::make_mut(&mut v.settings).send_files = false;
+        assert!(matches!(
+            guide(&v, Role::Phone, Feature::Files, true, files(&v, None)[0]),
+            Some((Page::Files, "", _))
+        ));
+    }
+
+    #[test]
+    fn tablet_hint_and_reverse_grant_are_distinct() {
+        let mut v = connected();
+        let mut peer = connected();
+        v.tablet_active = true;
+        peer.tablet = true;
+        peer.tablet_reason = "accessibility".into();
+        let [send, receive] = extra_input(&v, &peer);
+        let tip = |out, status| guide(&v, Role::Extra(&peer), Feature::Input, out, status);
+        assert!(
+            matches!(tip(true, send), Some((Page::Devices, "手机与平板", text)) if text.contains("无障碍"))
+        );
+        assert!(
+            matches!(tip(false, receive), Some((Page::Devices, "手机与平板", text)) if text.contains("授权"))
+        );
     }
 }
