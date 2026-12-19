@@ -136,6 +136,25 @@ fn refused_clipboard_batch_releases_queued_ordinary_send() {
 }
 
 #[test]
+fn paste_status_survives_bulk_progress_and_precedes_clipboard_publication() {
+    let (events, rx) = flume::bounded(1);
+    let (wire, _out) = flume::bounded(1);
+    let mut output = Output::new(events);
+    output.status("busy");
+    output.paste_status("preparing");
+    output.paste_status("receiving");
+    output.clipboard = Some(Event::ClipboardFiles(vec![], 42, std::sync::Weak::new()));
+    rx.recv().unwrap();
+    output.progress("unrelated", false, 1, 2);
+    output.flush(&wire, (false, false), (false, false)).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::Progress { .. })));
+    output.flush(&wire, (false, false), (false, false)).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::PasteStatus(s)) if s == "receiving"));
+    output.flush(&wire, (false, false), (false, false)).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::ClipboardFiles(_, 42, _))));
+}
+
+#[test]
 fn full_ui_queue_preserves_the_latest_summary_without_stale_status_replay() {
     let (events, rx) = flume::bounded(1);
     let (wire, _out) = flume::bounded(1);
@@ -766,7 +785,8 @@ fn changed_or_missing_staged_file_does_not_publish_a_partial_selection() {
 #[test]
 fn auto_folder_paste_keeps_top_level_selection_and_revokes_pending_handoff() {
     let root = tempdir().unwrap();
-    let mut output = Output::new(flume::bounded(4).0);
+    let (events, receipts) = flume::bounded(4);
+    let mut output = Output::new(events);
     let mut clipboard = paste::Clipboard::default();
     let settings = Settings {
         send: false,
@@ -797,6 +817,9 @@ fn auto_folder_paste_keeps_top_level_selection_and_revokes_pending_handoff() {
     );
     stop_auto(&mut clipboard, &mut receive::Queue::default(), &mut output);
     assert!(output.clipboard.is_none());
+    assert!(
+        matches!(receipts.try_iter().last(), Some(Event::PasteStatus(s)) if s == "剪贴板文件接收中断，请重新复制")
+    );
     assert!(!folder.exists());
 }
 
@@ -840,4 +863,60 @@ fn newer_copy_withdraws_only_system_file_offers() {
     a.deliver(json!({"t":"fclip.paste","id":manual["id"]}));
     assert_eq!(a.next("file.offer")["batch"], manual["id"]);
     a.stop();
+}
+
+#[test]
+fn priority_paste_preserves_both_streams_and_directory_grants() {
+    let root = tempdir().unwrap();
+    let dst = root.path().join("dst");
+    let pasted = root.path().join("paste");
+    fs::create_dir(&pasted).unwrap();
+    let src = root.path().join("large");
+    let clip = root.path().join("item");
+    fs::write(&src, vec![42; 256 * 1024]).unwrap();
+    fs::write(&clip, b"abc").unwrap();
+    let a = Worker::start(root.path(), &ResumeStore::default(), "B");
+    let b = Worker::start(&dst, &ResumeStore::default(), "A");
+    a.command(Command::Send(vec![src.clone()]));
+    let regular = a.next("file.offer");
+    b.deliver(regular.clone());
+    let accept = b.next("file.accept");
+    a.command(Command::Copy(vec![clip]));
+    b.deliver(a.next("fclip.offer"));
+    let Event::Paste(Some((token, _))) = b.wait_for(|e| matches!(e, Event::Paste(Some(_)))) else {
+        unreachable!()
+    };
+    b.command(Command::PasteTo(token, pasted.clone()));
+    a.deliver(b.next("fclip.paste"));
+    a.deliver(accept);
+    let hold = a.next("file.hold");
+    assert_eq!(hold["id"], regular["id"]);
+    assert_eq!(hold["on"], true);
+    b.deliver(hold);
+    let paste = a.next("file.offer");
+    assert_eq!(paste["drop"], "paste");
+    b.deliver(paste);
+    a.deliver(b.next("file.accept"));
+    b.deliver(a.next("file.chunk"));
+    b.deliver(a.next("file.end"));
+    a.deliver(b.next("file.done"));
+    a.deliver(b.next("files.done"));
+    assert_eq!(fs::read(pasted.join("item")).unwrap(), b"abc");
+    let resume = a.next("file.hold");
+    assert_eq!(resume["id"], regular["id"]);
+    assert_eq!(resume["on"], false);
+    b.deliver(resume);
+    for seq in 0..4 {
+        let frame = a.next("file.chunk");
+        assert_eq!(frame["id"], regular["id"]);
+        assert_eq!(frame["seq"], seq);
+        b.deliver(frame);
+    }
+    b.deliver(a.next("file.end"));
+    a.deliver(b.next("file.done"));
+    a.deliver(b.next("files.done"));
+    assert_eq!(fs::read(dst.join("large")).unwrap(), fs::read(src).unwrap());
+    assert!(!dst.join("item").exists());
+    a.stop();
+    b.stop();
 }

@@ -956,8 +956,7 @@ fn serve(
                 }
                 Next::Clipboard(clip::Event::Recent(view)) => state.edit(|v| v.recent = view),
                 Next::Clipboard(clip::Event::FileStatus(text)) => state.edit(|v| {
-                    v.files.clone_from(&text);
-                    v.clipboard = text;
+                    v.file_clipboard = text;
                 }),
                 Next::Clipboard(clip::Event::Status(text)) => state.edit(|v| v.clipboard = text),
                 Next::Drag(e) => match e {
@@ -975,10 +974,11 @@ fn serve(
                     drag::Event::Status(text) => state.edit(|v| v.drag = text),
                 },
                 Next::Files(files::Event::ClipboardFiles(paths, sequence, live)) => {
-                    if router.settings.files().auto_paste {
+                    if router.settings.files().auto_paste && live.strong_count() != 0 {
                         router
                             .clip
                             .push(clip::Command::SetFiles(paths, sequence, live))?;
+                        state.edit(|v| v.file_clipboard = "正在写入系统文件剪贴板…".into());
                     }
                 }
                 Next::Files(e) => file_event(state, &mut meters, e),
@@ -1010,6 +1010,10 @@ fn file_event(state: &State, meters: &mut [Meter; 2], e: files::Event) {
             }
             files::Event::Paste(grant) => {
                 v.paste = grant;
+                return;
+            }
+            files::Event::PasteStatus(text) => {
+                v.file_clipboard = text;
                 return;
             }
             files::Event::Status(text) => text,

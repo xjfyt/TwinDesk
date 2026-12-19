@@ -97,6 +97,8 @@ pub struct View {
     pub controls: Controls,
     pub input: String,
     pub clipboard: String,
+    /// Last file clipboard event, never a guarantee about the current OS clipboard.
+    pub file_clipboard: String,
     pub files: String,
     /// Most recent active file in each direction (send, receive).
     pub progress: [Option<(Progress, f32)>; 2],
@@ -162,6 +164,7 @@ impl View {
         self.paste = None;
         self.input.clear();
         self.clipboard.clear();
+        self.file_clipboard.clear();
         self.files.clear();
         self.progress = [None, None];
         self.transport.clear();

@@ -269,7 +269,7 @@ impl Clipboard {
                 output.push(json!({"t":"files.done","batch":m.id,"ok":false,"files":0}));
             }
             if expired_only {
-                output.status("等待剪贴板文件超时");
+                output.paste_status("等待剪贴板文件超时");
             }
             false
         });
@@ -315,9 +315,9 @@ impl Clipboard {
         {
             self.preparing_auto = auto;
             self.preparing = Some(rx);
-            output.status("正在整理剪贴板文件…");
+            output.paste_status("正在整理剪贴板文件…");
         } else {
-            output.status("无法准备剪贴板文件");
+            output.paste_status("无法准备剪贴板文件");
         }
     }
 
@@ -325,16 +325,16 @@ impl Clipboard {
         self.preparing = None;
         let (plan, auto) = match result.unwrap_or(Err("复制已中断")) {
             Ok(p) => p,
-            Err(e) => return output.status(e),
+            Err(e) => return output.paste_status(e),
         };
         let id = Uuid::new_v4().to_string();
         let offer = plan.manifest(&id, auto);
         if serde_json::to_vec(&offer).map_or(true, |data| data.len() > 2_000_000) {
-            return output.status("文件清单过大，请分批复制");
+            return output.paste_status("文件清单过大，请分批复制");
         }
         output.push(offer);
         self.local = Some((id, plan, Instant::now(), auto));
-        output.status(if auto {
+        output.paste_status(if auto {
             "已复制，等待对方接收剪贴板文件"
         } else {
             "已复制，等待对方粘贴"
@@ -371,7 +371,7 @@ impl Clipboard {
                     output
                         .wire
                         .retain(|v| v["t"] != "fclip.paste" || v["id"] != id);
-                    output.status("对方的剪贴板文件已不可用");
+                    output.paste_status("对方的剪贴板文件已不可用");
                 }
             }
             Some("fclip.paste") => {
@@ -409,14 +409,14 @@ impl Clipboard {
             .as_mut()
             .filter(|m| m.token == token && m.touched.elapsed() < LIFETIME)
         else {
-            return output.status("对方的文件清单已更换，请重新粘贴");
+            return output.paste_status("对方的文件清单已更换，请重新粘贴");
         };
         if self.grants.len() >= MAX_GRANTS || self.grants.iter().any(|g| g.id == m.id) {
-            return output.status("正在等待前面的剪贴板文件");
+            return output.paste_status("正在等待前面的剪贴板文件");
         }
         if let Some(directory) = directory {
             let Ok(root) = paths::paste_root(&directory) else {
-                return output.status("粘贴目录不可用，请重新选择");
+                return output.paste_status("粘贴目录不可用，请重新选择");
             };
             m.directory = Some(root);
         }
@@ -425,7 +425,7 @@ impl Clipboard {
         output.push(json!({"t":"fclip.paste","id":m.id}));
         self.grants.push(self.remote.take().unwrap());
         output.paste = Some(Event::Paste(None));
-        output.status("等待对方发送剪贴板文件");
+        output.paste_status("等待对方发送剪贴板文件");
     }
 
     /// Accept a peer's system-clipboard file copy without any UI, staging the
@@ -439,11 +439,13 @@ impl Clipboard {
         output: &mut Output,
     ) {
         if self.grants.len() >= MAX_GRANTS || self.grants.iter().any(|m| m.id == manifest.id) {
-            return output.status("正在等待前面的剪贴板文件");
+            return output.paste_status("正在等待前面的剪贴板文件");
         }
         let root = match paths::clipboard_root(&settings.directory) {
             Ok(root) => root,
-            Err(_) => return output.status("无法创建剪贴板暂存目录，请检查文件接收目录及写入权限"),
+            Err(_) => {
+                return output.paste_status("无法创建剪贴板暂存目录，请检查文件接收目录及写入权限");
+            }
         };
         let (tx, rx) = flume::bounded(1);
         self.clear_remote(output);
@@ -464,7 +466,7 @@ impl Clipboard {
             live: Arc::new(()),
             receiver: Some(rx),
         });
-        output.status("正在接收对方的剪贴板文件…");
+        output.paste_status("正在接收对方的剪贴板文件…");
     }
 
     pub fn auto_receiver(&self) -> Option<&Receiver<Vec<PathBuf>>> {
@@ -481,7 +483,7 @@ impl Clipboard {
         // folder copy must paste a folder, not a flattened list of children.
         let Ok(paths) = result else {
             self.auto = None;
-            return output.status("剪贴板文件接收中断，请重新复制");
+            return output.paste_status("剪贴板文件接收中断，请重新复制");
         };
         let targets = (|| {
             // Receipts and stamps are recorded together in commit order.
@@ -512,7 +514,7 @@ impl Clipboard {
             ));
         } else {
             self.auto = None;
-            output.status("剪贴板暂存文件已变化或无法访问，请重新复制");
+            output.paste_status("剪贴板暂存文件已变化或无法访问，请重新复制");
         }
     }
 

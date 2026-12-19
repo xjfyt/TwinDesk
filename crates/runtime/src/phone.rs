@@ -686,7 +686,7 @@ impl View {
                 self.progress[i] = Some(meters[i].progress(name, bytes, total));
                 self.files.clear();
             }
-            files::Event::Status(text) => self.files = text,
+            files::Event::Status(text) | files::Event::PasteStatus(text) => self.files = text,
             files::Event::Done(path, _) => self.files = format!("已接收：{}", path.display()),
             files::Event::Completed { received, .. } => {
                 let i = usize::from(received);

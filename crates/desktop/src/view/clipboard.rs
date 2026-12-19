@@ -47,10 +47,10 @@ pub(super) fn file_copy_warning(state: &twindesk_runtime::View) -> Option<&'stat
 fn file_copy_hints(state: &twindesk_runtime::View) -> [&'static str; 2] {
     let p = &state.settings;
     if !p.clipboard || !p.file_clipboard {
-        return [
-            "两端都需开启共享剪贴板和此选项。复制文件后将自动传输到对方的接收目录。",
-            "",
-        ];
+        return ["两端都需开启共享剪贴板和文件同步，改完后请重新复制。", ""];
+    }
+    if state.peer.is_none() {
+        return ["连接主电脑后再复制文件。", ""];
     }
     let (blocked_send, blocked_receive) = blocked_file_directions(state);
     let send = if !p.send_clip || !p.send_files {
@@ -58,20 +58,68 @@ fn file_copy_hints(state: &twindesk_runtime::View) -> [&'static str; 2] {
     } else if state.presentation_until.is_some() {
         "演示期间暂停自动发送文件。"
     } else if blocked_send {
-        "对方未接收文件。拖放与文件复制分别设置，改完后请重新复制。"
-    } else if p.instant {
-        "复制后自动发送文件，请等传输完成再粘贴。"
-    } else {
+        PEER_NOT_RECEIVING
+    } else if state.recent.peer_accepts.is_none() {
+        "等待对方确认剪贴板接收设置。"
+    } else if !p.instant {
         "复制后切换到对方电脑才会发送文件。"
+    } else if cfg!(target_os = "macos") {
+        "在 Finder 按 ⌘C 复制本地文件后自动发送。"
+    } else if cfg!(windows) {
+        "在资源管理器按 Ctrl+C 复制本地文件后自动发送。"
+    } else {
+        "复制后自动发送文件，请等传输完成再粘贴。"
     };
-    let receive = if !p.receive_clip || !p.receive_files {
+    let receive = if !p.directory.is_absolute() {
+        "请先选择接收文件夹，再开启文件接收"
+    } else if !p.receive_clip || !p.receive_files {
         "本机接收需开启「接收对方的剪贴板」和「接收对方的文件」。"
     } else if blocked_receive {
-        "对方未自动发送文件。请在对方重新复制，传完后再粘贴。"
+        PEER_NOT_SENDING
+    } else if state.recent.peer_sends_files.is_none() {
+        "尚不清楚对方是否自动发送文件，请在对方检查文件同步设置。"
+    } else if cfg!(target_os = "macos") {
+        "等本次文件写入本机剪贴板，再到 Finder 的目标文件夹按 ⌘V。"
+    } else if cfg!(windows) {
+        "等本次文件写入本机剪贴板，再到资源管理器的目标文件夹按 Ctrl+V。"
     } else {
-        "在对方电脑开启同一选项后重新复制，传完即可在本机粘贴。"
+        "等本次文件写入本机剪贴板，再到目标文件夹粘贴。"
     };
     [send, receive]
+}
+
+// A write receipt is historical. The user may have copied something else,
+// or the next batch may already be in flight. Ordinary transfer progress
+// and manual paste tokens say nothing about the OS clipboard.
+const PUBLISHED: &str = "已接收对方的剪贴板文件，可直接粘贴";
+
+fn file_copy_event(state: &twindesk_runtime::View) -> Option<String> {
+    let event = state.file_clipboard.as_str();
+    if state.peer.is_none() || event.is_empty() {
+        return None;
+    }
+    let message = if event == PUBLISHED {
+        "上次已写入本机剪贴板。当前内容可能已变，请核对后再粘贴。"
+    } else {
+        event
+    };
+    Some(format!(
+        "{} · {}",
+        tr("文件剪贴板最近动态"),
+        i18n::status(message)
+    ))
+}
+
+pub(super) fn file_copy_guide(state: &twindesk_runtime::View, dark: bool) -> Div {
+    let [send, receive] = file_copy_hints(state);
+    div()
+        .v_flex()
+        .gap(px(3.))
+        .child(hint(dark, send))
+        .when(!receive.is_empty(), |el| el.child(hint(dark, receive)))
+        .when_some(file_copy_event(state), |el, event| {
+            el.child(div().text_size(px(12.)).child(event))
+        })
 }
 
 #[derive(Clone, Copy, Default)]
@@ -707,7 +755,6 @@ impl Desktop {
                 self.toggle("接收对方的剪贴板", flag!(receive_clip), cx),
             ));
         let file_warning = file_copy_warning(&self.state);
-        let [copy_hint, paste_hint] = file_copy_hints(&self.state);
         let options = rows(
             dark,
             [
@@ -730,14 +777,17 @@ impl Desktop {
                 line()
                     .child(details(dark, "同步图片", "包括截图，单张最多 10 MB。"))
                     .child(self.switch("同步图片", flag!(pictures), cx)),
-                line()
+                div()
+                    .v_flex()
+                    .child(self.toggle("同步系统剪贴板中的文件", flag!(file_clipboard), cx))
                     .child(
-                        details(dark, "同步系统剪贴板中的文件", copy_hint)
-                            .when(!paste_hint.is_empty(), |el| {
-                                el.child(hint(dark, paste_hint))
-                            }),
-                    )
-                    .child(self.switch("同步系统剪贴板中的文件", flag!(file_clipboard), cx)),
+                        line()
+                            .pt(px(0.))
+                            .child(file_copy_guide(&self.state, dark).flex_1().min_w_0())
+                            .child(button("open-file-sharing", "文件共享").on_click(
+                                cx.listener(|app, _, _, cx| app.navigate(Page::Files, cx)),
+                            )),
+                    ),
             ],
         );
         let transfer;
@@ -856,9 +906,12 @@ impl Desktop {
                 el.child(note(i18n::label(status.to_owned()), !p.clipboard))
             })
             .child(directions)
-            .when_some(file_warning.or(peer_note), |el, message| {
-                el.child(note(message, file_warning.is_some()))
-            })
+            .when_some(
+                file_warning
+                    .or(peer_note)
+                    .filter(|message| !file_copy_hints(&self.state).contains(message)),
+                |el, message| el.child(note(message, file_warning.is_some())),
+            )
             .child(titled("选项", options))
             .when_some(
                 self.shortcuts.error.filter(|_| p.history_shortcut),
@@ -873,7 +926,62 @@ impl Desktop {
 
 #[cfg(test)]
 mod file_copy_tests {
-    use super::{Arc, file_copy_hints, file_copy_warning};
+    use super::{Arc, PUBLISHED, file_copy_event, file_copy_hints, file_copy_warning};
+
+    #[test]
+    fn only_clipboard_events_report_a_write_and_never_claim_live_contents() {
+        let mut state = twindesk_runtime::View {
+            peer: Some("peer".into()),
+            files: "已发送 1 个文件".into(),
+            paste: Some(("manual".into(), 1)),
+            ..Default::default()
+        };
+        assert_eq!(file_copy_event(&state), None);
+        state.file_clipboard = PUBLISHED.into();
+        let result = file_copy_event(&state).unwrap();
+        assert!(result.contains("上次") && result.contains("可能已变"));
+        assert!(!result.contains("可直接粘贴"));
+        state.file_clipboard = "正在写入系统文件剪贴板…".into();
+        assert!(
+            file_copy_event(&state)
+                .unwrap()
+                .ends_with(&state.file_clipboard)
+        );
+        Arc::make_mut(&mut state.settings).file_clipboard = false;
+        state.file_clipboard = "粘贴目录不可用，请重新选择".into();
+        assert!(file_copy_event(&state).unwrap().contains("粘贴目录不可用"));
+        state.peer = None;
+        assert_eq!(file_copy_event(&state), None);
+    }
+
+    #[test]
+    fn file_copy_waits_for_policy_and_honors_switch_only_and_presentation() {
+        let mut state = twindesk_runtime::View {
+            peer: Some("peer".into()),
+            ..Default::default()
+        };
+        let p = Arc::make_mut(&mut state.settings);
+        p.clipboard = true;
+        p.send_clip = true;
+        p.file_clipboard = true;
+        p.send_files = true;
+        p.instant = false;
+        assert!(file_copy_hints(&state)[0].contains("等待"));
+        state.recent.peer_accepts = Some(true);
+        state.recent.peer_files = true;
+        assert!(file_copy_hints(&state)[0].contains("切换"));
+        state.presentation_until = Some(std::time::Instant::now());
+        assert!(file_copy_hints(&state)[0].contains("演示"));
+        // via_service selects a local Windows input helper. Clipboard workers
+        // still run on the desktop. The pre-login node has no desktop View.
+        state.via_service = true;
+        state.presentation_until = None;
+        state.file_clipboard = PUBLISHED.into();
+        assert!(file_copy_event(&state).is_some());
+        assert!(file_copy_hints(&state)[0].contains("切换"));
+        state.recent.peer_files = false;
+        assert!(file_copy_warning(&state).is_some());
+    }
 
     #[test]
     fn legacy_profiles_and_directional_file_grants_are_distinct() {
@@ -888,6 +996,7 @@ mod file_copy_tests {
         settings.receive_clip = true;
         settings.send_files = true;
         settings.receive_files = true;
+        settings.directory = std::env::temp_dir();
         assert!(file_copy_hints(&state)[0].contains("两端"));
         Arc::make_mut(&mut state.settings).file_clipboard = true;
         assert_eq!(file_copy_warning(&state), None);

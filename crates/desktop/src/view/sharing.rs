@@ -381,7 +381,7 @@ impl Desktop {
         let p = &state.settings;
         let epoch = state.session;
         let disabled = state.peer.is_none() || !p.clipboard;
-        let mut paste = row("文件剪贴板").gap(px(8.)).child(
+        let mut paste = row("手动复制与粘贴").gap(px(8.)).flex_wrap().child(
             button("copy-files", "复制给对方")
                 .disabled(disabled || !p.send_files || !p.send_clip)
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -410,18 +410,16 @@ impl Desktop {
                 })),
             );
         }
-        let instructions = if !p.clipboard {
-            "请先在「剪贴板」开启共享，并允许相应的文件和剪贴板方向。"
-        } else if let Some(warning) = super::clipboard::file_copy_warning(&self.state) {
-            warning
-        } else if p.file_clipboard {
-            "两端都开启系统文件同步后，直接复制文件，传输完成后在另一台电脑粘贴。手动发送可用「复制给对方」。"
-        } else {
-            "要直接复制粘贴，请在两端的「文件共享 → 设置」开启「同步系统剪贴板中的文件」。也可手动复制给对方。"
-        };
         card(dark)
+            .child(
+                row("文件剪贴板").child(
+                    button("open-clipboard", "剪贴板设置")
+                        .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Clipboard, cx))),
+                ),
+            )
+            .child(super::clipboard::file_copy_guide(state, dark).pb(px(10.)))
+            .child(divider(dark))
             .child(paste)
-            .child(hint(dark, instructions).pb(px(10.)))
     }
 
     fn transfers(&self, dark: bool, cx: &mut Context<Self>) -> Div {
@@ -561,7 +559,7 @@ impl Desktop {
         let instructions = crate::shortcuts::file_hint(p);
         let shortcuts = card(dark)
             .child(self.toggle("同步系统剪贴板中的文件", flag!(file_clipboard), cx))
-            .child(hint(dark, "两端开启后，复制文件会自动传输到对方的接收目录。传完后用系统粘贴，支持右键菜单。").pb(px(10.)))
+            .child(super::clipboard::file_copy_guide(state, dark).pb(px(10.)))
             .child(divider(dark))
             .child(self.toggle("使用自定义文件快捷键", flag!(file_shortcuts), cx))
             .child(hint(dark, instructions))

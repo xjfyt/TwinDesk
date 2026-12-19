@@ -72,6 +72,8 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Event {
     Status(String),
+    /// File clipboard events have their own slot so bulk progress cannot erase them.
+    PasteStatus(String),
     Paste(Option<(String, usize)>),
     SendState {
         active: bool,
@@ -125,6 +127,7 @@ fn identifier(v: &Value) -> Option<&str> {
 struct Output {
     events: Sender<Event>,
     pending_status: RefCell<Option<Event>>,
+    pending_paste_status: RefCell<Option<Event>>,
     sent_state: (bool, bool),
     transferring: (bool, bool),
     paste: Option<Event>,
@@ -139,6 +142,7 @@ impl Output {
         Self {
             events,
             pending_status: RefCell::new(None),
+            pending_paste_status: RefCell::new(None),
             sent_state: (false, false),
             transferring: (false, false),
             paste: None,
@@ -156,6 +160,14 @@ impl Output {
             Err(TrySendError::Full(event)) => Some(event),
             _ => None,
         };
+    }
+
+    fn paste_status(&self, text: impl Into<String>) {
+        *self.pending_paste_status.borrow_mut() =
+            match self.events.try_send(Event::PasteStatus(text.into())) {
+                Err(TrySendError::Full(event)) => Some(event),
+                _ => None,
+            };
     }
 
     fn progress(&self, name: &str, received: bool, bytes: u64, total: u64) {
@@ -237,7 +249,15 @@ impl Output {
         {
             self.paste = Some(event);
         }
-        if let Some(event) = self.clipboard.take()
+        // Coalesce only paste notifications. A delayed "receiving" must
+        // arrive before its write request, never after publication.
+        if let Some(event) = self.pending_paste_status.take()
+            && let Err(TrySendError::Full(event)) = self.events.try_send(event)
+        {
+            *self.pending_paste_status.get_mut() = Some(event);
+        }
+        if self.pending_paste_status.get_mut().is_none()
+            && let Some(event) = self.clipboard.take()
             && let Err(TrySendError::Full(event)) = self.events.try_send(event)
         {
             self.clipboard = Some(event);
@@ -291,7 +311,13 @@ fn stop_auto(
     receiving: &mut receive::Queue,
     output: &mut Output,
 ) {
+    // After handoff the same grant keeps the published files alive.
+    // A later local copy must not turn a successful receipt into a failure.
+    let pending = clipboard.auto_receiver().is_some() || output.clipboard.is_some();
     if let Some(state) = clipboard.take_auto() {
+        if pending {
+            output.paste_status("剪贴板文件接收中断，请重新复制");
+        }
         receiving.revoke_paste(Some(&state.id), output);
         clipboard.drop_grant(&state.id, output);
         output.clipboard = None;
@@ -391,6 +417,7 @@ pub fn run_with_resume(
             clipboard.expire(&mut output);
             tick = Instant::now();
         }
+        sending.schedule_paste(&mut output);
         let state = sending.state();
         let transfers = (sending.active(), receiving.active());
         if journal
@@ -430,6 +457,7 @@ pub fn run_with_resume(
             }
             if output.completed.is_empty()
                 && output.pending_status.get_mut().is_none()
+                && output.pending_paste_status.get_mut().is_none()
                 && output.paste.is_none()
                 && output.clipboard.is_none()
                 && output.sent_state == state
@@ -530,7 +558,7 @@ pub fn run_with_resume(
                     continue;
                 }
                 let Some(manifest) = paste::Manifest::automatic(&m) else {
-                    output.status("对方的剪贴板文件清单无效，请重新复制");
+                    output.paste_status("对方的剪贴板文件清单无效，请重新复制");
                     continue;
                 };
                 stop_auto(&mut clipboard, &mut receiving, &mut output);
@@ -550,7 +578,7 @@ pub fn run_with_resume(
             | Command::Paste(_)
             | Command::PasteTo(..)
             | Command::PasteIntoApp(..) => {
-                output.status("请先开启对应的文件与剪贴板权限并选择接收目录")
+                output.paste_status("请先开启对应的文件与剪贴板权限并选择接收目录")
             }
             Command::Wire(m) => match m["t"].as_str() {
                 Some("fclip.offer" | "fclip.paste" | "fclip.gone") => {
