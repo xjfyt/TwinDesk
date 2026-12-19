@@ -608,8 +608,9 @@ fn walk(
     let mut stack = vec![String::new()];
     let mut seen = 0;
     let mut total = 0;
-    let mut buf = vec![0; transfer::REGION];
+    let mut buf = Vec::new();
     while let Some(prefix) = stack.pop() {
+        ensure!(active(), "扫描已取消");
         let dir = root.join(&prefix);
         paths::check_parent(root, &dir.join("child"))?;
         if watch.as_mut().is_some_and(|w| !w.visit(&dir)) {
@@ -704,14 +705,18 @@ fn walk(
                         continue;
                     }
                     let mut hash = Sha256::new();
-                    let mut blocks = Vec::new();
+                    let blocks = Arc::make_mut(&mut item.blocks);
+                    let delta = caps.is_some_and(|c| c.delta);
                     let mut remaining = size;
                     while remaining > 0 {
                         ensure!(active(), "扫描已取消");
-                        let n = remaining.min(buf.len() as u64) as usize;
+                        let n = remaining.min(transfer::REGION as u64) as usize;
+                        if n > buf.len() {
+                            buf.resize(n.next_power_of_two(), 0);
+                        }
                         file.read_exact(&mut buf[..n])?;
                         hash.update(&buf[..n]);
-                        if n == transfer::REGION {
+                        if delta && n == transfer::REGION && size > transfer::REGION as u64 {
                             blocks.push(Sha256::digest(&buf[..n]).into());
                         }
                         remaining -= n as u64;
@@ -720,8 +725,13 @@ fn walk(
                         Stamp::of(&file.metadata()?)? == item.stamp,
                         "扫描时文件发生变化"
                     );
-                    item.entry.hash = format!("{:x}", hash.finalize());
-                    item.blocks = Arc::new(blocks);
+                    let digest = hash.finalize();
+                    // A file of exactly one region already has its block
+                    // digest. Legacy peers need only the whole-file digest.
+                    if delta && size == transfer::REGION as u64 {
+                        blocks.push(digest.into());
+                    }
+                    item.entry.hash = format!("{digest:x}");
                 }
             }
             catalog.insert(path, item);

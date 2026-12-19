@@ -285,7 +285,7 @@ fn directory_proposal_checks_both_tokens_and_revalidates_before_removal() {
     let caps = SyncCaps {
         empty_dirs: true,
         dir_removals: true,
-        large: false,
+        ..Default::default()
     };
     let scan = Scan::start(root.clone(), Some(caps), None, false).unwrap();
     let mut items = loop {
@@ -363,8 +363,8 @@ fn negotiated_inventory_accepts_8192_entries_and_rejects_overflow_and_legacy_dir
     assert!(session.receive(page(0, 1, true, &epoch)).is_err());
     session.caps = SyncCaps {
         empty_dirs: true,
-        dir_removals: false,
         large: true,
+        ..Default::default()
     };
     for offset in (0..MAX_SYNC).step_by(PAGE) {
         let len = PAGE.min(MAX_SYNC - offset);
@@ -381,6 +381,42 @@ fn negotiated_inventory_accepts_8192_entries_and_rejects_overflow_and_legacy_dir
         session.wire.clear();
     }
     assert_eq!(session.snapshot.unwrap().len(), MAX_SYNC);
+}
+
+#[test]
+fn block_digests_follow_negotiation_and_preserve_the_whole_file_digest() {
+    use sha2::{Digest, Sha256};
+    use transfer::REGION;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut data = vec![0x41; REGION];
+    fs::write(root.join("one"), &data).unwrap();
+    data.extend_from_slice(&[0x42; 17]);
+    fs::write(root.join("tail"), &data).unwrap();
+    let block: [u8; 32] = Sha256::digest(&data[..REGION]).into();
+    for delta in [false, true] {
+        let caps = SyncCaps {
+            delta,
+            ..Default::default()
+        };
+        let scan = Scan::start(root.clone(), Some(caps), None, false).unwrap();
+        let items = loop {
+            if let Some(result) = scan.poll() {
+                break result.unwrap().0;
+            }
+            thread::yield_now();
+        };
+        let expected = if delta {
+            std::slice::from_ref(&block)
+        } else {
+            &[]
+        };
+        for (name, bytes) in [("one", &data[..REGION]), ("tail", data.as_slice())] {
+            let item = &items[name];
+            assert_eq!(item.entry.hash, format!("{:x}", Sha256::digest(bytes)));
+            assert_eq!(item.blocks.as_slice(), expected);
+        }
+    }
 }
 
 #[test]
@@ -796,6 +832,47 @@ fn idle_folder_worker_respects_deadlines_and_pending_work() {
 }
 
 #[test]
+fn pagination_defers_a_due_scan_only_while_the_peer_advances() {
+    let now = Instant::now();
+    let mut session = Session {
+        epoch: token(),
+        remote: token(),
+        next_scan: Some(now),
+        ..Default::default()
+    };
+    for n in 0..(2 * PAGE + 1) {
+        let path = format!("item-{n}");
+        session.sync.removed.insert(
+            path.clone(),
+            Entry {
+                path,
+                dir: false,
+                size: 0,
+                hash: "a".repeat(64),
+                changed: false,
+                removed: true,
+            },
+        );
+    }
+    let epoch = session.epoch.clone();
+    let next = |offset| Message::Next {
+        epoch: epoch.clone(),
+        sync: true,
+        offset,
+    };
+    session.send_page(true, 0);
+    session.sync.next_page = Some((PAGE, now)); // simulate a stalled peer
+    session.receive(next(PAGE + 1)).unwrap();
+    assert_eq!(session.scan_deadline(), Some(now));
+    session.receive(next(PAGE)).unwrap();
+    assert!(session.scan_deadline().unwrap() >= now + TIMEOUT);
+    assert_eq!(session.wait(), Duration::from_secs(1));
+    session.receive(next(2 * PAGE)).unwrap();
+    assert_eq!(session.scan_deadline(), Some(now));
+    assert_eq!(session.wait(), Duration::ZERO);
+}
+
+#[test]
 fn scheduled_checks_merge_events_without_losing_manual_refresh() {
     let now = Instant::now();
     let mut session = Session {
@@ -874,12 +951,22 @@ fn refresh_during_scan_keeps_a_full_check_pending_without_refreshing_share() {
     assert!(session.next_scan.is_some_and(|at| at <= Instant::now()));
     assert!(!session.view.watching);
     session.wire.clear();
+    assert!(session.sync.requested);
+    let now = Instant::now();
+    session.sync.next_page = Some((PAGE, now));
     session.step().unwrap();
+    assert!(session.sync.scan.is_some());
+    assert!(session.sync.next_page.is_none());
+    assert!(!session.sync.requested);
+    session.snapshot = Some(BTreeMap::new());
+    assert!(!session.wait().is_zero());
     while session.sync.scan.is_some() {
         assert!(start.elapsed() < Duration::from_secs(3));
         session.poll_scan(true).unwrap();
         thread::yield_now();
     }
+    assert!(session.sync.requested);
+    assert_eq!(session.wait(), Duration::ZERO);
     assert_eq!(session.next_scan, session.last_full.map(|t| t + INTERVAL));
 }
 

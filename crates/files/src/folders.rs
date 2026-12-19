@@ -33,6 +33,7 @@ struct SyncCaps {
     empty_dirs: bool,
     dir_removals: bool,
     large: bool,
+    delta: bool,
 }
 
 impl SyncCaps {
@@ -252,7 +253,7 @@ struct Listing {
     scan: Option<Scan>,
     published: Arc<Catalog>,
     removed: BTreeMap<String, Entry>,
-    next_page: Option<usize>,
+    next_page: Option<(usize, Instant)>,
     after: Option<(bool, String)>,
     partial: BTreeMap<String, Entry>,
     requested: bool,
@@ -267,7 +268,6 @@ struct Session {
     remote: String,
     remote_sync: Option<String>,
     remote_removals: bool,
-    remote_delta: bool,
     remote_events: bool,
     caps: SyncCaps,
     full_only: bool,
@@ -480,7 +480,7 @@ impl Session {
         let local = sync.then(|| self.sync.published.get(&entry.path)).flatten();
         let mut down = Download::new(root, entry, local, sync)?;
         down.keep_versions = sync && self.settings.keep_versions;
-        let blocks = if self.remote_delta && !self.full_only {
+        let blocks = if self.caps.delta && !self.full_only {
             down.signatures()
         } else {
             None
@@ -522,12 +522,12 @@ impl Session {
                 self.remote = epoch;
                 self.remote_sync = sync;
                 self.remote_removals = removals;
-                self.remote_delta = block_bytes == transfer::REGION;
                 self.remote_events = sync_events;
                 self.caps = SyncCaps {
                     empty_dirs,
                     dir_removals,
                     large: max_sync >= MAX_SYNC,
+                    delta: block_bytes == transfer::REGION,
                 };
                 self.view.supported = true;
                 self.view.share = share;
@@ -545,7 +545,7 @@ impl Session {
                 offset,
             } if epoch == self.epoch => {
                 let listing = if sync { &self.sync } else { &self.share };
-                if listing.next_page == Some(offset) {
+                if listing.next_page.is_some_and(|(next, _)| next == offset) {
                     self.send_page(sync, offset);
                 }
             }
@@ -637,7 +637,7 @@ impl Session {
                     && let Some((root, item)) = source
                     && let Ok(mut up) = Upload::new(id.clone(), root, item, sync)
                 {
-                    if self.remote_delta
+                    if self.caps.delta
                         && sync
                         && let Some(blocks) = blocks
                     {
@@ -773,7 +773,7 @@ impl Session {
         }
         let end = offset + entries.len();
         let last = end == listing.published.len() + listing.removed.len();
-        listing.next_page = (!last).then_some(end);
+        listing.next_page = (!last).then(|| (end, Instant::now() + TIMEOUT));
         listing.after = entries.last().map(|e| (removed, e.path.clone()));
         self.wire.push_back(Message::Page {
             epoch: self.epoch.clone(),
@@ -791,6 +791,14 @@ impl Session {
             .last_scan
             .map_or(now, |last| now.max(last + MIN_INTERVAL));
         self.next_scan = Some(self.next_scan.map_or(at, |old| old.min(at)));
+    }
+
+    // Keep a paginated inventory stable while the peer makes progress.
+    // Only a valid continuation renews the timeout. The last page releases
+    // a pending refresh immediately, without changing its original deadline.
+    fn scan_deadline(&self) -> Option<Instant> {
+        let at = self.next_scan?;
+        Some(self.sync.next_page.map_or(at, |(_, until)| at.max(until)))
     }
 
     fn poll_scan(&mut self, sync: bool) -> Result<()> {
@@ -1026,7 +1034,7 @@ impl Session {
             return Duration::from_millis(40);
         }
         let idle = Duration::from_secs(1);
-        self.next_scan.map_or(idle, |at| {
+        self.scan_deadline().map_or(idle, |at| {
             at.saturating_duration_since(Instant::now()).min(idle)
         })
     }
@@ -1160,17 +1168,9 @@ impl Session {
             {
                 self.sync.requested = false;
                 self.compare(remote);
-            } else if self.next_scan.is_some_and(|t| t <= Instant::now())
+            } else if self.scan_deadline().is_some_and(|t| t <= Instant::now())
                 && self.sync.scan.is_none()
             {
-                // Do not replace a paginated inventory in the middle of
-                // delivery. A stalled peer cannot block retries indefinitely.
-                if self.sync.next_page.is_some()
-                    && self.last_scan.is_some_and(|last| last.elapsed() < TIMEOUT)
-                {
-                    self.next_scan = Some(Instant::now() + Duration::from_secs(1));
-                    return Ok(());
-                }
                 self.last_scan = Some(Instant::now());
                 self.next_scan = Some(Instant::now() + INTERVAL);
                 let root = self.root(true).unwrap().to_owned();
@@ -1195,6 +1195,11 @@ impl Session {
                     ..self.caps
                 };
                 self.sync.scan = Some(Scan::start(root, Some(caps), cache, self.remote_events)?);
+                // An expired pagination cursor and the preceding inventory
+                // must not serve a late continuation or a new comparison.
+                // A peer snapshot arriving mid-scan waits for publication.
+                self.sync.next_page = None;
+                self.sync.requested = false;
                 self.watch = None;
                 self.next_scan = None;
                 self.view.scanning = true;
