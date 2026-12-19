@@ -89,6 +89,9 @@ done
 cp "$helper/Info.plist" "$work/Info.plist"
 mkdir "$work/swift"
 cp "$helper"/*.swift "$work/swift/"
+# Keep the upstream checkout untouched. Synchronize local/remote button-up
+# with the file-promise session and hide its source panel before releasing.
+git -C "$work/swift" apply --no-index "$root/scripts/mac-drag.patch"
 sed -i '' 's|"TwinDesk/unlock"|"TwinDesk-Rust/unlock"|' "$work/swift/Unlock.swift"
 grep -q '"TwinDesk-Rust/unlock"' "$work/swift/Unlock.swift"
 plutil -replace CFBundleIdentifier -string org.twindesk.rust.helper "$work/Info.plist"

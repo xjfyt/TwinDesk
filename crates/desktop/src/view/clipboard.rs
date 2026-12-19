@@ -11,6 +11,42 @@ use twindesk_runtime::recent::{
 mod search;
 use search::Matches;
 
+// Show the missing direction instead of implying the master switch covers
+// system file copies. Old clients do not advertise whether they send files.
+fn file_copy_hints(state: &twindesk_runtime::View) -> [&'static str; 2] {
+    let p = &state.settings;
+    if !p.clipboard || !p.file_clipboard {
+        return [
+            "两端都需开启共享剪贴板和此选项。复制文件后将自动传输到对方的接收目录。",
+            "",
+        ];
+    }
+    let online = state.peer.is_some();
+    let peer = &state.recent;
+    let send = if !p.send_clip || !p.send_files {
+        "本机发送需开启「共享本机剪贴板」和「发送文件」。"
+    } else if state.presentation_until.is_some() {
+        "演示期间暂停自动发送文件。"
+    } else if online
+        && peer.peer_accepts.is_some()
+        && (!peer.peer_files || peer.peer_accepts == Some(false))
+    {
+        "对方未接收文件，请在对方开启文件同步和接收权限。"
+    } else if p.instant {
+        "复制后自动发送文件，请等传输完成再粘贴。"
+    } else {
+        "复制后切换到对方电脑才会发送文件。"
+    };
+    let receive = if !p.receive_clip || !p.receive_files {
+        "本机接收需开启「接收对方的剪贴板」和「接收对方的文件」。"
+    } else if online && peer.peer_sends_files == Some(false) {
+        "对方未自动发送文件，请检查对方的文件同步、发送权限和演示模式。"
+    } else {
+        "在对方电脑开启同一选项后重新复制，传完即可在本机粘贴。"
+    };
+    [send, receive]
+}
+
 #[derive(Clone, Copy, Default)]
 struct Filters {
     pictures: Option<bool>,
@@ -643,6 +679,7 @@ impl Desktop {
                 false,
                 self.toggle("接收对方的剪贴板", flag!(receive_clip), cx),
             ));
+        let [copy_hint, paste_hint] = file_copy_hints(&self.state);
         let options = rows(
             dark,
             [
@@ -665,6 +702,14 @@ impl Desktop {
                 line()
                     .child(details(dark, "同步图片", "包括截图，单张最多 10 MB。"))
                     .child(self.switch("同步图片", flag!(pictures), cx)),
+                line()
+                    .child(
+                        details(dark, "同步系统剪贴板中的文件", copy_hint)
+                            .when(!paste_hint.is_empty(), |el| {
+                                el.child(hint(dark, paste_hint))
+                            }),
+                    )
+                    .child(self.switch("同步系统剪贴板中的文件", flag!(file_clipboard), cx)),
             ],
         );
         let transfer;
@@ -793,5 +838,35 @@ impl Desktop {
             .child(titled("隐私与记录", self.clip_privacy(dark, window, cx)))
             .child(titled("复制文本", editor))
             .child(self.text_outbox(dark, cx))
+    }
+}
+
+#[cfg(test)]
+mod file_copy_tests {
+    use super::{Arc, file_copy_hints};
+
+    #[test]
+    fn legacy_profiles_and_directional_file_grants_are_distinct() {
+        let mut state = twindesk_runtime::View {
+            peer: Some("peer".to_owned()),
+            ..Default::default()
+        };
+        let settings = Arc::make_mut(&mut state.settings);
+        settings.clipboard = true;
+        settings.file_clipboard = false;
+        settings.send_clip = true;
+        settings.receive_clip = true;
+        settings.send_files = true;
+        settings.receive_files = true;
+        assert!(file_copy_hints(&state)[0].contains("两端"));
+        Arc::make_mut(&mut state.settings).file_clipboard = true;
+        state.recent.peer_accepts = Some(true);
+        assert!(file_copy_hints(&state)[0].contains("对方未接收"));
+        assert!(!file_copy_hints(&state)[1].contains("对方未自动发送"));
+        state.recent.peer_files = true;
+        state.recent.peer_sends_files = Some(false);
+        assert!(file_copy_hints(&state)[1].contains("对方未自动发送"));
+        Arc::make_mut(&mut state.settings).receive_files = false;
+        assert!(file_copy_hints(&state)[1].contains("本机接收需"));
     }
 }

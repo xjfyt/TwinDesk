@@ -330,3 +330,47 @@ pub fn reject_write(msg: &Value, ports: &Ports) {
         }));
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn finder_promise_waits_for_both_verified_data_and_local_destination() -> Result<()> {
+    let target = tempfile::tempdir()?;
+    for request_first in [true, false] {
+        let (outgoing, _wire) = flume::bounded(8);
+        let (events, replies) = flume::bounded(8);
+        let ports = Ports { events, outgoing };
+        let item = json!({"rel":"测试.txt", "size":3});
+        let mut rx = Receiving::new(
+            "peer".into(),
+            json!({"items":[{"name":"测试.txt","dir":false,"size":3}],"list":[item]}),
+        )?;
+        rx.arm("local".into(), 1, &ports)?;
+        rx.offer("id", &item, &ports)?;
+        rx.event(&json!({"event":"dragStarted"}), &ports)?;
+        let path = target.path().join(format!("Finder {request_first}.txt"));
+        let request = json!({"event":"dragWrite","index":0,"path":path});
+        if request_first {
+            rx.event(&request, &ports)?;
+            assert!(!rx.step(&ports)?);
+            assert!(!path.exists());
+        }
+        let mut frames = Vec::new();
+        twindesk_core::transfer::stream(&b"abc"[..], "id", 3, |frame| {
+            frames.push(serde_json::to_value(frame)?);
+            Ok(())
+        })?;
+        for frame in frames {
+            rx.frame(frame, &ports)?;
+        }
+        if !request_first {
+            assert!(!rx.step(&ports)?);
+            assert!(!path.exists());
+            rx.event(&request, &ports)?;
+        }
+        assert!(rx.step(&ports)?);
+        assert_eq!(std::fs::read(path)?, b"abc");
+        assert!(replies.drain().any(|e| matches!(e, crate::Event::Helper(m)
+            if m["cmd"] == "dragWritten" && m["drag"] == "local" && m["index"] == 0)));
+    }
+    Ok(())
+}

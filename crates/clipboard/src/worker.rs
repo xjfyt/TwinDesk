@@ -159,6 +159,7 @@ struct Session {
     peer_accepts: Option<bool>,
     peer_images: bool,
     peer_files: bool,
+    peer_sends_files: Option<bool>,
     changed_due: bool,
     local: Local,
     latest: Latest,
@@ -237,6 +238,7 @@ impl Session {
     fn presentation(&mut self, on: bool, sequence: Option<u64>) {
         if self.presenting != on {
             self.presenting = on;
+            self.policy_due |= self.settings.enabled && self.settings.send && self.settings.files;
             REQUIRE_FRESH_COPY.store(true, Ordering::Relaxed);
             self.reanchor(sequence, true);
         }
@@ -294,7 +296,9 @@ impl Session {
             || old.recent.receive_queue != settings.recent.receive_queue
             || old.recent.recording() != settings.recent.recording()
             || old.pictures != settings.pictures
-            || old.receive_files != settings.receive_files;
+            || old.receive_files != settings.receive_files
+            || old.send != settings.send
+            || old.files != settings.files;
         self.history.configure(&old.recent, &settings.recent);
         let exclusions_changed = old.recent.skip_apps != settings.recent.skip_apps;
         let policy_changed = exclusions_changed || old.recent.max_kb != settings.recent.max_kb;
@@ -627,8 +631,14 @@ impl Session {
     fn wire(&mut self, mut m: Value) -> ClipResult<()> {
         match m["t"].as_str() {
             Some("clip.policy") => {
+                // Directional status only. Receiving files still requires a local
+                // grant, a verified manifest and an unchanged clipboard.
+                let sends_files = m["sendFiles"].as_bool();
                 self.history.dirty |= self.peer_accepts != Some(m["accept"] == true)
-                    || self.peer_images != (m["images"] == true);
+                    || self.peer_images != (m["images"] == true)
+                    || self.peer_files != (m["files"] == true)
+                    || self.peer_sends_files != sends_files;
+                self.peer_sends_files = sends_files;
                 self.peer_accepts = Some(m["accept"] == true);
                 // Original clients can put the latest item on the clipboard.
                 // A manual history-only send therefore needs a stronger opt-in.
@@ -912,7 +922,12 @@ impl Session {
         if self.policy_due {
             let accept = self.receives();
             let queue = self.receives_queue();
-            let policy = json!({"t":"clip.policy", "accept":accept, "images":accept && self.settings.pictures, "files":accept && self.settings.receive_files, "queue":queue,"queueHistoryOnly":queue, "imageFlow":1});
+            let policy = json!({
+                "t": "clip.policy", "accept": accept, "images": accept && self.settings.pictures,
+                "files": accept && self.settings.receive_files,
+                "sendFiles": !self.presenting && self.settings.enabled && self.settings.send && self.settings.files,
+                "queue": queue, "queueHistoryOnly": queue, "imageFlow": 1
+            });
             if self.tx.try_send(policy).is_err() {
                 return;
             }
@@ -975,7 +990,7 @@ impl Session {
                 self.files = None;
                 self.status("系统剪贴板已断开，请重新连接设备");
                 let _ = self.tx.try_send(
-                    json!({"t":"clip.policy","accept":false,"files":false,"images":false}),
+                    json!({"t":"clip.policy","accept":false,"files":false,"images":false,"sendFiles":false}),
                 );
                 while self.commands.recv().is_ok() {}
                 break;
@@ -1019,6 +1034,8 @@ impl Session {
                 let mut view = self.history.view();
                 view.peer_accepts = self.peer_accepts;
                 view.peer_images = self.peer_images;
+                view.peer_files = self.peer_files;
+                view.peer_sends_files = self.peer_sends_files;
                 view.image_progress = progress;
                 self.history.dirty = self.events.try_send(Event::Recent(view)).is_err();
                 if !self.history.dirty {
@@ -1130,6 +1147,7 @@ pub fn run(
         peer_accepts: None,
         peer_images: false,
         peer_files: false,
+        peer_sends_files: None,
         changed_due: false,
         local,
         latest: Latest::new(id),
@@ -1187,6 +1205,7 @@ mod tests {
             peer_accepts: Some(true),
             peer_images: true,
             peer_files: false,
+            peer_sends_files: None,
             changed_due: false,
             local: Local::at(Some(1)),
             latest: Latest::new("here".into()),
@@ -1413,6 +1432,37 @@ mod tests {
         assert!(session.edit_recent(Action::SendSelection(ids)).is_err());
         assert!(network.is_empty());
         assert_eq!(session.local.sequence, Some(1));
+    }
+
+    #[test]
+    fn file_policy_refreshes_both_directions_without_granting_access() {
+        let (mut session, _cmd, network) = session_with_pending_offer();
+        session.request_due = false;
+        session.outgoing = None;
+        let mut cfg = session.settings.clone();
+        cfg.files = true;
+        session.configure(cfg.clone());
+        session.pump();
+        let policy = network.try_recv().unwrap();
+        assert_eq!(policy["sendFiles"], true);
+        assert_eq!(policy["files"], false);
+        session.wire(policy.clone()).unwrap();
+        assert_eq!(session.peer_sends_files, Some(true));
+        assert!(!session.settings.receive_files);
+        session.history.dirty = false;
+        cfg.files = false;
+        session.configure(cfg);
+        session.pump();
+        session.wire(network.try_recv().unwrap()).unwrap();
+        assert!(session.history.dirty);
+        assert_eq!(session.peer_sends_files, Some(false));
+        session.history.dirty = false;
+        session.wire(json!({"t":"clip.policy","accept":true,"images":true,"sendFiles":false,"files":true})).unwrap();
+        assert!(session.history.dirty && session.peer_files);
+        session
+            .wire(json!({"t":"clip.policy","accept":true,"files":true}))
+            .unwrap();
+        assert_eq!(session.peer_sends_files, None);
     }
 
     #[test]

@@ -1,0 +1,104 @@
+--- a/Capture.swift
++++ b/Capture.swift
+@@ -954,7 +954,16 @@
+     }
+   }
+
++  // The tap filters our own injected events. Keep tracking the real button
++  // across stopCapture while the peer's drag offer is in flight.
++  private(set) var physicalLeftHeld = false
++
+   private func onMouse(_ type: CGEventType, _ e: CGEvent) -> Bool {
++    if type == .leftMouseDown { physicalLeftHeld = true }
++    if type == .leftMouseUp {
++      physicalLeftHeld = false
++      if !capturing && DragIn.shared.homeButtonUp() { return true }
++    }
+     var type = type
+     let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
+     // Move windows (Grab.swift): the move key and a click grab a window, never while capturing.
+--- a/main.swift
++++ b/main.swift
+@@ -419,7 +419,8 @@
+   case "appClose":
+     reply(id, ["done": Apps.close(wid: (msg["wid"] as? NSNumber)?.intValue ?? 0)])
+   case "dragStart":
+-    DragIn.shared.start(drag: (msg["drag"] as? String) ?? "", items: (msg["items"] as? [[String: Any]]) ?? [])
++    DragIn.shared.start(drag: (msg["drag"] as? String) ?? "", items: (msg["items"] as? [[String: Any]]) ?? [],
++                        home: (msg["home"] as? Bool) ?? false)
+     reply(id)
+   case "dragCancel":
+     DragIn.shared.cancel()
+--- a/Drag.swift
++++ b/Drag.swift
+@@ -48,9 +48,17 @@
+
+   var active: Bool { phase != .idle }
+
+-  func start(drag: String, items: [[String: Any]]) {
++  private var home = false
++
++  func start(drag: String, items: [[String: Any]], home: Bool) {
++    // A physical release before the offer arrived must not start a new
++    // synthetic drag that follows the next click.
++    if home && !Capture.shared.physicalLeftHeld {
++      emit(["event": "dragEnded", "drag": drag, "result": "none"])
++      return
++    }
+     local = []
+-    arm(drag: drag, items: items.map { (($0["name"] as? String) ?? "file", ($0["dir"] as? Bool) ?? false) })
++    arm(drag: drag, home: home, items: items.map { (($0["name"] as? String) ?? "file", ($0["dir"] as? Bool) ?? false) })
+   }
+
+   func startLocal(drag: String, paths: [String]) {
+@@ -60,10 +68,11 @@
+     arm(drag: drag, items: urls.map { u in (u.lastPathComponent, (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true) })
+   }
+
+-  private func arm(drag: String, items: [(name: String, dir: Bool)]) {
++  private func arm(drag: String, home: Bool = false, items: [(name: String, dir: Bool)]) {
+     if phase != .idle { cancel() }
+     if NSApp.activationPolicy() == .prohibited { NSApp.setActivationPolicy(.accessory) } // may own windows
+     self.drag = drag
++    self.home = home
+     self.items = items
+     upPending = false
+     phase = .arming
+@@ -108,14 +117,26 @@
+     session.animatesToStartingPositionsOnCancelOrFail = false
+     session.draggingFormation = .stack
+     phase = .dragging
+-    emit(["event": "dragStarted", "drag": drag])
+-    DispatchQueue.main.async { [self] in
+-      if phase == .dragging { hidePanel() }
++    DispatchQueue.main.async { [self, started = drag] in
++      guard phase == .dragging, drag == started else { return }
++      // Let Finder see a drag at the actual pointer before Rust flushes a
++      // queued release. The transparent source panel rejects drops.
++      hidePanel()
++      injector.mouse(.leftMouseDragged, at: here(), button: 0, clickState: 1)
++      emit(["event": "dragStarted", "drag": drag])
+       if upPending {
+         upPending = false
+         injector.button(0, down: false, at: here())
+       }
+     }
++  }
++
++  // A drag brought home uses the local physical button, not remote k.mu.
++  func homeButtonUp() -> Bool {
++    guard home else { return false }
++    if buttonUp() { return true }
++    if phase == .dragging { injector.heldButtons.remove(0) }
++    return false
+   }
+
+   /// k.mu {b:0} from the PC: true when handled here (the session hasn't started yet).
+@@ -159,6 +180,7 @@
+   private func finish(_ result: String) {
+     let d = drag
+     phase = .idle
++    home = false
+     upPending = false
+     hidePanel()
+     emit(["event": "dragEnded", "drag": d, "result": result])

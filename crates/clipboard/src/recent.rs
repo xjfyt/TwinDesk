@@ -140,6 +140,9 @@ pub struct View {
     pub image_progress: Option<ImageProgress>,
     pub peer_accepts: Option<bool>,
     pub peer_images: bool,
+    pub peer_files: bool,
+    /// Older peers advertise file reception only. Absence does not deny a transfer.
+    pub peer_sends_files: Option<bool>,
     pub peer_history_only: bool,
     pub send_notice: Option<&'static str>,
     pub warning: Option<&'static str>,

@@ -74,6 +74,55 @@ try {
         "$framework\System.Threading.Tasks.dll", "$framework\System.Runtime.InteropServices.WindowsRuntime.dll"
     ) | ForEach-Object { "/r:$_" }
 
+    # Both desktop and service agents use these temporary sources. Keep the
+    # lock-screen correction, but don't warp an already correctly landed drag.
+    $inject = Join-Path $src 'Inject.cs'
+    $source = [IO.File]::ReadAllText($inject)
+    $marker = 'Native.SetCursorPos(x, y);'
+    if (!$source.Contains($marker)) { throw 'Unexpected cursor positioning code.' }
+    $correction = @'
+Native.POINT landed;
+            if (!Native.GetCursorPos(out landed) || landed.x != x || landed.y != y)
+                Native.SetCursorPos(x, y);
+'@
+    $source = $source.Replace($marker, $correction)
+    [IO.File]::WriteAllText($inject, $source)
+
+    # Walk and edge detection run for every move. Read the current display
+    # list directly, without allocating a fresh Rectangle[] per lookup.
+    $screens = Join-Path $src 'Screens.cs'
+    $source = [IO.File]::ReadAllText($screens)
+    $edits = [ordered]@{
+        'foreach (Rectangle r in All()) if (r.Contains(x, y)) { mon = r; return true; }' =
+            'foreach (Screen screen in Screen.AllScreens) { Rectangle r = screen.Bounds; if (r.Contains(x, y)) { mon = r; return true; } }'
+        'foreach (Rectangle r in All()) if (r.Contains(x, y)) return true;' =
+            'foreach (Screen screen in Screen.AllScreens) if (screen.Bounds.Contains(x, y)) return true;'
+    }
+    foreach ($marker in $edits.Keys) {
+        if (!$source.Contains($marker)) { throw 'Unexpected screen lookup code.' }
+        $source = $source.Replace($marker, $edits[$marker])
+    }
+    [IO.File]::WriteAllText($screens, $source)
+
+    # FeedReturn runs synchronously after injection. At zero resistance it
+    # can beat Explorer's DragEnter and return without DropEdge's file list.
+    # Allow two 50 ms strip timer ticks plus dispatch time for a held left
+    # button only. Neither ordinary motion nor a release waits for a timer.
+    $returns = @(
+        @('Capture.cs', 'if (retPush < retResistance || !Dwelt(retResistance, retSince, now)) return;', 'retSince', 'return'),
+        @('CaptureMulti.cs', 'if (e.Amount < retResistance || !Dwelt(retResistance, e.Since, now)) continue;', 'e.Since', 'continue')
+    )
+    foreach ($edit in $returns) {
+        $file, $marker, $since, $action = $edit
+        $capture = Join-Path $src $file
+        $source = [IO.File]::ReadAllText($capture)
+        if ($source.IndexOf($marker) -lt 0 -or $source.IndexOf($marker) -ne $source.LastIndexOf($marker)) {
+            throw "Unexpected file drag return code in $file."
+        }
+        $guard = "if (DragFiles && (now - $since).TotalMilliseconds < 125 && (Native.GetAsyncKeyState(0x01) & 0x8000) != 0) $action;"
+        [IO.File]::WriteAllText($capture, $source.Replace($marker, "$guard`r`n                $marker"))
+    }
+
     $helper = 'helpers\macshare-winhelper.exe'
     Build-Executable $helper $src $references
     # Media has no command dispatcher or privileged entry point. Reuse only
