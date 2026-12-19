@@ -27,6 +27,8 @@ pub enum Command {
     Wire(Value),
     Switch,
     CopyText(String),
+    /// Local UI action only. Never forward the copied message or add it to Recent.
+    CopyLocalText(String),
     /// Put verified local paths of clipboard files received from the peer on
     /// the system clipboard, like an ordinary copy.
     SetFiles(Vec<PathBuf>, u64, std::sync::Weak<()>),
