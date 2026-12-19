@@ -21,6 +21,9 @@
 
 - **Windows** 可直接运行对应架构的新安装包。若旧应用提示先关闭登录服务，请点击「打开下载位置」，直接运行 Beta.6 或更高版本的安装包，按下文完成本机确认。
 - **macOS**：从菜单栏退出 TwinDesk，解压所选 ZIP，仅替换同一项目的旧应用。若「应用程序」内已有原版 `TwinDesk.app`，请将本项目放入单独子目录。旧版名为 `TwinDesk Rust.app`，升级或回退时请移走被替换的版本。重新启动，核对版本和系统授权。
+
+  **TD-125**　当前构建采用临时签名，[Apple TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) 说明其代码要求与具体版本绑定。替换应用后，系统中原有的开关可能仍打开，当前程序却没有权限。先看 TwinDesk「诊断 → 系统权限」。仅当新程序显示未授权时，检查对应的辅助功能或输入监控。若开关已开且退出重开仍无效，请仅移除该权限下的旧 TwinDesk 条目，再添加实际运行的新版应用，按系统提示验证并退出重开。无需清空其他应用的授权。
+
 - **Linux**：退出程序，把对应架构的 tar.gz 解压到新目录。保留 `helpers/`，运行 `./TwinDesk/TwinDesk`。回退时切换整个程序目录。
 
 从浏览器自行下载时，可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 "文件路径"`、macOS 的 `shasum -a 256 "文件路径"` 或 Linux 的 `sha256sum "文件路径"` 核对清单中同名文件的摘要。

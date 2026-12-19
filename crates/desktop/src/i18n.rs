@@ -725,8 +725,8 @@ fn english(text: &str) -> Option<&'static str> {
         "安装向导启动后 TwinDesk 将退出。安装结束时可重新启动。需要回退时请下载上一个版本并安装。" => {
             "TwinDesk quits when setup starts. You can relaunch after installation. To roll back, download and install the previous release."
         }
-        "升级或回退前，请退出 TwinDesk，解压所选版本的 ZIP，将应用拖入「应用程序」并替换原版本。" => {
-            "Quit TwinDesk, unzip the chosen version and replace the previous app in Applications."
+        "退出 TwinDesk，解压 ZIP 后替换「应用程序」中的旧版本。重开后请在「诊断」检查辅助功能和输入监控。" => {
+            "Quit TwinDesk, unzip the download and replace the app in Applications. Reopen it and check Accessibility and Input Monitoring in Diagnostics."
         }
         "打开下载位置" => "Show download",
         "退出 TwinDesk，将所选版本的 tar.gz 解压到新目录，运行其中的 TwinDesk/TwinDesk。请保留 helpers 子目录。" => {
@@ -1076,6 +1076,15 @@ fn english(text: &str) -> Option<&'static str> {
         "软件更新" => "Software update",
         "检查更新" => "Check for updates",
         "系统集成" => "System integration",
+        "键鼠共享缺少「辅助功能」和「输入监控」权限。" => {
+            "Allow Accessibility and Input Monitoring to share your keyboard and mouse."
+        }
+        "键鼠共享缺少「辅助功能」权限。" => {
+            "Allow Accessibility to share your keyboard and mouse."
+        }
+        "键鼠共享缺少「输入监控」权限。" => {
+            "Allow Input Monitoring to share your keyboard and mouse."
+        }
         "系统权限" => "Permissions",
         "首次使用" => "Getting started",
         "开始连接" => "Connect",

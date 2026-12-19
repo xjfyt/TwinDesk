@@ -149,7 +149,7 @@ impl Desktop {
         cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
                 app.system_accent = view::system_accent();
-                if app.page == Page::Diagnostics {
+                if cfg!(target_os = "macos") || app.page == Page::Diagnostics {
                     app.refresh_access(cx);
                 }
                 cx.notify();

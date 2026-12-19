@@ -6,6 +6,27 @@ use assessment::Assessment;
 use twindesk_runtime::transfer_size;
 use twindesk_session::link::Stats;
 
+#[cfg(target_os = "macos")]
+const ACCESSIBILITY: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+#[cfg(target_os = "macos")]
+const MONITORING: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+
+#[cfg(target_os = "macos")]
+pub(super) fn input_warning(reason: &'static str, access: &crate::permissions::Access) -> Div {
+    let target = if !access.accessibility {
+        ACCESSIBILITY
+    } else {
+        MONITORING
+    };
+    row(reason)
+        .bg(rgba(0xe8a10c27))
+        .rounded(px(10.))
+        .px(px(14.))
+        .child(system_settings("input-settings", target))
+}
+
 fn indicator(dark: bool, diagnosis: Assessment) -> Rgba {
     match diagnosis {
         Assessment::Normal => good(dark),
@@ -163,16 +184,8 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         {
             for (name, allowed, url) in [
-                (
-                    "辅助功能",
-                    access.accessibility,
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-                ),
-                (
-                    "输入监控",
-                    access.input_monitoring,
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
-                ),
+                ("辅助功能", access.accessibility, ACCESSIBILITY),
+                ("输入监控", access.input_monitoring, MONITORING),
             ] {
                 checks = checks.child(divider(dark)).child(
                     row(name)
@@ -183,9 +196,9 @@ impl Desktop {
                 );
             }
             checks = checks.child(hint(dark, if english {
-                "These are the app’s current permissions. Allow TwinDesk and its helper if listed. Restart after changes if macOS asks."
+                "Allow TwinDesk and any listed helper. If a switch is on but access is denied after an update, remove the old TwinDesk entry for that permission, add the current app from Applications, then quit and reopen TwinDesk."
             } else {
-                "此处检测主应用权限。请允许 TwinDesk 及系统列出的助手；若系统提示重新启动，请从菜单栏退出后重开。"
+                "请允许 TwinDesk 和系统列出的助手。若更新后开关已打开但这里仍显示未授权，请仅在对应权限中移除旧 TwinDesk 条目，重新添加「应用程序」中的当前版本，再从菜单栏退出并重开。"
             }).pb(px(10.)));
         }
         #[cfg(windows)]

@@ -436,7 +436,7 @@ impl Desktop {
         } else if cfg!(target_os = "linux") {
             "退出 TwinDesk，将所选版本的 tar.gz 解压到新目录，运行其中的 TwinDesk/TwinDesk。请保留 helpers 子目录。"
         } else {
-            "升级或回退前，请退出 TwinDesk，解压所选版本的 ZIP，将应用拖入「应用程序」并替换原版本。"
+            "退出 TwinDesk，解压 ZIP 后替换「应用程序」中的旧版本。重开后请在「诊断」检查辅助功能和输入监控。"
         };
         div()
             .v_flex()

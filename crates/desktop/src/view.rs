@@ -654,7 +654,11 @@ impl Desktop {
                     })
                     .when(enabled && pending == 0, |el| {
                         el.child(dot(
-                            if page == Page::Media && state.media.active {
+                            if matches!(page, Page::Mouse | Page::Keyboard)
+                                && self.access.missing_input().is_some()
+                            {
+                                rgb(0xe8a10c)
+                            } else if page == Page::Media && state.media.active {
                                 rgb(0xff453a)
                             } else if active && appearance::SIMPLE.get() {
                                 rgb(0xffffff)
@@ -1001,6 +1005,19 @@ impl Desktop {
             Animation::new(Duration::from_millis(320)),
             rise,
         ));
+        #[cfg(target_os = "macos")]
+        if matches!(
+            self.page,
+            Page::Connection | Page::Overview | Page::Mouse | Page::Keyboard
+        ) && (self.state.settings.mouse || self.state.settings.keyboard)
+            && let Some(reason) = self.access.missing_input()
+        {
+            content = content.child(
+                diagnostics::input_warning(reason, &self.access)
+                    .mx(px(inset))
+                    .mb(px(8.)),
+            );
+        }
         if !self.state.warning.is_empty() || !self.message.is_empty() {
             let messages = [&self.state.warning, &self.message]
                 .into_iter()
