@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::{
     io::AsyncBufReadExt,
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -40,7 +40,7 @@ use tokio_tungstenite::{
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING: usize = 8;
-const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+pub(super) const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_AUTH: usize = 16 * 1024;
 const MAX_FILE_MESSAGE: usize = 128 * 1024;
 const MAX_PNG_BASE64: usize = (10_usize * 1024 * 1024).div_ceil(3) * 4;
@@ -83,7 +83,15 @@ fn socket_error(err: WsError) -> anyhow::Error {
     }
 }
 
-pub(super) type Socket = WebSocketStream<TlsStream<TcpStream>>;
+pub(super) type Channel = tokio_util::either::Either<TcpStream, Box<dyn super::usb::Stream>>;
+pub(super) type Socket = WebSocketStream<TlsStream<Channel>>;
+
+pub(super) fn tcp(socket: &Socket) -> Option<&TcpStream> {
+    match socket.get_ref().get_ref().0 {
+        Channel::Left(tcp) => Some(tcp),
+        Channel::Right(_) => None,
+    }
+}
 
 // v1 uses self-signed certificates. On first contact the authenticated identity
 // is established by comparing the SAS (which includes the DER fingerprint).
@@ -142,10 +150,111 @@ fn options() -> WebSocketConfig {
         .max_frame_size(Some(MAX_PAYLOAD))
 }
 
+// Link-local is an IP route, not proof of the physical cable or of identity.
+// Use the system route for multiple direct adapters. Never fall back to a
+// non-link-local source if a bridge disappears between discovery and dial.
+pub(super) fn direct_source(addr: SocketAddrV4) -> Result<Ipv4Addr> {
+    ensure!(addr.ip().is_link_local(), "有线直连仅接受 169.254.x.x 地址");
+    let mut sources = std::collections::BTreeSet::new();
+    for nic in if_addrs::get_if_addrs()
+        .context(Interrupted)
+        .context("无法读取直连网卡")?
+    {
+        if let if_addrs::IfAddr::V4(v4) = nic.addr
+            && v4.ip.is_link_local()
+        {
+            sources.insert(v4.ip);
+        }
+    }
+    choose_source(addr, &sources, || {
+        // UDP connect selects a source address without transmitting any data.
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        probe.connect(addr)?;
+        Ok(probe.local_addr()?.ip())
+    })
+}
+
+fn choose_source(
+    addr: SocketAddrV4,
+    sources: &std::collections::BTreeSet<Ipv4Addr>,
+    route: impl FnOnce() -> std::io::Result<std::net::IpAddr>,
+) -> Result<Ipv4Addr> {
+    ensure!(!sources.contains(addr.ip()), "请输入对方的直连地址");
+    if sources.len() == 1 {
+        return Ok(*sources.first().unwrap());
+    }
+    if sources.is_empty() {
+        return Err(Interrupted).context("未检测到直连地址，请检查线缆和网卡");
+    }
+    match route().context(Interrupted).context("无法选择直连网卡")? {
+        std::net::IpAddr::V4(ip) if sources.contains(&ip) => Ok(ip),
+        _ => Err(Interrupted).context("无法选择直连网卡"),
+    }
+}
+
+#[test]
+fn direct_dial_does_not_use_a_default_lan_route_or_the_local_machine() {
+    let a = Ipv4Addr::new(169, 254, 8, 9);
+    let b = Ipv4Addr::new(169, 254, 8, 10);
+    let peer = SocketAddrV4::new(Ipv4Addr::new(169, 254, 8, 11), 47800);
+    let other = || Ok(Ipv4Addr::new(192, 168, 1, 1).into());
+    assert!(direct_source(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 47800)).is_err());
+    assert!(
+        choose_source(peer, &Default::default(), other)
+            .unwrap_err()
+            .is::<Interrupted>()
+    );
+    assert!(choose_source(SocketAddrV4::new(a, 47800), &[a].into(), other).is_err());
+    assert_eq!(choose_source(peer, &[a].into(), other).unwrap(), a);
+    assert!(choose_source(peer, &[a, b].into(), other).is_err());
+    assert_eq!(
+        choose_source(peer, &[a, b].into(), || Ok(b.into())).unwrap(),
+        b
+    );
+}
+
+pub(super) fn direct_local(socket: &Socket) -> Option<Ipv4Addr> {
+    let tcp = tcp(socket)?;
+    let std::net::SocketAddr::V4(local) = tcp.local_addr().ok()? else {
+        return None;
+    };
+    let std::net::SocketAddr::V4(peer) = tcp.peer_addr().ok()? else {
+        return None;
+    };
+    (local.ip().is_link_local() && peer.ip().is_link_local()).then_some(*local.ip())
+}
+
 pub(super) async fn tls(
     addr: SocketAddrV4,
+    local: Option<Ipv4Addr>,
     pin: Option<[u8; 32]>,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+) -> Result<tokio_rustls::client::TlsStream<Channel>> {
+    timeout(OPEN_TIMEOUT, async {
+        let tcp = if let Some(ip) = local {
+            let socket = TcpSocket::new_v4()?;
+            socket
+                .bind((ip, 0).into())
+                .context(Interrupted)
+                .context("直连网卡已断开")?;
+            socket.connect(addr.into()).await
+        } else {
+            TcpStream::connect(addr).await
+        }
+        .map_err(|_| Interrupted)
+        .context("无法连接到对方设备")?;
+        tcp.set_nodelay(true).context("无法设置连接")?;
+        secure(Channel::Left(tcp), *addr.ip(), pin).await
+    })
+    .await
+    .map_err(|_| Interrupted)
+    .context("连接超时")?
+}
+
+async fn secure(
+    channel: Channel,
+    ip: Ipv4Addr,
+    pin: Option<[u8; 32]>,
+) -> Result<tokio_rustls::client::TlsStream<Channel>> {
     let provider = default_provider();
     let verifier = Verifier {
         pin,
@@ -158,67 +267,78 @@ pub(super) async fn tls(
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(tls));
+    let name = ServerName::IpAddress(ip.into());
+    let tls = connector.connect(name, channel).await.map_err(|e| {
+        if matches!(
+            e.get_ref().and_then(|e| e.downcast_ref::<TlsError>()),
+            Some(TlsError::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure
+            ))
+        ) {
+            anyhow!("对方证书与配对记录不符，请核实设备后忘记配对并重新连接")
+        } else if matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::NetworkDown
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+        ) {
+            Interrupted.into()
+        } else {
+            anyhow!("无法建立安全连接，请检查对方证书和协议版本")
+        }
+    })?;
+    Ok(tls)
+}
+
+pub(super) async fn dial(
+    addr: SocketAddrV4,
+    local: Option<Ipv4Addr>,
+    pin: Option<[u8; 32]>,
+) -> Result<(Socket, [u8; 32])> {
     timeout(OPEN_TIMEOUT, async {
-        let tcp = TcpStream::connect(addr)
-            .await
-            .map_err(|_| Interrupted)
-            .context("无法连接到对方设备")?;
-        tcp.set_nodelay(true).context("无法设置连接")?;
-        let name = ServerName::IpAddress((*addr.ip()).into());
-        let tls = connector.connect(name, tcp).await.map_err(|e| {
-            if matches!(
-                e.get_ref().and_then(|e| e.downcast_ref::<TlsError>()),
-                Some(TlsError::InvalidCertificate(
-                    CertificateError::ApplicationVerificationFailure
-                ))
-            ) {
-                anyhow!("对方证书与配对记录不符，请核实设备后忘记配对并重新连接")
-            } else if matches!(
-                e.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::NetworkDown
-                    | std::io::ErrorKind::NetworkUnreachable
-                    | std::io::ErrorKind::HostUnreachable
-            ) {
-                Interrupted.into()
-            } else {
-                anyhow!("无法建立安全连接，请检查对方证书和协议版本")
-            }
-        })?;
-        Ok(tls)
+        let tls = tls(addr, local, pin).await?;
+        websocket(tls, &format!("wss://{addr}/")).await
     })
     .await
     .map_err(|_| Interrupted)
     .context("连接超时")?
 }
 
-pub(super) async fn dial(addr: SocketAddrV4, pin: Option<[u8; 32]>) -> Result<(Socket, [u8; 32])> {
-    timeout(OPEN_TIMEOUT, async {
-        let tls = tls(addr, pin).await?;
-        let leaf = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .context("对方未提供证书")?;
-        let fp = sha256(leaf.as_ref());
-        let (socket, _) = client_async_with_config(
-            format!("wss://{addr}/"),
-            TlsStream::Client(tls),
-            Some(options()),
-        )
+// The URI and TLS name below are protocol metadata. The supplied port is
+// the only stream; no loopback listener, DNS lookup or TCP dial is involved.
+pub(super) async fn usb_guest(
+    stream: Box<dyn super::usb::Stream>,
+    pin: Option<[u8; 32]>,
+) -> Result<(Socket, [u8; 32])> {
+    timeout(Duration::from_secs(10), async {
+        let tls = secure(Channel::Right(stream), Ipv4Addr::LOCALHOST, pin).await?;
+        websocket(tls, "wss://localhost/").await
+    })
+    .await
+    .context("USB 握手超时，请先在另一端点击等待")?
+}
+
+async fn websocket(
+    tls: tokio_rustls::client::TlsStream<Channel>,
+    uri: &str,
+) -> Result<(Socket, [u8; 32])> {
+    let leaf = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .context("对方未提供证书")?;
+    let fp = sha256(leaf.as_ref());
+    let (socket, _) = client_async_with_config(uri, TlsStream::Client(tls), Some(options()))
         .await
         .map_err(socket_error)
         .context("对方未接受 WebSocket 连接")?;
-        Ok((socket, fp))
-    })
-    .await
-    .map_err(|_| Interrupted)
-    .context("连接超时")?
+    Ok((socket, fp))
 }
 
 pub(super) struct Incoming {
@@ -231,20 +351,41 @@ pub(super) struct Listener {
     tcp: TcpListener,
     acceptor: TlsAcceptor,
     pending: JoinSet<Option<Incoming>>,
+    direct_only: bool,
+}
+
+fn server(store: &Store) -> Result<TlsAcceptor> {
+    let (cert, key) = store.identity();
+    let tls = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .context("无法设置 TLS 协议")?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.to_vec())],
+            PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+        )
+        .context("本机证书或私钥无效")?;
+    Ok(TlsAcceptor::from(Arc::new(tls)))
+}
+
+pub(super) async fn usb_host(
+    stream: Box<dyn super::usb::Stream>,
+    store: &Store,
+) -> Result<(Socket, Value)> {
+    let acceptor = server(store)?;
+    timeout(Duration::from_secs(60), async {
+        let tls = acceptor
+            .accept(Channel::Right(stream))
+            .await
+            .context("USB 握手失败，请核对两端速率和角色")?;
+        accept_websocket(tls).await
+    })
+    .await
+    .context("等待 USB 连接超时")?
 }
 
 impl Listener {
     pub async fn bind(port: u16, store: &Store) -> Result<Self> {
-        let (cert, key) = store.identity();
-        let tls = ServerConfig::builder_with_provider(Arc::new(default_provider()))
-            .with_safe_default_protocol_versions()
-            .context("无法设置 TLS 协议")?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert.to_vec())],
-                PrivatePkcs8KeyDer::from(key.to_vec()).into(),
-            )
-            .context("本机证书或私钥无效")?;
         let bind = if cfg!(test) {
             Ipv4Addr::LOCALHOST
         } else {
@@ -255,9 +396,18 @@ impl Listener {
             .with_context(|| format!("无法监听会话端口 {port}"))?;
         Ok(Self {
             tcp,
-            acceptor: TlsAcceptor::from(Arc::new(tls)),
+            acceptor: server(store)?,
             pending: JoinSet::new(),
+            direct_only: false,
         })
+    }
+
+    pub fn set_direct_only(&mut self, enabled: bool) {
+        if self.direct_only != enabled {
+            // Discard even completed handshakes queued under the old policy.
+            self.pending = JoinSet::new();
+            self.direct_only = enabled;
+        }
     }
 
     pub fn port(&self) -> Result<u16> {
@@ -279,6 +429,10 @@ impl Listener {
                         continue;
                     };
                     let std::net::SocketAddr::V4(addr) = addr else { continue };
+                    if self.direct_only && (!addr.ip().is_link_local()
+                        || !matches!(tcp.local_addr(), Ok(std::net::SocketAddr::V4(local)) if local.ip().is_link_local())) {
+                        continue;
+                    }
                     let acceptor = self.acceptor.clone();
                     let files = files.cloned();
                     self.pending.spawn(async move {
@@ -308,7 +462,7 @@ async fn accept(
     files: Option<flume::Sender<super::fx::Request>>,
 ) -> Result<Option<Incoming>> {
     tcp.set_nodelay(true)?;
-    let mut tls = acceptor.accept(tcp).await?;
+    let mut tls = acceptor.accept(Channel::Left(tcp)).await?;
     // Both HTTPS endpoints can share the WSS port and certificate. A guest
     // never supplies an address; the paired TCP endpoint is authoritative.
     if let Some(files) = files {
@@ -319,6 +473,13 @@ async fn accept(
             return Ok(None);
         }
     }
+    let (socket, first) = accept_websocket(tls).await?;
+    Ok(Some(Incoming { socket, first, ip }))
+}
+
+async fn accept_websocket(
+    tls: tokio_rustls::server::TlsStream<Channel>,
+) -> Result<(Socket, Value)> {
     let mut socket = accept_hdr_async_with_config(
         TlsStream::Server(tls),
         |request: &Request, response: Response| {
@@ -338,7 +499,7 @@ async fn accept(
         finish(&mut socket, Some(error("bad_message", "需要先配对或登录"))).await;
         bail!("无效的首条消息");
     }
-    Ok(Some(Incoming { socket, first, ip }))
+    Ok((socket, first))
 }
 
 pub(super) fn kind(value: &Value) -> &str {
@@ -430,8 +591,24 @@ pub(super) async fn receive(
     online: bool,
     binary: Format,
 ) -> Result<(Value, usize)> {
+    receive_frame(socket, online, binary, None).await
+}
+
+pub(super) async fn receive_frame(
+    socket: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
+    online: bool,
+    binary: Format,
+    mut assembly: Option<&mut super::usb::Assembly>,
+) -> Result<(Value, usize)> {
     loop {
-        let text = match socket.next().await {
+        let packet = match (socket.next().await, assembly.as_deref_mut()) {
+            (Some(Ok(frame)), Some(parts)) => match parts.push(frame)? {
+                Some(frame) => Some(Ok(frame)),
+                None => continue,
+            },
+            (packet, _) => packet,
+        };
+        let text = match packet {
             Some(Ok(Message::Text(text))) => text,
             Some(Ok(Message::Binary(bytes))) if online && binary != Format::Text => {
                 return Ok((super::binary::decode(&bytes, binary)?, bytes.len()));
@@ -498,6 +675,10 @@ pub(super) async fn transmit(
     value: &Value,
     binary: Format,
 ) -> Result<usize> {
+    send_frame(socket, frame(value, binary)?).await
+}
+
+pub(super) fn frame(value: &Value, binary: Format) -> Result<Message> {
     ensure!(!kind(value).is_empty(), "消息缺少类型");
     let frame = if let Some(bytes) = super::binary::encode(value, binary) {
         Message::Binary(bytes.into())
@@ -509,6 +690,14 @@ pub(super) async fn transmit(
         );
         Message::Text(text.into())
     };
+    ensure!(frame.len() <= MAX_PAYLOAD, "消息过大");
+    Ok(frame)
+}
+
+pub(super) async fn send_frame(
+    socket: &mut (impl Sink<Message, Error = WsError> + Unpin),
+    frame: Message,
+) -> Result<usize> {
     let len = frame.len();
     timeout(SILENCE, socket.send(frame))
         .await

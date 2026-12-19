@@ -201,15 +201,19 @@ fn invite_mobile(
     true
 }
 
-fn interfaces() -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv4Addr>) {
+fn interfaces() -> (BTreeSet<Ipv4Addr>, BTreeMap<Ipv4Addr, String>) {
     let mut broadcasts = BTreeSet::from([Ipv4Addr::BROADCAST]);
-    let mut local = BTreeSet::new();
+    let mut local = BTreeMap::new();
     for nic in if_addrs::get_if_addrs().unwrap_or_default() {
         if let IfAddr::V4(v4) = nic.addr
             && !v4.ip.is_loopback()
             && !v4.ip.is_unspecified()
         {
-            local.insert(v4.ip);
+            local.insert(v4.ip, nic.name);
+            // Some direct adapters report no broadcast even with a /16.
+            if v4.ip.is_link_local() && v4.prefixlen == 16 {
+                broadcasts.insert(Ipv4Addr::new(169, 254, 255, 255));
+            }
             if let Some(ip) = v4.broadcast
                 && ip != v4.ip
             {
@@ -342,7 +346,7 @@ pub fn watch(
     fp: String,
     session_port: u16,
     refresh: flume::Receiver<Request>,
-    mut changed: impl FnMut(Vec<Nearby>, Vec<Ipv4Addr>),
+    mut changed: impl FnMut(Vec<Nearby>, &BTreeMap<Ipv4Addr, String>),
 ) -> io::Result<()> {
     let port = std::env::var("TWINDESK_DISCOVERY_PORT")
         .ok()
@@ -362,7 +366,7 @@ pub fn watch(
     let beacon = primary.packet("beacon")?;
     let mut seen = HashMap::<String, Sighting>::new();
     let mut previous = Vec::new();
-    let mut addresses = BTreeSet::new();
+    let mut addresses = BTreeMap::new();
     let mut next = Instant::now();
     let mut repeat_probe = None;
     let mut announcement = 0u32;
@@ -387,7 +391,7 @@ pub fn watch(
                 // on a new interface can have exactly the previous address.
                 if !previous.is_empty() {
                     previous.clear();
-                    changed(Vec::new(), addresses.iter().copied().collect());
+                    changed(Vec::new(), &addresses);
                     network_changed = false;
                 }
             }
@@ -511,7 +515,7 @@ pub fn watch(
         });
         if previous != result || network_changed {
             previous = result.clone();
-            changed(result, addresses.iter().copied().collect());
+            changed(result, &addresses);
         }
     }
     Ok(())

@@ -36,6 +36,7 @@ impl Plan {
 
 pub(super) struct Recovery {
     enabled: bool,
+    pub direct_only: bool,
     plan: Plan,
     attempts: usize,
     routes: Vec<SocketAddrV4>,
@@ -53,12 +54,14 @@ impl Recovery {
             .peer()
             .filter(|p| {
                 !store.is_machine()
+                    && !p.last_usb
                     && p.last_guest
                         .unwrap_or_else(|| p.token_hash.is_none() || store.id() < p.id.as_str())
             })
             .and_then(|p| p.pin.as_ref());
         Self {
             enabled,
+            direct_only: false,
             plan: match pin {
                 Some(pin) if pin.address.is_some() => {
                     Plan::At(Instant::now() + Duration::from_secs(1))
@@ -73,6 +76,13 @@ impl Recovery {
             maintenance: None,
             restart_until: None,
         }
+    }
+
+    pub fn switch_route(&mut self, direct_only: bool) {
+        self.stop();
+        self.direct_only = direct_only;
+        self.routes.clear();
+        self.invited = false;
     }
 
     pub fn enable(&mut self, enabled: bool) {
@@ -107,6 +117,7 @@ impl Recovery {
             .into_iter()
             .flat_map(|d| d.addresses)
             .filter(|a| a.port() != 0 && local_network(*a.ip()))
+            .filter(|a| !self.direct_only || a.ip().is_link_local())
             .take(16)
             .collect();
         let invite = invited && !self.invited;
@@ -173,7 +184,12 @@ impl Recovery {
         if store.is_machine() || self.attempts >= LIMIT {
             return None;
         }
-        let saved = store.peer()?.pin.as_ref()?.address;
+        let saved = store
+            .peer()?
+            .pin
+            .as_ref()?
+            .address
+            .filter(|a| !self.direct_only || a.ip().is_link_local());
         if saved.is_none() && self.routes.is_empty() {
             self.plan = Plan::wait(false);
             return None;
@@ -357,6 +373,26 @@ mod tests {
             invited,
             addresses: [address].into(),
         }
+    }
+
+    #[test]
+    fn direct_recovery_ignores_saved_and_discovered_lan_addresses() {
+        let store = paired();
+        let mut r = Recovery::new(&store, true);
+        r.direct_only = true;
+        r.discovered(Some("host"), vec![sighting("host", MOVED, false)]);
+        assert_eq!(r.dial(&store), None);
+        let cable = SocketAddrV4::new(Ipv4Addr::new(169, 254, 12, 8), 47800);
+        let mut device = sighting("host", MOVED, false);
+        device.addresses.insert(cable);
+        r.discovered(Some("host"), vec![device]);
+        assert_eq!(r.dial(&store), Some(cable));
+        r.lost(wire::Interrupted.into(), true, false);
+        r.discovered(Some("host"), vec![sighting("host", MOVED, true)]);
+        assert_eq!(r.dial(&store), None);
+        r.switch_route(false);
+        assert!(r.deadline().is_none());
+        assert!(!r.direct_only);
     }
 
     #[test]

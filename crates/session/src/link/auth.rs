@@ -5,7 +5,7 @@ use super::{
     fx::Endpoint,
     lane::{self, Lane},
     store::{Pin, Store, sha256},
-    wire::{Interrupted, Socket, error, kind, recv, send},
+    wire::{Interrupted, Socket, direct_local, error, kind, recv, send, tcp},
 };
 use crate::{OS, display_name, valid_id};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -175,8 +175,9 @@ pub(super) async fn host(
     }
     let mut lane = None;
     if control.phone.is_none()
+        && tcp(socket).is_some()
         && let Some(target) = lane::port(&hello["il"])
-        && let Some((udp, port)) = lane::bind().await
+        && let Some((udp, port)) = lane::bind_on(direct_local(socket)).await
         && let Ok(key) = random::<32>()
         && let Some(active) = Lane::new(udp, ip, target, &key, true)
     {
@@ -184,6 +185,7 @@ pub(super) async fn host(
         lane = Some(active);
     }
     let files = if !store.is_machine()
+        && let Some(network) = tcp(socket)
         && hello["fx"] == 1
         && let Ok(bytes) = random::<16>()
     {
@@ -191,7 +193,7 @@ pub(super) async fn host(
         welcome["fx"] = json!(token);
         let fx2 = hello["fx2"] == 1;
         if fx2 {
-            let port = socket.get_ref().get_ref().0.local_addr()?.port();
+            let port = network.local_addr()?.port();
             welcome["fx2"] = json!({"port":port});
         }
         Some(Endpoint::Host { ip, token, fx2 })
@@ -293,7 +295,7 @@ pub(super) async fn guest(
     control: &Control<'_>,
     store: &mut Store,
     fp: [u8; 32],
-    address: SocketAddrV4,
+    address: Option<SocketAddrV4>,
 ) -> Result<Remote> {
     ensure!(fp != store.fp, "不能连接到本机");
     if store.peer().and_then(|p| p.pin.as_ref()).is_none() {
@@ -316,15 +318,21 @@ pub(super) async fn guest(
     let peer = store.peer().context("缺少配对记录")?;
     let pin = peer.pin.as_ref().context("缺少对方证书指纹")?;
     ensure!(pin.fp == fp, "对方证书与配对记录不符");
-    let udp = lane::bind().await;
+    let udp = if address.is_some() {
+        lane::bind_on(direct_local(socket)).await
+    } else {
+        None
+    };
     let mut hello = json!({
             "t": "hello", "v": 1, "id": store.id(), "name": control.name, "os": OS,
             "token": pin.token,"rustBin":1
     });
     if !store.is_machine() {
         hello["rustBulk"] = 1.into();
-        hello["fx"] = 1.into();
-        hello["fx2"] = 1.into();
+        if address.is_some() {
+            hello["fx"] = 1.into();
+            hello["fx2"] = 1.into();
+        }
     }
     if let Some((_, port)) = &udp {
         hello["il"] = json!({"v":1,"port":port});
@@ -349,11 +357,13 @@ pub(super) async fn guest(
             return None;
         }
         let secret = hex::decode(key).ok()?.try_into().ok()?;
-        Lane::new(socket, *address.ip(), lane::port(il)?, &secret, false)
+        Lane::new(socket, *address?.ip(), lane::port(il)?, &secret, false)
     });
     let token = field(&welcome, "fx");
-    let files =
-        (!store.is_machine() && token.len() == 32 && lower_hex(token)).then(|| Endpoint::Guest {
+    let files = address
+        .filter(|_| !store.is_machine() && token.len() == 32 && lower_hex(token))
+        .map(|address| Endpoint::Guest {
+            local: direct_local(socket),
             addr: address,
             fp,
             token: token.to_owned(),
@@ -376,7 +386,7 @@ async fn pair_guest(
     control: &Control<'_>,
     store: &mut Store,
     fp: [u8; 32],
-    address: SocketAddrV4,
+    address: Option<SocketAddrV4>,
 ) -> Result<()> {
     let nw = random::<16>()?;
     send(
@@ -404,7 +414,10 @@ async fn pair_guest(
         &json!({"t": "pair.reveal", "nonce": hex::encode(nw)}),
     )
     .await?;
-    let name = display_name(field(&reply, "macName"), &address.to_string());
+    let name = display_name(
+        field(&reply, "macName"),
+        &address.map_or_else(|| "USB".into(), |a| a.to_string()),
+    );
     let confirmation = control
         .show(Event::Code {
             name: name.clone(),
@@ -433,7 +446,7 @@ async fn pair_guest(
         p.pin = Some(Pin {
             fp,
             token: token.to_owned(),
-            address: Some(address),
+            address,
         })
     })
 }

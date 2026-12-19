@@ -37,6 +37,9 @@ pub(super) struct Peer {
     // the actual dialler only after a successful authenticated login.
     #[serde(default)]
     pub last_guest: Option<bool>,
+    // An explicit serial session never arms a network dial on restart.
+    #[serde(default)]
+    pub last_usb: bool,
 }
 
 impl Peer {
@@ -196,6 +199,7 @@ impl Store {
             pin: None,
             token_hash: None,
             last_guest: None,
+            last_usb: false,
         });
         ensure!(
             peer.id == id && self.id() != id,
@@ -387,6 +391,7 @@ fn same_machine_new_pairing_does_not_inherit_the_outbox() {
         pin: None,
         token_hash: Some([1; 32]),
         last_guest: None,
+        last_usb: false,
     };
     let original = peer.binding();
     peer.name = "renamed".into();

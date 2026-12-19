@@ -29,6 +29,7 @@ impl EndPoint {
                 name,
                 port: 0,
                 auto_reconnect: true,
+                direct_only: false,
             };
             match phone {
                 Some(target) => run_phone(config, rx, tx, target),
@@ -151,6 +152,38 @@ fn transfer(from: &Session, to: &Session, id: &str, n: usize) {
     });
     to.send(json!({"t":"file.done","id":id,"ok":true}));
     assert_eq!(from.next("file.done")["id"], id);
+}
+
+#[test]
+fn direct_mode_rejects_ordinary_inbound_and_outbound_then_allows_pairing_after_switch() {
+    let host = EndPoint::start("host");
+    let guest = EndPoint::start("guest");
+    let ordinary = SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port);
+    let status = |ep: &EndPoint| loop {
+        match ep.events.recv_timeout(WAIT).unwrap() {
+            Event::Status(s) => break s,
+            Event::Paired(_) => continue,
+            _ => panic!("unexpected connection or pairing"),
+        }
+    };
+    host.cmd.send(Command::DirectOnly(true)).unwrap();
+    assert_eq!(status(&host), "等待连接");
+    host.cmd.send(Command::Connect(ordinary)).unwrap();
+    assert!(status(&host).contains("169.254"));
+    guest.cmd.send(Command::Connect(ordinary)).unwrap();
+    loop {
+        match guest.events.recv_timeout(WAIT).unwrap() {
+            Event::Disconnected(_) => break,
+            Event::Code { .. } | Event::Connected { .. } => panic!("ordinary route accepted"),
+            _ => {}
+        }
+    }
+    host.cmd.send(Command::DirectOnly(false)).unwrap();
+    assert_eq!(status(&host), "等待连接");
+    guest.cmd.send(Command::Connect(ordinary)).unwrap();
+    assert_eq!(host.code(), guest.code());
+    host.stop();
+    guest.stop();
 }
 
 fn paired_endpoints() -> (EndPoint, EndPoint) {
@@ -316,7 +349,7 @@ async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
             }),
         );
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port);
-        let (mut socket, fp) = wire::dial(address, None).await.unwrap();
+        let (mut socket, fp) = wire::dial(address, None, None).await.unwrap();
         let nw = [7u8; 16];
         wire::send(
             &mut socket,
@@ -425,7 +458,7 @@ async fn phone_listener_rejects_wrong_route_or_platform_before_pairing() {
     ] {
         let host = EndPoint::listen("Desktop", Some(PhoneTarget { id: id.clone(), ip }));
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port);
-        let (mut socket, _) = wire::dial(address, None).await.unwrap();
+        let (mut socket, _) = wire::dial(address, None, None).await.unwrap();
         wire::send(
             &mut socket,
             &json!({"t":"pair.start","v":1,"id":claimed,"os":os,"commit":"ac".repeat(32)}),
@@ -527,4 +560,93 @@ async fn candidate_must_prove_both_certificate_and_welcome_before_address_change
             Some(if ok { candidate } else { old })
         );
     }
+}
+
+#[test]
+fn usb_pair_input_clipboard_and_file_without_network_side_channels() {
+    let (a, b) = tokio::io::duplex(4096);
+    let host = EndPoint::start("usb-host");
+    let guest = EndPoint::start("usb-guest");
+    host.cmd
+        .send(Command::Usb(usb::Request::simulated(false, a)))
+        .unwrap();
+    guest
+        .cmd
+        .send(Command::Usb(usb::Request::simulated(true, b)))
+        .unwrap();
+    let digits = host.code();
+    assert_eq!(digits, guest.code());
+    host.cmd.send(Command::Confirm(digits.clone())).unwrap();
+    guest.cmd.send(Command::Confirm(digits)).unwrap();
+    let session = |ep: &EndPoint| loop {
+        match ep.events.recv_timeout(WAIT).unwrap() {
+            Event::Connected {
+                input_outgoing,
+                outgoing,
+                incoming,
+                binary,
+                input_lane,
+                fast_files,
+                usb,
+                lan,
+                direct,
+                ..
+            } => {
+                assert!(
+                    usb && binary
+                        && !lan
+                        && !input_lane
+                        && fast_files.is_none()
+                        && direct.is_none()
+                );
+                break Session(outgoing, incoming, input_outgoing);
+            }
+            Event::Paired(Some(p)) => assert!(p.address.is_none()),
+            Event::Disconnected(reason) => panic!("{reason}"),
+            _ => {}
+        }
+    };
+    let h = session(&host);
+    let g = session(&guest);
+    h.2.send(json!({"t":"k.mm","route":1,"dx":6,"dy":-1}))
+        .unwrap();
+    assert_eq!(g.next("k.mm")["dx"], 6.);
+    let text = "串口测试".repeat(256);
+    g.send(json!({"t":"clip.text","text":text}));
+    assert_eq!(h.next("clip.text")["text"], text);
+    let bytes = STANDARD.encode(vec![5; 4096]);
+    h.send(json!({"t":"file.chunk","id":"cable","seq":0,"data":bytes}));
+    assert_eq!(g.next("file.chunk")["data"], bytes);
+    host.stop();
+    loop {
+        match guest.events.recv_timeout(WAIT).unwrap() {
+            Event::Disconnected(_) => break,
+            Event::Connected { .. } => panic!("unexpected reconnect"),
+            _ => {}
+        }
+    }
+    guest.stop();
+}
+
+#[test]
+fn usb_wait_is_cancellable_before_tls() {
+    let (a, _b) = tokio::io::duplex(256);
+    let host = EndPoint::start("waiting");
+    host.cmd
+        .send(Command::Usb(usb::Request::simulated(false, a)))
+        .unwrap();
+    while !matches!(
+        host.events.recv_timeout(WAIT).unwrap(),
+        Event::UsbOpening { guest: false }
+    ) {}
+    host.cmd.send(Command::Cancel).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        match host.events.recv_deadline(deadline).unwrap() {
+            Event::Paired(None) => continue,
+            Event::Disconnected(_) => break,
+            _ => panic!("unexpected USB login after cancellation"),
+        }
+    }
+    host.stop();
 }

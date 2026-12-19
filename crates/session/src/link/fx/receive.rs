@@ -443,6 +443,7 @@ mod tests {
             fx2: true,
         };
         let guest = Endpoint::Guest {
+            local: Some(Ipv4Addr::LOCALHOST),
             addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
             token: "secret".into(),
             fp: store.fp,

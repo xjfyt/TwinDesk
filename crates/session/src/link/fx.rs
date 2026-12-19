@@ -38,6 +38,7 @@ pub(super) enum Endpoint {
         fx2: bool,
     },
     Guest {
+        local: Option<Ipv4Addr>,
         addr: SocketAddrV4,
         fp: [u8; 32],
         token: String,

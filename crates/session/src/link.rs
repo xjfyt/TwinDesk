@@ -13,6 +13,7 @@ mod store;
 pub use store::{stage_enrollment, stage_machine};
 #[cfg(test)]
 mod loopback;
+pub mod usb;
 mod wire;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -42,6 +43,7 @@ pub struct Config {
     pub name: String,
     pub port: u16,
     pub auto_reconnect: bool,
+    pub direct_only: bool,
 }
 
 /// The user-selected discovery route narrows which phone may try to
@@ -54,9 +56,11 @@ pub struct PhoneTarget {
 
 pub enum Command {
     Connect(SocketAddrV4),
+    Usb(usb::Request),
     /// Full, untrusted discovery snapshot, including removals.
     Discovered(Vec<crate::discovery::Nearby>),
     AutoReconnect(bool),
+    DirectOnly(bool),
     /// Suspend both directions until the local maintenance guard is dropped.
     Maintenance(Receiver<()>),
     Shutdown,
@@ -83,6 +87,9 @@ pub enum Event {
         port: u16,
     },
     Status(String),
+    UsbOpening {
+        guest: bool,
+    },
     Code {
         name: String,
         code: String,
@@ -91,6 +98,8 @@ pub enum Event {
         name: String,
         id: String,
         lan: bool,
+        direct: Option<Ipv4Addr>,
+        usb: bool,
         binary: bool,
         input_lane: bool,
         fast_files: Option<&'static str>,
@@ -166,9 +175,11 @@ fn run_with_store(
     store: Store,
     phone: Option<PhoneTarget>,
 ) -> Result<()> {
+    let mut recovery = Recovery::new(&store, config.auto_reconnect);
+    recovery.direct_only = config.direct_only && phone.is_none() && !store.is_machine();
     let mut worker = Worker {
         name: crate::display_name(&config.name, "TwinDesk"),
-        recovery: Recovery::new(&store, config.auto_reconnect),
+        recovery,
         store,
         attempts: Attempts::default(),
         commands,
@@ -200,6 +211,7 @@ enum Start {
         automatic: bool,
     },
     Host(Box<Incoming>),
+    Usb(usb::Request),
 }
 
 enum End {
@@ -297,6 +309,7 @@ impl Worker {
         .await?;
         self.report_pair().await?;
         loop {
+            listener.set_direct_only(self.recovery.direct_only);
             let paused = self.recovery.paused().cloned();
             let pending = self.recovery.deadline();
             let start = tokio::select! {
@@ -318,8 +331,29 @@ impl Worker {
                         }
                         continue;
                     }
+                    Ok(Command::DirectOnly(enabled)) => {
+                        if self.phone.is_none() && !self.store.is_machine() {
+                            self.manual = None;
+                            self.recovery.switch_route(enabled);
+                            emit(&self.events, Event::Status("等待连接".into())).await?;
+                        }
+                        continue;
+                    }
+                    Ok(Command::Usb(request)) => {
+                        if self.phone.is_some() || self.store.is_machine() || paused.is_some() {
+                            continue;
+                        }
+                        self.manual = None;
+                        self.recovery.stop();
+                        emit(&self.events, Event::UsbOpening { guest: request.guest }).await?;
+                        Start::Usb(request)
+                    }
                     Ok(Command::Connect(_)) if self.phone.is_some() || self.store.is_machine() || paused.is_some() => continue,
                     Ok(Command::Connect(address)) => {
+                        if self.recovery.direct_only && !address.ip().is_link_local() {
+                            emit(&self.events, Event::Status("有线直连仅接受 169.254.x.x 地址".into())).await?;
+                            continue;
+                        }
                         self.manual = None;
                         self.recovery.stop();
                         Start::Guest { address, automatic: false }
@@ -381,13 +415,19 @@ impl Worker {
     async fn drive(&mut self, start: Start, requests: Receiver<fx::Request>) -> Result<bool> {
         let (address, automatic) = match &start {
             Start::Guest { address, automatic } => (Some(*address), *automatic),
-            Start::Host(_) => (None, false),
+            Start::Host(_) | Start::Usb(_) => (None, false),
         };
         let paired_id = OnceCell::new();
         if let Some(peer) = self.store.peer() {
             let _ = paired_id.set(peer.id.clone());
         }
-        let guest = address.is_some();
+        let usb_rate = match &start {
+            Start::Usb(r) => Some(r.rate),
+            _ => None,
+        };
+        let usb = usb_rate.is_some();
+        let guest = address.is_some() || matches!(&start, Start::Usb(request) if request.guest);
+        let direct_only = self.recovery.direct_only;
         let control = Control {
             name: &self.name,
             events: &self.events,
@@ -412,8 +452,31 @@ impl Worker {
                         control.status("正在连接对方设备");
                         let pin = self.store.peer().and_then(|p| p.pin.as_ref()).map(|p| p.fp);
                         ensure!(!automatic || pin.is_some(), "自动恢复需要配对凭据");
-                        let (ws, fp) = wire::dial(addr, pin).await?;
-                        auth::guest(socket.insert(ws), &control, &mut self.store, fp, addr).await?
+                        let local = direct_only.then(|| wire::direct_source(addr)).transpose()?;
+                        let (ws, fp) = wire::dial(addr, local, pin).await?;
+                        auth::guest(socket.insert(ws), &control, &mut self.store, fp, Some(addr))
+                            .await?
+                    }
+                    Start::Usb(request) => {
+                        let stream = request.open().await?;
+                        if guest {
+                            let pin = self.store.peer().and_then(|p| p.pin.as_ref()).map(|p| p.fp);
+                            let (ws, fp) = wire::usb_guest(stream, pin).await?;
+                            auth::guest(socket.insert(ws), &control, &mut self.store, fp, None)
+                                .await?
+                        } else {
+                            let (ws, first) = wire::usb_host(stream, &self.store).await?;
+                            // A single, local rate-limit bucket for all serial pairing attempts.
+                            auth::host(
+                                socket.insert(ws),
+                                &control,
+                                &mut self.store,
+                                &mut self.attempts,
+                                Ipv4Addr::LOCALHOST,
+                                first,
+                            )
+                            .await?
+                        }
                     }
                     Start::Host(incoming) => {
                         let Incoming {
@@ -440,11 +503,13 @@ impl Worker {
                 if self.store.peer().is_some_and(|p| {
                     p.name != remote.name
                         || p.last_guest != Some(guest)
+                        || p.last_usb != usb
                         || (address.is_some() && p.pin.as_ref().and_then(|p| p.address) != address)
                 }) {
                     self.store.remember(&remote.id, |peer| {
                         peer.name = remote.name.clone();
                         peer.last_guest = Some(guest);
+                        peer.last_usb = usb;
                         if let (Some(addr), Some(pin)) = (address, &mut peer.pin) {
                             pin.address = Some(addr);
                         }
@@ -458,6 +523,7 @@ impl Worker {
                     &control,
                     remote,
                     requests,
+                    usb_rate,
                 )
                 .await
             };
@@ -481,6 +547,12 @@ impl Worker {
                                 break End::Cancel;
                             }
                         }
+                        Ok(Command::DirectOnly(enabled)) => {
+                            if self.phone.is_none() && !control.machine && enabled != direct_only {
+                                self.recovery.switch_route(enabled);
+                                break End::Cancel;
+                            }
+                        }
                         Ok(Command::Confirm(shown)) => {
                             if let Some((digits,tx)) = control.confirm.take() {
                                 if shown==digits {let _ = tx.send(());}
@@ -492,10 +564,10 @@ impl Worker {
                         // The saved address may be stale after a network change.
                         // A manual choice can supersede an in-flight dial before
                         // any code or session has been shown.
-                        Ok(Command::Connect(addr)) if guest && address != Some(addr)
+                        Ok(Command::Connect(addr)) if !usb && guest && address != Some(addr)
                             && !control.prompted.get() && control.phase.get() == Phase::Login =>
                             break End::Redial(addr),
-                        Ok(Command::Connect(_)) => control.status("已有连接或配对正在进行"),
+                        Ok(Command::Connect(_) | Command::Usb(_)) => control.status("已有连接或配对正在进行"),
                     },
                     result = &mut session => {
                         break End::Lost(result.err().unwrap_or_else(||anyhow!("连接已断开")));
@@ -505,7 +577,7 @@ impl Worker {
         };
 
         let phase = control.phase.get();
-        let visible = guest || control.prompted.get() || phase == Phase::Online;
+        let visible = usb || guest || control.prompted.get() || phase == Phase::Online;
         let last = match (&end, guest, phase) {
             (End::Lost(_), _, _) => None,
             (_, true, Phase::Pair) => Some(json!({"t": "pair.cancel"})),
@@ -529,7 +601,8 @@ impl Worker {
                 wire::finish(&mut ws, last).await;
             }
         }
-        let eligible = !self.store.is_machine()
+        let eligible = !usb
+            && !self.store.is_machine()
             && guest
             && self
                 .store
@@ -634,6 +707,7 @@ async fn relay(
     control: &Control<'_>,
     remote: Remote,
     requests: Receiver<fx::Request>,
+    usb_rate: Option<u32>,
 ) -> Result<()> {
     let (outgoing, outbox) = flume::bounded(64);
     let (inbox, incoming) = flume::bounded(16);
@@ -648,18 +722,17 @@ async fn relay(
     let bridge = fx::Bridge::new(remote.files, normal, inbox.clone());
     let binary = remote.binary;
     let mut lane = remote.lane;
-    let lan = socket
-        .get_ref()
-        .get_ref()
-        .0
-        .peer_addr()
-        .is_ok_and(|addr| matches!(addr.ip(), std::net::IpAddr::V4(ip) if local_network(ip)));
+    let lan = wire::tcp(socket)
+        .and_then(|tcp| tcp.peer_addr().ok())
+        .is_some_and(|addr| matches!(addr.ip(), std::net::IpAddr::V4(ip) if local_network(ip)));
     emit(
         control.events,
         Event::Connected {
             name: remote.name,
             id: remote.id,
             lan,
+            direct: wire::direct_local(socket),
+            usb: wire::tcp(socket).is_none(),
             binary: binary != binary::Format::Text,
             input_lane: lane.is_some(),
             fast_files,
@@ -682,12 +755,13 @@ async fn relay(
         let mut downloads = fx::Downloads::default();
         let mut deadline = Instant::now() + SILENCE;
         let mut ready = Vec::new();
+        let mut assembly = usb_rate.map(|_| usb::Assembly::default());
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(sampler.deadline()), if !control.machine => {
                     sampler.publish(control.events, &bridge.traffic, &heartbeat, lane.as_ref(), fast_files);
                 }
-                result = tokio::time::timeout_at(deadline,wire::receive(&mut read,true,binary)) => {
+                result = tokio::time::timeout_at(deadline,wire::receive_frame(&mut read,true,binary,assembly.as_mut())) => {
                     let (msg,len)=result.map_err(|_|wire::Interrupted).context("对方响应超时")??;
                     bridge.traffic.wss(false, len, kind(&msg));
                     deadline=Instant::now()+SILENCE;
@@ -771,7 +845,10 @@ async fn relay(
         beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut burst = 0u8;
         let mut writer = schedule::Writer::default();
+        let mut parts: Option<usb::Parts> = None;
         loop {
+            let next_part = parts.as_ref().map(|p| p.next);
+            let mut ordinary = false;
             let msg = tokio::select! {
                 biased;
                 _ = beat.tick() => {
@@ -779,11 +856,20 @@ async fn relay(
                     heartbeat.ping(ts);
                     json!({"t": "ping", "ts": ts})
                 }
-                msg=priority.recv_async(), if burst<16 || !writer.ready(&messages, &bridge.traffic) => {
+                msg=priority.recv_async(), if burst<16 || (parts.is_none() && !writer.ready(&messages, &bridge.traffic)) => {
                     burst=burst.saturating_add(1);
                     msg.context("键鼠通道已关闭")?
                 }
-                msg=writer.next(&messages, &bridge.traffic) => {
+                _ = async { tokio::time::sleep_until(next_part.unwrap()).await }, if next_part.is_some() => {
+                    let (frame,last) = parts.as_mut().unwrap().take();
+                    let len = wire::send_frame(&mut write,frame).await?;
+                    bridge.traffic.wss(true, len, "usb.part");
+                    if last { parts = None; }
+                    burst=0;
+                    continue;
+                }
+                msg=writer.next(&messages, &bridge.traffic), if parts.is_none() => {
+                    ordinary = true;
                     burst=0;
                     msg?
                 }
@@ -796,7 +882,17 @@ async fn relay(
                 }
             }
             let started = Instant::now();
-            let len = wire::transmit(&mut write, &msg, binary).await?;
+            let frame = wire::frame(&msg, binary)?;
+            if ordinary
+                && let Some(rate) = usb_rate
+                && frame.len() > (rate as usize / 2000).max(96)
+            {
+                writer.sent(&msg, frame.len(), started, bridge.traffic.pressure());
+                bridge.traffic.wss(true, 0, kind(&msg));
+                parts = Some(usb::Parts::new(frame, rate));
+                continue;
+            }
+            let len = wire::send_frame(&mut write, frame).await?;
             writer.sent(&msg, len, started, bridge.traffic.pressure());
             bridge.traffic.wss(true, len, kind(&msg));
         }

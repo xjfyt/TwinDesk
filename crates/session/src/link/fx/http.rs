@@ -5,13 +5,10 @@ use crate::link::wire;
 use anyhow::{Context, Result, bail, ensure};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use subtle::ConstantTimeEq;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
-};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_rustls::TlsStream;
 
-pub(super) type Stream = BufReader<TlsStream<TcpStream>>;
+pub(super) type Stream = BufReader<TlsStream<wire::Channel>>;
 const HEADER: &str = "x-twindesk-fx";
 
 pub(crate) struct Request {
@@ -58,7 +55,7 @@ fn length(headers: &[httparse::Header<'_>]) -> Result<Option<u64>> {
 
 impl Request {
     pub(crate) async fn read(
-        tls: tokio_rustls::server::TlsStream<TcpStream>,
+        tls: tokio_rustls::server::TlsStream<wire::Channel>,
         ip: Ipv4Addr,
     ) -> Result<Self> {
         let mut stream = BufReader::new(TlsStream::Server(tls));
@@ -144,6 +141,7 @@ pub(super) async fn response(s: &mut Stream, expected: Option<u64>) -> Result<()
 
 pub(super) async fn connect(endpoint: &Endpoint, r: &Range, put: bool) -> Result<Stream> {
     let Endpoint::Guest {
+        local,
         addr,
         fp,
         token,
@@ -158,7 +156,7 @@ pub(super) async fn connect(endpoint: &Endpoint, r: &Range, put: bool) -> Result
         addr.port()
     };
     let addr = SocketAddrV4::new(*addr.ip(), port);
-    let mut s = BufReader::new(TlsStream::Client(wire::tls(addr, Some(*fp)).await?));
+    let mut s = BufReader::new(TlsStream::Client(wire::tls(addr, *local, Some(*fp)).await?));
     let method = if put { "PUT" } else { "GET" };
     let len = if put { r.len } else { 0 };
     let path = &r.path;
