@@ -15,9 +15,11 @@ const KEY: &str = if cfg!(target_os = "macos") {
 #[rustfmt::skip]
 const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Connection, "网线或 USB4 网络直连", "", "有线 雷电 网桥 ethernet direct thunderbolt"),
+    (Page::Connection, "扫码配对", "扫码配对", "手机 平板 二维码 QR code scan pair"),
     (Page::Connection, "已配对", "已配对", "配对码 解绑 忘记 pair unpair forget"),
     (Page::Connection, "附近", "", "ip 端口 搜索 局域网 发现 lan discovery port address"),
     (Page::Devices, "当前键鼠目标", "当前键鼠目标", "主设备 立即接管 返回本机 take home"),
+    (Page::Devices, "调整方位", "当前键鼠目标", "拓扑 拖动布局 交换位置 topology arrange layout"),
     (Page::Devices, "共享方向", "共享方向", "收发 权限 共享状态 设备列表 鼠标 位置 permissions direction device list"),
     (Page::Devices, "多设备连接", "多设备连接", "多机协作 mesh multi-device"),
     (Page::Devices, "平板协作", "手机与平板", "android 安卓 反控 触控板 adb usb tablet"),
@@ -39,8 +41,11 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Clipboard, "同步系统剪贴板中的文件", "", "文件复制 文件粘贴 文件同步 copy paste files"),
     (Page::Clipboard, "同步时机", "", "立即同步 切换电脑时 instant switch"),
     (Page::Clipboard, "同步图片", "", "截图 screenshot image"),
+    (Page::Clipboard, "保留期限", "", "记录 过期 自动清理 retention recent history expiry"),
+    (Page::Clipboard, "发到最近", "", "收藏 文字 对方历史 favorite history"),
     (Page::Clipboard, "隐私与记录", "", "最近 历史 收藏 敏感 history favorites privacy"),
     (Page::Files, "发送文件", "", "文件传输 发送文件夹 send transfer folder"),
+    (Page::Files, "本次最近接收", "", "所在文件夹 定位 show folder received"),
     (Page::Files, "文件暂存架", "", "多设备发送 批量 暂存架发给 多选 接收设备 shelf delivery recipients"),
     (Page::Files, "离线待发箱", "离线待发箱", "待发送 队列 offline queue"),
     (Page::Files, "在电脑间拖动文件", "设置", "拖放 拖拽 drag drop"),
@@ -49,6 +54,7 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     #[cfg(not(target_os = "linux"))]
     (Page::Files, "使用自定义文件快捷键", "设置", "启用 快捷键 custom shortcuts"),
     (Page::Folders, "共享文件夹", "", "目录同步 文件同步 folder sync"),
+    (Page::Media, "平板正在播放", "", "安卓 媒体 切歌 播放 暂停 上一首 下一首 android now playing playback track"),
     (Page::Media, "影音共享", "", "屏幕共享 摄像头 系统声音 麦克风 投屏 音频 screen share camera audio microphone mirror"),
     (Page::Activity, "活动", "", "动态 事件 历史记录 时间线 预览与搜索 recent events activity history timeline preview"),
     (Page::Overview, "任务接续", "", "网页 继续 视频链接 browser web handoff resume"),
@@ -95,9 +101,19 @@ impl Hit {
     }
 
     pub(super) fn section_index(self, sections: &Sections) -> usize {
+        // A page shortcut or ungrouped result starts at the top. A mobile
+        // invitation lives in a different group from a primary QR code.
+        if self.section.is_empty() {
+            return 0;
+        }
         sections
             .iter()
             .position(|s| s.0 == self.section)
+            .or_else(|| {
+                (self.section == "扫码配对")
+                    .then(|| sections.iter().position(|s| s.0 == "手机与平板"))
+                    .flatten()
+            })
             .or_else(|| sections.iter().position(|s| s.0 == "多设备连接"))
             .unwrap_or(0)
     }
@@ -434,6 +450,22 @@ mod tests {
         assert_eq!(matches("共享方向")[0].section, "共享方向");
         assert!(matches("timeline")[0].page() == Page::Activity);
         assert!(matches("no such setting 76543210").is_empty());
+    }
+
+    #[test]
+    fn connection_shortcuts_land_on_the_available_pairing_section() {
+        let mut sections = vec![
+            ("附近", super::div()),
+            ("多设备连接", super::div()),
+            ("手机与平板", super::div()),
+        ];
+        assert_eq!(matches("USB4")[0].section_index(&sections), 0);
+        let qr = matches("QR code")[0];
+        assert_eq!(qr.section_index(&sections), 2);
+        sections.insert(1, ("扫码配对", super::div()));
+        assert_eq!(qr.section_index(&sections), 1);
+        assert!(matches("now playing")[0].page() == Page::Media);
+        assert_eq!(matches("保留期限")[0].label, "保留期限");
     }
 
     #[test]

@@ -62,6 +62,8 @@ pub struct View {
     pub session: u64,
     pub active: bool,
     pub can_resend: bool,
+    /// Public address information for the currently invited phone only.
+    pub pairing_address: Option<(String, String, u16)>,
     pub target: String,
     pub paired: Option<link::Paired>,
     pub peer: Option<String>,
@@ -444,6 +446,13 @@ impl Invitation {
                             if !invited {
                                 return Ok("未能发出邀请，请刷新后重试".into());
                             }
+                            state.edit(|v| {
+                                v.phone.pairing_address = Some((
+                                    listener.id.clone(),
+                                    listener.name.clone(),
+                                    listener.port,
+                                ));
+                            });
                             endpoint = Some(listener);
                             resend_at = Some(Instant::now() + cooldown);
                         }
@@ -455,6 +464,7 @@ impl Invitation {
                             resend_at = None;
                             state.edit(|v| {
                                 v.phone.can_resend = false;
+                                v.phone.pairing_address = None;
                                 v.phone.code = Some((name, code));
                             });
                         }
@@ -471,6 +481,7 @@ impl Invitation {
                             state.edit(|v| {
                                 v.phone.can_resend = false;
                                 v.phone.code = None;
+                                v.phone.pairing_address = None;
                                 v.phone.peer = Some(name);
                                 v.phone.status = "已连接".into();
                             });

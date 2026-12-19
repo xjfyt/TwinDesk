@@ -763,6 +763,10 @@ impl Desktop {
                 } else {
                     self.phone_files(dark, window, cx)
                 };
+                let mobile = match qr::invitation(state, extra) {
+                    Some(invite) => stack().child(mobile).child(invite.panel(dark, window, cx)),
+                    None => mobile,
+                };
                 sections.push(("手机与平板", mobile));
                 if !tablet {
                     sections.push(("额外设备", self.companion(dark, cx)));
@@ -801,6 +805,9 @@ impl Desktop {
             },
             first,
         )];
+        if let Some(pair) = qr::primary(state) {
+            sections.push(("扫码配对", pair.panel(dark, window, cx)));
+        }
         let extra = self.file_peer.as_ref().map(|runtime| runtime.snapshot());
         sections.extend(self.device_sections(dark, extra.as_ref(), window, cx));
         if state.port == 0 || state.code.is_some() || state.usb_opening {

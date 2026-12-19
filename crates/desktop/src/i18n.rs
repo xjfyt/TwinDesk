@@ -278,6 +278,67 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "继续" => "Resume",
         "取消传输" => "Cancel transfer",
         "已复制到本机剪贴板" => "Copied to the local clipboard.",
+        "发到最近" => "Send to Recent",
+        "「发到最近」仅发送这条文字，不改写双方剪贴板。" => {
+            "Send to Recent shares this text without changing either clipboard."
+        }
+        "连接、权限或记录已改变，请重新选择" => {
+            "The connection, permissions or recent items changed. Select again."
+        }
+        "保留期限" => "Keep for",
+        "不限" => "No limit",
+        "1 天" => "1 day",
+        "7 天" => "7 days",
+        "30 天" => "30 days",
+        "365 天" => "365 days",
+        "缩短期限会清除过期的普通记录，收藏除外。离线时在下次连接后清理。" => {
+            "Shorter limits delete older items except favorites. If offline, items are removed on the next connection."
+        }
+        "调整方位" => "Arrange",
+        "完成" => "Done",
+        "选择额外电脑" => "Select extra computer",
+        "控制主设备" => "Control primary",
+        "图中显示整体方位。已指定的屏幕边缘优先。" => {
+            "The map shows the overall layout. Custom display edges take precedence."
+        }
+        "拖动设备或点按方位即可保存。" => {
+            "Drag a device or click a side. Changes are saved immediately."
+        }
+        "本次最近接收" => "Recently received this session",
+        "接收的文件已移动或无法访问，请在本机核对。" => {
+            "The received file has moved or is unavailable. Check the local copy."
+        }
+        "正在检查本机文件…" => "Checking the local file…",
+        "已在暂存架" => "On shelf",
+        "显示完整路径" => "Show full paths",
+        "隐藏完整路径" => "Hide full paths",
+        "文件已接收" => "File received.",
+        "手机或平板" => "Phone or tablet",
+        "平板正在播放" => "Tablet playback",
+        "扫码配对" => "Pair with a QR code",
+        "收起二维码" => "Hide QR code",
+        "显示二维码" => "Show QR code",
+        "手机或平板将作为主设备。已有电脑主连接时，请在「多设备」中单独邀请。" => {
+            "Pair a phone or tablet as your primary device. Use Multiple Devices to invite one alongside a computer."
+        }
+        "仅限已邀请的手机连接文件通道，不会替换主设备。" => {
+            "Only the invited phone can join this file channel. Your primary connection stays in place."
+        }
+        "仅限已邀请的 Android 平板连接，不会替换主设备。" => {
+            "Only the invited Android tablet can join. Your primary connection stays in place."
+        }
+        "在同一局域网内，用手机或平板的 TwinDesk 扫码。" => {
+            "Scan in TwinDesk on a phone or tablet on the same local network."
+        }
+        "首次配对请核对两端六位数字，完全相同后再分别确认。若未显示数字，请取消并改用附近设备。" => {
+            "For initial pairing, compare all six digits and confirm on both devices. If the code is missing, cancel and use Nearby."
+        }
+        "二维码只包含设备名称、标识和局域网地址。请勿公开分享。" => {
+            "This QR code contains only your device name, ID and local address. Keep it private."
+        }
+        "无法生成二维码，请改用附近设备。" => {
+            "Could not create the QR code. Use Nearby instead."
+        }
         "共享方向" => "Sharing directions",
         "设备" => "Device",
         "键鼠" => "Input",

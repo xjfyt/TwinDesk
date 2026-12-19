@@ -1,0 +1,30 @@
+diff --git a/android/app/src/main/java/com/twindesk/android/Core.kt b/android/app/src/main/java/com/twindesk/android/Core.kt
+index 3f21f8e5..968fad33 100644
+--- a/android/app/src/main/java/com/twindesk/android/Core.kt
++++ b/android/app/src/main/java/com/twindesk/android/Core.kt
+@@ -414,3 +414,5 @@ class Core private constructor(val ctx: Context) : Link.Events {
+         invite = null
+-        link.startPairing(address, port, name.ifEmpty { "Computer" }, nonce, qr = true)
++        // An address-only desktop QR is a shortcut to ordinary pairing.
++        // Without a wired nonce, both screens must confirm the six digits.
++        link.startPairing(address, port, name.ifEmpty { "Computer" }, nonce, qr = nonce.isNotEmpty())
+         return true
+diff --git a/android/app/src/main/java/com/twindesk/android/QrActivity.kt b/android/app/src/main/java/com/twindesk/android/QrActivity.kt
+--- a/android/app/src/main/java/com/twindesk/android/QrActivity.kt
++++ b/android/app/src/main/java/com/twindesk/android/QrActivity.kt
+@@ -5,3 +5,3 @@
+ // code scanner, where the phone has it). Then Core.connectQr: the first address that answers, and
+-// only Allow on the computer (its nonce), or a computer already paired just connects.
++// for a new address-only invitation both devices must confirm the six digits.
+ package com.twindesk.android
+@@ -44,3 +44,9 @@ class QrActivity : Activity() {
+             runOnUiThread {
+-                Toast.makeText(this, if (ok) tr("Pairing with {name}. Allow it there.", "name" to (name.ifEmpty { tr("your computer") })) else tr("Can’t reach {name}. Is the phone on the same Wi-Fi?", "name" to (name.ifEmpty { tr("the computer") })), Toast.LENGTH_LONG).show()
++                val label = name.ifEmpty { tr("your computer") }
++                val message = when {
++                    !ok -> tr("Can’t reach {name}. Is the phone on the same Wi-Fi?", "name" to name.ifEmpty { tr("the computer") })
++                    nonce.isEmpty() -> tr("Check that {name} shows the same code.", "name" to label)
++                    else -> tr("Pairing with {name}. Allow it there.", "name" to label)
++                }
++                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                 startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))

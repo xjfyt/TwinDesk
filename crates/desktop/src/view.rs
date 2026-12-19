@@ -14,6 +14,7 @@ mod outbox;
 pub(super) use outbox::OutboxSelection;
 mod overview;
 mod phone;
+mod qr;
 mod search;
 pub(super) use search::Search;
 mod sharing;

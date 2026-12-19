@@ -42,6 +42,12 @@ TD-114　`Preferences.direct_only` 对应配置项 `directOnly`，旧配置默�
 
 ## 二、状态通知
 
+TD-154 的 `View.recent_received` 是本次主连接最近接收文件的本机绝对路径快照，最多 12 项。仅由完成事件生成。不要写入持久历史、日志或网络消息。操作前重新检查会话、接收权限和文件状态。
+
+TD-155 的 `Action::TabletPlayback` 只提交给独立平板会话。`tablet_playback::View::action` 捕获当前请求标识和修订号，控制指令须与对端最新状态和支持的操作匹配。`phone.playback.state` 只接受有界元数据，关闭和超时后旧响应无效。
+
+TD-156 的 `phone.pairing_address` 仅供本机展示当前手机文件邀请，进入核码或连接成功时清空。独立平板从自己的视图读取身份和端口，不能回退到主监听。
+
 文件选择时固定目标。主设备和独立手机各自校验会话，额外电脑还通过更新队列的实例身份识别新建运行时。三条连接都不允许重新路由失效的发送请求。`Folders(SyncNow)` 仅触发同步目录比对，保留只读挂载。`Media(Audio(codec))` 按当前会话能力切换发送编码，默认 PCM。
 
 `Action::Presentation(minutes)` 在主连接接受 15、30 或 60，0 表示提前结束。用 `View.presentation_until` 读取本机单调时钟截止点。不会修改保存的偏好，重连时不继承。

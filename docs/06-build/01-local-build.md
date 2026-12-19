@@ -7,7 +7,7 @@
 
 ## 一、环境
 
-Rustup 从根目录读取 `1.100.1`。工作区使用 edition 2024、resolver 3，默认包是 `twindesk-desktop`，固定 `gpui-kit = 1.0.0`。自定义文件快捷键使用 [global-hotkey 0.11.0](https://crates.io/crates/global-hotkey/0.11.0)。macOS 安装 Xcode 命令行工具；Windows 安装 MSVC C++ 工具和 Windows SDK。准备 CMake 用于编译 TLS 原生依赖 AWS-LC。数据分片使用 `base64-simd`，按运行时处理器能力选用实现，无需设置 `target-cpu=native`。Node.js 24 用于文档校验、提交说明和 macOS 打包时读取版本，不参与桌面运行。
+Rustup 从根目录读取 `1.100.1`。工作区使用 edition 2024、resolver 3，默认包是 `twindesk-desktop`，固定 `gpui-kit = 1.0.0`。桌面扫码配对使用 `qrcode 0.14.1`（关闭默认功能）生成码点，复用现有 PNG 编码器。自定义文件快捷键使用 [global-hotkey 0.11.0](https://crates.io/crates/global-hotkey/0.11.0)。macOS 安装 Xcode 命令行工具；Windows 安装 MSVC C++ 工具和 Windows SDK。准备 CMake 用于编译 TLS 原生依赖 AWS-LC。数据分片使用 `base64-simd`，按运行时处理器能力选用实现，无需设置 `target-cpu=native`。Node.js 24 用于文档校验、提交说明和 macOS 打包时读取版本，不参与桌面运行。
 
 `twindesk-files` 直接使用锁文件中的 `notify 9.0.0` 接收本机目录变化，无额外服务或驱动。无法监听时继续定时比对，见[共享文件夹](../04-modules/06-folders.md)。
 
@@ -125,7 +125,9 @@ cargo clippy --locked --workspace -- -D warnings
 cargo test --locked --workspace
 ```
 
-## 八、移动端构建（TD-051、TD-123、TD-128）
+## 八、移动端构建（TD-051、TD-123、TD-128、TD-155、TD-156）
+
+`mobile/prepare_android.py` 在固定上游检出中按文件名顺序应用补丁，并核对关键标记及归档字节。080 使仅含地址的二维码走双端确认流程，090 增加平板「媒体」页的本次授权和播放器控制。两者随同一份 Android 完整版和移动源码包交付。只编译 Kotlin 可运行 `./gradlew :app:compileFullReleaseKotlin`，验证未签名包使用 `./gradlew :app:assembleFullRelease`。以上命令在经准备脚本处理的临时检出的 `android/` 下执行。
 
 [Desktop build](../../.github/workflows/desktop.yml) 同时调用[移动端构建](../../.github/workflows/mobile-build.yml)，包括推送移动工作流或 `mobile/**` 变更。若只需独立移动预发布，手动运行 [Mobile build](../../.github/workflows/mobile.yml)。两种入口均检出 [TwinDesk 3.3.5 固定提交](https://github.com/InukaAsith/TwinDesk/tree/3f1671592f6dd94fff7ad9b9904aca481a447766)，保留原生客户端和应用标识。编译与签名任务只有仓库读取权限，只有本仓库 `rust` 分支的发布任务获得写权限。
 

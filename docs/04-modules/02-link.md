@@ -3,7 +3,7 @@
 > **对应代码** — `crates/session/src/discovery.rs`、`crates/session/src/link.rs`、`crates/session/src/link/`、`crates/runtime/src/tablet.rs`、`crates/runtime/src/tablet_usb.rs`、`crates/runtime/src/active/tablet_input.rs`、`crates/runtime/src/active/tablet_clip.rs`、`crates/runtime/src/phone.rs`、`crates/runtime/src/phone/gallery.rs`、`crates/runtime/src/phone/browser.rs`、`crates/runtime/src/phone/backup.rs`、`crates/runtime/src/phone/backup/ledger.rs`、`crates/desktop/src/view/phone/backup.rs`、`crates/desktop/src/view/phone.rs`、`crates/desktop/src/view/phone/browser.rs`
 >
 > **维护提示** — 端口、认证、凭据格式或断线策略变化时更新
-> **最后验证** — 2026-12-19（TD-046、TD-057、TD-058、TD-063、TD-071、TD-081、TD-096、TD-108、TD-114、TD-115、TD-120 至 TD-122、TD-124、TD-134、TD-138、TD-142、TD-143，直连路由筛选、临时身份、回环 WSS、维护暂停与重拨、模拟相册和文件授权、翻页、多选请求及增量导入落盘回执。实际升级、UAC、换网和跨设备互通待验证）
+> **最后验证** — 2026-12-19（TD-156 在 macOS ARM64 核对地址编码、图像留白和邀请隔离，手机扫码待测。TD-046、TD-057、TD-058、TD-063、TD-071、TD-081、TD-096、TD-108、TD-114、TD-115、TD-120 至 TD-122、TD-124、TD-134、TD-138、TD-142、TD-143，直连路由筛选、临时身份、回环 WSS、维护暂停与重拨、模拟相册和文件授权、翻页、多选请求及增量导入落盘回执。实际升级、UAC、换网和跨设备互通待验证）
 
 ## 一、发现和连接
 
@@ -23,7 +23,14 @@ UDP 47801 监听 IPv4，按网卡广播并响应 `probe`。每两秒发一次 `b
 
 Android 原版 `fclip.offer` 仅含 `items` 时，只接受带有明确名称、字节数及 `dir:false` 的平铺文件。按原版的编号规则处理重复名称，核对总数和总大小。必须由本机主动粘贴后，接收方才按原清单的批次、序号、路径和大小逐个放行。带自动标记、目录、越界名称或损坏的详细清单均不能走此兼容分支。要求转交给另一设备的文件也不在本机落盘。
 
-本地使用原版 Android `Link.kt` 和 iOS `Link.swift` 的报文格式，在临时身份和回环 WSS 上验证六位码、双方确认、令牌登录、JSON 文本及文件提议。发现与清单用例覆盖过期地址、手动粘贴和同名文件。尚未用真实手机验证，不包含手机间直连、USB、蓝牙或二维码配对。
+本地使用原版 Android `Link.kt` 和 iOS `Link.swift` 的报文格式，在临时身份和回环 WSS 上验证六位码、双方确认、令牌登录、JSON 文本及文件提议。发现与清单用例覆盖过期地址、手动粘贴和同名文件。上述回环用例不覆盖真实手机、手机间直连、USB、蓝牙或扫码。
+
+**局域网扫码配对（TD-156）**
+
+- 电脑没有主配对时，在「连接 → 扫码配对」点「显示二维码」。已有电脑主连接时，在「多设备 → 手机与平板」先邀请指定手机或 Android 平板，使用该邀请下的二维码。不要为了添加平板解除主配对。
+- 用同一局域网内的 TwinDesk 扫码。首次配对请分别核对并确认相同的六位码。旧 Android 可能自动确认，若任一端没有显示核对码，请在电脑取消，改用附近设备或升级移动端。
+- 只编码设备标识、名称、当前监听端口及最多六个去重后的内网 IPv4 地址，链路本地地址排后。不要公开截图。二维码不含凭据、验证码或有线配对参数，不新增监听端口，也不能跨网段中继。
+- 地址变化后重新展开二维码。演示、仅直连、USB 平板会话、配对核码及键鼠离开本机时不展示相应二维码。平板的[播放控制](08-media.md)还需单独确认。
 
 ### 2、保留主连接并单独收发手机文件（TD-058）
 
