@@ -1,5 +1,5 @@
 use crate::{
-    Command, Event, Settings, picture, platform,
+    Command, Event, Peer, Settings, picture, platform,
     recent::{Action, History, ImageProgress, Record},
     wire::{self, Incoming, Origin, Outgoing},
 };
@@ -9,7 +9,10 @@ use std::{
     collections::VecDeque,
     hash::{BuildHasher, RandomState},
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use twindesk_core::clipboard::{Latest, Stamp};
@@ -26,6 +29,24 @@ static REQUIRE_FRESH_COPY: AtomicBool = AtomicBool::new(false);
 const POLL: Duration = Duration::from_millis(125);
 const ECHO_WINDOW: Duration = Duration::from_secs(3);
 
+// The OS private format is the first line of defence. Some clipboard
+// managers republish a copy without it. Share only a short list of keyed
+// fingerprints of private writes, never user data or ordinary local sends.
+static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+static PRIVATE_WRITES: Mutex<VecDeque<(bool, u64, Instant)>> = Mutex::new(VecDeque::new());
+
+fn private_echo(tablet: bool, signature: u64, changed: Instant) -> bool {
+    PRIVATE_WRITES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|&(origin, hash, at)| {
+            origin != tablet
+                && hash == signature
+                && changed.saturating_duration_since(at) < ECHO_WINDOW
+        })
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -40,7 +61,8 @@ pub enum Item {
 }
 
 impl Item {
-    fn fingerprint(&self, key: &RandomState) -> u64 {
+    fn fingerprint(&self) -> u64 {
+        let key = &*KEY;
         match self {
             Self::Text(text) => key.hash_one(text),
             Self::Image(image) => key.hash_one((image.dimensions(), image.as_raw())),
@@ -146,6 +168,7 @@ impl ImageControl {
 }
 
 struct Session {
+    tablet: bool,
     flow: ImageControl,
     presenting: bool,
     settings: Settings,
@@ -165,7 +188,6 @@ struct Session {
     latest: Latest,
     recent: VecDeque<Origin>,
     history: History,
-    key: RandomState,
     echo: Option<(u64, Instant)>,
     incoming: Option<Incoming>,
     outgoing: Option<Pending>,
@@ -359,7 +381,7 @@ impl Session {
             self.local.offered = true;
             return;
         }
-        if fresh {
+        if fresh && !self.tablet {
             REQUIRE_FRESH_COPY.store(false, Ordering::Relaxed);
         }
         if !self.settings.recent.skip_apps.is_empty()
@@ -375,6 +397,11 @@ impl Session {
     }
 
     fn switch(&mut self) {
+        // Switching to the tablet cannot grant access to a copy made
+        // before this session, even on the very first local switch.
+        if self.tablet && self.local.stamp.is_none() {
+            return;
+        }
         if self.can_schedule() && !self.local.offered {
             if let Some(pending) = &mut self.outgoing {
                 pending.trigger = Trigger::Switch;
@@ -409,7 +436,7 @@ impl Session {
         let read = platform::read(
             pictures,
             self.settings.files && self.peer_files && self.local.stamp.is_some(),
-            trigger == Trigger::Switch,
+            trigger == Trigger::Switch && !self.tablet,
             expected,
             &self.settings.recent,
         );
@@ -431,8 +458,8 @@ impl Session {
         self.local.sequence = Some(sequence);
         // Clipboard managers can republish our write without its private
         // format. Compare before re-encoding, which can resize the image.
-        let mut signature = item.fingerprint(&self.key);
-        if self.is_echo(signature) {
+        let mut signature = item.fingerprint();
+        if self.is_echo(signature) || private_echo(self.tablet, signature, self.local.changed) {
             self.local.offered = true;
             return Ok(());
         }
@@ -463,7 +490,7 @@ impl Session {
                     .then(|| Record::image(&image, png.clone(), false, now_ms()).ok())
                     .flatten();
                 if image.dimensions() != original {
-                    signature = Item::Image(image).fingerprint(&self.key);
+                    signature = Item::Image(image).fingerprint();
                 }
                 (
                     Outgoing::image((png, w, h), stamp, self.flow.peer_flow),
@@ -543,7 +570,7 @@ impl Session {
         next: Latest,
         png: Option<Vec<u8>>,
     ) -> ClipResult<()> {
-        let signature = item.fingerprint(&self.key);
+        let signature = item.fingerprint();
         if origin.stamp.is_none() && self.is_echo(signature) {
             return Ok(());
         }
@@ -583,6 +610,13 @@ impl Session {
     }
 
     fn private_write(&mut self, signature: u64, sequence: Option<u64>) {
+        {
+            let mut writes = PRIVATE_WRITES.lock().unwrap();
+            if writes.len() >= 16 {
+                writes.pop_front();
+            }
+            writes.push_back((self.tablet, signature, Instant::now()));
+        }
         self.files = None;
         self.echo = Some((signature, Instant::now()));
         self.local = Local::at(sequence);
@@ -799,7 +833,7 @@ impl Session {
             Action::Copy(id) => (platform::sequence(), self.history.item(id)?),
             Action::Merge(ids) => (platform::sequence(), self.history.merge(&ids)?),
         };
-        let signature = item.fingerprint(&self.key);
+        let signature = item.fingerprint();
         // Both paths use private OS formats. Never take CopyText's ordinary
         // synchronization path for history.
         let sequence = self.write(item, true, expected)?;
@@ -818,7 +852,7 @@ impl Session {
         reply: &Sender<ClipResult<u64>>,
     ) -> ClipResult<u64> {
         let item = self.history.item(id)?;
-        let signature = item.fingerprint(&self.key);
+        let signature = item.fingerprint();
         let sequence = platform::write(item, true, || {
             if !self.settings.enabled
                 || self.commands.is_disconnected()
@@ -837,6 +871,9 @@ impl Session {
     }
 
     fn command(&mut self, command: Command) -> ClipResult<()> {
+        if self.tablet && !matches!(command, Command::Switch | Command::Wire(_)) {
+            return Ok(());
+        }
         match command {
             #[cfg(windows)]
             Command::Recall(id, expected, reply) => {
@@ -897,7 +934,7 @@ impl Session {
         let message = match result {
             Ok(sequence) => {
                 self.local_copy();
-                self.private_write(self.key.hash_one(&pending.paths), sequence);
+                self.private_write(KEY.hash_one(&pending.paths), sequence);
                 "已接收对方的剪贴板文件，可直接粘贴"
             }
             Err(WRITE_FAILED)
@@ -926,14 +963,14 @@ impl Session {
                 "t": "clip.policy", "accept": accept, "images": accept && self.settings.pictures,
                 "files": accept && self.settings.receive_files,
                 "sendFiles": !self.presenting && self.settings.enabled && self.settings.send && self.settings.files,
-                "queue": queue, "queueHistoryOnly": queue, "imageFlow": 1
+                "queue": queue, "queueHistoryOnly": queue, "imageFlow": u8::from(!self.tablet)
             });
             if self.tx.try_send(policy).is_err() {
                 return;
             }
             self.policy_due = false;
             self.queue_announced = queue;
-            self.flow.advertised = accept && self.settings.pictures;
+            self.flow.advertised = accept && self.settings.pictures && !self.tablet;
         }
         if self.request_due && self.tx.try_send(json!({"t":"clip.request"})).is_ok() {
             self.request_due = false;
@@ -1120,19 +1157,24 @@ impl Session {
     }
 }
 
-pub fn run(
+pub(super) fn run(
     id: String,
     settings: Settings,
     commands: Receiver<Command>,
     events: Sender<Event>,
     outgoing: Sender<Value>,
-    profile: std::path::PathBuf,
+    peer: Peer,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(wire::valid_id(&id), "本机剪贴板设备标识无效");
+    let (tablet, profile) = match peer {
+        Peer::Primary(profile) => (false, profile),
+        Peer::Tablet => (true, PathBuf::new()),
+    };
     let mut local = Local::baseline();
     local.offered =
         !settings.recent.skip_apps.is_empty() || REQUIRE_FRESH_COPY.load(Ordering::Relaxed);
     Session {
+        tablet,
         flow: ImageControl::default(),
         presenting: false,
         history: History::new(profile, id.clone(), &settings.recent),
@@ -1152,7 +1194,6 @@ pub fn run(
         local,
         latest: Latest::new(id),
         recent: VecDeque::new(),
-        key: RandomState::new(),
         echo: None,
         incoming: None,
         outgoing: None,
@@ -1183,6 +1224,7 @@ mod tests {
         let (events, _event) = flume::bounded(4);
         let (tx, network) = flume::bounded(4);
         let session = Session {
+            tablet: false,
             flow: ImageControl::default(),
             presenting: false,
             settings: Settings {
@@ -1212,7 +1254,6 @@ mod tests {
             recent: VecDeque::new(),
             history: History::default(),
             files: None,
-            key: RandomState::new(),
             echo: None,
             incoming: None,
             outgoing: Some(Pending {
@@ -1229,6 +1270,57 @@ mod tests {
             }),
         };
         (session, command, network)
+    }
+
+    #[test]
+    fn tablet_switch_waits_for_a_new_local_copy_and_keeps_direction_settings() {
+        let (mut session, _cmd, network) = session_with_pending_offer();
+        session.tablet = true;
+        session.outgoing = None;
+        session.request_due = false;
+        let mut settings = session.settings.clone();
+        settings.instant = false;
+        settings.receive = false;
+        settings.files = true;
+        settings.receive_files = true;
+        settings.recent.receive_queue = true;
+        settings.recent.save = true;
+        settings.recent.max_kb = 64;
+        session.settings = crate::tablet_settings(settings);
+        assert!(!session.settings.recent.recording() && !session.settings.recent.save);
+        assert!(!session.settings.recent.receive_queue && !session.settings.receive_files);
+        assert_eq!(session.settings.recent.max_kb, 64);
+        assert!(session.settings.pictures);
+        session.policy_due = true;
+        session.pump();
+        let policy = network.try_recv().unwrap();
+        for key in ["accept", "images", "queue", "files", "sendFiles"] {
+            assert_eq!(policy[key], false);
+        }
+        session.switch();
+        assert!(session.local.trigger.is_none());
+        session.observe(None);
+        session.observe(Some(2));
+        session.switch();
+        assert!(session.local.trigger.is_none());
+        session.observe(Some(3));
+        assert!(session.local.trigger.is_none());
+        session.switch();
+        assert!(session.local.trigger == Some(Trigger::Switch));
+    }
+
+    #[test]
+    fn private_os_writes_are_not_relayed_to_another_peer() {
+        let (mut session, _cmd, _network) = session_with_pending_offer();
+        let hash = Item::Text("remote".into()).fingerprint();
+        session.private_write(hash, Some(2));
+        let changed = Instant::now();
+        assert!(private_echo(true, hash, changed));
+        assert!(!private_echo(true, hash, changed + ECHO_WINDOW));
+        let another = Item::Text("tablet".into()).fingerprint();
+        session.tablet = true;
+        session.private_write(another, Some(3));
+        assert!(private_echo(false, another, Instant::now()));
     }
 
     #[test]

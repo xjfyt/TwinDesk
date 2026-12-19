@@ -210,6 +210,10 @@ pub fn write(
         }
         let pb = NSPasteboard::generalPasteboard();
         let entries = NSArray::from_retained_slice(&entries);
+        // A desktop and a tablet may finish decoding at the same time.
+        // Serialize the sequence check through publication, not conversion.
+        static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PUBLISH.lock().map_err(|_| WRITE_FAILED)?;
         check()?;
         if remote {
             pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);

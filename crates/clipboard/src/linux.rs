@@ -100,14 +100,16 @@ struct Desktop {
     seq: AtomicU64,
     queue: flume::Sender<Publish>,
     wake: UnixStream,
-    changes: (flume::Sender<()>, flume::Receiver<()>),
+    changes: Mutex<Vec<flume::Sender<()>>>,
 }
 
 // The runtime's file worker also snapshots the sequence. It must not open
-// another X connection or fetch any content. Only the primary session owns it.
-static CURRENT: Mutex<Weak<Desktop>> = Mutex::new(Weak::new());
+// another X connection or fetch any content. The primary and an authorized
+// tablet share the owner until the last clipboard worker exits.
+static CURRENT: Mutex<Weak<Service>> = Mutex::new(Weak::new());
 fn desktop() -> Option<Arc<Desktop>> {
-    CURRENT.lock().ok()?.upgrade()
+    let service = CURRENT.lock().ok()?.upgrade()?;
+    Some(service.0.clone())
 }
 pub fn sequence() -> Option<u64> {
     let n = desktop()?.seq.load(Ordering::Acquire);
@@ -115,18 +117,28 @@ pub fn sequence() -> Option<u64> {
 }
 
 impl Desktop {
+    fn notify(&self) {
+        self.changes
+            .lock()
+            .unwrap()
+            .retain(|tx| !matches!(tx.try_send(()), Err(flume::TrySendError::Disconnected(_))));
+    }
+
     fn changed(&self) -> u64 {
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.changes.0.try_send(());
+        self.notify();
         seq
     }
 }
 pub(super) fn changes() -> flume::Receiver<()> {
-    desktop()
-        .expect("clipboard worker must have an active service")
-        .changes
-        .1
-        .clone()
+    let display = desktop().expect("clipboard worker must have an active service");
+    // Each observer needs its own coalescing wake-up. Cloned flume receivers
+    // would compete for changes and delay one of the sessions.
+    let (tx, rx) = flume::bounded(1);
+    let mut changes = display.changes.lock().unwrap();
+    changes.retain(|tx| !tx.is_disconnected());
+    changes.push(tx);
+    rx
 }
 
 pub(super) struct Service(Arc<Desktop>, Option<thread::JoinHandle<()>>);
@@ -149,9 +161,11 @@ impl Service {
     }
 }
 type ServiceLoop = Box<dyn FnOnce(Arc<Desktop>) -> Result<()> + Send>;
-pub(super) fn start() -> Result<Service> {
+pub(super) fn start() -> Result<Arc<Service>> {
     let mut current = CURRENT.lock().unwrap();
-    ensure!(current.upgrade().is_none());
+    if let Some(service) = current.upgrade() {
+        return Ok(service);
+    }
     let (queue, rx) = flume::bounded(1);
     let (wake, signal) = UnixStream::pair()?;
     let (backend, run): (_, ServiceLoop) = if let Ok(native) = wayland::State::connect() {
@@ -182,7 +196,7 @@ pub(super) fn start() -> Result<Service> {
         seq: AtomicU64::new(1),
         queue,
         wake,
-        changes: flume::bounded(1),
+        changes: Mutex::new(Vec::new()),
     });
     let shared = display.clone();
     let handle = thread::Builder::new()
@@ -190,13 +204,14 @@ pub(super) fn start() -> Result<Service> {
         .spawn(move || {
             let _ = run(shared.clone());
             shared.seq.store(0, Ordering::Release);
-            let _ = shared.changes.0.try_send(());
+            shared.notify();
             if let Backend::Wayland(selection) = &shared.backend {
                 selection.lock().unwrap().take();
             }
         })?;
-    *current = Arc::downgrade(&display);
-    Ok(Service(display, Some(handle)))
+    let service = Arc::new(Service(display, Some(handle)));
+    *current = Arc::downgrade(&service);
+    Ok(service)
 }
 
 pub(super) fn excluded(settings: &recent::Settings) -> bool {
@@ -290,6 +305,10 @@ fn wayland_selection_round_trip() {
 #[cfg(test)]
 fn selection_round_trip(native: bool) {
     let service = start().unwrap();
+    let tablet = start().unwrap();
+    assert!(Arc::ptr_eq(&service, &tablet));
+    let first = changes();
+    let second = changes();
     assert_eq!(matches!(service.0.backend, Backend::Wayland(_)), native);
     let settings = recent::Settings::default();
     let fetch = |seq| {
@@ -300,6 +319,8 @@ fn selection_round_trip(native: bool) {
     let publish = |item, private| write(item, private, || Ok(())).unwrap().unwrap();
     let text = "中文🙂".repeat(16000);
     let seq = publish(Item::Text(text.clone()), false);
+    assert!(first.try_recv().is_ok() && second.try_recv().is_ok());
+    drop(tablet);
     assert!(matches!(fetch(seq),Some(Item::Text(s)) if s==text));
     let image = image::RgbaImage::from_pixel(72, 50, image::Rgba([23, 85, 32, 112]));
     let next = publish(Item::Image(image.clone()), false);

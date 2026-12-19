@@ -112,6 +112,58 @@ pub fn run_with_profile(
     outgoing: Sender<Value>,
     profile: PathBuf,
 ) -> anyhow::Result<()> {
+    run_session(
+        id,
+        settings,
+        commands,
+        events,
+        outgoing,
+        Peer::Primary(profile),
+    )
+}
+
+enum Peer {
+    Primary(PathBuf),
+    Tablet,
+}
+
+/// An independently authorized tablet may only share newly copied text
+/// and pictures. It has no access to the primary profile or its history.
+pub fn run_tablet(
+    id: String,
+    settings: Settings,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    outgoing: Sender<Value>,
+) -> anyhow::Result<()> {
+    run_session(
+        id,
+        tablet_settings(settings),
+        commands,
+        events,
+        outgoing,
+        Peer::Tablet,
+    )
+}
+
+fn tablet_settings(mut settings: Settings) -> Settings {
+    settings.files = false;
+    settings.receive_files = false;
+    settings.recent.save = false;
+    settings.recent.size = 0;
+    settings.recent.paused = true;
+    settings.recent.receive_queue = false;
+    settings
+}
+
+fn run_session(
+    id: String,
+    settings: Settings,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    outgoing: Sender<Value>,
+    peer: Peer,
+) -> anyhow::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         #[cfg(target_os = "linux")]
@@ -128,13 +180,13 @@ pub fn run_with_profile(
         };
         #[cfg(target_os = "linux")]
         let _ = events.try_send(Event::Status(display.status().into()));
-        worker::run(id, settings, commands, events, outgoing, profile)
+        worker::run(id, settings, commands, events, outgoing, peer)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         // The session router treats a disconnected worker as a fatal error.
         // Keep its event port live and discard unsupported clipboard frames.
-        let _ = (id, settings, outgoing, profile);
+        let _ = (id, settings, outgoing, peer);
         let _ = events.try_send(Event::Status("当前平台不支持系统剪贴板同步".into()));
         while commands.recv().is_ok() {}
         Ok(())
