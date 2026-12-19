@@ -8,6 +8,7 @@ use tokio::{io::AsyncReadExt, sync::oneshot, task::JoinSet};
 struct Active {
     requests: Sender<Request>,
     end: Option<oneshot::Sender<Value>>,
+    size: u64,
     reserved: u64,
     v2: bool,
 }
@@ -36,7 +37,16 @@ impl Downloads {
         let Some(peer) = bridge.endpoint.clone() else {
             return false;
         };
-        let reserved = if v2 && size > 8 * MIB { size } else { 0 };
+        let reserved = if v2 && size > WINDOW_THRESHOLD {
+            if !bridge.state.borrow().downloads.window(id) {
+                return false;
+            }
+            LANES * MIB
+        } else if v2 && size > 8 * MIB {
+            size
+        } else {
+            0
+        };
         if (v2 && !peer.v2())
             || self.jobs.len() >= MAX_ACTIVE
             || self.active.contains_key(id)
@@ -54,6 +64,7 @@ impl Downloads {
             Active {
                 requests,
                 end: Some(end),
+                size,
                 reserved,
                 v2,
             },
@@ -91,7 +102,7 @@ impl Downloads {
                 let Ok(Ok(mut end)) = gated(data.hold.clone(), ending).await else {
                     return Done::Failed;
                 };
-                if ranges[0].v2 && !data.verify(&mut end) {
+                if ranges[0].v2 && !data.verify(&mut end, size > WINDOW_THRESHOLD) {
                     return Done::Failed;
                 }
                 if enqueue(&inbox, end).await.is_err() {
@@ -155,7 +166,7 @@ impl Downloads {
                 self.active
                     .get(&req.id)
                     .filter(|a| {
-                        a.v2 == req.v2 || !req.v2 && a.reserved != 0 && size == Some(a.reserved)
+                        a.v2 == req.v2 || !req.v2 && a.reserved != 0 && size == Some(a.size)
                     })
                     .map(|a| a.requests.clone())
             } else {
@@ -280,41 +291,62 @@ impl<'a> Sink<'a> {
         host: bool,
         traffic: &Traffic,
     ) -> Result<()> {
-        let mut pairs = streams.into_iter().zip(ranges);
-        let (stream, first) = pairs.next().context("缺少文件连接")?;
+        ensure!(
+            !streams.is_empty() && streams.len() == ranges.len(),
+            "缺少文件连接"
+        );
         if ranges.len() == 1 {
-            return self.first(stream, first, host, traffic).await;
+            let stream = streams.into_iter().next().context("缺少文件连接")?;
+            return self.single(stream, &ranges[0], host, traffic).await;
         }
-        // Publish the first range as it arrives, while later ranges drain
-        // concurrently. Waiting for the entire file before the first progress
-        // update can expire the business receiver on a slow connection.
+        let size = ranges.iter().map(|r| r.len).sum::<u64>();
+        let step = span(size);
         let hold = self.hold.clone();
-        let later = try_join_all(pairs.map(|(mut s, r)| {
+
+        // One bounded queue per stream. Reserve two chunks per lane for
+        // the reader and the consumer, so even a stalled first lane cannot
+        // exceed the session's reservation. The consumer publishes the very
+        // first chunk immediately and never waits for a whole round.
+        let mut lanes = Vec::with_capacity(streams.len());
+        let readers = try_join_all(streams.into_iter().zip(ranges).map(|(mut stream, r)| {
+            let (tx, rx) = flume::bounded(step as usize / CHUNK - 2);
+            lanes.push(rx);
             let hold = hold.as_ref();
             async move {
-                let mut buf = vec![0; r.len as usize];
+                let mut remaining = r.len;
                 let mut hash = Hash::new(&SHA256);
-                for chunk in buf.chunks_mut(CHUNK) {
-                    read_chunk(&mut s, chunk, hold, traffic, r.v2).await?;
-                    hash.update(chunk);
+                while remaining > 0 {
+                    let n = remaining.min(CHUNK as u64) as usize;
+                    let mut buf = vec![0; n];
+                    read_chunk(&mut stream, &mut buf, hold, traffic, true).await?;
+                    hash.update(&buf);
+                    tx.send_async(buf)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("文件分段队列已关闭"))?;
+                    remaining -= n as u64;
                 }
                 if host {
-                    timeout(OPEN, http::ok(&mut s, 0)).await??;
+                    timeout(OPEN, http::ok(&mut stream, 0)).await??;
                 }
-                Ok::<_, anyhow::Error>((buf, hex::encode(hash.finish())))
+                Ok::<_, anyhow::Error>(hex::encode(hash.finish()))
             }
         }));
-        let (_, data) = tokio::try_join!(self.first(stream, first, host, traffic), later)?;
-        for (buf, digest) in data {
-            self.hashes.push(digest);
-            for chunk in buf.chunks(CHUNK) {
-                self.chunk(chunk, true).await?;
+        let deliver = async {
+            let mut offset = 0;
+            while offset < size {
+                let lane = (offset / step % lanes.len() as u64) as usize;
+                let buf = lanes[lane].recv_async().await?;
+                self.chunk(&buf, true).await?;
+                offset += buf.len() as u64;
             }
-        }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (hashes, _) = tokio::try_join!(readers, deliver)?;
+        self.hashes = hashes;
         Ok(())
     }
 
-    async fn first(
+    async fn single(
         &mut self,
         mut stream: http::Stream,
         range: &Range,
@@ -345,7 +377,7 @@ impl<'a> Sink<'a> {
         Ok(())
     }
 
-    fn verify(self, end: &mut Value) -> bool {
+    fn verify(self, end: &mut Value, windowed: bool) -> bool {
         if end["fx2"] != json!(self.hashes)
             || end["sha256"]
                 != hex::encode(super::super::store::sha256(
@@ -356,7 +388,16 @@ impl<'a> Sink<'a> {
         }
         // fx2 sha256 hashes the comma-separated range hashes, whereas the
         // business receiver independently checks the SHA-256 of file bytes.
-        end["sha256"] = hex::encode(self.hash.finish()).into();
+        let whole = hex::encode(self.hash.finish());
+        if windowed {
+            if end["fx2Whole"] != whole {
+                return false;
+            }
+            if let Some(fields) = end.as_object_mut() {
+                fields.remove("fx2Whole");
+            }
+        }
+        end["sha256"] = whole.into();
         true
     }
 }
@@ -365,6 +406,43 @@ impl<'a> Sink<'a> {
 mod tests {
     use super::*;
     use crate::link::store::sha256;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windowed_downloads_share_the_budget_and_cancel_releases_a_slot() {
+        let (wire, _) = flume::bounded(1);
+        let (inbox, _) = flume::bounded(1);
+        let bridge = Bridge::new(
+            Some(Endpoint::Host {
+                ip: Ipv4Addr::LOCALHOST,
+                token: "secret".into(),
+                fx2: true,
+            }),
+            wire,
+            inbox,
+        );
+        let mut downloads = Downloads::default();
+        let (_tx, requests) = flume::bounded(1);
+        for i in 0..=8 {
+            let id = i.to_string();
+            bridge.track(
+                &json!({"t":"file.offer","id":id,"size":MAX_SIZE,"fx2Window":1}),
+                false,
+            );
+            bridge.track(&json!({"t":"file.accept","id":id,"fx2Window":1}), true);
+            assert_eq!(downloads.begin(&bridge, &id, true, MAX_SIZE), i < 8);
+        }
+        assert_eq!(
+            downloads.active.values().map(|a| a.reserved).sum::<u64>(),
+            RANGE_BUDGET
+        );
+        bridge.track(&json!({"t":"file.cancel","id":"0"}), true);
+        timeout(Duration::from_secs(1), downloads.next(&bridge, &requests))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(downloads.take_reply().is_none());
+        assert!(downloads.begin(&bridge, "8", true, MAX_SIZE));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn hold_blocks_delivery_and_fx2_requires_ordered_digests() {
@@ -389,9 +467,15 @@ mod tests {
             json!({"t":"file.end","id":"test","sha256":summary,"fx2":hashes,"extension":3});
         let mut wrong = Sink::new(&tx, "test", None);
         wrong.hashes = hashes.iter().rev().cloned().collect();
-        assert!(!wrong.verify(&mut end));
+        assert!(!wrong.verify(&mut end, false));
+        let mut wrong_order = Sink::new(&tx, "test", None);
+        wrong_order.hashes = hashes.clone();
+        wrong_order.hash.update(b"defabc");
+        end["fx2Whole"] = hex::encode(sha256(b"abcdef")).into();
+        assert!(!wrong_order.verify(&mut end, true));
         sink.hashes = hashes;
-        assert!(sink.verify(&mut end));
+        assert!(sink.verify(&mut end, true));
+        assert!(end.get("fx2Whole").is_none());
         assert_eq!(end["sha256"], hex::encode(sha256(b"abcdef")));
         assert_eq!(end["extension"], 3);
     }

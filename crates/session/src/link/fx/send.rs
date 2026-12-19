@@ -32,79 +32,95 @@ struct Upload {
     seq: u64,
 }
 
-// A sequential producer can fill the next aligned range while the previous
-// PUT/GET response is draining. One such upload per session, <= RANGE_BUDGET
-// total outstanding bytes. Dropping the set aborts every range writer.
+// Each stream owns at most one span in flight and one queued. A windowed
+// upload holds at most 4 * 2 + 1 MiB (including the producer's buffer).
+// A contiguous upload still needs no more than the original file size.
 struct Parallel {
-    flow: Arc<Flow>,
-    hold: Option<watch::Receiver<bool>>,
-    ranges: Vec<Range>,
+    lanes: Vec<Sender<Vec<u8>>>,
     writers: JoinSet<Result<()>>,
     buf: Vec<u8>,
+    size: u64,
+    submitted: u64,
+    step: u64,
     hash: Hash,
-    range_hash: Hash,
-    hashes: Vec<String>,
-    host: bool,
+    hashes: Vec<Hash>,
 }
 
 impl Parallel {
-    fn range_len(&self) -> Result<usize> {
-        Ok(self
-            .ranges
-            .get(self.hashes.len())
-            .context("多余的文件分段")?
-            .len as usize)
+    fn new(
+        streams: Vec<http::Stream>,
+        ranges: &[Range],
+        flow: &Arc<Flow>,
+        hold: Option<watch::Receiver<bool>>,
+        host: bool,
+    ) -> Self {
+        let mut writers = JoinSet::new();
+        let mut lanes = Vec::with_capacity(streams.len());
+        let size = ranges.iter().map(|r| r.len).sum();
+        for (mut stream, range) in streams.into_iter().zip(ranges) {
+            let mut remaining = range.len;
+            let (tx, rx) = flume::bounded::<Vec<u8>>(1);
+            lanes.push(tx);
+            let flow = flow.clone();
+            let hold = hold.clone();
+            writers.spawn(async move {
+                while remaining != 0 {
+                    let buf = rx.recv_async().await?;
+                    ensure!(buf.len() as u64 <= remaining, "文件分块超出分段");
+                    remaining -= buf.len() as u64;
+                    for part in buf.chunks(CHUNK) {
+                        flow.write(&mut stream, part, true, hold.as_ref()).await?;
+                    }
+                }
+                finish_stream(&mut stream, host, hold).await
+            });
+        }
+        Self {
+            hashes: lanes.iter().map(|_| Hash::new(&SHA256)).collect(),
+            lanes,
+            writers,
+            buf: Vec::new(),
+            size,
+            submitted: 0,
+            step: span(size),
+            hash: Hash::new(&SHA256),
+        }
     }
 
-    fn push(
-        &mut self,
-        streams: &mut Vec<http::Stream>,
-        encoded: &mut [u8],
-        n: usize,
-    ) -> Result<()> {
-        let len = self.range_len()?;
+    async fn push(&mut self, encoded: &mut [u8], n: usize) -> Result<()> {
+        let len = (self.size - self.submitted).min(self.step) as usize;
         let start = self.buf.len();
         let room = len - start;
         self.buf.reserve_exact(room);
         if n <= room {
             STANDARD.decode_append(encoded, &mut self.buf)?;
-            return self.finish_chunk(streams, start, len);
+            return self.finish_chunk(start, len).await;
         }
 
-        // A short earlier chunk can leave a range boundary inside this one.
-        // All ranges except the last are larger than CHUNK.
+        // A short earlier chunk can leave a span boundary inside this one.
         let (head, tail) = STANDARD.decode_inplace(encoded)?.split_at(room);
         self.buf.extend_from_slice(head);
-        self.finish_chunk(streams, start, len)?;
-        let next = self.range_len()?;
+        self.finish_chunk(start, len).await?;
+        let next = (self.size - self.submitted).min(self.step) as usize;
         ensure!(tail.len() <= next, "文件分块超出分段");
         self.buf.reserve_exact(next);
         self.buf.extend_from_slice(tail);
-        self.finish_chunk(streams, 0, next)
+        self.finish_chunk(0, next).await
     }
 
-    fn finish_chunk(
-        &mut self,
-        streams: &mut Vec<http::Stream>,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
+    async fn finish_chunk(&mut self, start: usize, len: usize) -> Result<()> {
         self.hash.update(&self.buf[start..]);
-        self.range_hash.update(&self.buf[start..]);
+        let lane = (self.submitted / self.step % self.lanes.len() as u64) as usize;
+        self.hashes[lane].update(&self.buf[start..]);
         if self.buf.len() == len {
-            let mut stream = streams.pop().context("缺少文件分段连接")?;
             let buf = std::mem::take(&mut self.buf);
-            let digest = std::mem::replace(&mut self.range_hash, Hash::new(&SHA256)).finish();
-            self.hashes.push(hex::encode(digest));
-            let host = self.host;
-            let flow = self.flow.clone();
-            let hold = self.hold.clone();
-            self.writers.spawn(async move {
-                for part in buf.chunks(CHUNK) {
-                    flow.write(&mut stream, part, true, hold.as_ref()).await?;
-                }
-                finish_stream(&mut stream, host, hold).await
-            });
+            // The worker times out on stalled writes. Backpressure here must
+            // not add a deadline for a whole span on a slow connection.
+            self.lanes[lane]
+                .send_async(buf)
+                .await
+                .map_err(|_| anyhow::anyhow!("文件分段连接已关闭"))?;
+            self.submitted += len as u64;
         }
         Ok(())
     }
@@ -171,26 +187,25 @@ impl Bridge {
             if retry[v2 as usize] > Instant::now() {
                 continue;
             }
-            if v2 && (!peer.v2() || size > RANGE_BUDGET || (size > 8 * MIB && !multi)) {
+            if v2
+                && (!peer.v2()
+                    || (size > WINDOW_THRESHOLD && !self.state.borrow().uploads.window(id))
+                    || (size > 8 * MIB && !multi))
+            {
                 continue;
             }
             let ranges = plan(id, size, v2);
             let result = timeout(OPEN, self.open(peer, id, &ranges, size)).await;
             self.state.borrow_mut().pull.remove(id);
             if let Ok(Ok(mut streams)) = result {
-                streams.reverse();
                 let parallel = (ranges.len() > 1).then(|| {
-                    Box::new(Parallel {
-                        flow: flow.clone(),
-                        hold: self.state.borrow().uploads.gate(id),
-                        ranges,
-                        writers: JoinSet::new(),
-                        buf: Vec::new(),
-                        hash: Hash::new(&SHA256),
-                        range_hash: Hash::new(&SHA256),
-                        hashes: Vec::new(),
-                        host: peer.host(),
-                    })
+                    Box::new(Parallel::new(
+                        std::mem::take(&mut streams),
+                        &ranges,
+                        flow,
+                        self.state.borrow().uploads.gate(id),
+                        peer.host(),
+                    ))
                 });
                 return Some(Upload {
                     streams,
@@ -220,10 +235,11 @@ impl Bridge {
                 biased;
                 _=self.changed.notified()=>{},
                 result=&mut work=>return Some(result),
-                Some(msg) = outgoing.bulk.recv(), if outgoing.pending.len() < 4 => {
+                Some(mut msg) = outgoing.bulk.recv(), if outgoing.pending.len() < 4 => {
                     // The peer may be waiting for an answer to an opposite-
                     // direction offer. Its 15 s deadline is shorter than the
                     // HTTPS write timeout. Never cross other control messages.
+                    self.negotiate_window(&mut msg);
                     if matches!(kind(&msg), "file.accept" | "file.refuse" | "file.done")
                         && msg["id"].as_str().is_some_and(|other| other != id)
                         && outgoing.pending.iter().all(|m| kind(m) == "file.chunk" && m["id"] == id)
@@ -259,6 +275,7 @@ impl Bridge {
                 _=self.changed.notified()=>continue,
                 msg=outgoing.next()=>msg.context("文件发送通道已关闭")?,
             };
+            self.negotiate_window(&mut msg);
             let t = kind(&msg);
             let id = msg["id"].as_str().unwrap_or("").to_owned();
             self.track(&msg, true);
@@ -351,7 +368,7 @@ impl Upload {
             "文件分块大小无效"
         );
         if let Some(parallel) = &mut self.parallel {
-            parallel.push(&mut self.streams, &mut encoded, n)?;
+            parallel.push(&mut encoded, n).await?;
         } else {
             let bytes = STANDARD.decode_inplace(&mut encoded)?;
             flow.write(&mut self.streams[0], bytes, self.v2, None)
@@ -366,13 +383,21 @@ impl Upload {
         ensure!(self.remaining == 0, "文件数据不完整");
         let hashes = if let Some(mut p) = self.parallel {
             ensure!(
-                self.streams.is_empty() && msg["sha256"] == hex::encode(p.hash.finish()),
+                p.submitted == p.size && msg["sha256"] == hex::encode(p.hash.finish()),
                 "文件校验失败"
             );
+            // Also bind the reconstructed order across the four streams.
+            if p.size > WINDOW_THRESHOLD {
+                msg["fx2Whole"] = msg["sha256"].take();
+            }
+            drop(p.lanes);
             while let Some(done) = p.writers.join_next().await {
                 done??;
             }
             p.hashes
+                .into_iter()
+                .map(|h| hex::encode(h.finish()))
+                .collect()
         } else {
             finish_stream(&mut self.streams[0], host, None).await?;
             if !self.v2 {

@@ -139,13 +139,18 @@ impl Session {
     }
 
     fn next(&self, t: &str) -> Value {
+        let msg = self.message();
+        assert_eq!(kind(&msg), t);
+        msg
+    }
+
+    fn message(&self) -> Value {
         let deadline = std::time::Instant::now() + WAIT;
         loop {
             let msg = self.1.recv_deadline(deadline).unwrap();
             if matches!(kind(&msg), "ping" | "pong") {
                 continue;
             }
-            assert_eq!(kind(&msg), t);
             return msg;
         }
     }
@@ -153,7 +158,25 @@ impl Session {
 
 fn transfer(from: &Session, to: &Session, id: &str, n: usize) {
     let bytes: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
-    let digest = hex::encode(store::sha256(&bytes));
+    transfer_bytes(from, to, id, &bytes);
+}
+
+// Reproduce the file worker's priority handoff on a real windowed link.
+// Chunks already in the network can still arrive around the hold barrier.
+fn priority_send(from: &Session, id: &str) {
+    from.send(json!({"t":"file.hold","id":id,"on":true}));
+    from.send(json!({"t":"file.offer","id":"paste","name":"tiny","size":4}));
+    assert_eq!(from.next("file.accept")["id"], "paste");
+    from.send(json!({"t":"file.chunk","id":"paste","seq":0,"data":STANDARD.encode(b"tiny")}));
+    from.send(json!({"t":"file.end","id":"paste","sha256":hex::encode(store::sha256(b"tiny"))}));
+    assert_eq!(from.next("file.done")["id"], "paste");
+    from.send(json!({"t":"file.hold","id":id,"on":false}));
+}
+
+fn transfer_bytes(from: &Session, to: &Session, id: &str, bytes: &[u8]) {
+    let n = bytes.len();
+    let windowed = n > 32 * 1024 * 1024;
+    let digest = hex::encode(store::sha256(bytes));
     from.send(json!({"t":"file.offer","id":id,"name":"sample","size":n}));
     assert_eq!(to.next("file.offer")["id"], id);
     to.send(json!({"t":"file.accept","id":id,"hold":1}));
@@ -162,17 +185,52 @@ fn transfer(from: &Session, to: &Session, id: &str, n: usize) {
         scope.spawn(|| {
             // Offset the producer chunks so a chunk crosses each fx2 range boundary.
             for (seq, b) in bytes.chunks(binary::CHUNK - 1).enumerate() {
+                if windowed && seq == 86 {
+                    priority_send(from, id);
+                }
                 from.send(json!({"t":"file.chunk","id":id,"seq":seq,"data":STANDARD.encode(b)}));
             }
             from.send(json!({"t":"file.end","id":id,"sha256":digest}));
         });
+        let mut handoff = 0;
         for (seq, b) in bytes.chunks(binary::CHUNK).enumerate() {
-            let msg = to.next("file.chunk");
+            let msg = loop {
+                let m = to.message();
+                match (kind(&m), m["id"].as_str(), handoff) {
+                    ("file.chunk", Some(key), _) if key == id => break m,
+                    ("file.hold", Some(key), 0) if key == id => assert_eq!(m["on"], true),
+                    ("file.offer", Some("paste"), 1) => {
+                        to.send(json!({"t":"file.accept","id":"paste","hold":1}));
+                    }
+                    ("file.chunk", Some("paste"), 2) => {
+                        assert_eq!(m["data"], STANDARD.encode(b"tiny"))
+                    }
+                    ("file.end", Some("paste"), 3) => {
+                        assert_eq!(m["sha256"], hex::encode(store::sha256(b"tiny")));
+                        to.send(json!({"t":"file.done","id":"paste","ok":true}));
+                    }
+                    ("file.hold", Some(key), 4) if key == id => assert_eq!(m["on"], false),
+                    (t, key, stage) => panic!("unexpected {t} {key:?} at stage {stage}"),
+                }
+                handoff += 1;
+            };
             assert_eq!(msg["seq"], seq);
             assert!(msg["data"] == STANDARD.encode(b));
         }
+        assert_eq!(handoff, if windowed { 5 } else { 0 });
         let end = to.next("file.end");
         assert_eq!(end["sha256"], digest);
+        if n > 32 * 1024 * 1024 {
+            use aws_lc_rs::digest::{Context, SHA256};
+            for lane in 0..4 {
+                let mut hash = Context::new(&SHA256);
+                for part in bytes.chunks(1024 * 1024).skip(lane).step_by(4) {
+                    hash.update(part);
+                }
+                assert_eq!(end["fx2"][lane], hex::encode(hash.finish()));
+            }
+            assert!(end.get("fx2Whole").is_none());
+        }
         // A silent fallback to the WSS business stream would lack the range proofs.
         assert_eq!(
             end["fx2"].as_array().unwrap().len(),
@@ -317,6 +375,26 @@ fn input_and_fresh_clipboard_survive_a_full_folder_stream() {
     });
     host.stop();
     guest.stop();
+}
+
+#[test]
+fn fx2_windowed_paired_sessions_reassemble_unaligned_upload_and_pull() {
+    // Start each direction on a fresh link. A busy machine can legitimately
+    // select single-stream fx after the first transfer's heartbeat samples.
+    let bytes: Vec<_> = (0..35 * 1024 * 1024 + 31)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    for pull in [true, false] {
+        let (host, guest) = paired_endpoints();
+        let (a, b) = (host.session(), guest.session());
+        if pull {
+            transfer_bytes(&a, &b, "window_pull", &bytes[..32 * 1024 * 1024 + 1]);
+        } else {
+            transfer_bytes(&b, &a, "window_put", &bytes);
+        }
+        host.stop();
+        guest.stop();
+    }
 }
 
 #[test]

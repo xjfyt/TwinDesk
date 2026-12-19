@@ -26,9 +26,13 @@ const MAX_SIZE: u64 = 16 * 1024_u64.pow(4);
 const OPEN: Duration = Duration::from_secs(4);
 const IDLE: Duration = Duration::from_secs(30);
 const MAX_ACTIVE: usize = 16;
-// The business API is sequential: bound the total out-of-order range storage.
-// Above this use streaming fx (or WSS), never spool an unbounded second copy.
+// A session has at most one parallel upload and 32 MiB of download
+// reordering buffers. The original contiguous fx2 plan fits up to 32 MiB.
+// Larger files require an explicit per-file agreement on both ends.
 const RANGE_BUDGET: u64 = 32 * MIB;
+const WINDOW_THRESHOLD: u64 = 32 * MIB;
+const LANES: u64 = 4;
+const WINDOW: &str = "fx2Window";
 
 #[derive(Clone)]
 pub(super) enum Endpoint {
@@ -72,24 +76,39 @@ fn streaming(id: &str, size: u64) -> Range {
     }
 }
 
+// Original fx2 sends one contiguous span per stream. fx2Window:1 cycles
+// across the same four streams every MiB. Each request identifies the first
+// offset and the total bytes on that stream, including all later rounds.
+fn span(size: u64) -> u64 {
+    if size > WINDOW_THRESHOLD {
+        MIB
+    } else if size > 8 * MIB {
+        size.div_ceil(LANES * MIB) * MIB
+    } else {
+        size
+    }
+}
+
 fn plan(id: &str, size: u64, v2: bool) -> Vec<Range> {
     if !v2 {
         return vec![streaming(id, size)];
     }
-    let step = if size <= 8 * MIB {
-        size
+    let step = span(size);
+    let window = if size > WINDOW_THRESHOLD {
+        "&window=1"
     } else {
-        size.div_ceil(4 * MIB) * MIB
+        ""
     };
-    (0..4)
+    let round = (LANES * step).max(1);
+    (0..LANES)
         .map(|i| (i, i * step))
         .take_while(|&(i, off)| i == 0 || off < size)
         .map(|(i, off)| {
-            let len = step.min(size - off);
+            let len = size / round * step + (size % round).saturating_sub(off).min(step);
             Range {
                 len,
                 v2,
-                path: format!("/twindesk/fx2/{id}?i={i}&off={off}&len={len}&total={size}"),
+                path: format!("/twindesk/fx2/{id}?i={i}&off={off}&len={len}&total={size}{window}"),
             }
         })
         .collect()
@@ -135,6 +154,7 @@ struct Offers(HashMap<String, Offer>);
 struct Offer {
     size: u64,
     accepted: bool,
+    window: bool,
     hold: Option<watch::Sender<bool>>,
 }
 
@@ -147,6 +167,7 @@ impl Offers {
             self.0.entry(id.to_owned()).or_insert_with(|| Offer {
                 size: n,
                 accepted: false,
+                window: msg[WINDOW] == 1,
                 hold: None,
             });
         }
@@ -157,6 +178,7 @@ impl Offers {
             self.0.remove(id);
         } else if let Some(offer) = self.0.get_mut(id) {
             offer.accepted = true;
+            offer.window &= msg[WINDOW] == 1;
             if msg["hold"] == 1 && offer.hold.is_none() {
                 offer.hold = Some(watch::channel(false).0);
             }
@@ -165,6 +187,12 @@ impl Offers {
 
     fn size(&self, id: &str) -> Option<u64> {
         self.0.get(id).and_then(|o| o.accepted.then_some(o.size))
+    }
+
+    fn window(&self, id: &str) -> bool {
+        self.0
+            .get(id)
+            .is_some_and(|o| o.size > WINDOW_THRESHOLD && o.window)
     }
 
     fn gate(&self, id: &str) -> Option<watch::Receiver<bool>> {
@@ -212,6 +240,26 @@ impl Bridge {
             inbox,
             state: RefCell::default(),
             changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    // The session owns this extension. Never infer agreement from fx2
+    // alone or echo an application-supplied flag on a resumed transfer.
+    fn negotiate_window(&self, msg: &mut Value) {
+        let Some(id) = msg["id"].as_str() else { return };
+        let advertise = match kind(msg) {
+            "file.offer" => msg["size"]
+                .as_u64()
+                .is_some_and(|n| n > WINDOW_THRESHOLD && n <= MAX_SIZE),
+            "file.accept" => {
+                self.state.borrow().downloads.window(id) && msg.get("offset").is_none_or(|v| v == 0)
+            }
+            _ => return,
+        };
+        if advertise && self.endpoint.as_ref().is_some_and(Endpoint::v2) {
+            msg[WINDOW] = 1.into();
+        } else if let Some(fields) = msg.as_object_mut() {
+            fields.remove(WINDOW);
         }
     }
 
@@ -297,19 +345,85 @@ mod tests {
             (8 * MIB, vec![8 * MIB]),
             (8 * MIB + 1, vec![3 * MIB, 3 * MIB, 2 * MIB + 1]),
             (30 * MIB, vec![8 * MIB, 8 * MIB, 8 * MIB, 6 * MIB]),
+            (32 * MIB, vec![8 * MIB; 4]),
+            (32 * MIB + 1, vec![8 * MIB + 1, 8 * MIB, 8 * MIB, 8 * MIB]),
+            (35 * MIB + 7, vec![9 * MIB, 9 * MIB, 9 * MIB, 8 * MIB + 7]),
+            (MAX_SIZE, vec![MAX_SIZE / 4; 4]),
         ] {
             let r = plan("id", n, true);
             assert_eq!(r.iter().map(|r| r.len).collect::<Vec<_>>(), expected);
+            assert!(
+                r.iter()
+                    .all(|r| r.path.ends_with("&window=1") == (n > 32 * MIB))
+            );
         }
         assert_eq!(
             plan("A", 30 * MIB, true)[3].path,
             "/twindesk/fx2/A?i=3&off=25165824&len=6291456&total=31457280"
+        );
+        assert_eq!(
+            plan("A", 35 * MIB + 7, true)[3].path,
+            "/twindesk/fx2/A?i=3&off=3145728&len=8388615&total=36700167&window=1"
         );
         let mut offers = Offers::default();
         offers.offer("id", &json!({"size":65537}));
         assert_eq!(offers.size("id"), None);
         offers.accept("id", &json!({"offset":65536}));
         assert_eq!(offers.size("id"), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn large_file_requires_both_window_flags_and_preserves_streaming_fallback() {
+        let (wire, rx) = flume::bounded(4);
+        let (inbox, _inbox) = flume::bounded(4);
+        let bridge = Bridge::new(
+            Some(Endpoint::Host {
+                ip: Ipv4Addr::LOCALHOST,
+                token: "test".into(),
+                fx2: true,
+            }),
+            wire,
+            inbox,
+        );
+        let (out, bulk) = tokio::sync::mpsc::channel(4);
+        let mut downloads = Downloads::default();
+        let peer = async {
+            out.send(json!({"t":"file.offer","id":"old","size":MAX_SIZE}))
+                .await
+                .unwrap();
+            let offer = rx.recv_async().await.unwrap();
+            assert_eq!(offer["fx2Window"], 1);
+            bridge.track(&json!({"t":"file.accept","id":"old"}), false);
+            out.send(json!({"t":"file.chunk","id":"old","seq":0,"data":"YWJj"}))
+                .await
+                .unwrap();
+            let pull = rx.recv_async().await.unwrap();
+            assert_eq!(pull["t"], "file.pull");
+            assert!(pull.get("fx2").is_none());
+            out.send(json!({"t":"file.cancel","id":"old"}))
+                .await
+                .unwrap();
+            assert_eq!(rx.recv_async().await.unwrap()["t"], "file.cancel");
+
+            for (id, offset, flag) in [("legacy", 0, 0), ("resumed", 65536, 1)] {
+                downloads
+                    .incoming(
+                        &bridge,
+                        json!({"t":"file.offer","id":id,"size":MAX_SIZE,"fx2Window":flag}),
+                    )
+                    .unwrap();
+                out.send(json!({"t":"file.accept","id":id,"offset":offset,"fx2Window":1}))
+                    .await
+                    .unwrap();
+                let accept = rx.recv_async().await.unwrap();
+                assert!(accept.get("fx2Window").is_none());
+                assert!(!bridge.state.borrow().downloads.window(id));
+            }
+        };
+        tokio::select! {
+            result=bridge.send(bulk)=>panic!("sender exited: {result:?}"),
+            result=timeout(Duration::from_secs(1),peer)=>result.unwrap(),
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
