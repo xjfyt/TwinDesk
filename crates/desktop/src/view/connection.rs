@@ -759,6 +759,11 @@ impl Desktop {
         let state = &self.state;
         let mut sections = Vec::new();
         let extra = self.file_peer.as_ref().map(|r| r.snapshot());
+        if self.page == Page::Devices
+            && let Some(matrix) = self.sharing_directions(dark, extra.as_ref(), cx)
+        {
+            sections.push(("共享方向", matrix));
+        }
         let tablet = extra.as_ref().is_some_and(|v| v.tablet);
         if state.port != 0 && (state.code.is_none() || state.phone.active || tablet) {
             let busy = state.phone.active || state.tablet_active || extra.is_some();

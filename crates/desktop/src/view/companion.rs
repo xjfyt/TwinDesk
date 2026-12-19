@@ -4,6 +4,8 @@ use crate::delivery::Recipient;
 use gpui_kit::component::input::Input;
 use twindesk_runtime::{Bluetooth, Runtime, View};
 
+mod directions;
+
 fn tablet_hint(peer: &View) -> &'static str {
     match peer.tablet_reason.as_str() {
         "ready" if peer.tablet_keyboard => "平板已允许鼠标和键盘。",

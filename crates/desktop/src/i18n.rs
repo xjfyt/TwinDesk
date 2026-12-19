@@ -121,6 +121,127 @@ pub fn status(text: &str) -> String {
 
 pub(crate) fn english(text: &str) -> Option<&'static str> {
     Some(match text {
+        "两端都需开启共享剪贴板和文件同步，改完后请重新复制。" => {
+            "Turn on clipboard sharing and file clipboard sync on both computers, then copy again."
+        }
+        "连接主电脑后再复制文件。" => {
+            "Connect to the primary computer before copying files."
+        }
+        "在 Finder 按 ⌘C 复制本地文件后自动发送。" => {
+            "Press ⌘C in Finder to copy local files and send them automatically."
+        }
+        "在资源管理器按 Ctrl+C 复制本地文件后自动发送。" => {
+            "Press Ctrl+C in File Explorer to copy local files and send them automatically."
+        }
+        "尚不清楚对方是否自动发送文件，请在对方检查文件同步设置。" => {
+            "Automatic sending is unconfirmed. Check file clipboard settings on the other computer."
+        }
+        "等本次文件写入本机剪贴板，再到 Finder 的目标文件夹按 ⌘V。" => {
+            "Wait for these files to reach this clipboard, then press ⌘V in the destination folder in Finder."
+        }
+        "等本次文件写入本机剪贴板，再到资源管理器的目标文件夹按 Ctrl+V。" => {
+            "Wait for these files to reach this clipboard, then press Ctrl+V in the destination folder in File Explorer."
+        }
+        "等本次文件写入本机剪贴板，再到目标文件夹粘贴。" => {
+            "Wait for these files to reach this clipboard, then paste in the destination folder."
+        }
+        "上次已写入本机剪贴板。当前内容可能已变，请核对后再粘贴。" => {
+            "The last copy reached this clipboard. Its contents may have changed. Check before pasting."
+        }
+        "文件剪贴板最近动态" => "Last file clipboard event",
+        "手动复制与粘贴" => "Manual copy and paste",
+        "剪贴板设置" => "Clipboard settings",
+        "已取消写入系统文件剪贴板" => {
+            "Writing files to the system clipboard was cancelled."
+        }
+        "正在写入系统文件剪贴板…" => "Writing files to the system clipboard…",
+        "无法写入系统剪贴板" => "Could not write to the system clipboard.",
+        "等待剪贴板文件超时" => "Timed out waiting for clipboard files.",
+        "正在整理剪贴板文件…" => "Preparing clipboard files…",
+        "无法准备剪贴板文件" => "Could not prepare clipboard files.",
+        "复制已中断" => "Copy interrupted.",
+        "文件清单过大，请分批复制" => {
+            "The file list is too large. Copy fewer files at a time."
+        }
+        "已复制，等待对方粘贴" => "Copied. Waiting for the other computer to paste.",
+        "对方的剪贴板文件已不可用" => {
+            "The other computer’s clipboard files are no longer available."
+        }
+        "对方的文件清单已更换，请重新粘贴" => {
+            "The file list changed on the other computer. Paste again."
+        }
+        "正在等待前面的剪贴板文件" => "Waiting for earlier clipboard files.",
+        "粘贴目录不可用，请重新选择" => {
+            "The destination folder is unavailable. Choose another folder."
+        }
+        "等待对方发送剪贴板文件" => {
+            "Waiting for the other computer to send clipboard files."
+        }
+        "请先开启对应的文件与剪贴板权限并选择接收目录" => {
+            "Allow file and clipboard sharing in this direction and choose a receiving folder."
+        }
+        "正在传输其他文件，请稍后再复制" => {
+            "Other files are transferring. Copy again later."
+        }
+        "剪贴板文件已排队，正在等待发送" => "Clipboard files queued for sending.",
+        "无法启动剪贴板文件读取任务" => "Could not start reading clipboard files.",
+        "文件读取任务已中断" => "File reading was interrupted.",
+        "对方已停止接收此批文件" => "The other computer stopped receiving this batch.",
+        "文件传输中断，保存结果未知，请检查接收端" => {
+            "Transfer interrupted. Check the other computer to see if the files were saved."
+        }
+        "文件传输已中断或被对方取消" => {
+            "The transfer was interrupted or canceled by the other computer."
+        }
+        "对方未能接收全部剪贴板文件，请重新复制" => {
+            "The other computer could not receive all clipboard files. Copy again."
+        }
+        "文件已传输，等待对方确认整批接收" => {
+            "Files transferred. Waiting for the other computer to confirm the batch."
+        }
+        "对方接收失败，已停止发送此批文件" => {
+            "The other computer could not receive this batch. Sending stopped."
+        }
+        "文件已传输，未收到对方的整批确认" => {
+            "Files transferred. No batch confirmation received."
+        }
+        "已取消文件发送" => "File sending canceled.",
+        "需要本机绝对路径" => "An absolute local path is required.",
+        "无法读取所选文件" => "Could not read the selected file.",
+        "文件名无效" => "Invalid file name.",
+        "文件路径过长或目录层级过深" => {
+            "The file path is too long or the folder is nested too deeply."
+        }
+        "无法访问所选文件" => "Could not access the selected file.",
+        "所选目录已更改" => "The selected folder changed.",
+        "无法打开所选目录" => "Could not open the selected folder.",
+        "无法读取目录内容" => "Could not read the folder contents.",
+        "选择的文件和目录过多" => "Too many files and folders selected.",
+        "每批最多发送 10000 个文件" => "Send up to 10,000 files at a time.",
+        "单个文件不能超过 16 TiB" => "Each file must be 16 TiB or smaller.",
+        "无法确认源文件身份，请重新选择文件" => {
+            "Could not verify the source file. Select it again."
+        }
+        "选择的文件过多" => "Too many files selected.",
+        "没有可发送的普通文件，空目录和链接会被跳过" => {
+            "No regular files to send. Empty folders and links are skipped."
+        }
+        "共享方向" => "Sharing directions",
+        "设备" => "Device",
+        "键鼠" => "Input",
+        "文件" => "Files",
+        "平板" => "Tablet",
+        "需切换" => "Switch first",
+        "需授权" => "Ask first",
+        "等待中" => "Waiting",
+        "仅鼠标" => "Mouse only",
+        "仅键盘" => "Keys only",
+        "使用中" => "In use",
+        "仅手动" => "Manual only",
+        "已暂停" => "Paused",
+        "显示本机权限，实际收发还需对方允许。「—」表示此连接不支持。" => {
+            "These are local permissions. The other device must also allow sharing. A dash means this connection does not support that direction."
+        }
         "平板已允许鼠标和键盘。" => {
             "Mouse and keyboard access is enabled on the tablet."
         }
@@ -1763,6 +1884,11 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
             "Only version, system, status and metrics are copied. Clipboard sync may share this report."
         }
         "近 60 秒往返延迟 P50 / P95" => "RTT P50 / P95 · 60 s",
+        "鼠标发出间隔 P95 / P99 / 最大" => "Outgoing mouse gaps P95 / P99 / max",
+        "鼠标接收间隔 P95 / P99 / 最大" => "Incoming mouse gaps P95 / P99 / max",
+        "连续移动鼠标时对比两端。统计近 60 秒各方向最近 512 次移动间隔，忽略至少 250 毫秒的停顿。少于 20 次仅显示最大值。间隔包含操作节奏，不代表端到端延迟。" => {
+            "Compare both ends while moving the mouse steadily. Each direction uses up to 512 gaps from the last minute, excluding pauses of 250 ms or more. Below 20 samples only the maximum is shown. Gaps reflect movement cadence and do not measure end-to-end latency."
+        }
         "键鼠 UDP 往返 P50 / P95" => "Input UDP RTT P50 / P95",
         "本机累计合并的鼠标移动" => "Mouse moves merged locally",
         "键鼠队列峰值 · 当前 / 近 60 秒" => "Input queue peak · latest / 60 s",
