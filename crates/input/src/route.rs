@@ -6,7 +6,7 @@ use super::{
     geometry::Layout,
     gesture::{self, Gestures},
     keyboard::{self, Keys},
-    motion::{self, Motion},
+    motion::{self, Motion, Pressure},
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -20,9 +20,6 @@ const ACCEPT: Duration = Duration::from_secs(1);
 const SILENCE: Duration = Duration::from_secs(2);
 const BEAT: Duration = Duration::from_millis(400);
 const REFRESH_LAYOUT: Duration = Duration::from_millis(400);
-// Reserve queue space for releases, clicks and heartbeats during bulk sends.
-const MOVE_BACKLOG: usize = 8;
-const CONTROL_RESERVE: usize = 8;
 const WHEEL_BURST: Duration = Duration::from_millis(8);
 const THROUGH_BAND: std::ops::RangeInclusive<f64> = 1.0 / 3.0..=2.0 / 3.0;
 
@@ -445,27 +442,27 @@ impl Worker {
         };
         if !route.pending && !route.holding_drag && route.motion.deadline().is_some() {
             let driving = route.mode == Mode::Driving;
-            let busy = if driving {
-                self.helper.as_ref().is_some_and(|h| !h.messages.is_empty())
-            } else {
-                !commands.is_empty()
-            };
-            let queued = if driving && !route.bluetooth {
-                self.outgoing.len()
-            } else {
-                0
-            };
-            if route.motion.due(now, busy, queued >= MOVE_BACKLOG) {
-                if queued >= MOVE_BACKLOG
-                    && self
-                        .outgoing
-                        .capacity()
-                        .is_some_and(|cap| cap.saturating_sub(queued) <= CONTROL_RESERVE)
-                {
-                    route.motion.retry_after_pressure(now);
+            let busy = || {
+                if driving {
+                    self.helper.as_ref().is_some_and(|h| !h.messages.is_empty())
                 } else {
-                    self.flush_motion()?;
+                    !commands.is_empty()
                 }
+            };
+            // The receiver's helper pipe can stall even on a fast network.
+            let pressure = || {
+                if !driving {
+                    self.helper
+                        .as_ref()
+                        .map_or(Pressure::Ready, |h| h.motion_pressure())
+                } else if !route.bluetooth {
+                    Pressure::on(&self.outgoing)
+                } else {
+                    Pressure::Ready
+                }
+            };
+            if route.motion.due(now, busy, pressure) {
+                self.flush_motion()?;
             }
         }
         if let Some(route) = &mut self.route
@@ -509,6 +506,40 @@ impl Worker {
         Ok(())
     }
 
+    fn capture_move(&mut self, delta: [f64; 2]) -> Result<()> {
+        let Some(route) = self.route.as_mut().filter(|r| r.mouse) else {
+            return Ok(());
+        };
+        // A busy capture stream can contain both legs of a drag before the
+        // next timer. Forward the corner while there is room, keeping any
+        // earlier wheel event ahead of it. A pending route may not send yet.
+        let turn = !route.pending
+            && !route.bluetooth
+            && route.motion.turns(delta)
+            && Pressure::on(&self.outgoing) == Pressure::Ready;
+        let previous = if turn { route.motion.take() } else { None };
+        let now = Instant::now();
+        route.motion.add(delta, now);
+        if !route.pending
+            && let Some(chord) = &mut route.switch
+            && chord.through.is_some()
+            && chord.idle()
+            && route.keys.modifiers_up()
+            && let Some(push) = &mut chord.through
+        {
+            push.observe(route.layout.side, delta, now);
+        }
+        if route.bluetooth {
+            route.motion.batch_for_bluetooth();
+        }
+        if let Some([dx, dy]) = previous {
+            let id = route.id;
+            self.flush_wheel()?;
+            self.routed_event(json!({"t":"k.mm", "route":id, "dx":dx, "dy":dy}))?;
+        }
+        Ok(())
+    }
+
     fn drive_event(&mut self, mut event: Value) -> Result<()> {
         let Some(route) = &mut self.route else {
             return Ok(());
@@ -528,7 +559,7 @@ impl Worker {
         let batch = event["t"] == "k.wh"
             && !route.bluetooth
             && !route.left_down
-            && self.outgoing.len() >= MOVE_BACKLOG;
+            && Pressure::on(&self.outgoing) != Pressure::Ready;
         self.flush_motion()?;
         if batch && let Some(route) = &mut self.route {
             route.pending_wheel = Some((Instant::now() + WHEEL_BURST, event));
@@ -774,23 +805,8 @@ impl Worker {
             "portal" => self.edge(m)?,
             "ev" if self.mode() == Mode::Driving => {
                 if m["ev"]["t"] == "k.mm" {
-                    if let Some(route) = self.route.as_mut().filter(|r| r.mouse)
-                        && let Some(delta) = motion::delta(&m["ev"])
-                    {
-                        let now = Instant::now();
-                        route.motion.add(delta, now);
-                        if !route.pending
-                            && let Some(chord) = &mut route.switch
-                            && chord.through.is_some()
-                            && chord.idle()
-                            && route.keys.modifiers_up()
-                            && let Some(push) = &mut chord.through
-                        {
-                            push.observe(route.layout.side, delta, now);
-                        }
-                        if route.bluetooth {
-                            route.motion.batch_for_bluetooth();
-                        }
+                    if let Some(delta) = motion::delta(&m["ev"]) {
+                        self.capture_move(delta)?;
                     }
                     return Ok(());
                 }
@@ -1300,7 +1316,7 @@ impl Worker {
                     && self
                         .helper
                         .as_ref()
-                        .is_some_and(|h| h.queued() < MOVE_BACKLOG);
+                        .is_some_and(|h| h.motion_pressure() == Pressure::Ready);
                 let previous = if turn { route.motion.take() } else { None };
                 route.motion.add(delta, now);
                 if let Some([dx, dy]) = previous {

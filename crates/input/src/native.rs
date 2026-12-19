@@ -1,5 +1,6 @@
 //! Only this module owns the native process. Neither a full pipe nor a full
 //! event channel may keep the worker from noticing a disconnect or timeout.
+use super::motion::Pressure;
 use anyhow::{Context, Result, bail, ensure};
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
@@ -113,8 +114,8 @@ impl Helper {
         Ok(())
     }
 
-    pub fn queued(&self) -> usize {
-        self.tx.as_ref().map_or(0, Sender::len)
+    pub fn motion_pressure(&self) -> Pressure {
+        self.tx.as_ref().map_or(Pressure::Ready, Pressure::on)
     }
 
     pub fn send(&self, message: Value) -> Result<()> {

@@ -11,6 +11,31 @@ const BURST: Duration = Duration::from_millis(1);
 const RETRY: Duration = Duration::from_millis(2);
 const MAX_HOLD: Duration = Duration::from_millis(16);
 const LIMIT: f64 = 65536.;
+const MOVE_BACKLOG: usize = 8;
+const CONTROL_RESERVE: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pressure {
+    Ready,
+    Merge,
+    Reserved,
+}
+
+impl Pressure {
+    pub fn on(queue: &flume::Sender<Value>) -> Self {
+        let depth = queue.len();
+        if depth < MOVE_BACKLOG {
+            Self::Ready
+        } else if queue
+            .capacity()
+            .is_some_and(|cap| cap.saturating_sub(depth) <= CONTROL_RESERVE)
+        {
+            Self::Reserved
+        } else {
+            Self::Merge
+        }
+    }
+}
 
 pub(super) fn delta(m: &Value) -> Option<[f64; 2]> {
     let axis = |k: &str| m[k].as_f64().filter(|v| v.abs() <= LIMIT);
@@ -105,26 +130,31 @@ impl Motion {
         self.retry = self.first.map(|t| t + MAX_HOLD);
     }
 
-    // Keep one merged displacement while the last FIFO slots are reserved
-    // for heartbeats, keys and buttons. An ordered event can still take it.
-    pub fn retry_after_pressure(&mut self, now: Instant) {
-        self.retry = Some(now + RETRY);
-    }
-
-    pub fn due(&mut self, now: Instant, busy: bool, congested: bool) -> bool {
+    // Both queries acquire queue locks. During a high-rate burst we only
+    // need to inspect the output at a candidate flush, and neither queue
+    // needs polling before a scheduled retry.
+    pub fn due(
+        &mut self,
+        now: Instant,
+        busy: impl FnOnce() -> bool,
+        pressure: impl FnOnce() -> Pressure,
+    ) -> bool {
         let Some(first) = self.first else {
             return false;
         };
-        if self.retry.is_some_and(|t| now < t) || (busy && now < first + BURST) {
+        if self.retry.is_some_and(|t| now < t) || (now < first + BURST && busy()) {
             return false;
         }
-        // Only defer moves, never the click/key following them. Retrying
-        // must not slide the deadline or block heartbeats and disconnection.
-        if congested && now < first + MAX_HOLD {
-            self.retry = Some((now + RETRY).min(first + MAX_HOLD));
-            return false;
+        // Only defer moves, never the click/key following them. Keep the
+        // last FIFO slots available for heartbeats and release events even
+        // after the usual coalescing limit, at either end of the route.
+        match pressure() {
+            Pressure::Ready => return true,
+            Pressure::Reserved => self.retry = Some(now + RETRY),
+            Pressure::Merge if now >= first + MAX_HOLD => return true,
+            Pressure::Merge => self.retry = Some((now + RETRY).min(first + MAX_HOLD)),
         }
-        true
+        false
     }
 
     pub fn take(&mut self) -> Option<[f64; 2]> {
@@ -159,15 +189,40 @@ mod tests {
         let now = Instant::now();
         let mut moves = Motion::default();
         moves.add([0.25, 1.], now);
-        assert!(moves.due(now, false, false));
+        assert!(moves.due(now, || false, || Pressure::Ready));
         for i in 1..8 {
             let t = now + Duration::from_micros(i * 125);
             moves.add([0.25, -1.], t);
-            assert!(!moves.due(t, true, false));
+            assert!(!moves.due(t, || true, || Pressure::Ready));
         }
-        assert!(moves.due(now + BURST, true, false));
+        assert!(moves.due(now + BURST, || true, || Pressure::Ready));
         assert_eq!(moves.take(), Some([2., -6.]));
         assert!(moves.deadline().is_none());
+    }
+
+    #[test]
+    fn high_rate_burst_polls_output_once_and_retries_without_polling() {
+        let mut moves = Motion::default();
+        let start = Instant::now();
+        let mut checks = 0;
+        for i in 0..24 {
+            let now = start + Duration::from_micros(i * 125);
+            moves.add([1., 0.], now);
+            assert!(!moves.due(
+                now,
+                || {
+                    assert!(i < 8);
+                    true
+                },
+                || {
+                    checks += 1;
+                    Pressure::Merge
+                }
+            ));
+        }
+        assert_eq!(checks, 1);
+        assert!(moves.due(start + BURST + RETRY, || panic!(), || Pressure::Ready));
+        assert_eq!(moves.take(), Some([24., 0.]));
     }
 
     #[test]
@@ -177,12 +232,12 @@ mod tests {
         for i in 0..16 {
             let t = now + Duration::from_millis(i);
             moves.add([1., -1.], t);
-            assert!(!moves.due(t, false, true));
+            assert!(!moves.due(t, || false, || Pressure::Merge));
         }
-        assert!(moves.due(now + MAX_HOLD, true, true));
+        assert!(moves.due(now + MAX_HOLD, || true, || Pressure::Merge));
         assert_eq!(moves.take(), Some([16., -16.]));
         moves.add([2., 0.], now);
-        assert!(!moves.due(now, false, true));
+        assert!(!moves.due(now, || false, || Pressure::Merge));
         assert_eq!(moves.take(), Some([2., 0.]));
         assert!(moves.take().is_none());
         assert!(delta(&json!({"dx":0, "dy":65537})).is_none());
@@ -194,11 +249,10 @@ mod tests {
         let start = Instant::now();
         moves.add([5., 2.], start);
         let full = start + MAX_HOLD;
-        assert!(moves.due(full, true, true));
-        moves.retry_after_pressure(full);
+        assert!(!moves.due(full, || true, || Pressure::Reserved));
         moves.add([-1., 3.], full + BURST);
         assert_eq!(moves.deadline(), Some(full + RETRY));
-        assert!(moves.due(full + RETRY, false, false));
+        assert!(moves.due(full + RETRY, || false, || Pressure::Ready));
         assert_eq!(moves.take(), Some([4., 5.]));
         assert!(moves.deadline().is_none());
     }
@@ -212,7 +266,7 @@ mod tests {
             moves.add([1., 0.], t);
             moves.batch_for_bluetooth();
             assert_eq!(moves.deadline(), Some(now + MAX_HOLD));
-            assert!(!moves.due(t, false, false));
+            assert!(!moves.due(t, || false, || Pressure::Ready));
         }
         assert_eq!(moves.take(), Some([10., 0.]));
         assert_eq!(moves.deadline(), None);

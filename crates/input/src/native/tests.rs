@@ -188,6 +188,128 @@ fn drag_burst_preserves_turns_and_reversals_before_button_up() {
 }
 
 #[test]
+fn captured_drag_preserves_a_zero_net_reversal_and_a_turn_before_button_up() {
+    let (mut driver, mut peer) = driving_pair();
+    // All samples are waiting in the capture queue at once. Reaching the
+    // opposite edge and coming back is not equivalent to standing still.
+    for event in [
+        json!({"t":"k.md","b":0}),
+        json!({"t":"k.mm","dx":2,"dy":0}),
+        json!({"t":"k.mm","dx":4,"dy":0}),
+        json!({"t":"k.mm","dx":-6,"dy":0}),
+        json!({"t":"k.mm","dx":0,"dy":5}),
+        json!({"t":"k.mu","b":0}),
+    ] {
+        driver
+            .worker
+            .helper_event("ev", &json!({"ev":event}))
+            .unwrap();
+    }
+    for event in driver.wire.drain() {
+        peer.worker.wire(event).unwrap();
+    }
+    let events: Vec<_> = peer.native.drain().map(|v| v["ev"].clone()).collect();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0]["t"], "k.md");
+    assert_eq!(events[1]["dx"], 6.);
+    assert_eq!(events[2]["dx"], -6.);
+    assert_eq!(events[3]["dy"], 5.);
+    assert_eq!(events[4]["t"], "k.mu");
+}
+
+#[test]
+fn saturated_native_injector_reserves_room_for_motion_and_button_up() {
+    let (_driver, mut peer) = driving_pair();
+    let (_tx, commands) = flume::bounded(1);
+    peer.worker.tick_route(&commands).unwrap();
+    peer.worker
+        .wire(json!({"t":"k.md","route":1,"b":0}))
+        .unwrap();
+    peer.native.drain().for_each(drop);
+    for _ in 0..62 {
+        peer.worker.native(Value::Null).unwrap();
+    }
+    for dx in [7, -3, 2] {
+        peer.worker
+            .wire(json!({"t":"k.mm","route":1,"dx":dx,"dy":0}))
+            .unwrap();
+        peer.worker.tick_route(&commands).unwrap();
+        assert_eq!(peer.native.len(), 62);
+    }
+    peer.worker
+        .wire(json!({"t":"k.mu","route":1,"b":0}))
+        .unwrap();
+    let actions: Vec<_> = peer
+        .native
+        .drain()
+        .skip(62)
+        .map(|v| v["ev"].clone())
+        .collect();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["t"], "k.mm");
+    assert_eq!(actions[0]["dx"], 6.);
+    assert_eq!(actions[1]["t"], "k.mu");
+}
+
+#[test]
+fn a_capture_turn_never_overtakes_a_queued_wheel_after_pressure_clears() {
+    let (mut driver, _peer) = driving_pair();
+    for _ in 0..8 {
+        driver.worker.outgoing.try_send(Value::Null).unwrap();
+    }
+    driver
+        .worker
+        .helper_event(
+            "ev",
+            &json!({"ev":{"t":"k.wh","mode":"pixel","dx":0,"dy":2}}),
+        )
+        .unwrap();
+    assert_eq!(driver.wire.drain().count(), 8);
+    for ev in [
+        json!({"t":"k.mm","dx":4,"dy":0}),
+        json!({"t":"k.mm","dx":-2,"dy":0}),
+        json!({"t":"k.md","b":0}),
+    ] {
+        driver.worker.helper_event("ev", &json!({"ev":ev})).unwrap();
+    }
+    let events: Vec<_> = driver.wire.drain().collect();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["t"], "k.wh");
+    assert_eq!(events[1]["dx"], 4.);
+    assert_eq!(events[2]["dx"], -2.);
+    assert_eq!(events[3]["t"], "k.md");
+}
+
+#[test]
+fn noisy_turns_cannot_fill_the_wire_or_cancel_the_final_displacement() {
+    let (mut driver, _peer) = driving_pair();
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.md","b":0}}))
+        .unwrap();
+    for i in 0..512 {
+        let dx = if i % 2 == 0 { 3 } else { -2 };
+        driver
+            .worker
+            .helper_event("ev", &json!({"ev":{"t":"k.mm","dx":dx,"dy":0}}))
+            .unwrap();
+    }
+    assert_eq!(driver.wire.len(), 8);
+    driver
+        .worker
+        .helper_event("ev", &json!({"ev":{"t":"k.mu","b":0}}))
+        .unwrap();
+    let events: Vec<_> = driver.wire.drain().collect();
+    assert_eq!(events.len(), 10);
+    assert_eq!(events[0]["t"], "k.md");
+    assert_eq!(events.last().unwrap()["t"], "k.mu");
+    assert_eq!(
+        events.iter().filter_map(|m| m["dx"].as_f64()).sum::<f64>(),
+        256.
+    );
+}
+
+#[test]
 fn wheel_burst_preserves_release_and_does_not_leak_after_return() {
     let (mut driver, mut peer) = driving_pair();
     driver
