@@ -615,6 +615,7 @@ fn serve(
             });
             tx
         });
+        let mut chat = super::chat::Room::default();
         let folders_peer = session.peer_id.clone();
         let device_peer = session.peer_id.clone();
         let mut router = Router {
@@ -744,9 +745,20 @@ fn serve(
                     anyhow::bail!("共享服务退出")
                 }
                 Next::Wire(m) => {
+                    let kind = m["t"].as_str().unwrap_or_default();
+                    if matches!(kind, "device.hello" | "notify.hello") && chat.hello(&m) {
+                        state.edit(|v| v.chat = chat.view.clone());
+                    }
+                    if kind.starts_with("td.chat.") {
+                        if chat.incoming(&m, &outgoing) {
+                            state.edit(|v| v.chat = chat.view.clone());
+                        }
+                        continue;
+                    }
                     // Existing heartbeats carry no client data. Use them as a
                     // cheap local retry tick without delaying control traffic.
-                    if matches!(m["t"].as_str(), Some("ping" | "pong")) {
+                    if matches!(kind, "ping" | "pong") {
+                        chat.flush(&outgoing);
                         let level = state.view.lock().unwrap().stats.pressure;
                         if level != media_pressure
                             && router
@@ -847,6 +859,16 @@ fn serve(
                         {
                             router.folders.push(folders::Command::Act(action))?
                         }
+                    }
+                    Action::Chat(action) => {
+                        let home = router.mode == Mode::Home
+                            && lending.is_none()
+                            && router.presentation.is_none()
+                            && super::chat::local(&state.view.lock().unwrap());
+                        if let Some(text) = chat.act(action, home, &outgoing) {
+                            router.clip.push(clip::Command::CopyLocalText(text))?;
+                        }
+                        state.edit(|v| v.chat = chat.view.clone());
                     }
                     Action::TabletPlayback(_) => {} // exclusive to the independent tablet session
                     Action::Media(action) => router.media.push(media::Command::Act(action))?,

@@ -42,6 +42,8 @@ TD-114　`Preferences.direct_only` 对应配置项 `directOnly`，旧配置默�
 
 ## 二、状态通知
 
+TD-162 的 `View.chat` 是主会话的临时消息快照。普通桌面在既有 `device.hello` 或 Linux 的 `notify.hello` 声明 `tdChat: 1`。只有当前主会话接受 `Action::Chat`，按会话代数和双方本次授权标识复核。`td.chat.ready` 表示开关，`td.chat.text` 承载有界文字，`td.chat.ack` 只确认接收。拥堵时仅重试最新控制状态和累计回执。不得在诊断或持久历史中写入消息正文。
+
 TD-154 的 `View.recent_received` 是本次主连接最近接收文件的本机绝对路径快照，最多 12 项。仅由完成事件生成。不要写入持久历史、日志或网络消息。操作前重新检查会话、接收权限和文件状态。
 
 TD-155 的 `Action::TabletPlayback` 只提交给独立平板会话。`tablet_playback::View::action` 捕获当前请求标识和修订号，控制指令须与对端最新状态和支持的操作匹配。`phone.playback.state` 只接受有界元数据，关闭和超时后旧响应无效。

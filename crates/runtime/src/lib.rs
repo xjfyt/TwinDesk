@@ -1,6 +1,7 @@
 //! Desktop supervisor. The window holds only a non-blocking command port and
 //! a coalesced view subscription. All blocking work belongs to worker threads.
 mod active;
+pub mod chat;
 pub mod device;
 mod history;
 #[cfg(windows)]
@@ -54,6 +55,7 @@ pub struct View {
     pub pairing_loaded: bool,
     pub stats: link::Stats,
     pub device: device::View,
+    pub chat: chat::View,
     pub media: media::View,
     pub phone: phone::View,
     /// Primary: a tablet has reserved the additional session.
@@ -144,6 +146,7 @@ impl View {
         self.stats = Default::default();
         self.media = Default::default();
         self.device = Default::default();
+        self.chat = Default::default();
         self.folders = Default::default();
         self.recent = Default::default();
         self.peer = None;
@@ -220,6 +223,7 @@ pub enum Action {
     Input(InputAction),
     Handoff(device::Handoff),
     Device(device::Action),
+    Chat(chat::Action),
     Media(media::Action),
     TabletPlayback(tablet_playback::Action),
     Folders(folders::Action),
@@ -1466,7 +1470,8 @@ mod tests {
             rx,
         );
         for message in [
-            json!({"t":"device.hello","desktop":1}),
+            json!({"t":"device.hello","desktop":1,"tdChat":1}),
+            json!({"t":"td.chat.ready","id":"ab".repeat(16)}),
             json!({"t":"media.hello","desktop":1}),
             json!({"t":"clip","text":"ignored"}),
             json!({"t":"file.offer","id":"probe","name":"item","size":3}),
@@ -1488,6 +1493,7 @@ mod tests {
                 break;
             }
         }
+        assert!(!state.view.lock().unwrap().chat.supported);
         // Exercise grant and revocation without starting a system helper.
         // Linux has a concurrent primary-session test using the same slot.
         #[cfg(not(target_os = "linux"))]

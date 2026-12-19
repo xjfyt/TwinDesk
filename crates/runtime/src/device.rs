@@ -698,11 +698,11 @@ pub fn run(
     let mut s = Session::new(settings, outgoing);
     // A login node has the same paired identity but never sends this greeting.
     if SUPPORTED {
-        s.send(json!({"t":"device.hello","desktop":1}))?;
+        s.send(json!({"t":"device.hello","desktop":1,"tdChat":1}))?;
     } else {
         // Linux probes the web and notification channels separately.
         s.rezume_policy(false)?;
-        s.send(json!({"t":"notify.hello","version":1,"sender":false}))?;
+        s.send(json!({"t":"notify.hello","version":1,"sender":false,"tdChat":1}))?;
     }
     let mut previous = View::default();
     while !commands.is_disconnected() && !events.is_disconnected() && !s.wire.is_disconnected() {

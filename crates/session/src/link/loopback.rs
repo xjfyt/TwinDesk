@@ -16,6 +16,9 @@ fn tablet_rejects_desktop_routes_and_unrelated_permissions() {
         "kvm.policy",
         "remote.state",
         "local.tablet.input",
+        "td.chat.ready",
+        "td.chat.text",
+        "td.chat.ack",
     ] {
         assert!(!tablet_message(
             &serde_json::json!({"t":t,"route":1,"on":true})
@@ -408,6 +411,23 @@ fn fx2_windowed_paired_sessions_reassemble_unaligned_upload_and_pull() {
     }
 }
 
+// Use the same regular business lane as the primary chat router. No
+// clipboard command, file offer or auxiliary socket is involved.
+fn direct_text(a: &Session, b: &Session) {
+    let (left, right) = ("12".repeat(16), "34".repeat(16));
+    for (from, to, token) in [(a, b, &left), (b, a, &right)] {
+        from.send(json!({"t":"td.chat.ready","id":token}));
+        assert_eq!(to.next("td.chat.ready")["id"], *token);
+    }
+    let text = "插入文本".repeat(681);
+    let message = json!({"t":"td.chat.text","from":left,"to":right,"seq":1,"text":text});
+    a.send(message.clone());
+    assert_eq!(b.next("td.chat.text"), message);
+    let ack = json!({"t":"td.chat.ack","from":right,"to":left,"seq":1});
+    b.send(ack.clone());
+    assert_eq!(a.next("td.chat.ack"), ack);
+}
+
 #[test]
 fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
     let (host, guest) = paired_endpoints();
@@ -420,6 +440,7 @@ fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
         a.send(msg.clone());
         assert_eq!(b.next(kind(&msg)), msg);
     }
+    direct_text(&a, &b);
     // Bulk frames must round-trip after authenticated desktop negotiation.
     for t in [
         "clip.image.part",
@@ -781,6 +802,7 @@ fn usb_pair_input_clipboard_and_file_without_network_side_channels() {
     h.2.send(json!({"t":"k.mm","route":1,"dx":6,"dy":-1}))
         .unwrap();
     assert_eq!(g.next("k.mm")["dx"], 6.);
+    direct_text(&h, &g);
     let text = "串口测试".repeat(256);
     g.send(json!({"t":"clip.text","text":text}));
     assert_eq!(h.next("clip.text")["text"], text);

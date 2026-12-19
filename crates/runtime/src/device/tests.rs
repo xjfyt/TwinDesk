@@ -43,7 +43,7 @@ fn session_requires_local_action_and_matching_reply() {
     });
     let next = || wire.recv_timeout(Duration::from_secs(2)).unwrap();
     let hello = next();
-    assert_eq!(hello, json!({"t":"device.hello","desktop":1}));
+    assert_eq!(hello, json!({"t":"device.hello","desktop":1,"tdChat":1}));
     tx.send(Command::Wire(hello)).unwrap();
     assert_eq!(next()["t"], "notify.policy");
     assert_eq!(next()["status"], Value::Null);
