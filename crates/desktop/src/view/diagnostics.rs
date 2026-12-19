@@ -4,7 +4,20 @@ use super::*;
 use crate::i18n::tr;
 use assessment::Assessment;
 use twindesk_runtime::transfer_size;
-use twindesk_session::link::Stats;
+use twindesk_session::link::{MotionGaps, Stats};
+
+fn motion_gaps(gaps: MotionGaps) -> String {
+    if gaps.count == 0 {
+        return "—".into();
+    }
+    if gaps.count < 20 {
+        return format!("— / — / {} ms · n={}", gaps.max_ms, gaps.count);
+    }
+    format!(
+        "{} / {} / {} ms · n={}",
+        gaps.p95_ms, gaps.p99_ms, gaps.max_ms, gaps.count
+    )
+}
 
 #[cfg(target_os = "macos")]
 const ACCESSIBILITY: &str =
@@ -351,6 +364,8 @@ impl Desktop {
                         _ => "—".to_string(),
                     },
                 ),
+                ("鼠标发出间隔 P95 / P99 / 最大", motion_gaps(s.motion_out)),
+                ("鼠标接收间隔 P95 / P99 / 最大", motion_gaps(s.motion_in)),
                 ("本机累计合并的鼠标移动", s.moves_merged.to_string()),
                 (
                     "键鼠队列峰值 · 当前 / 近 60 秒",
@@ -363,6 +378,7 @@ impl Desktop {
             ] {
                 metrics = metrics.child(divider(dark)).child(row(key).child(value));
             }
+            metrics = metrics.child(hint(dark, "连续移动鼠标时对比两端。统计近 60 秒各方向最近 512 次移动间隔，忽略至少 250 毫秒的停顿。少于 20 次仅显示最大值。间隔包含操作节奏，不代表端到端延迟。"));
         }
         body.child(titled("网络", network))
             .child(titled("连接诊断", metrics))

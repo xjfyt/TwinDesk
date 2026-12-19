@@ -34,7 +34,7 @@ use tokio::{
 
 use auth::{Attempts, Remote};
 use recovery::Recovery;
-pub use stats::Stats;
+pub use stats::{MotionGaps, Stats};
 use store::Store;
 use wire::{Incoming, Listener, SILENCE, Socket, error, kind};
 
@@ -916,6 +916,7 @@ async fn relay(
                     } else {
                         t.starts_with("k.") || t.starts_with("kvm.")
                     }, "键鼠通道收到非输入消息");
+                    if !control.machine { sampler.motion(false, t); }
                     let send=if let Some(lane)=&mut lane {lane.outgoing(&mut msg)?} else {true};
                     if send {
                         timeout(SILENCE,urgent.send_async(msg)).await
@@ -939,6 +940,9 @@ async fn relay(
                     .context("文件通道已关闭")?;
             }
             for msg in ready.drain(..) {
+                if !control.machine {
+                    sampler.motion(true, kind(&msg));
+                }
                 timeout(SILENCE, inbox.send_async(msg))
                     .await
                     .context("接收消息队列已满")?

@@ -1,8 +1,9 @@
 //! One monotonically increasing event sequence per direction, move totals per crossing.
 use super::super::wire::kind;
+use super::MAX_BURST;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 pub(super) fn event(t: &str) -> bool {
     matches!(
@@ -76,7 +77,17 @@ pub(super) struct Step {
 }
 
 impl Step {
-    pub fn merge(&mut self, next: &Self) -> bool {
+    pub fn append(self, pending: &mut Option<Self>, out: &mut Vec<Value>) -> u64 {
+        if pending.as_mut().is_some_and(|step| step.merge(&self)) {
+            return 1;
+        }
+        if let Some(step) = pending.replace(self) {
+            step.emit(out);
+        }
+        0
+    }
+
+    fn merge(&mut self, next: &Self) -> bool {
         let (dx, dy) = (self.dx + next.dx, self.dy + next.dy);
         let dot = self.dx * next.dx + self.dy * next.dy;
         let cross = self.dx * next.dy - self.dy * next.dx;
@@ -104,7 +115,7 @@ pub(super) struct Order {
     latest_route: u32,
     done: u32,
     held: BTreeMap<u32, Value>,
-    waiting: Option<Move>,
+    waiting: VecDeque<Move>,
     early: Option<Move>,
 }
 
@@ -123,7 +134,7 @@ impl Order {
     pub fn stop(&mut self, route: u32) {
         if route >= self.current.route {
             self.current = Move::default();
-            self.waiting = None;
+            self.waiting.clear();
         }
         self.latest_route = self.latest_route.max(route);
     }
@@ -159,8 +170,20 @@ impl Order {
                 self.early = Some(m);
             }
         } else if m.route == self.current.route && m.es > self.done {
-            if self.waiting.is_none_or(|w| w.mn < m.mn) {
-                self.waiting = Some(m);
+            // Keep at most one burst across all missing events. Dropping
+            // older totals still preserves the net movement at each fence.
+            if let Err(mut i) = self
+                .waiting
+                .binary_search_by_key(&(m.es, m.mn), |w| (w.es, w.mn))
+            {
+                if self.waiting.len() == MAX_BURST {
+                    if i == 0 {
+                        return None;
+                    }
+                    self.waiting.pop_front();
+                    i -= 1;
+                }
+                self.waiting.insert(i, m);
             }
         } else {
             return self.step(m);
@@ -174,11 +197,13 @@ impl Order {
         }
     }
 
-    pub fn process(&mut self, msg: Value, udp: bool, out: &mut Vec<Value>) -> Result<()> {
+    // Return the number of buffered UDP moves combined at event boundaries.
+    pub fn process(&mut self, msg: Value, udp: bool, out: &mut Vec<Value>) -> Result<u64> {
+        let mut merged = 0;
         let route = number(&msg["route"]).unwrap_or(0);
         let t = kind(&msg);
         if udp && (!event(t) || !self.active() || route != self.current.route) {
-            return Ok(());
+            return Ok(0);
         }
         match t {
             "kvm.take" if route > self.latest_route => {
@@ -208,11 +233,11 @@ impl Order {
             }
             _ if event(t) && msg.get("es").is_some() => {
                 let Some(es) = number(&msg["es"]).filter(|n| *n > self.done) else {
-                    return Ok(());
+                    return Ok(0);
                 };
                 // Never skip a key-up. Every numbered event must have an ordered WSS copy.
                 if udp && !self.needs_udp_event(es) {
-                    return Ok(());
+                    return Ok(0);
                 }
                 ensure!(udp || es == self.done + 1, "键鼠通道事件序号中断");
                 self.held.entry(es).or_insert(msg);
@@ -232,23 +257,103 @@ impl Order {
                         }
                     }
                     out.push(msg);
-                }
-                if self.waiting.is_some_and(|m| m.es <= self.done)
-                    && let Some(m) = self.waiting.take()
-                {
-                    self.apply(m, out);
+                    // A later buffered release can have the same final
+                    // position as the press. Emit the intervening drag
+                    // before its sequence is consumed by that fence.
+                    let mut pending = None;
+                    while let Some(m) = self.waiting.pop_front_if(|m| m.es <= self.done) {
+                        if let Some(step) = self.step(m) {
+                            merged += step.append(&mut pending, out);
+                        }
+                    }
+                    if let Some(step) = pending {
+                        step.emit(out);
+                    }
                 }
             }
             _ if !udp => out.push(msg),
             _ => {}
         }
-        Ok(())
+        Ok(merged)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_press_replays_drag_turn_before_buffered_release() {
+        let mut order = Order::default();
+        let mut out = vec![];
+        order
+            .process(json!({"t":"kvm.take","route":1}), false, &mut out)
+            .unwrap();
+        let down = json!({"t":"k.md","route":1,"es":1,"mn":0,"mc":[0,0],"b":0});
+        let up = json!({"t":"k.mu","route":1,"es":2,"mn":4,"mc":[2,0],"b":0});
+        // The press is missing from UDP. Motion and the release overtake
+        // its reliable copy. Include an out-of-order and a duplicate total.
+        for (mn, x) in [(1, 3.), (3, 5.), (2, 8.), (2, 8.), (4, 2.)] {
+            order.movement(
+                Move {
+                    route: 1,
+                    es: 1,
+                    mn,
+                    x,
+                    y: 0.,
+                },
+                &mut out,
+            );
+        }
+        order.process(up.clone(), true, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(order.process(down, false, &mut out).unwrap(), 2);
+        order.process(up, false, &mut out).unwrap();
+        assert_eq!(
+            out.iter().map(kind).collect::<Vec<_>>(),
+            ["kvm.take", "k.md", "k.mm", "k.mm", "k.mu"]
+        );
+        assert_eq!(out[2]["dx"], 8.);
+        assert_eq!(out[3]["dx"], -6.);
+    }
+
+    #[test]
+    fn stalled_event_keeps_only_one_burst_and_release_discards_it() {
+        let mut order = Order::default();
+        let mut out = vec![];
+        order
+            .process(json!({"t":"kvm.take","route":1}), false, &mut out)
+            .unwrap();
+        let sample = |mn| Move {
+            route: 1,
+            es: 1,
+            mn,
+            x: f64::from(mn),
+            y: 0.,
+        };
+        for mn in 1..=500 {
+            order.movement(sample(mn), &mut out);
+            assert!(order.waiting.len() <= MAX_BURST);
+        }
+        order.movement(sample(1), &mut out);
+        assert_eq!(order.waiting.len(), MAX_BURST);
+        assert_eq!(order.waiting.back().unwrap().mn, 500);
+        assert_eq!(out.len(), 1);
+        order
+            .process(json!({"t":"kvm.release","route":1}), false, &mut out)
+            .unwrap();
+        assert!(order.waiting.is_empty());
+        order
+            .process(json!({"t":"kvm.take","route":2}), false, &mut out)
+            .unwrap();
+        let stale = json!({"t":"k.md","route":1,"es":1,"mn":0,"mc":[0,0],"b":0});
+        order.process(stale, false, &mut out).unwrap();
+        assert_eq!(
+            out.iter().map(kind).collect::<Vec<_>>(),
+            ["kvm.take", "kvm.release", "kvm.take"]
+        );
+    }
+
     #[test]
     fn oversized_delta_rebases_without_a_jump_and_keeps_releases() {
         let mut order = Order::default();

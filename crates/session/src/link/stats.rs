@@ -32,6 +32,9 @@ pub struct Stats {
     pub udp_samples: usize,
     /// Local UDP steps folded into earlier motion in this session.
     pub moves_merged: u64,
+    /// Local inter-event gaps, separate from probe RTT and native injection.
+    pub motion_out: MotionGaps,
+    pub motion_in: MotionGaps,
     /// Highest observed input queue occupancy before dequeue during this interval.
     pub input_peak: usize,
     /// Includes intervals when the view was too busy to receive a sample.
@@ -222,7 +225,87 @@ impl Pressure {
     }
 }
 
+/// At most 512 recent steps per direction. Intervals are rounded up to
+/// milliseconds. A zero sample count means there is no recent activity.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct MotionGaps {
+    pub count: u16,
+    pub p95_ms: u8,
+    pub p99_ms: u8,
+    pub max_ms: u8,
+}
+
+#[derive(Default)]
+struct Cadence {
+    last: Option<Instant>,
+    samples: VecDeque<(Instant, u8)>,
+}
+
+impl Cadence {
+    const LIMIT: usize = 512;
+
+    fn observe(&mut self, kind: &str, now: Instant) {
+        if kind != "k.mm" {
+            if matches!(kind, "kvm.take" | "kvm.home" | "kvm.release" | "kvm.refuse") {
+                self.last = None;
+            }
+            return;
+        }
+        let Some(last) = self.last.replace(now) else {
+            return;
+        };
+        let gap = now.duration_since(last);
+        if gap >= Duration::from_millis(250) {
+            return;
+        }
+        if self.samples.len() == Self::LIMIT {
+            self.samples.pop_front();
+        }
+        self.samples
+            .push_back((now, gap.as_nanos().div_ceil(1_000_000) as u8));
+    }
+
+    fn snapshot(&mut self, now: Instant) -> MotionGaps {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            self.samples.pop_front();
+        }
+        let count = self.samples.len();
+        if count == 0 {
+            return MotionGaps::default();
+        }
+        // Build the histogram only at the UI sampling rate, never per move.
+        let mut bins = [0u16; 251];
+        for &(_, gap) in &self.samples {
+            bins[gap as usize] += 1;
+        }
+        let mut total = 0;
+        let mut summary = MotionGaps {
+            count: count as u16,
+            ..Default::default()
+        };
+        for (gap, n) in bins.into_iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            if total * 100 < count * 95 {
+                summary.p95_ms = gap as u8;
+            }
+            if total * 100 < count * 99 {
+                summary.p99_ms = gap as u8;
+            }
+            summary.max_ms = gap as u8;
+            total += n as usize;
+        }
+        summary
+    }
+}
+
 pub(super) struct Sampler {
+    motion: [Cadence; 2],
     pressure: Pressure,
     last: Instant,
     tx: u64,
@@ -234,12 +317,19 @@ pub(super) struct Sampler {
 impl Sampler {
     pub fn new() -> Self {
         Self {
+            motion: Default::default(),
             pressure: Pressure::default(),
             last: Instant::now(),
             tx: 0,
             rx: 0,
             input_peak: 0,
             peaks: VecDeque::new(),
+        }
+    }
+
+    pub fn motion(&mut self, incoming: bool, kind: &str) {
+        if kind == "k.mm" || kind.starts_with("kvm.") {
+            self.motion[usize::from(incoming)].observe(kind, Instant::now());
         }
     }
 
@@ -314,6 +404,8 @@ impl Sampler {
                 udp_p95_ms,
                 udp_samples,
                 moves_merged: lane.map_or(0, |l| l.merged),
+                motion_out: self.motion[0].snapshot(now),
+                motion_in: self.motion[1].snapshot(now),
                 rtt_p50_ms,
                 rtt_p95_ms,
                 rtt_samples,
@@ -343,6 +435,41 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cadence_ignores_idle_handoffs_and_keeps_tail_percentiles() {
+        let mut c = Cadence::default();
+        let mut now = Instant::now();
+        c.observe("k.mm", now);
+        now += Duration::from_secs(1);
+        c.observe("k.mm", now);
+        c.observe("kvm.home", now);
+        now += Duration::from_millis(110);
+        c.observe("k.mm", now);
+        for gap in [2; 95].into_iter().chain([10, 10, 10, 10, 80]) {
+            now += Duration::from_millis(gap);
+            c.observe("k.mm", now);
+        }
+        assert_eq!(
+            c.snapshot(now),
+            MotionGaps {
+                count: 100,
+                p95_ms: 2,
+                p99_ms: 10,
+                max_ms: 80
+            }
+        );
+        for _ in 0..600 {
+            now += Duration::from_micros(1400);
+            c.observe("k.mm", now);
+        }
+        assert_eq!(c.snapshot(now).count, 512);
+        assert_eq!(c.snapshot(now).max_ms, 2);
+        assert_eq!(
+            c.snapshot(now + Duration::from_secs(60)),
+            MotionGaps::default()
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn congested_writer_survives_interruption_and_preserves_file_order() {

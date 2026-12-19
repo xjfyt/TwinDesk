@@ -19,19 +19,11 @@ enum Plan {
     },
     At(Instant),
     Cooling(Instant),
-    Discovery {
-        invite_only: bool,
-        at: Option<Instant>,
+    Discovery(Option<Instant>),
+    Sleeping {
+        wake: Option<Instant>,
+        cool_until: Option<Instant>,
     },
-}
-
-impl Plan {
-    fn wait(invite_only: bool) -> Self {
-        Self::Discovery {
-            invite_only,
-            at: None,
-        }
-    }
 }
 
 pub(super) struct Recovery {
@@ -66,7 +58,7 @@ impl Recovery {
                 Some(pin) if pin.address.is_some() => {
                     Plan::At(Instant::now() + Duration::from_secs(1))
                 }
-                Some(_) => Plan::wait(false),
+                Some(_) => Plan::Discovery(None),
                 None => Plan::Stopped,
             },
             attempts: 0,
@@ -149,13 +141,20 @@ impl Recovery {
             };
             *rediscovered = !self.routes.is_empty() && (*rediscovered || wake);
         }
-        if let Plan::Discovery { invite_only, at } = &mut self.plan {
-            if *invite_only && (!invited || self.routes.is_empty()) {
-                *at = None;
-            } else if !self.routes.is_empty() && (invite || (!*invite_only && changed)) {
+        match &mut self.plan {
+            Plan::Sleeping { wake, .. } => {
+                if !invited || self.routes.is_empty() {
+                    *wake = None;
+                } else if invite {
+                    self.tried.clear();
+                    *wake = Some(soon);
+                }
+            }
+            Plan::Discovery(at) if !self.routes.is_empty() && (invite || changed) => {
                 self.tried.clear();
                 *at = Some(at.map_or(soon, |old| old.min(soon)));
             }
+            _ => {}
         }
     }
 
@@ -165,17 +164,23 @@ impl Recovery {
         }
         match self.plan {
             Plan::At(at) | Plan::Cooling(at) if self.enabled => Some(at),
-            Plan::Discovery { at, .. } if self.enabled => at,
+            Plan::Discovery(at) | Plan::Sleeping { wake: at, .. } if self.enabled => at,
             _ => None,
         }
     }
 
     pub fn dial(&mut self, store: &Store) -> Option<SocketAddrV4> {
-        let deadline = self.deadline()?;
-        // A changed beacon never shortens this interval. Only one probe per
-        // interval until the link is stable, even if the network flaps.
-        if matches!(self.plan, Plan::Cooling(_)) {
-            if Instant::now() < deadline {
+        self.deadline()?;
+        // Once a fresh invitation survives the normal debounce, sleep has
+        // ended. Keep the original cooldown even when the invitation expires.
+        if let Plan::Cooling(until)
+        | Plan::Sleeping {
+            cool_until: Some(until),
+            ..
+        } = self.plan
+        {
+            if Instant::now() < until {
+                self.plan = Plan::Cooling(until);
                 return None;
             }
             self.attempts = LIMIT - 1;
@@ -191,7 +196,7 @@ impl Recovery {
             .address
             .filter(|a| !self.direct_only || a.ip().is_link_local());
         if saved.is_none() && self.routes.is_empty() {
-            self.plan = Plan::wait(false);
+            self.plan = Plan::Discovery(None);
             return None;
         }
         // Prefer a live route. Include the proven address even if absent
@@ -220,8 +225,10 @@ impl Recovery {
         }
         if eligible && self.enabled {
             if err.is::<wire::Asleep>() {
-                self.attempts = self.attempts.min(LIMIT - 1);
-                self.plan = Plan::wait(true);
+                self.plan = Plan::Sleeping {
+                    wake: None,
+                    cool_until: (self.attempts >= LIMIT).then(|| Instant::now() + COOLDOWN),
+                };
                 return format!("{err}，等待唤醒邀请");
             }
             if err.is::<wire::Interrupted>() {
@@ -247,16 +254,10 @@ impl Recovery {
                     // during the very last timeout on the old address.
                     if matches!(self.plan, Plan::Dialling { rediscovered: true }) {
                         self.tried.clear();
-                        self.plan = Plan::Discovery {
-                            invite_only: false,
-                            at: Some(Instant::now() + Duration::from_secs(1)),
-                        };
+                        self.plan = Plan::Discovery(Some(Instant::now() + Duration::from_secs(1)));
                         return format!("{err}，准备尝试重新发现的设备");
                     }
-                    self.plan = Plan::Discovery {
-                        invite_only: false,
-                        at: Some(Instant::now() + COOLDOWN),
-                    };
+                    self.plan = Plan::Discovery(Some(Instant::now() + COOLDOWN));
                     return format!("{err}，等待重新发现设备或延时重试");
                 }
                 let delay = if matches!(self.plan, Plan::Dialling { rediscovered: true })
@@ -443,6 +444,38 @@ mod tests {
         r.enable(true);
         r.discovered(Some("host"), vec![]);
         r.discovered(Some("host"), seen(true));
+        assert!(r.deadline().is_none());
+    }
+
+    #[test]
+    fn waking_after_seven_dials_cannot_reset_the_cooldown() {
+        let store = paired();
+        let mut r = Recovery::new(&store, true);
+        let seen = |invite| vec![sighting("host", MOVED, invite)];
+        r.attempts = LIMIT - 1;
+        assert_eq!(r.dial(&store), Some(SAVED));
+        let earliest = Instant::now() + COOLDOWN;
+        r.lost(wire::Asleep.into(), true, false);
+        r.discovered(Some("host"), seen(false));
+        assert!(r.deadline().is_none());
+        r.discovered(Some("host"), seen(true));
+        r.discovered(Some("host"), vec![]);
+        assert!(r.deadline().is_none());
+        r.discovered(Some("host"), seen(true));
+        assert!(r.dial(&store).is_none());
+        let due = r.deadline().unwrap();
+        assert!(due >= earliest);
+        assert_eq!(r.attempts, LIMIT);
+        r.discovered(Some("host"), seen(false));
+        r.discovered(Some("host"), seen(true));
+        assert_eq!(r.deadline(), Some(due));
+        r.plan = Plan::Cooling(Instant::now());
+        assert_eq!(r.dial(&store), Some(MOVED));
+        r.lost(wire::Asleep.into(), true, false);
+        r.discovered(Some("host"), seen(false));
+        r.discovered(Some("host"), seen(true));
+        assert!(r.dial(&store).is_none());
+        r.stop();
         assert!(r.deadline().is_none());
     }
 

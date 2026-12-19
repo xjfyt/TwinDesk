@@ -156,6 +156,32 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn stale_probe_cannot_extend_fast_pacing_or_delay_fallback() {
+        let (socket, port) = bind().await.unwrap();
+        let mut lane = Lane::new(socket, Ipv4Addr::LOCALHOST, port, &[22; 32], true).unwrap();
+        lane.pinned_ip = true;
+        lane.reset(1);
+        for stamp in [250_000, 500_000, 750_000] {
+            lane.latest_probe = Some(stamp);
+            lane.observe_pong_at(stamp, lane.start + Duration::from_micros(stamp) + MS);
+        }
+        assert_eq!(lane.fast_probes, 3);
+        let last = lane.start + 751 * MS;
+        lane.latest_probe = Some(1_000_000);
+        lane.observe_pong_at(625_000, last + 310 * MS);
+        lane.observe_pong_at(750_000, last + 320 * MS);
+        assert!(!lane.recent_probe(last + 330 * MS));
+        assert!(lane.expired(last + lane.pong_timeout()));
+        // The latest reply can get lost while an intervening slow probe
+        // arrives after the next ping. This breaks the fast streak.
+        lane.latest_probe = Some(1_250_000);
+        lane.observe_pong_at(1_000_000, lane.start + 1251 * MS);
+        assert_eq!(lane.fast_probes, 0);
+        lane.observe_pong_at(1_250_000, lane.start + 1252 * MS);
+        assert_eq!(lane.fast_probes, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn link_local_input_pins_the_peer_ip_and_keeps_port_updates() {
         let (socket, port) = bind_on(Some(Ipv4Addr::LOCALHOST)).await.unwrap();
         assert_eq!(socket.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
@@ -500,6 +526,7 @@ pub(super) struct Lane {
     move_clock: MoveClock,
     fast_probes: u8,
     latest_probe: Option<u64>,
+    last_reply_us: Option<u64>,
     pending: Option<Instant>,
     moves: Tail,
     events: Tail,
@@ -535,6 +562,7 @@ impl Lane {
             move_clock: MoveClock::default(),
             fast_probes: 0,
             latest_probe: None,
+            last_reply_us: None,
             pending: None,
             moves: Tail::default(),
             events: Tail::default(),
@@ -594,6 +622,12 @@ impl Lane {
             && age < self.pong_timeout()
         {
             self.probes.udp_pong(sent_us);
+            // Reordered replies remain useful for RTT statistics, but only
+            // a newer probe can extend the lease or the direct-link pacing.
+            if self.last_reply_us.is_some_and(|last| sent_us <= last) {
+                return;
+            }
+            self.last_reply_us = Some(sent_us);
             // Startup still needs one probe. After an outage, require two
             // distinct, recent probes sent since fallback before resuming.
             if let Some(recovery) = &mut self.recovery {
@@ -620,6 +654,8 @@ impl Lane {
                 } else {
                     1
                 };
+            } else {
+                self.fast_probes = 0;
             }
             self.pong = Some(now);
         }
@@ -775,7 +811,8 @@ impl Lane {
         if kind(&msg) == "kvm.take" {
             self.wake_route(Instant::now());
         }
-        self.order.process(msg, false, out)
+        self.merged += self.order.process(msg, false, out)?;
+        Ok(())
     }
 
     fn tick(&mut self) -> Option<Value> {
@@ -880,11 +917,7 @@ impl Lane {
                 MOVE => {
                     if let Some(m) = Move::decode(body) {
                         if let Some(next) = self.order.accept(m) {
-                            if pending.as_mut().is_some_and(|step| step.merge(&next)) {
-                                self.merged += 1;
-                            } else if let Some(step) = pending.replace(next) {
-                                step.emit(out);
-                            }
+                            self.merged += next.append(pending, out);
                         }
                         return Ok(true);
                     }
@@ -908,7 +941,7 @@ impl Lane {
                             && let Ok(mut msg @ Value::Object(_)) = serde_json::from_slice(data)
                         {
                             msg["es"] = es.into();
-                            self.order.process(msg, true, out)?;
+                            self.merged += self.order.process(msg, true, out)?;
                         }
                         rest = &rest[6 + len..];
                     }

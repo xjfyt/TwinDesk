@@ -155,6 +155,7 @@ pub(super) fn summary(v: &View) -> String {
             "Helper installed: {} · helper ready: {} · connected: {} · service running: {} · service attached: {}\n",
             "RTT (ms): {} · P50/P95 (60s): {}/{} (n={}) · input peak (current/60s, capacity 64): {}/{}\n",
             "Input UDP RTT P50/P95 (ms): {}/{} (n={}) · moves merged locally: {}\n",
+            "Mouse gaps P95/P99/max, out: {} · in: {}\n",
             "Pressure: {} · jitter (ms): {} · oldest pending (ms): {} · limited (s): {}\n",
             "UDP: {} · input fallback: {} · file: {} · file fallback: {} · tx/rx (B/s): {}/{}"
         ),
@@ -180,6 +181,8 @@ pub(super) fn summary(v: &View) -> String {
         latency(s.udp_p95_ms),
         s.udp_samples,
         s.moves_merged,
+        super::motion_gaps(s.motion_out),
+        super::motion_gaps(s.motion_in),
         s.pressure,
         latency(s.jitter_ms),
         latency(s.pending_ms),
@@ -283,6 +286,7 @@ mod tests {
             transport: "private-transport".into(),
             peer: Some("private-peer".into()),
             clipboard: "private-content".into(),
+            file_clipboard: "private-paste".into(),
             discovery_error: Some("private-error".into()),
             addresses: vec![[192, 0, 2, 1].into()],
             stats: Stats {
@@ -294,6 +298,7 @@ mod tests {
         };
         let report = summary(&v);
         assert!(report.contains("FileFallback"));
+        assert!(report.contains("Mouse gaps P95/P99/max, out: — · in: —"));
         assert!(!report.contains("private-") && !report.contains("192.0.2.1"));
     }
 }
