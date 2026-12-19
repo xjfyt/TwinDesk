@@ -1,6 +1,7 @@
 //! Local permissions and observed activity, never a claim about remote consent.
 //! Only live peers have rows. Invitations and remembered pairings are not routes.
 use super::*;
+mod drop_status;
 mod help;
 use help::{Feature, Guide, Role, guide};
 
@@ -108,27 +109,26 @@ fn extra_input(v: &View, peer: &View) -> Pair {
     [send, receive]
 }
 
-fn clipboard(v: &View, peer: &View) -> Pair {
-    let p = &v.settings;
-    let q = &peer.settings;
-    let on = p.clipboard && q.clipboard;
-    let send = if !on || !p.send_clip || !q.send_clip {
+fn clipboard(peer: &View) -> Pair {
+    // Tablet preferences belong to the invited session. Never borrow the
+    // primary computer's policy, presentation state or receive directions.
+    let p = &peer.settings;
+    let send = if !p.clipboard || !p.send_clip {
         Off
-    } else if !peer.tablet && peer.recent.peer_accepts == Some(false) {
+    } else if peer.recent.peer_accepts == Some(false) {
         Declined
-    } else if !peer.tablet && v.presentation_until.is_some() {
+    } else if !peer.tablet && peer.presentation_until.is_some() {
         Manual
-    } else if !peer.tablet && peer.recent.peer_accepts.is_none() {
-        // Only the main worker publishes the remote clipboard policy.
+    } else if peer.recent.peer_accepts.is_none() {
         Waiting
-    } else if !q.instant {
+    } else if !p.instant {
         OnSwitch
-    } else if !peer.tablet && p.pictures && !peer.recent.peer_images {
+    } else if p.pictures && !peer.recent.peer_images {
         NoImages
     } else {
         Allowed
     };
-    [send, grant(on && p.receive_clip && q.receive_clip)]
+    [send, grant(p.clipboard && p.receive_clip)]
 }
 
 fn files(v: &View, peer: Option<&View>) -> Pair {
@@ -170,7 +170,7 @@ fn files(v: &View, peer: Option<&View>) -> Pair {
 fn extra_features(v: &View, peer: &View) -> [Pair; 3] {
     let mut transfer = files(v, Some(peer));
     let clip = if peer.tablet {
-        clipboard(v, peer)
+        clipboard(peer)
     } else {
         transfer[1] = Unsupported;
         [Unsupported; 2]
@@ -226,13 +226,37 @@ fn cell(
         .child(tr(label))
 }
 
-fn device_row(v: &View, role: Role, dark: bool, cx: &mut Context<Desktop>) -> Option<Div> {
+fn split_edge(v: &View, extra: Option<&View>) -> bool {
+    v.edge_enabled
+        && v.settings.side == v.settings.companion_side
+        && v.peer.is_some()
+        && extra.is_some_and(|peer| peer.peer.is_some())
+        && !v.controls.edges.iter().any(Option::is_some)
+}
+
+fn half(side: Side, primary: bool) -> &'static str {
+    match (side, primary) {
+        (Side::Left | Side::Right, true) => "上半区",
+        (Side::Left | Side::Right, false) => "下半区",
+        (Side::Top | Side::Bottom, true) => "左半区",
+        (Side::Top | Side::Bottom, false) => "右半区",
+    }
+}
+
+fn device_row(
+    app: &Desktop,
+    role: Role,
+    split: bool,
+    dark: bool,
+    cx: &mut Context<Desktop>,
+) -> Option<Div> {
+    let v = &app.state;
     let (title, name, side, features) = match role {
         Role::Primary => (
             "主设备",
             v.peer.as_ref()?,
             (!v.controls.edges.iter().any(Option::is_some)).then_some(v.settings.side),
-            [primary_input(v), clipboard(v, v), files(v, Some(v))],
+            [primary_input(v), clipboard(v), files(v, Some(v))],
         ),
         Role::Extra(peer) => (
             if peer.tablet {
@@ -246,54 +270,71 @@ fn device_row(v: &View, role: Role, dark: bool, cx: &mut Context<Desktop>) -> Op
         ),
         Role::Phone => ("手机文件", v.phone.peer.as_ref()?, None, phone_features(v)),
     };
-    let label = match side {
-        Some(side) => format!("{} · {}", tr(title), tr(side_label(side))),
-        None => tr(title).to_owned(),
-    };
+    // Put identity above the four features so a long device name never
+    // squeezes the English status buttons or obscures a split-edge label.
+    let mut label = tr(title).to_owned();
+    if let Some(side) = side {
+        label.push_str(" · ");
+        label.push_str(tr(side_label(side)));
+        if split {
+            label.push(' ');
+            label.push_str(tr(half(side, matches!(role, Role::Primary))));
+        }
+    }
+    let identity = div()
+        .h_flex()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label),
+        )
+        .child(
+            literal_hint(dark, name.to_owned())
+                .min_w_0()
+                .flex_1()
+                .truncate(),
+        );
+    let mut channels = div().h_flex().gap(px(4.)).child(
+        div()
+            .v_flex()
+            .flex_none()
+            .w(px(62.))
+            .gap(px(2.))
+            .child(format!("{} →", tr("发送")))
+            .child(format!("{} ←", tr("接收"))),
+    );
+    for (feature, [out, incoming]) in [Feature::Input, Feature::Clipboard, Feature::Files]
+        .into_iter()
+        .zip(features)
+    {
+        let index = feature as usize * 2;
+        channels = channels.child(
+            column()
+                .child(cell(
+                    (title, index),
+                    out,
+                    guide(v, role, feature, true, out),
+                    cx,
+                ))
+                .child(cell(
+                    (title, index + 1),
+                    incoming,
+                    guide(v, role, feature, false, incoming),
+                    cx,
+                )),
+        );
+    }
     Some(
-        line()
-            .gap(px(4.))
+        div()
+            .v_flex()
+            .gap(px(3.))
+            .py(px(6.))
             .text_size(px(12.))
             .line_height(px(18.))
-            .child(
-                div()
-                    .v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(div().truncate().child(label))
-                    .child(literal_hint(dark, name.to_owned()).truncate()),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .flex_none()
-                    .w(px(62.))
-                    .gap(px(2.))
-                    .child(format!("{} →", tr("发送")))
-                    .child(format!("{} ←", tr("接收"))),
-            )
-            .children(
-                [Feature::Input, Feature::Clipboard, Feature::Files]
-                    .into_iter()
-                    .zip(features)
-                    .map(|(feature, [out, incoming])| {
-                        let index = feature as usize * 2;
-                        column()
-                            .child(cell(
-                                (title, index),
-                                out,
-                                guide(v, role, feature, true, out),
-                                cx,
-                            ))
-                            .child(cell(
-                                (title, index + 1),
-                                incoming,
-                                guide(v, role, feature, false, incoming),
-                                cx,
-                            ))
-                    }),
-            ),
+            .child(identity)
+            .child(channels.child(drop_status::cell(app, role, cx))),
     )
 }
 
@@ -305,6 +346,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let v = &self.state;
+        let split = split_edge(v, extra);
         let rows: Vec<_> = [
             Some(Role::Primary),
             extra.map(Role::Extra),
@@ -312,7 +354,7 @@ impl Desktop {
         ]
         .into_iter()
         .flatten()
-        .filter_map(|role| device_row(v, role, dark, cx))
+        .filter_map(|role| device_row(self, role, split, dark, cx))
         .collect();
         if rows.is_empty() {
             return None;
@@ -320,17 +362,19 @@ impl Desktop {
         let mut header = line()
             .gap(px(4.))
             .min_h(px(36.))
-            .child(hint(dark, "设备").flex_1().min_w_0())
             .child(hint(dark, "本机").flex_none().w(px(62.)));
         for (id, label, page) in [
             ("directions-input", "键鼠", Page::Mouse),
             ("directions-clipboard", "剪贴板", Page::Clipboard),
             ("directions-files", "文件", Page::Files),
+            ("directions-chat", "随手发", Page::Chat),
         ] {
             header =
-                header.child(column().child(button(id, label).ghost().on_click(
-                    cx.listener(move |app, _, _, cx| app.jump_to_section(page, "", cx)),
-                )));
+                header.child(
+                    column().child(button(id, label).ghost().px(px(4.)).on_click(
+                        cx.listener(move |app, _, _, cx| app.jump_to_section(page, "", cx)),
+                    )),
+                );
         }
         let mut panel = card(dark).child(header);
         for row in rows {
@@ -381,10 +425,10 @@ mod tests {
         assert_eq!(primary_input(&v), [NotReady; 2]);
         v.alternate_input = false;
         v.presentation_until = Some(Instant::now());
-        assert_eq!(clipboard(&v, &v), [Manual, Allowed]);
+        assert_eq!(clipboard(&v), [Manual, Allowed]);
         assert_eq!(files(&v, Some(&v)), [Allowed; 2]);
         Arc::make_mut(&mut v.settings).clipboard = false;
-        assert_eq!(clipboard(&v, &v), [Off; 2]);
+        assert_eq!(clipboard(&v), [Off; 2]);
     }
 
     #[test]
@@ -420,7 +464,7 @@ mod tests {
         Arc::make_mut(&mut v.settings).send_files = false;
         assert_eq!(
             extra_features(&v, &peer),
-            [[NotReady, Ask], [Allowed, Off], [Off, Allowed]]
+            [[NotReady, Ask], [Waiting, Off], [Off, Allowed]]
         );
         peer.tablet_ready = true;
         v.edge_enabled = true;
@@ -438,22 +482,52 @@ mod tests {
     }
 
     #[test]
-    fn only_primary_clipboard_considers_remote_policy() {
+    fn clipboard_uses_the_policy_of_each_connection() {
         let mut v = connected();
         let mut tablet = connected();
         tablet.tablet = true;
-        assert_eq!(clipboard(&v, &v), [Waiting, Allowed]);
+        assert_eq!(clipboard(&v), [Waiting, Allowed]);
         v.recent.peer_accepts = Some(false);
-        assert_eq!(clipboard(&v, &v), [Declined, Allowed]);
-        assert_eq!(clipboard(&v, &tablet), [Allowed, Allowed]);
+        assert_eq!(clipboard(&v), [Declined, Allowed]);
+        assert_eq!(clipboard(&tablet), [Waiting, Allowed]);
+        tablet.recent.peer_accepts = Some(true);
+        assert_eq!(clipboard(&tablet), [NoImages, Allowed]);
+        tablet.recent.peer_images = true;
+        assert_eq!(clipboard(&tablet), [Allowed, Allowed]);
         v.recent.peer_accepts = Some(true);
-        assert_eq!(clipboard(&v, &v), [NoImages, Allowed]);
+        assert_eq!(clipboard(&v), [NoImages, Allowed]);
         v.recent.peer_images = true;
-        assert_eq!(clipboard(&v, &v), [Allowed, Allowed]);
+        assert_eq!(clipboard(&v), [Allowed, Allowed]);
         Arc::make_mut(&mut v.settings).instant = false;
-        assert_eq!(clipboard(&v, &v), [OnSwitch, Allowed]);
+        assert_eq!(clipboard(&v), [OnSwitch, Allowed]);
         Arc::make_mut(&mut v.settings).send_clip = false;
-        assert_eq!(clipboard(&v, &v), [Off, Allowed]);
+        assert_eq!(clipboard(&v), [Off, Allowed]);
+        assert_eq!(clipboard(&tablet), [Allowed, Allowed]);
+        tablet.recent.peer_accepts = Some(false);
+        assert_eq!(clipboard(&tablet), [Declined, Allowed]);
+        Arc::make_mut(&mut tablet.settings).receive_clip = false;
+        assert_eq!(clipboard(&tablet), [Declined, Off]);
+    }
+
+    #[test]
+    fn split_edges_keep_the_primary_in_the_first_half() {
+        use super::{Side, half, split_edge};
+        let mut v = connected();
+        let mut peer = connected();
+        Arc::make_mut(&mut v.settings).companion_side = v.settings.side;
+        assert!(!split_edge(&v, Some(&peer)));
+        v.edge_enabled = true;
+        assert!(split_edge(&v, Some(&peer)));
+        peer.peer = None;
+        assert!(!split_edge(&v, Some(&peer)));
+        for side in [Side::Left, Side::Right] {
+            assert_eq!(half(side, true), "上半区");
+            assert_eq!(half(side, false), "下半区");
+        }
+        for side in [Side::Top, Side::Bottom] {
+            assert_eq!(half(side, true), "左半区");
+            assert_eq!(half(side, false), "右半区");
+        }
     }
 
     #[test]
@@ -480,6 +554,26 @@ mod tests {
         assert!(matches!(
             guide(&v, Role::Phone, Feature::Files, true, files(&v, None)[0]),
             Some((Page::Files, "", _))
+        ));
+    }
+
+    #[test]
+    fn tablet_restrictions_link_to_the_correct_switches() {
+        let mut main = connected();
+        let mut peer = connected();
+        peer.tablet = true;
+        for feature in [Feature::Clipboard, Feature::Files] {
+            for out in [false, true] {
+                assert!(matches!(
+                    guide(&main, Role::Extra(&peer), feature, out, Off),
+                    Some((Page::Devices, "平板共享范围", _))
+                ));
+            }
+        }
+        Arc::make_mut(&mut main.settings).send_files = false;
+        assert!(matches!(
+            guide(&main, Role::Extra(&peer), Feature::Files, true, Off),
+            Some((Page::Files, _, _))
         ));
     }
 

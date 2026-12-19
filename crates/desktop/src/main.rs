@@ -66,6 +66,7 @@ enum Choose {
 struct Desktop {
     runtime: Runtime,
     file_peer: Option<Runtime>,
+    chat_jump: std::cell::Cell<Option<view::ChatJump>>,
     file_address: Entity<InputState>,
     mobile_address: Entity<InputState>,
     mobile_lookup: Option<(Ipv4Addr, std::time::Instant)>,
@@ -269,6 +270,7 @@ impl Desktop {
         Self {
             runtime,
             file_peer: None,
+            chat_jump: Default::default(),
             mobile_lookup: None,
             mobile_address: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(i18n::tr("手机或平板的局域网 IP"))

@@ -94,6 +94,26 @@ pub(super) fn guide(
 ) -> Option<Guide> {
     use Feature::*;
     let p = &v.settings;
+    if status == Off && matches!(role,Role::Extra(peer) if peer.tablet) {
+        let master = match feature {
+            Clipboard => p.clipboard && if out { p.send_clip } else { p.receive_clip },
+            Files => {
+                if out {
+                    p.send_files
+                } else {
+                    p.receive_files
+                }
+            }
+            Input => false,
+        };
+        if master {
+            return Some((
+                Page::Devices,
+                "平板共享范围",
+                "在「平板共享范围」中允许这个方向。",
+            ));
+        }
+    }
     let tip = match (feature, status) {
         (_, Allowed | Active) => return None,
         (_, Unsupported) => match role {
@@ -145,17 +165,20 @@ pub(super) fn guide(
             "共享",
             "本机只切换键盘。要移动指针，请开启共享鼠标。",
         ),
-        (Clipboard, Off) => (
-            Page::Clipboard,
-            "",
-            if !p.clipboard {
+        (Clipboard, Off) => {
+            let session = match role {
+                Role::Extra(peer) => peer,
+                _ => v,
+            };
+            let reason = if !session.settings.clipboard {
                 "请先开启右上角的共享剪贴板。"
             } else if out {
                 "请先开启共享本机剪贴板。"
             } else {
                 "请开启「接收对方的剪贴板」。"
-            },
-        ),
+            };
+            (Page::Clipboard, "", reason)
+        }
         (Clipboard, Waiting) => (Page::Clipboard, "", "等待对方确认剪贴板接收设置。"),
         (Clipboard, Declined) => (
             Page::Clipboard,

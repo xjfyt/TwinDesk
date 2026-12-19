@@ -1,6 +1,7 @@
 mod activity;
 mod appearance;
 mod chat;
+pub(super) use chat::ChatJump;
 mod clipboard;
 mod companion;
 mod connection;
@@ -513,6 +514,7 @@ impl Desktop {
         }
         if self.page != page {
             self.quick_history = false;
+            self.chat_jump.take();
             self.page = page;
             self.forget_tablet = None;
             self.forget = false;

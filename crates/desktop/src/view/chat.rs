@@ -20,6 +20,11 @@ impl Tablet {
     }
 }
 
+pub(crate) struct ChatJump {
+    primary: u64,
+    tablet: Option<Tablet>,
+}
+
 #[derive(Default)]
 struct Picker {
     tablet: Option<Tablet>,
@@ -138,6 +143,38 @@ fn editor(
 }
 
 impl Desktop {
+    pub(super) fn open_device_chat(
+        &mut self,
+        tablet: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let primary = self.runtime.snapshot();
+        if !window.is_window_active() || !local(&primary) || self.state.session != primary.session {
+            return;
+        }
+        let jump = if tablet {
+            let Some(worker) = self.file_peer.as_ref() else {
+                return;
+            };
+            let extra = worker.snapshot();
+            if !media::tablet_local(&primary, &extra) {
+                return;
+            }
+            Some(Tablet {
+                epoch: extra.session,
+                channel: worker.updates.clone(),
+            })
+        } else {
+            None
+        };
+        self.navigate(Page::Chat, cx);
+        self.chat_jump.set(Some(ChatJump {
+            primary: primary.session,
+            tablet: jump,
+        }));
+    }
+
     pub(super) fn chat(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let main = &self.state;
         let en = main.settings.language == 1;
@@ -160,6 +197,13 @@ impl Desktop {
         let epoch = main.session;
         let picker =
             window.use_keyed_state(format!("chat-target-{epoch}"), cx, |_, _| Picker::default());
+        if let Some(jump) = self.chat_jump.take()
+            && jump.primary == main.session
+        {
+            // The normal picker will reject a disconnection or worker swap
+            // between the button click and the first frame of this page.
+            picker.update(cx, |picker, _| picker.choose(jump.tablet));
+        }
         let primary = Target {
             primary: epoch,
             tablet: None,
