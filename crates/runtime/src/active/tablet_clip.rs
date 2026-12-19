@@ -1,14 +1,11 @@
 //! Clipboard for one explicitly authorized Android tablet. The companion
 //! router supplies only clip frames and its own local focus notification.
-use crate::Preferences;
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 use twindesk_clipboard as clip;
 
-fn command(frame: Value) -> Option<clip::Command> {
+pub(super) fn command(frame: Value) -> Option<clip::Command> {
     match frame.get("t")?.as_str()? {
-        // Network frames are restricted to "clip" and "clip.*" by the router.
-        "local.tablet.switch" => Some(clip::Command::Switch),
         // Android Clip.kt implements the original PNG framing. Do not
         // negotiate desktop-only file, history, queue or flow extensions.
         "clip.policy" => Some(clip::Command::Wire(json!({
@@ -21,47 +18,16 @@ fn command(frame: Value) -> Option<clip::Command> {
 }
 
 pub(super) fn run(
-    prefs: Preferences,
+    settings: clip::Settings,
     local_id: String,
     outgoing: Sender<Value>,
-    incoming: Receiver<Value>,
-    events: Sender<String>,
-) {
-    enum Next {
-        Incoming(Value),
-        Event(clip::Event),
-    }
+    incoming: Receiver<clip::Command>,
+    events: Sender<clip::Event>,
+) -> anyhow::Result<()> {
     if incoming.is_disconnected() || events.is_disconnected() || outgoing.is_disconnected() {
-        return;
+        return Ok(());
     }
-    let settings = prefs.clipboard();
-    std::thread::scope(|scope| {
-        let port = super::worker(scope, 4, move |commands, status| {
-            clip::run_tablet(local_id, settings, commands, status, outgoing)
-        });
-        while !incoming.is_disconnected() && !events.is_disconnected() {
-            let next = flume::Selector::new()
-                .recv(&incoming, |m| m.map(Next::Incoming))
-                .recv(&port.events, |e| e.map(Next::Event))
-                .wait();
-            match next {
-                Ok(Next::Incoming(frame)) => {
-                    if let Some(cmd) = command(frame)
-                        && port.push(cmd).is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Next::Event(clip::Event::Status(status))) => {
-                    let _ = events.try_send(status);
-                }
-                Ok(Next::Event(_)) => {}
-                Err(_) => break,
-            }
-        }
-        // Drop the command sender before the scoped worker is joined. This
-        // also invalidates pending writes in the worker's OS publication check.
-    });
+    clip::run_tablet(local_id, settings, incoming, events, outgoing)
 }
 
 #[cfg(test)]
@@ -71,17 +37,18 @@ mod tests {
     #[test]
     fn closed_invitation_discards_buffered_switch_without_starting_clipboard() {
         let (send, incoming) = flume::bounded(1);
-        send.try_send(json!({"t":"local.tablet.switch"})).unwrap();
+        send.try_send(clip::Command::Switch).unwrap();
         drop(send);
         let (outgoing, wire) = flume::bounded(1);
         let (events, status) = flume::bounded(1);
         run(
-            Preferences::default(),
+            crate::Preferences::default().clipboard(),
             "test".into(),
             outgoing,
             incoming,
             events,
-        );
+        )
+        .unwrap();
         assert!(wire.is_disconnected() && wire.is_empty());
         assert!(status.is_disconnected() && status.is_empty());
     }
@@ -113,9 +80,6 @@ mod tests {
                 Some(clip::Command::Wire(_))
             ));
         }
-        assert!(matches!(
-            command(json!({"t":"local.tablet.switch"})),
-            Some(clip::Command::Switch)
-        ));
+        assert!(command(json!({"t":"local.tablet.switch"})).is_none());
     }
 }

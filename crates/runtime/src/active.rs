@@ -558,7 +558,6 @@ enum Next {
     Preview(super::tablet_preview::Decoded),
     PreviewGone,
     TabletInput(Value),
-    TabletClipboard(String),
     Input(input::Event),
     Files(files::Event),
     Clipboard(clip::Event),
@@ -742,11 +741,7 @@ fn serve(
                     );
                     state.edit(|v| v.alternate_input = false);
                 }
-                Next::Failed
-                | Next::Preview(_)
-                | Next::PreviewGone
-                | Next::TabletInput(_)
-                | Next::TabletClipboard(_) => {
+                Next::Failed | Next::Preview(_) | Next::PreviewGone | Next::TabletInput(_) => {
                     anyhow::bail!("共享服务退出")
                 }
                 Next::Wire(m) => {
@@ -1087,9 +1082,20 @@ fn file_event(state: &State, meters: &mut [Meter; 2], e: files::Event, primary: 
     });
 }
 
+fn companion_files(prefs: &Preferences, tablet: bool) -> files::Settings {
+    files::Settings {
+        receive: tablet && prefs.receive_files,
+        copy: false,
+        paste: false,
+        auto_copy: false,
+        auto_paste: false,
+        ..prefs.files()
+    }
+}
+
 fn serve_companion(
     session: Session,
-    prefs: Preferences,
+    mut prefs: Preferences,
     state: &State,
     outgoing: Sender<Value>,
     incoming: Receiver<Value>,
@@ -1125,12 +1131,11 @@ fn serve_companion(
                 tablet_input::run(rx, events, wire, incoming);
                 Ok(())
             }));
-            if prefs.clipboard && (prefs.send_clip || prefs.receive_clip) {
-                let config = prefs.clone();
+            if prefs.clipboard {
+                let config = prefs.clipboard();
                 let out = outgoing.clone();
                 clipboard = Some(worker(scope, 16, move |incoming, events| {
-                    tablet_clip::run(config, session.local_id, out, incoming, events);
-                    Ok(())
+                    tablet_clip::run(config, session.local_id, out, incoming, events)
                 }));
             } else {
                 outgoing.try_send(serde_json::json!({"t":"clip.policy","accept":false,"images":false,"files":false,"queue":false}))?;
@@ -1155,14 +1160,7 @@ fn serve_companion(
             )
         });
         // Only the selected Android session may also receive ordinary files.
-        let settings = files::Settings {
-            receive: tablet && prefs.receive_files,
-            copy: false,
-            paste: false,
-            auto_copy: false,
-            auto_paste: false,
-            ..prefs.files()
-        };
+        let settings = companion_files(&prefs, tablet);
         let files = worker(scope, 32, move |cmd, e| {
             files::run_with_resume(settings, cmd, e, outgoing, session.resume, session.peer_id)
         });
@@ -1214,7 +1212,7 @@ fn serve_companion(
             }
             if let Some(clip) = &clipboard {
                 selector = selector.recv(&clip.events, |s| {
-                    s.map(Next::TabletClipboard).unwrap_or(Next::Failed)
+                    s.map(Next::Clipboard).unwrap_or(Next::Failed)
                 });
             }
             let selector = selector
@@ -1367,7 +1365,7 @@ fn serve_companion(
                             && grant.is_some()
                             && let Some(clip) = &clipboard
                         {
-                            clip.push(serde_json::json!({"t":"local.tablet.switch"}))?;
+                            clip.push(clip::Command::Switch)?;
                         }
                         if grant
                             .as_ref()
@@ -1434,7 +1432,39 @@ fn serve_companion(
                         state.edit(|v| v.tablet_preview = preview.view.clone());
                     }
                 }
-                Next::TabletClipboard(status) => state.edit(|v| v.clipboard = status),
+                Next::Clipboard(clip::Event::Status(status)) => {
+                    state.edit(|v| v.clipboard = status)
+                }
+                Next::Clipboard(clip::Event::Recent(policy)) => {
+                    let changed = {
+                        let v = state.view.lock().unwrap();
+                        v.recent.peer_accepts != policy.peer_accepts
+                            || v.recent.peer_images != policy.peer_images
+                    };
+                    if changed {
+                        state.edit(|v| {
+                            v.recent.peer_accepts = policy.peer_accepts;
+                            v.recent.peer_images = policy.peer_images;
+                        });
+                    }
+                }
+                Next::Clipboard(_) => {}
+                Next::Request(Request::Save(next, reset)) if tablet => {
+                    if let Some(clip) = &clipboard
+                        && prefs.clipboard() != next.clipboard()
+                    {
+                        clip.push(clip::Command::Settings(next.clipboard()))?;
+                    }
+                    let updated = companion_files(&next, true);
+                    if updated != companion_files(&prefs, true) {
+                        files.push(files::Command::Settings(updated))?;
+                    }
+                    if let Some(epoch) = reset {
+                        files.push(files::Command::Rearm(epoch))?;
+                    }
+                    prefs = *next;
+                    state.edit(|v| v.settings = std::sync::Arc::new(prefs.clone()));
+                }
                 Next::Wire(m) => {
                     let t = m["t"].as_str().unwrap_or_default();
                     if t.starts_with("files.") || t.starts_with("file.") {
@@ -1475,8 +1505,9 @@ fn serve_companion(
                         bridge.push(m)?;
                     } else if (t == "clip" || t.starts_with("clip."))
                         && let Some(clip) = &clipboard
+                        && let Some(command) = tablet_clip::command(m)
                     {
-                        clip.push(m)?;
+                        clip.push(command)?;
                     }
                 }
                 Next::Files(files::Event::Completed {
@@ -1490,7 +1521,7 @@ fn serve_companion(
                 }),
                 Next::Files(e) => file_event(state, &mut meters, e, false),
                 Next::Request(Request::Act(Action::Send(paths), _))
-                    if !paths.is_empty() && paths.len() <= 10000 =>
+                    if prefs.send_files && !paths.is_empty() && paths.len() <= 10000 =>
                 {
                     files.push(files::Command::Send(paths))?
                 }

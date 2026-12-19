@@ -15,6 +15,30 @@ pub const RETURN_KEYS: [[&str; 3]; 4] = [
     ["MetaRight", "MetaLeft", "Meta"],
 ];
 
+/// Local restrictions on the independent tablet slot. A true flag only
+/// follows the desktop setting, it cannot grant a disabled direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TabletSharing {
+    pub send_clip: bool,
+    pub receive_clip: bool,
+    pub pictures: bool,
+    pub send_files: bool,
+    pub receive_files: bool,
+}
+
+impl Default for TabletSharing {
+    fn default() -> Self {
+        Self {
+            send_clip: true,
+            receive_clip: true,
+            pictures: true,
+            send_files: true,
+            receive_files: true,
+        }
+    }
+}
+
 /// Preferences apply only to an authenticated peer. Stored choices override
 /// the defaults, including explicit `false` values from older profiles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +56,7 @@ pub struct Preferences {
     pub auto_reconnect: bool,
     pub direct_only: bool,
     pub multi_device: bool,
+    pub tablet_sharing: TabletSharing,
     pub device: crate::device::Settings,
     pub folders: crate::folders::Settings,
     pub recent: crate::recent::Settings,
@@ -107,6 +132,7 @@ impl Default for Preferences {
             auto_reconnect: true,
             direct_only: false,
             multi_device: true,
+            tablet_sharing: Default::default(),
             device: Default::default(),
             folders: Default::default(),
             recent: Default::default(),

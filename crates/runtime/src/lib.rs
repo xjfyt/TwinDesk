@@ -26,7 +26,7 @@ use flume::{Receiver, Sender};
 pub use history::{History, Progress, Transfer, size as transfer_size};
 #[cfg(windows)]
 pub use machine::run_machine;
-pub use settings::{Preferences, RETURN_KEYS};
+pub use settings::{Preferences, RETURN_KEYS, TabletSharing};
 #[cfg(any(target_os = "macos", windows))]
 pub use twindesk_clipboard::publish_files;
 pub use twindesk_clipboard::recent;

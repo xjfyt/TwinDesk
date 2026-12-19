@@ -76,6 +76,28 @@ fn available(v: &View, id: &str, addr: SocketAddrV4) -> bool {
         })
 }
 
+fn tablet_preferences(base: &Preferences) -> Preferences {
+    let mut prefs = base.clone();
+    prefs.revoke_shares();
+    prefs.device = Default::default();
+    prefs.file_clipboard = false;
+    prefs.file_shortcuts = false;
+    prefs.driven = false;
+    prefs.edge_drag = false;
+    prefs.touch_id = false;
+    prefs.save_history = false;
+    prefs.recent.save = false;
+    prefs.auto_reconnect = false;
+    prefs.direct_only = false;
+    let limits = base.tablet_sharing;
+    prefs.send_clip &= limits.send_clip;
+    prefs.receive_clip &= limits.receive_clip;
+    prefs.pictures &= limits.pictures;
+    prefs.send_files &= limits.send_files;
+    prefs.receive_files &= limits.receive_files;
+    prefs
+}
+
 pub(super) struct Invitation {
     pub(super) usb: Option<(tablet_usb::Device, [u8; 32])>,
     id: String,
@@ -165,9 +187,9 @@ impl Invitation {
         }
     }
 
-    fn valid(&self, connected: bool) -> bool {
+    fn current_settings(&self, connected: bool) -> Option<Arc<Preferences>> {
         let v = self.primary.lock().unwrap();
-        v.tablet_active
+        (v.tablet_active
             && v.session == self.session
             && v.peer.is_some()
             && !v.via_service
@@ -182,14 +204,15 @@ impl Invitation {
                     && v.settings.mouse == self.prefs.mouse
                     && v.settings.keyboard == self.prefs.keyboard
                     && v.settings.drive == self.prefs.drive
-                    && v.settings.driven == self.prefs.driven))
+                    && v.settings.driven == self.prefs.driven)))
+            .then(|| v.settings.clone())
     }
 
     fn send(&self, endpoint: &discovery::Endpoint) -> bool {
         let (report, sent) = flume::bounded(1);
         let request =
             discovery::Request::InvitePhone(self.id.clone(), self.addr, endpoint.clone(), report);
-        self.valid(false)
+        self.current_settings(false).is_some()
             && self
                 .discovery
                 .upgrade()
@@ -197,7 +220,7 @@ impl Invitation {
             && sent.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
     }
 
-    pub(super) fn run(self, commands: Receiver<Command>, state: &State) -> Result<()> {
+    pub(super) fn run(mut self, commands: Receiver<Command>, state: &State) -> Result<()> {
         let result = self.run_at(commands, state, profile()?);
         // Closing during confirmation can race the final Paired event.
         // Keep the slot reserved until the committed identity is visible.
@@ -207,7 +230,7 @@ impl Invitation {
         result
     }
 
-    fn run_at(&self, commands: Receiver<Command>, state: &State, dir: PathBuf) -> Result<()> {
+    fn run_at(&mut self, commands: Receiver<Command>, state: &State, dir: PathBuf) -> Result<()> {
         let (dir, _lock) = settings::lock_profile(dir)?;
         let paired = link::phone_pair(&dir, false)?;
         if let Some((_, binding)) = &self.usb {
@@ -228,18 +251,7 @@ impl Invitation {
             id: self.id.clone(),
             ip: *self.addr.ip(),
         };
-        let mut prefs = (*self.prefs).clone();
-        prefs.revoke_shares();
-        prefs.device = Default::default();
-        prefs.file_clipboard = false;
-        prefs.file_shortcuts = false;
-        prefs.driven = false;
-        prefs.edge_drag = false;
-        prefs.touch_id = false;
-        prefs.save_history = false;
-        prefs.recent.save = false;
-        prefs.auto_reconnect = false;
-        prefs.direct_only = false;
+        let mut prefs = tablet_preferences(&self.prefs);
         state.edit(|v| {
             v.settings = Arc::new(prefs.clone());
             v.name = self.name.clone();
@@ -268,8 +280,23 @@ impl Invitation {
             }
             while !commands.is_disconnected() {
                 let now = Instant::now();
-                if !self.valid(active.is_some()) {
+                let Some(current) = self.current_settings(active.is_some()) else {
                     return Ok("主连接或共享权限已改变，请重新邀请平板".into());
+                };
+                if !Arc::ptr_eq(&current, &self.prefs) {
+                    if current.tablet_sharing != self.prefs.tablet_sharing {
+                        let next = tablet_preferences(&current);
+                        if let Some(worker) = &active {
+                            let reset = (next.files() != prefs.files()).then(|| resume.clear());
+                            worker.send(active::Request::Save(Box::new(next.clone()), reset))?;
+                        } else {
+                            state.edit(|v| v.settings = Arc::new(next.clone()));
+                        }
+                        prefs = next;
+                    }
+                    // Subsequent packets should compare a pointer, not rebuild
+                    // the file and clipboard settings after every layout edit.
+                    self.prefs = current;
                 }
                 if active.is_none() && now >= deadline {
                     return Ok(if self.usb.is_some() {
@@ -296,7 +323,7 @@ impl Invitation {
                     .recv(&rx, |r| r.map(Next::Link).unwrap_or(Next::Stop))
                     .wait_timeout(Duration::from_millis(150));
                 let Ok(next) = next else { continue };
-                if commands.is_disconnected() || !self.valid(active.is_some()) {
+                if commands.is_disconnected() || self.current_settings(active.is_some()).is_none() {
                     break;
                 }
                 match next {
@@ -529,6 +556,45 @@ mod tests {
     }
 
     #[test]
+    fn tablet_limits_survive_reload_and_never_expand_desktop_permissions() {
+        let mut main: Preferences = serde_json::from_str("{}").unwrap();
+        main.send_clip = true;
+        main.receive_clip = false;
+        main.send_files = true;
+        main.receive_files = true;
+        main.pictures = true;
+        let old = tablet_preferences(&main);
+        assert!(
+            old.send_clip
+                && old.send_files
+                && old.pictures
+                && old.receive_files
+                && !old.receive_clip
+        );
+        main.tablet_sharing.send_clip = false;
+        main.tablet_sharing.pictures = false;
+        main.tablet_sharing.receive_files = false;
+        let saved: Preferences =
+            serde_json::from_str(&serde_json::to_string(&main).unwrap()).unwrap();
+        let limited = tablet_preferences(&saved);
+        assert!(
+            !limited.send_clip
+                && !limited.receive_clip
+                && !limited.pictures
+                && !limited.receive_files
+        );
+        assert!(
+            limited.send_files
+                && !limited.file_clipboard
+                && !limited.file_shortcuts
+                && !limited.driven
+        );
+        assert!(main.send_clip && main.receive_files && main.pictures);
+        main.send_files = false;
+        assert!(!tablet_preferences(&main).send_files);
+    }
+
+    #[test]
     fn a_new_session_or_changed_sharing_releases_the_reserved_listener() {
         let dir = tempfile::tempdir().unwrap();
         let (mut v, id, addr) = desktop();
@@ -536,7 +602,7 @@ mod tests {
         let primary = Arc::new(Mutex::new(v.clone()));
         let (discover, requests) = flume::bounded(1);
         let (changed, updates) = flume::bounded(1);
-        let invite = Invitation {
+        let mut invite = Invitation {
             usb: None,
             id: id.clone(),
             addr,
@@ -547,6 +613,17 @@ mod tests {
             changed: changed.downgrade(),
             discovery: discover.downgrade(),
         };
+        Arc::make_mut(&mut primary.lock().unwrap().settings)
+            .tablet_sharing
+            .send_clip = false;
+        assert!(
+            !invite
+                .current_settings(true)
+                .unwrap()
+                .tablet_sharing
+                .send_clip
+        );
+        *primary.lock().unwrap() = v.clone();
         for revoke in [
             (|v: &mut View| v.session += 1) as fn(&mut View),
             |v| v.presentation_until = Some(Instant::now()),
@@ -555,7 +632,7 @@ mod tests {
             |v| Arc::make_mut(&mut v.settings).keyboard ^= true,
         ] {
             revoke(&mut primary.lock().unwrap());
-            assert!(!invite.valid(true));
+            assert!(invite.current_settings(true).is_none());
             *primary.lock().unwrap() = v.clone();
         }
         let state = State {

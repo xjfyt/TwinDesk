@@ -397,6 +397,12 @@ impl Session {
     }
 
     fn configure(&mut self, settings: Settings) {
+        // A live direction change must not import desktop history or files.
+        let settings = if self.tablet {
+            crate::tablet_settings(settings)
+        } else {
+            settings
+        };
         let old = &self.settings;
         self.policy_due |= old.enabled != settings.enabled
             || old.receive != settings.receive
@@ -1560,7 +1566,7 @@ mod tests {
         settings.recent.receive_queue = true;
         settings.recent.save = true;
         settings.recent.max_kb = 64;
-        session.settings = crate::tablet_settings(settings);
+        session.configure(settings);
         assert!(!session.settings.recent.recording() && !session.settings.recent.save);
         assert!(!session.settings.recent.receive_queue && !session.settings.receive_files);
         assert_eq!(session.settings.recent.max_kb, 64);
