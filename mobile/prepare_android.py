@@ -36,7 +36,10 @@ def apply_patches(src):
         (kotlin / "Input.kt", "tabletPolicy"),
         (kotlin / "Core.kt", "switchBusy()"),
         (kotlin / "MainActivity.kt", "TabletSetup(core, host, v)"),
+        (kotlin / "Setup.kt", '"tabletInput" -> core.input.openSettings()'),
         (kotlin / "PhysicalRemote.kt", "requestPointerCapture()"),
+        (kotlin / "TabletEdge.kt", "TYPE_ACCESSIBILITY_OVERLAY"),
+        (kotlin / "Remote.kt", "tabletEdge?.consume()"),
         (kotlin / "Remote.kt", "PhysicalRemote("),
         (main / "assets/web/remote.js", "physicalMouse"),
     ):

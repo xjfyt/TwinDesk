@@ -783,6 +783,25 @@ async fn usb_tablet_requires_the_previously_paired_android() {
             let reply = reply.unwrap();
             assert_eq!(reply["t"], "welcome");
             assert!(reply["fx"].is_string());
+            loop {
+                match host.events.recv_timeout(WAIT).unwrap() {
+                    Event::Connected {
+                        id: paired,
+                        lan,
+                        usb,
+                        ..
+                    } => {
+                        assert_eq!(paired, id);
+                        assert!(
+                            !lan && !usb,
+                            "ADB reverse is loopback TCP, not LAN or serial"
+                        );
+                        break;
+                    }
+                    Event::Disconnected(reason) => panic!("{reason}"),
+                    _ => {}
+                }
+            }
         } else {
             assert_eq!(reply.unwrap_err().to_string(), "对方拒绝了配对");
         }

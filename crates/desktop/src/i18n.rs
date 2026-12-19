@@ -197,8 +197,15 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "在平板上打开 TwinDesk，首次配对请核对「· Tablet」邀请和配对码。若已连接另一台电脑，请先释放键鼠，等文件传完，再到平板「连接」页选择本机。" => {
             "Open TwinDesk on the tablet. Check the “· Tablet” invitation and codes when pairing. If another computer is connected, release input, finish transfers, then select this computer on the tablet’s Connection page."
         }
-        "平板触边未开启 · 重连后需重新启用" => {
-            "Tablet edge off · Enable again after reconnecting"
+        "本次连接尚未启用平板触边" => "Tablet edge off for this session",
+        "记住触边" => "Remember edge",
+        "取消记住" => "Stop remembering",
+        "记住这台平板的触边选择" => "Remember edge switching for this tablet",
+        "重连后自动恢复触边。不会授权平板反控本机。" => {
+            "Restores edge switching on reconnect. Remote control still requires approval."
+        }
+        "下次连接同一主设备和平板时自动启用，不记住互切或反控。" => {
+            "Enable for this computer and tablet on reconnect. Shortcuts and remote control stay off."
         }
         "触边已开启 · 从本机左侧进入平板" => "Edge on · Move left to the tablet",
         "触边已开启 · 从本机右侧进入平板" => "Edge on · Move right to the tablet",
@@ -234,6 +241,12 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
             "No authorized USB tablet found. Unlock it and approve USB debugging, then try again."
         }
         "通过 USB 连接" => "Connect via USB",
+        "平板设备或连接路径已改变，请重新连接" => {
+            "The tablet or connection route changed. Please reconnect."
+        }
+        "无法确认 USB 转发，请检查数据线并重新查找 USB 平板" => {
+            "USB forwarding could not be verified. Check the cable and scan for USB tablets again."
+        }
         "CDC 原生" => "Native CDC",
         "等待已配对平板通过 USB 连接" => "Waiting for the paired tablet over USB",
         "USB 连接超时，请打开已配对平板上的 TwinDesk" => {

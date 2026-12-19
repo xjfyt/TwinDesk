@@ -116,6 +116,23 @@ pub struct View {
 }
 
 impl View {
+    pub fn tablet_edge_binding(&self) -> Option<[[u8; 32]; 2]> {
+        Some([
+            self.paired.as_ref()?.binding,
+            self.tablet_paired.as_ref()?.binding,
+        ])
+    }
+
+    fn may_remember_tablet_edge(&self, key: [[u8; 32]; 2]) -> bool {
+        self.tablet_active
+            && self.edge_enabled
+            && self.mode == Mode::Home
+            && !self.alternate_input
+            && self.peer.is_some()
+            && !self.via_service
+            && self.tablet_edge_binding() == Some(key)
+    }
+
     fn reset_session(&mut self) {
         self.presentation_until = None;
         self.stats = Default::default();
@@ -1008,6 +1025,24 @@ fn supervise(
                         state.edit(|v| {
                             v.save_revision += 1;
                             v.warning = "设备已切换，请重新更改设置".into();
+                        });
+                        continue;
+                    }
+                    if next.side != prefs.side
+                        || next.companion_side != prefs.companion_side
+                        || !next.mouse
+                        || !next.drive
+                        || !next.multi_device
+                    {
+                        next.tablet_edge = None;
+                    }
+                    if next.tablet_edge != prefs.tablet_edge
+                        && let Some(key) = next.tablet_edge
+                        && !state.view.lock().unwrap().may_remember_tablet_edge(key)
+                    {
+                        state.edit(|v| {
+                            v.save_revision += 1;
+                            v.warning = "平板或触边授权已改变，请重新启用触边".into();
                         });
                         continue;
                     }

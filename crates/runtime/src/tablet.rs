@@ -7,6 +7,17 @@ use std::time::{Duration, Instant};
 const RESEND: Duration = Duration::from_secs(3);
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+// The session authenticates the invited ID and exact source IP. ADB reverse
+// terminates on loopback, which deliberately does not count as a LAN address.
+fn valid_path(ip: std::net::Ipv4Addr, tunnel: bool, lan: bool, serial: bool) -> bool {
+    !serial
+        && if tunnel {
+            ip == std::net::Ipv4Addr::LOCALHOST && !lan
+        } else {
+            !ip.is_loopback() && lan
+        }
+}
+
 fn profile() -> Result<PathBuf> {
     Ok(settings::profile_dir()?.join("tablet-peer"))
 }
@@ -243,7 +254,8 @@ impl Invitation {
                 link::run_tablet
             };
             scope.spawn(move || runner(config, requests, events, target));
-            let mut _tunnel = None;
+            let mut tunnel: Option<tablet_usb::Tunnel> = None;
+            let mut check_usb_at = None;
             let mut active: Option<Active> = None;
             let mut endpoint = None;
             let mut resend = None;
@@ -266,6 +278,14 @@ impl Invitation {
                         "平板邀请已超时"
                     }
                     .into());
+                }
+                // ADB can lose the reverse mapping after a successful broadcast.
+                // Probe once during a slow handshake, never on the input path.
+                if check_usb_at.is_some_and(|at| now >= at)
+                    && let Some(tunnel) = &tunnel
+                {
+                    check_usb_at = None;
+                    tunnel.check()?;
                 }
                 if resend.is_some_and(|at| now >= at) {
                     resend = None;
@@ -333,7 +353,8 @@ impl Invitation {
                                     v.port = port;
                                     v.connection = "等待已配对平板通过 USB 连接".into();
                                 });
-                                _tunnel = Some(device.connect(&id, port)?);
+                                tunnel = Some(device.connect(&id, port)?);
+                                check_usb_at = Some(Instant::now() + RESEND);
                                 continue;
                             }
                             let listener = discovery::Endpoint {
@@ -364,6 +385,7 @@ impl Invitation {
                         link::Event::Code { name, code } => {
                             deadline = Instant::now() + TIMEOUT;
                             endpoint = None;
+                            check_usb_at = None;
                             resend = None;
                             state.edit(|v| {
                                 v.code = Some((name, code));
@@ -377,12 +399,19 @@ impl Invitation {
                             name,
                             id,
                             lan,
+                            usb: serial,
                             input_outgoing,
                             outgoing,
                             incoming,
                             ..
                         } => {
-                            ensure!(active.is_none() && id == self.id && lan);
+                            ensure!(
+                                active.is_none()
+                                    && id == self.id
+                                    && tunnel.is_some() == self.usb.is_some()
+                                    && valid_path(*self.addr.ip(), tunnel.is_some(), lan, serial),
+                                "平板设备或连接路径已改变，请重新连接"
+                            );
                             endpoint = None;
                             resend = None;
                             let local_id = state.view.lock().unwrap().identity.clone();
@@ -434,6 +463,19 @@ impl Invitation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adb_requires_a_live_local_tunnel_not_a_lan_or_serial_session() {
+        let local = std::net::Ipv4Addr::LOCALHOST;
+        let net = std::net::Ipv4Addr::new(192, 168, 1, 2);
+        assert!(valid_path(local, true, false, false));
+        assert!(valid_path(net, false, true, false));
+        assert!(!valid_path(local, false, false, false));
+        assert!(!valid_path(local, true, true, false));
+        assert!(!valid_path(net, true, false, false));
+        assert!(!valid_path(local, true, false, true));
+        assert!(!valid_path(net, false, false, false));
+    }
 
     fn desktop() -> (View, String, SocketAddrV4) {
         let id = "ac".repeat(16);

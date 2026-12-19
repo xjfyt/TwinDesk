@@ -1,0 +1,322 @@
+diff --git a/android/app/src/main/assets/i18n/zh-CN.json b/android/app/src/main/assets/i18n/zh-CN.json
+index ba684fcd..d724f076 100644
+--- a/android/app/src/main/assets/i18n/zh-CN.json
++++ b/android/app/src/main/assets/i18n/zh-CN.json
+@@ -1,4 +1,7 @@
+ {
++  "Enter computer from other apps": "从其他应用触边控制电脑",
++  "Move the mouse to the blue edge and pause. On the computer, allow this tablet once. Esc returns to the tablet. One use per switch.": "外接鼠标或触控板移到蓝色边条稍作停留，在电脑点「允许本次控制」。按 Esc 释放键鼠。每次开启仅生效一次。",
++  "Open Remote → Touchpad and keyboard to continue.": "请打开「遥控 → 触控板和键盘」继续。",
+   "For computer control, open Accessibility → Downloaded apps → TwinDesk and enable the service. Return here, then allow Cursor and Keyboard for the paired computer.": "进入系统辅助功能（无障碍）→ 已下载的应用 → TwinDesk，开启服务。配对后，在概览中为这台电脑开启光标和键盘。",
+   "Only Accessibility is needed for mouse and keyboard control. Pairing and file transfers work without it. You can skip this step and set it up later in General.": "电脑控制平板只需无障碍服务，无需通知读取或无线调试。仅配对和传文件可跳过，稍后在「通用」中设置。",
+   "Control this tablet from {name}": "用 {name} 控制此平板",
+diff --git a/android/app/src/main/assets/web/remote.css b/android/app/src/main/assets/web/remote.css
+index 1d31ffe9..a247f96a 100644
+--- a/android/app/src/main/assets/web/remote.css
++++ b/android/app/src/main/assets/web/remote.css
+@@ -30,6 +30,9 @@ body:not(.pad):not(.air) .kbd-only, body:not(.pad) .pad-only, body:not(.gamepad)
+ #keys { flex: none; display: flex; gap: 6px; overflow-x: auto; touch-action: pan-x; scrollbar-width: none; }
+ #keys::-webkit-scrollbar { display: none; }
+ #keys button { flex: none; min-width: 46px; height: 40px; padding: 0 10px; font-size: 14px; }
++body.pad #note:not([hidden]) { position: static; margin: calc(54px + var(--st)) 12px 0; background: #362b1a; }
++body.pad:has(#note:not([hidden])) { display: flex; flex-direction: column; }
++body.pad #note:not([hidden]) ~ #pad-view { position: relative; top: auto; flex: 1; min-height: 0; overflow-y: auto; }
+ #pad { flex: 1; min-height: 120px; border-radius: 16px; background: var(--pad); border: 1px solid var(--line); display: grid; place-items: center; text-align: center; color: #55555a; font-size: 13px; line-height: 1.6; padding: 16px; }
+ #clicks { flex: none; display: flex; gap: 10px; height: 64px; }
+ #clicks button { flex: 1; font-size: 15px; }
+diff --git a/android/app/src/main/java/com/twindesk/android/Input.kt b/android/app/src/main/java/com/twindesk/android/Input.kt
+index f67558a6..06d4ffc9 100644
+--- a/android/app/src/main/java/com/twindesk/android/Input.kt
++++ b/android/app/src/main/java/com/twindesk/android/Input.kt
+@@ -25,6 +25,7 @@ import kotlin.math.abs
+ import kotlin.math.hypot
+
+ class InputService : AccessibilityService() {
++    internal val tabletEdge = TabletEdge(this)
+     companion object {
+         @Volatile var running: InputService? = null; private set
+         // The chat apps whose Send the computer's Enter presses (shared/phonechat.js), and their buttons' ids.
+@@ -49,12 +50,14 @@ class InputService : AccessibilityService() {
+     }
+
+     override fun onDestroy() {
++        tabletEdge.clear()
+         if (running === this) running = null
+         Core.get(this).input.changed()
+         super.onDestroy()
+     }
+
+     override fun onUnbind(intent: Intent?): Boolean {
++        tabletEdge.clear()
+         if (running === this) running = null
+         Core.get(this).input.changed()
+         return super.onUnbind(intent)
+@@ -360,6 +363,7 @@ class Input(core: Core) : Feature(core) {
+     override fun onClosed() {
+         told = null
+         InputService.running?.cancelTouch()
++        InputService.running?.tabletEdge?.clear()
+         InputService.running?.softKeyboard(false)
+     }
+
+diff --git a/android/app/src/main/java/com/twindesk/android/MainActivity.kt b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+index b4b9b5ef..f927c5ca 100644
+--- a/android/app/src/main/java/com/twindesk/android/MainActivity.kt
++++ b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+@@ -640,6 +640,15 @@ private fun TabletSetup(core: Core, host: Host, v: Int) {
+                 if (core.host?.id == host.id && core.sync.tabletHost == host.id) core.sync.setValue("keyboard", on)
+             }
+         }
++        val strip = InputService.running?.tabletEdge
++        if (pair && strip != null) {
++            SwitchRow(tr("Enter computer from other apps"),
++                tr("Move the mouse to the blue edge and pause. On the computer, allow this tablet once. Esc returns to the tablet. One use per switch."),
++                strip.armed) { on ->
++                if (!on) strip.clear()
++                else if (core.host?.id == host.id && core.sync.tabletHost == host.id) strip.arm()
++            }
++        }
+         if (!TwinService.running) MacRow(tr("Keep the computer connected"), tr("The connection service is stopped.")) {
+             Secondary(tr("Restart service")) { TwinService.start(ctx) }
+         }
+diff --git a/android/app/src/main/java/com/twindesk/android/PhysicalRemote.kt b/android/app/src/main/java/com/twindesk/android/PhysicalRemote.kt
+index 8dcfe0ef..b35b7545 100644
+--- a/android/app/src/main/java/com/twindesk/android/PhysicalRemote.kt
++++ b/android/app/src/main/java/com/twindesk/android/PhysicalRemote.kt
+@@ -8,13 +8,29 @@ import org.json.JSONObject
+
+ // Only the foreground touchpad can ask Android for pointer capture. Never bind
+ // a previous grant to a replacement connection, even if its peer is the same.
+-internal class PhysicalRemote(private val core: Core, private val host: WebHost) {
++internal class PhysicalRemote(private val core: Core, private val host: WebHost,
++    private var pendingEdge: Link.TrustedRoute?) {
++    private val edgeUntil = android.os.SystemClock.elapsedRealtime() + 30_000
++
++    fun tryEdge() {
++        val selected = pendingEdge ?: return
++        if (!core.link.accepts(selected) || core.sync.tabletHost != selected.id ||
++            android.os.SystemClock.elapsedRealtime() >= edgeUntil) {
++            pendingEdge = null
++        } else if (valid()) {
++            pendingEdge = null
++            capture()
++        }
++    }
+     private val view get() = host.view
+     private var route: Link.TrustedRoute? = null
+     private var keyboard = false
+     private var edge: String? = null
+     private var requested = false
+     private var captured = false
++    private var padContact = -1
++    private var padX = 0f
++    private var padY = 0f
+     private var buttons = 0
+     private var dx = 0.0
+     private var dy = 0.0
+@@ -47,6 +63,7 @@ internal class PhysicalRemote(private val core: Core, private val host: WebHost)
+         route = source
+         keyboard = m.opt("keyboard") == true
+         show()
++        tryEdge()
+     }
+
+     fun start(atEdge: Boolean) {
+@@ -97,10 +114,12 @@ internal class PhysicalRemote(private val core: Core, private val host: WebHost)
+     }
+
+     fun lostFocus() {
++        pendingEdge = null
+         if (requested || edge != null) stop()
+     }
+
+     fun stop(notify: Boolean = true) {
++        if (notify) pendingEdge = null
+         val target = route
+         route = null
+         val wasActive = requested
+@@ -114,6 +133,7 @@ internal class PhysicalRemote(private val core: Core, private val host: WebHost)
+         dx = 0.0
+         dy = 0.0
+         buttons = 0
++        padContact = -1
+         if (wasActive || view.hasPointerCapture()) view.releasePointerCapture()
+         if (notify && target != null && core.link.sendFor(target, msg(Proto.T.REMOTE_RELEASE))) {
+             // The activity is still open. A fresh desktop grant is required.
+@@ -139,6 +159,16 @@ internal class PhysicalRemote(private val core: Core, private val host: WebHost)
+
+     private fun pointer(e: MotionEvent) {
+         if (e.actionMasked == MotionEvent.ACTION_CANCEL) return stop()
++        // Some captured touchpads deliver absolute contact coordinates.
++        // Keep the baseline local and discard it whenever the finger changes.
++        val pad = e.isFromSource(InputDevice.SOURCE_TOUCHPAD)
++        val single = pad && e.pointerCount == 1 && (e.actionMasked == MotionEvent.ACTION_DOWN ||
++            e.actionMasked == MotionEvent.ACTION_MOVE)
++        val same = single && padContact == e.getPointerId(0)
++        val stepX = if (same) e.x - padX else 0f
++        val stepY = if (same) e.y - padY else 0f
++        padContact = if (single) e.getPointerId(0) else -1
++        if (single) { padX = e.x; padY = e.y }
+         if (e.actionMasked == MotionEvent.ACTION_MOVE) {
+             // Captured mice report relative X/Y. For other sources use
+             // only explicit relative axes, never absolute screen positions.
+@@ -151,6 +181,10 @@ internal class PhysicalRemote(private val core: Core, private val host: WebHost)
+                 x += e.getHistoricalAxisValue(ax, i)
+                 y += e.getHistoricalAxisValue(ay, i)
+             }
++            if (same && !relative && x == 0.0 && y == 0.0) {
++                x = stepX.toDouble()
++                y = stepY.toDouble()
++            }
+             dx = (dx + x * speed).coerceIn(-4000.0, 4000.0)
+             dy = (dy + y * speed).coerceIn(-4000.0, 4000.0)
+             if (!queued) {
+@@ -176,7 +210,7 @@ internal class PhysicalRemote(private val core: Core, private val host: WebHost)
+     }
+
+     fun key(e: KeyEvent): Boolean {
+-        if (!requested && edge == null) return false
++        if (!requested && edge == null && pendingEdge == null) return false
+         if (e.keyCode == KeyEvent.KEYCODE_ESCAPE || e.keyCode == KeyEvent.KEYCODE_BACK) {
+             if (e.action == KeyEvent.ACTION_DOWN) stop()
+             return true
+diff --git a/android/app/src/main/java/com/twindesk/android/Remote.kt b/android/app/src/main/java/com/twindesk/android/Remote.kt
+index 81a1ea23..d45de06f 100644
+--- a/android/app/src/main/java/com/twindesk/android/Remote.kt
++++ b/android/app/src/main/java/com/twindesk/android/Remote.kt
+@@ -212,7 +212,11 @@ class RemoteActivity : ComponentActivity() {
+             }
+         }
+         host = h
+-        if (mode == "pad") physical = PhysicalRemote(Core.get(this), h)
++        if (mode == "pad") {
++            val edge = if (savedInstanceState == null && intent.getBooleanExtra("tabletEdge", false))
++                InputService.running?.tabletEdge?.consume() else null
++            physical = PhysicalRemote(Core.get(this), h, edge)
++        }
+         if (mode == "voice") {
+             val frame = android.widget.FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.rgb(11, 11, 13)) }
+             frame.addView(h.view, android.widget.FrameLayout.LayoutParams(-1, -1))
+@@ -234,7 +238,7 @@ class RemoteActivity : ComponentActivity() {
+
+     override fun onWindowFocusChanged(hasFocus: Boolean) {
+         super.onWindowFocusChanged(hasFocus)
+-        if (!hasFocus) physical?.lostFocus()
++        if (hasFocus) physical?.tryEdge() else physical?.lostFocus()
+     }
+
+     override fun onPause() {
+diff --git a/android/app/src/main/java/com/twindesk/android/TabletEdge.kt b/android/app/src/main/java/com/twindesk/android/TabletEdge.kt
+new file mode 100644
+index 00000000..d470cd55
+--- /dev/null
++++ b/android/app/src/main/java/com/twindesk/android/TabletEdge.kt
+@@ -0,0 +1,108 @@
++// TwinDesk — GPL-3.0, see LICENSE.
++package com.twindesk.android
++
++import android.app.KeyguardManager
++import android.content.Intent
++import android.graphics.PixelFormat
++import android.os.SystemClock
++import android.view.Gravity
++import android.view.InputDevice
++import android.view.MotionEvent
++import android.view.View
++import android.view.WindowManager
++import android.widget.Toast
++
++// A visible, non-focusable strip. It never captures keys, observes other
++// windows, or sends input. Only the foreground RemoteActivity may do that.
++internal class TabletEdge(private val service: InputService) {
++    private val core get() = Core.get(service)
++    private val wm get() = service.getSystemService(WindowManager::class.java)
++    private var strip: View? = null
++    private var session: Link.TrustedRoute? = null
++    private var expires = 0L
++    val armed get() = strip != null
++
++    fun clear() {
++        val old = strip
++        strip = null
++        session = null
++        expires = 0L
++        if (old != null) {
++            old.removeCallbacks(open)
++            runCatching { wm.removeViewImmediate(old) }
++            core.changed()
++        }
++    }
++
++    private fun ready(): Boolean = session?.let {
++        core.link.accepts(it) && core.sync.tabletHost == it.id &&
++            !core.pointer.visible && !core.remote.active &&
++            !service.getSystemService(KeyguardManager::class.java).isKeyguardLocked
++    } == true
++
++    fun consume(): Link.TrustedRoute? {
++        val target = session?.takeIf { expires > SystemClock.elapsedRealtime() && ready() }
++        clear()
++        return target
++    }
++
++    private val open = Runnable {
++        if (strip == null || !ready()) return@Runnable
++        val target = session
++        clear()
++        session = target
++        expires = SystemClock.elapsedRealtime() + 3000
++        runCatching {
++            service.startActivity(Intent(service, RemoteActivity::class.java)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                .putExtra("tabletEdge", true))
++        }.onFailure { failed() }
++    }
++
++    private fun failed() {
++        clear()
++        Toast.makeText(service, tr("Open Remote → Touchpad and keyboard to continue."), Toast.LENGTH_LONG).show()
++    }
++
++    fun arm() {
++        clear()
++        session = core.link.currentTrustedRoute()
++        if (!ready()) return failed()
++        val density = service.resources.displayMetrics.density
++        val narrow = (4 * density).toInt().coerceAtLeast(3)
++        val length = (160 * density).toInt()
++        val side = core.kvm.macSide
++        val vertical = side == "left" || side == "right"
++        val params = WindowManager.LayoutParams(
++            if (vertical) narrow else length, if (vertical) length else narrow,
++            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
++            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
++            PixelFormat.TRANSLUCENT
++        ).apply {
++            gravity = when (side) {
++                "left" -> Gravity.LEFT or Gravity.CENTER_VERTICAL
++                "right" -> Gravity.RIGHT or Gravity.CENTER_VERTICAL
++                "top" -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
++                else -> Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
++            }
++        }
++        val bar = View(service).apply {
++            setBackgroundColor(0xcc6684ff.toInt())
++            setOnHoverListener { v, e ->
++                if (v !== strip) return@setOnHoverListener false
++                if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT || e.buttonState != 0 ||
++                    !(e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
++                    v.removeCallbacks(open)
++                } else if (e.actionMasked == MotionEvent.ACTION_HOVER_ENTER && ready()) {
++                    v.postDelayed(open, 150)
++                }
++                true
++            }
++        }
++        runCatching {
++            wm.addView(bar, params)
++            strip = bar
++            core.changed()
++        }.onFailure { failed() }
++    }
++}

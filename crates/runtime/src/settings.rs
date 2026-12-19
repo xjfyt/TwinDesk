@@ -48,6 +48,9 @@ pub struct Preferences {
     pub driven: bool,
     pub side: Side,
     pub companion_side: Side,
+    /// Pair generations of the main computer and tablet, never device names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tablet_edge: Option<[[u8; 32]; 2]>,
     pub along: i32,
     pub resistance_px: u16,
     pub hotkey: String,
@@ -118,6 +121,7 @@ impl Default for Preferences {
             drive: true,
             driven: true,
             companion_side: Side::Right,
+            tablet_edge: None,
             side: if cfg!(windows) {
                 Side::Left
             } else {
@@ -288,6 +292,7 @@ impl Preferences {
     // Directory access and notification forwarding belong to the approved
     // peer. Never migrate these grants to another pairing via a stale form.
     pub(crate) fn revoke_shares(&mut self) {
+        self.tablet_edge = None;
         self.sharing_peer = None;
         self.device = crate::device::Settings {
             share_status: self.device.share_status,

@@ -16,6 +16,17 @@ fn tablet_hint(peer: &View) -> &'static str {
     }
 }
 
+fn saved_tablet_matches(primary: &View, peer: &View) -> bool {
+    let Some(key) = primary.settings.tablet_edge else {
+        return false;
+    };
+    primary.tablet_active
+        && peer.tablet
+        && peer.peer.is_some()
+        && primary.tablet_edge_binding() == Some(key)
+        && peer.paired.as_ref().is_some_and(|p| p.binding == key[1])
+}
+
 fn extra_title(peer: &View) -> &'static str {
     if peer.tablet_usb {
         "USB 平板协作"
@@ -291,12 +302,22 @@ impl Desktop {
             )
         };
         let off = !state.edge_enabled;
+        let key = state.tablet_edge_binding().filter(|key| {
+            tablet
+                && layout
+                    .extra
+                    .is_some_and(|(_, binding)| binding == Some(key[1]))
+        });
+        let remembered = key.is_some() && state.settings.tablet_edge == key;
         let edge_button = if off {
             select("alternate-edge", "启用触边", Selection::Edge, available)
         } else {
             // Revocation never depends on display topology, input mode or companion availability.
             button("alternate-revoke", "撤销触边和互切").on_click(cx.listener(
                 move |app, _, _, cx| {
+                    if remembered && app.state.settings.tablet_edge == key {
+                        app.save(|p| p.tablet_edge = None, cx);
+                    }
                     app.message = app
                         .runtime
                         .arm_input_edge(layout.session, None)
@@ -309,13 +330,50 @@ impl Desktop {
         };
         let label = match (tablet, off, state.settings.companion_side) {
             (false, _, _) => "本次连接允许从另一侧触边",
-            (true, true, _) => "平板触边未开启 · 重连后需重新启用",
+            (true, true, _) => "本次连接尚未启用平板触边",
             (_, _, Side::Left) => "触边已开启 · 从本机左侧进入平板",
             (_, _, Side::Right) => "触边已开启 · 从本机右侧进入平板",
             (_, _, Side::Top) => "触边已开启 · 从本机上方进入平板",
             (_, _, Side::Bottom) => "触边已开启 · 从本机下方进入平板",
         };
         body = body.child(permission(label, !off).child(edge_button));
+        if key.is_some() && (!off || remembered) {
+            let title = if remembered {
+                "取消记住"
+            } else {
+                "记住触边"
+            };
+            body = body.child(
+                line()
+                    .child(details(
+                        dark,
+                        "记住这台平板的触边选择",
+                        if remembered {
+                            "重连后自动恢复触边。不会授权平板反控本机。"
+                        } else {
+                            "下次连接同一主设备和平板时自动启用，不记住互切或反控。"
+                        },
+                    ))
+                    .child(
+                        button("remember-tablet-edge", title)
+                            .disabled(
+                                self.saving || state.alternate_input || state.mode != Mode::Home,
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if app.layout_current(layout, cx)
+                                    && app.state.tablet_edge_binding() == key
+                                {
+                                    app.save(
+                                        |prefs| {
+                                            prefs.tablet_edge = if remembered { None } else { key }
+                                        },
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            );
+        }
 
         if state.alternate_input || state.mode != Mode::Home {
             if state.peer_through {
@@ -458,6 +516,9 @@ impl Desktop {
 
     pub(super) fn watch_extra(&mut self, peer: Runtime, cx: &mut Context<Self>) {
         let updates = peer.updates.clone();
+        // Only a fresh, locally invited session can consume the saved choice.
+        // Never re-arm on an ordinary state update after a local revocation.
+        let mut restore = self.state.settings.tablet_edge.is_some();
         self.file_peer = Some(peer);
         cx.spawn(async move |this, cx| {
             while updates.recv_async().await.is_ok() {
@@ -467,6 +528,36 @@ impl Desktop {
                 let _ = updates.try_recv();
                 if this
                     .update(cx, |app, cx| {
+                        if restore
+                            && let Some(slot) = &app.file_peer
+                            && updates.same_channel(&slot.updates)
+                        {
+                            let peer = slot.snapshot();
+                            if peer.peer.is_some()
+                                && (!peer.tablet
+                                    || peer.tablet_ready
+                                    || peer.alternate_input
+                                    || app.state.edge_enabled)
+                            {
+                                restore = false;
+                                let primary = app.runtime.snapshot();
+                                if saved_tablet_matches(&primary, &peer)
+                                    && peer.tablet_ready
+                                    && !peer.alternate_input
+                                    && !primary.edge_enabled
+                                    && !primary.alternate_input
+                                    && primary.presentation_until.is_none()
+                                    && switch_blocker(&primary).is_none()
+                                    && edge_blocker(&primary).is_none()
+                                {
+                                    app.select_companion(
+                                        Layout::read(&primary, Some(&peer)),
+                                        Selection::Edge,
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
                         if app.state.alternate_input
                             || matches!(
                                 app.page,
@@ -931,6 +1022,40 @@ impl Desktop {
 #[cfg(test)]
 mod layout_tests {
     use super::{Layout, Side, View, edge_blocker, opposite, switch_blocker, through_blocker};
+
+    #[test]
+    fn remembered_tablet_edge_requires_both_current_pair_generations() {
+        let paired = |binding| twindesk_session::link::Paired {
+            binding: [binding; 32],
+            id: "device".into(),
+            name: "device".into(),
+            address: None,
+        };
+        let mut primary = View {
+            paired: Some(paired(1)),
+            tablet_paired: Some(paired(2)),
+            tablet_active: true,
+            ..Default::default()
+        };
+        let mut peer = View {
+            tablet: true,
+            paired: Some(paired(2)),
+            peer: Some("tablet".into()),
+            ..Default::default()
+        };
+        assert!(!super::saved_tablet_matches(&primary, &peer));
+        let key = primary.tablet_edge_binding();
+        std::sync::Arc::make_mut(&mut primary.settings).tablet_edge = key;
+        assert!(super::saved_tablet_matches(&primary, &peer));
+        peer.tablet = false;
+        assert!(!super::saved_tablet_matches(&primary, &peer));
+        peer.tablet = true;
+        peer.paired = Some(paired(3));
+        assert!(!super::saved_tablet_matches(&primary, &peer));
+        peer.paired = Some(paired(2));
+        primary.paired = Some(paired(4));
+        assert!(!super::saved_tablet_matches(&primary, &peer));
+    }
 
     #[test]
     fn tablet_guidance_distinguishes_service_sharing_and_keyboard() {

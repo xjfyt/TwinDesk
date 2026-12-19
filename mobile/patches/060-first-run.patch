@@ -1,0 +1,95 @@
+diff --git a/android/app/src/main/assets/i18n/zh-CN.json b/android/app/src/main/assets/i18n/zh-CN.json
+index 08da2f1b..ba684fcd 100644
+--- a/android/app/src/main/assets/i18n/zh-CN.json
++++ b/android/app/src/main/assets/i18n/zh-CN.json
+@@ -1,4 +1,6 @@
+ {
++  "For computer control, open Accessibility → Downloaded apps → TwinDesk and enable the service. Return here, then allow Cursor and Keyboard for the paired computer.": "进入系统辅助功能（无障碍）→ 已下载的应用 → TwinDesk，开启服务。配对后，在概览中为这台电脑开启光标和键盘。",
++  "Only Accessibility is needed for mouse and keyboard control. Pairing and file transfers work without it. You can skip this step and set it up later in General.": "电脑控制平板只需无障碍服务，无需通知读取或无线调试。仅配对和传文件可跳过，稍后在「通用」中设置。",
+   "Control this tablet from {name}": "用 {name} 控制此平板",
+   "Open Accessibility → Downloaded apps or services → TwinDesk. Turn on the service and return here. This lets TwinDesk tap and type on the tablet.": "打开系统无障碍设置 → 已下载的应用或服务 → TwinDesk，开启服务后返回。此权限允许 TwinDesk 模拟点击和输入。",
+   "Open Accessibility": "打开无障碍设置",
+diff --git a/android/app/src/main/java/com/twindesk/android/Core.kt b/android/app/src/main/java/com/twindesk/android/Core.kt
+index 60e3a5ca..3f21f8e5 100644
+--- a/android/app/src/main/java/com/twindesk/android/Core.kt
++++ b/android/app/src/main/java/com/twindesk/android/Core.kt
+@@ -509,7 +509,9 @@ class Core private constructor(val ctx: Context) : Link.Events {
+             connect(h)
+             return
+         }
+-        if (link.pair != null) return
++        // A failed manual attempt on the primary port must not swallow a
++        // subsequent tablet invitation. Accepting still requires a code check.
++        if (link.pair?.phase?.let { it != "failed" } == true) return
+         invite = f
+         Notify.invite(ctx, f.name)
+         changed()
+diff --git a/android/app/src/main/java/com/twindesk/android/MainActivity.kt b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+index 90cfd15d..b4b9b5ef 100644
+--- a/android/app/src/main/java/com/twindesk/android/MainActivity.kt
++++ b/android/app/src/main/java/com/twindesk/android/MainActivity.kt
+@@ -2302,7 +2302,7 @@ private fun ColumnScope.HeroBody(core: Core, v: Int, me: String, host: Host?, li
+         // Reached anyway (adb's TCP mode, on a direct Wi-Fi link): nothing to fix.
+         // Over Bluetooth: greyed out, it only works over Wi-Fi.
+         val adbBle = core.link.ble
+-        if (host != null && !core.adb.paired && (adbBle || core.adb.setupNeeded || !core.adb.wifiDebugging)) Row(
++        if (host != null && !core.input.tabletPolicy && !core.adb.paired && (adbBle || core.adb.setupNeeded || !core.adb.wifiDebugging)) Row(
+             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp).clip(RoundedCornerShape(8.dp)).background(if (Modern.on) pal.chip else if (adbBle) pal.line.copy(alpha = 0.35f) else pal.warn.copy(alpha = 0.12f)).padding(horizontal = 12.dp, vertical = 8.dp),
+             verticalAlignment = Alignment.CenterVertically,
+         ) {
+diff --git a/android/app/src/main/java/com/twindesk/android/Setup.kt b/android/app/src/main/java/com/twindesk/android/Setup.kt
+index e7456707..5077829b 100644
+--- a/android/app/src/main/java/com/twindesk/android/Setup.kt
++++ b/android/app/src/main/java/com/twindesk/android/Setup.kt
+@@ -48,13 +48,20 @@ object SetupCheck {
+         val pm = ctx.getSystemService(PowerManager::class.java)
+         val c = { a: Long, b: Long -> listOf(Color(a), Color(b)) }
+         val list = mutableListOf<Item>()
++        if (core.input.supported) list += Item(
++            "tabletInput", tr("Mouse and keyboard"),
++            tr("For computer control, open Accessibility → Downloaded apps → TwinDesk and enable the service. Return here, then allow Cursor and Keyboard for the paired computer."),
++            Ico.cursor, c(0xFFFFB340, 0xFFFF9500), true, core.input.on,
++        )
+         if (Build.VERSION.SDK_INT >= 33) list += Item(
+             "notify", tr("Notifications"), tr("Incoming files, clipboard and notifications from your computer"),
+-            Ico.bell, c(0xFFFF6961, 0xFFFF3B30), true,
++            Ico.bell, c(0xFFFF6961, 0xFFFF3B30), !core.input.supported,
+             ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED,
+         )
+-        if (core.notifs.supported) list += Item("listener", tr("Notification access"), tr("Show this device’s notifications on your computer"), Ico.bell, c(0xFFFFB340, 0xFFFF9500), true, core.notifs.hasAccess)
+-        list += Item("battery", tr("Run in the background"), tr("Lets your computer connect to this device at any time"), Ico.general, c(0xFFAEAEB2, 0xFF636366), true, pm.isIgnoringBatteryOptimizations(ctx.packageName))
++        list += Item("battery", tr("Run in the background"), tr("Lets your computer connect to this device at any time"), Ico.general, c(0xFFAEAEB2, 0xFF636366), !core.input.supported, pm.isIgnoringBatteryOptimizations(ctx.packageName))
++        // The full app draws the pointer through its Accessibility service.
++        // Other permissions remain available in General, when a feature needs them.
++        if (core.input.supported) return list
+         list += Item("overlay", tr("Show the pointer"), tr("Shows your computer’s pointer over other apps"), Ico.cursor, c(0xFFFFB340, 0xFFFF9500), true, core.pointer.allowed)
+         list += Item("adb", tr("Wireless debugging"), tr("Show this screen on your computer and control it with a mouse and keyboard. Pairing is required only once."), Ico.display, c(0xFF5AC8FA, 0xFF0A84FF), false, core.adb.wifiDebugging)
+         if (Build.VERSION.SDK_INT >= 30) list += Item("wallpaper", tr("Wallpaper on your computer"), tr("Optional. Android requires All files access to share the wallpaper."), Ico.files, c(0xFF64D2FF, 0xFF0A84FF), false, android.os.Environment.isExternalStorageManager())
+@@ -78,7 +85,7 @@ object SetupCheck {
+         val pkg = Uri.parse("package:${ctx.packageName}")
+         when (id) {
+             "notify" -> askNotify()
+-            "listener" -> ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
++            "tabletInput" -> core.input.openSettings()
+             "battery" -> @Suppress("BatteryLife") ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg))
+             "overlay" -> ctx.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkg))
+             "adb" -> core.adb.turnOn()
+@@ -101,7 +108,8 @@ fun SetupScreen(core: Core, ctx: Context, v: Int, done: () -> Unit) {
+             Logo(84)
+             Text(tr("Set up TwinDesk"), fontSize = 26.sp, fontWeight = FontWeight.Bold, color = pal.text, modifier = Modifier.padding(top = 12.dp))
+             Text(
+-                tr("Allow these permissions so this device and your computer work together. You can change them at any time in General."),
++                if (core.input.supported) tr("Only Accessibility is needed for mouse and keyboard control. Pairing and file transfers work without it. You can skip this step and set it up later in General.")
++                else tr("Allow these permissions so this device and your computer work together. You can change them at any time in General."),
+                 color = pal.muted, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp, bottom = 22.dp),
+             )
+             MacCard {
+@@ -118,7 +126,7 @@ fun SetupScreen(core: Core, ctx: Context, v: Int, done: () -> Unit) {
+                             else Button(
+                                 onClick = { SetupCheck.open(ctx, core, it.id) { askNotify.launch(Manifest.permission.POST_NOTIFICATIONS) } },
+                                 colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White), shape = RoundedCornerShape(8.dp),
+-                            ) { Text(if (it.id == "adb") tr("Turn on") else tr("Allow")) }
++                            ) { Text(when (it.id) { "tabletInput" -> tr("Open settings"); "adb" -> tr("Turn on"); else -> tr("Allow") }) }
+                         }
+                     }
+                 }

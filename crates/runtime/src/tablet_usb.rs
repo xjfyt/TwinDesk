@@ -160,24 +160,17 @@ impl Device {
         // format and a numeric port may enter this fixed broadcast command.
         ensure!(local_port != 0 && valid_id(host_id), "平板连接参数无效");
         ensure!(self.present(SCAN), "USB 设备已断开或已更换，请重新扫描");
-        let port = self
-            .run(
-                &[
-                    "reverse",
-                    "--no-rebind",
-                    "tcp:0",
-                    &format!("tcp:{local_port}"),
-                ],
-                SCAN,
-            )
-            .and_then(|output| output.trim().parse::<u16>().ok())
-            .filter(|port| *port != 0)
+        // Use the loopback listener's ephemeral port explicitly on both ends.
+        // Some ADB servers lose track of repeated tcp:0 mappings after cleanup.
+        // Never replace a port already owned by another Android service.
+        let endpoint = format!("tcp:{local_port}");
+        self.run(&["reverse", "--no-rebind", &endpoint, &endpoint], SCAN)
             .context(FORWARD_ERROR)?;
         let tunnel = Tunnel {
             device: self.clone(),
-            port,
             local_port,
         };
+        tunnel.check()?;
         // No pairing nonce, app launch, permission changes or extra services.
         let result = self.run(
             &[
@@ -195,7 +188,7 @@ impl Device {
                 host_id,
                 "--ei",
                 "port",
-                &port.to_string(),
+                &local_port.to_string(),
             ],
             Duration::from_secs(8),
         );
@@ -219,7 +212,6 @@ fn valid_id(id: &str) -> bool {
 
 pub(crate) struct Tunnel {
     device: Device,
-    port: u16,
     local_port: u16,
 }
 
@@ -232,18 +224,31 @@ fn has_mapping(list: &str, port: u16, local_port: u16) -> bool {
     })
 }
 
+impl Tunnel {
+    fn mapped(&self, timeout: Duration) -> bool {
+        self.device.present(timeout)
+            && self
+                .device
+                .run(&["reverse", "--list"], timeout)
+                .is_some_and(|list| has_mapping(&list, self.local_port, self.local_port))
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        ensure!(
+            self.mapped(Duration::from_secs(1)),
+            "无法确认 USB 转发，请检查数据线并重新查找 USB 平板"
+        );
+        Ok(())
+    }
+}
+
 impl Drop for Tunnel {
     fn drop(&mut self) {
         // A different tool might have rebound this port after setup. Never
         // remove another mapping or issue a device-wide reset on shutdown.
-        if self.device.present(CLEANUP)
-            && self
-                .device
-                .run(&["reverse", "--list"], CLEANUP)
-                .is_some_and(|list| has_mapping(&list, self.port, self.local_port))
-        {
+        if self.mapped(CLEANUP) {
             let _ = self.device.run(
-                &["reverse", "--remove", &format!("tcp:{}", self.port)],
+                &["reverse", "--remove", &format!("tcp:{}", self.local_port)],
                 CLEANUP,
             );
         }
@@ -317,13 +322,15 @@ printf '%s\n' "$*" >> calls
 case "$*" in
   "devices -l")
     if [ ! -e unplugged ]; then echo 'S1 device usb:2-1 model:Tablet transport_id:15'; fi ;;
-  "-t 15 reverse --no-rebind tcp:0 tcp:43001") echo 42001 ;;
-  "-t 15 shell am broadcast --user current -f 32 -n com.twindesk.android/.WiredReceiver --es host 12345678-1234-1234-1234-123456789abc --ei port 42001")
+  "-t 15 reverse --no-rebind tcp:43001 tcp:43001")
+    if [ -e busy ]; then exit 1; fi
+    echo 43001 ;;
+  "-t 15 shell am broadcast --user current -f 32 -n com.twindesk.android/.WiredReceiver --es host 12345678-1234-1234-1234-123456789abc --ei port 43001")
     if [ -e fail ]; then exit 1; fi
     echo 'Broadcast completed: result=0' ;;
   "-t 15 reverse --list")
-    if [ -e rebound ]; then echo 'UsbFfs tcp:42001 tcp:43002'; else echo 'UsbFfs tcp:42001 tcp:43001'; fi ;;
-  "-t 15 reverse --remove tcp:42001") exit 0 ;;
+    if [ -e rebound ]; then echo 'UsbFfs tcp:43001 tcp:43002'; else echo 'UsbFfs tcp:43001 tcp:43001'; fi ;;
+  "-t 15 reverse --remove tcp:43001") exit 0 ;;
   *) exit 1 ;;
 esac
 "#).unwrap();
@@ -333,21 +340,30 @@ esac
             fs::read_to_string(&log)
                 .unwrap()
                 .lines()
-                .filter(|s| *s == "-t 15 reverse --remove tcp:42001")
+                .filter(|s| *s == "-t 15 reverse --remove tcp:43001")
                 .count()
         };
         assert!(device.connect("x; exit", 43001).is_err());
         assert!(device.connect(HOST, 0).is_err());
         assert_eq!(fs::read_to_string(&log).unwrap(), "devices -l\n");
+        fs::write(dir.path().join("busy"), []).unwrap();
+        assert!(device.connect(HOST, 43001).is_err());
+        assert!(!fs::read_to_string(&log).unwrap().contains("am broadcast"));
+        assert_eq!(removals(), 0);
+        fs::remove_file(dir.path().join("busy")).unwrap();
         let tunnel = device.connect(HOST, 43001).unwrap();
+        tunnel.check().unwrap();
         assert_eq!(removals(), 0);
         drop(tunnel);
         assert_eq!(removals(), 1);
         fs::write(dir.path().join("fail"), []).unwrap();
         assert!(device.connect(HOST, 43001).is_err());
         assert_eq!(removals(), 2);
+        fs::remove_file(dir.path().join("fail")).unwrap();
+        let tunnel = device.connect(HOST, 43001).unwrap();
         fs::write(dir.path().join("rebound"), []).unwrap();
-        assert!(device.connect(HOST, 43001).is_err());
+        assert!(tunnel.check().is_err());
+        drop(tunnel);
         assert_eq!(removals(), 2);
         fs::write(dir.path().join("unplugged"), []).unwrap();
         assert!(device.connect(HOST, 43001).is_err());
