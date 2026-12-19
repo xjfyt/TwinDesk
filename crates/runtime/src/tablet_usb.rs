@@ -7,11 +7,13 @@ use std::{
     env,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SCAN: Duration = Duration::from_secs(5);
-const CLEANUP: Duration = Duration::from_millis(500);
+// Share a single budget between identity lookup, mapping check and removal.
+// A busy ADB server can spend more than 500 ms on just one of these calls.
+const CLEANUP: Duration = Duration::from_secs(2);
 const RECEIVER: &str = "com.twindesk.android/.WiredReceiver";
 const FORWARD_ERROR: &str = "无法创建 USB 转发，请检查数据线并更新 adb";
 
@@ -60,6 +62,9 @@ fn executable() -> Option<PathBuf> {
 }
 
 fn query(adb: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    if timeout.is_zero() {
+        return None;
+    }
     let mut cmd = Command::new(adb);
     // The reverse destination must be the loopback listener on this machine.
     // Never inherit a redirect to a remote server or an implicit device.
@@ -118,13 +123,18 @@ fn parse(adb: &Path, list: &str, single_usb: Option<&str>) -> Vec<Device> {
 }
 
 fn scan(adb: &Path, timeout: Duration) -> Option<Vec<Device>> {
+    let deadline = Instant::now() + timeout;
     let list = query(adb, &["devices", "-l"], timeout)?;
     let need_usb = list.lines().any(|line| {
         let mut fields = line.split_ascii_whitespace().skip(1);
         fields.next() == Some("device") && !fields.next().is_some_and(|s| s.starts_with("usb:"))
     });
     let single = if need_usb {
-        query(adb, &["-d", "get-serialno"], timeout)
+        query(
+            adb,
+            &["-d", "get-serialno"],
+            deadline.saturating_duration_since(Instant::now()),
+        )
     } else {
         None
     };
@@ -225,17 +235,21 @@ fn has_mapping(list: &str, port: u16, local_port: u16) -> bool {
 }
 
 impl Tunnel {
-    fn mapped(&self, timeout: Duration) -> bool {
-        self.device.present(timeout)
+    fn mapped(&self, deadline: Instant) -> bool {
+        self.device
+            .present(deadline.saturating_duration_since(Instant::now()))
             && self
                 .device
-                .run(&["reverse", "--list"], timeout)
+                .run(
+                    &["reverse", "--list"],
+                    deadline.saturating_duration_since(Instant::now()),
+                )
                 .is_some_and(|list| has_mapping(&list, self.local_port, self.local_port))
     }
 
     pub(super) fn check(&self) -> Result<()> {
         ensure!(
-            self.mapped(Duration::from_secs(1)),
+            self.mapped(Instant::now() + Duration::from_secs(2)),
             "无法确认 USB 转发，请检查数据线并重新查找 USB 平板"
         );
         Ok(())
@@ -246,10 +260,11 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         // A different tool might have rebound this port after setup. Never
         // remove another mapping or issue a device-wide reset on shutdown.
-        if self.mapped(CLEANUP) {
+        let deadline = Instant::now() + CLEANUP;
+        if self.mapped(deadline) {
             let _ = self.device.run(
                 &["reverse", "--remove", &format!("tcp:{}", self.local_port)],
-                CLEANUP,
+                deadline.saturating_duration_since(Instant::now()),
             );
         }
     }
@@ -353,6 +368,9 @@ esac
         fs::remove_file(dir.path().join("busy")).unwrap();
         let tunnel = device.connect(HOST, 43001).unwrap();
         tunnel.check().unwrap();
+        let before = fs::read(&log).unwrap();
+        assert!(!tunnel.mapped(Instant::now()));
+        assert_eq!(fs::read(&log).unwrap(), before);
         assert_eq!(removals(), 0);
         drop(tunnel);
         assert_eq!(removals(), 1);

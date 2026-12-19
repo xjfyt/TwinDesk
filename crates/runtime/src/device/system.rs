@@ -55,15 +55,17 @@ pub(crate) fn query(mut cmd: std::process::Command, timeout: Duration) -> Option
             })
             .ok()?;
         let bytes = rx.recv_deadline(deadline).ok()?;
-        while Instant::now() < deadline {
+        loop {
+            // The child may already have exited while this thread was waiting
+            // to run. Check that before declaring a timeout.
             if let Some(status) = child.try_wait().ok()? {
                 return status
                     .success()
                     .then(|| String::from_utf8_lossy(&bytes).into_owned());
             }
-            thread::sleep(Duration::from_millis(10));
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            thread::sleep(remaining.min(Duration::from_millis(10)));
         }
-        None
     })();
     if result.is_none() {
         let _ = child.kill();
