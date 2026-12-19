@@ -28,6 +28,7 @@ pub const TOO_LARGE: &str = "剪贴板内容过大，已跳过";
 static REQUIRE_FRESH_COPY: AtomicBool = AtomicBool::new(false);
 
 const POLL: Duration = Duration::from_millis(125);
+const IDLE_CHECK: Duration = Duration::from_secs(3);
 const ECHO_WINDOW: Duration = Duration::from_secs(3);
 
 // The OS private format is the first line of defence. Some clipboard
@@ -94,6 +95,7 @@ struct Local {
     stamp: Option<Stamp>,
     trigger: Option<Trigger>,
     instant_copy: bool,
+    read_after: Instant,
     retry_since: Option<Instant>,
     offered: bool,
 }
@@ -114,15 +116,34 @@ impl Local {
     }
 
     fn at(sequence: Option<u64>) -> Self {
+        let changed = Instant::now();
         Self {
             sequence,
-            changed: Instant::now(),
+            changed,
+            read_after: changed + POLL,
             stamp: None,
             trigger: None,
             instant_copy: false,
             retry_since: None,
             offered: false,
         }
+    }
+
+    // Unrelated commands and duplicate native notifications must not turn a
+    // transient failure into a tight loop of reads or image decodes.
+    fn retry_read(&mut self, error: &'static str, now: Instant) -> bool {
+        let first = self.retry_since.is_none();
+        let deadline = *self.retry_since.get_or_insert(now) + Duration::from_secs(1);
+        if now >= deadline {
+            return false;
+        }
+        let delay = if first && error == READ_FAILED {
+            Duration::from_millis(25)
+        } else {
+            POLL
+        };
+        self.read_after = (now + delay).min(deadline);
+        true
     }
 }
 
@@ -193,11 +214,30 @@ struct Session {
     incoming: Option<Incoming>,
     outgoing: Option<Pending>,
     files: Option<PendingFiles>,
+    pending_file_status: Option<&'static str>,
 }
 
 impl Session {
     fn status(&self, text: &'static str) {
         let _ = self.events.try_send(Event::Status(text.into()));
+    }
+
+    // A busy runtime must not leave a completed file copy looking in progress.
+    // Only the latest receipt is useful, and it contains no clipboard data.
+    fn file_status(&mut self, text: &'static str) {
+        self.pending_file_status = self
+            .events
+            .try_send(Event::FileStatus(text.into()))
+            .is_err()
+            .then_some(text);
+    }
+
+    fn flush_file_status(&mut self) {
+        if !self.events.is_full()
+            && let Some(text) = self.pending_file_status.take()
+        {
+            self.file_status(text);
+        }
     }
 
     fn cancel_output(&mut self) {
@@ -283,8 +323,8 @@ impl Session {
     }
 
     fn restrict(&mut self) {
-        if !self.receives() || !self.settings.receive_files {
-            self.files = None;
+        if (!self.receives() || !self.settings.receive_files) && self.files.take().is_some() {
+            self.file_status("已取消写入系统文件剪贴板");
         }
         if !self.receives() {
             self.request_due = false;
@@ -350,11 +390,14 @@ impl Session {
         self.restrict();
     }
 
+    fn watching(&self) -> bool {
+        self.settings.enabled && (self.settings.send || self.settings.receive)
+    }
+
     fn watch(&mut self) {
-        if !self.settings.enabled || !(self.settings.send || self.settings.receive) {
-            return;
+        if self.watching() {
+            self.observe(platform::sequence());
         }
-        self.observe(platform::sequence());
     }
 
     fn observe(&mut self, seq: Option<u64>) {
@@ -424,7 +467,7 @@ impl Session {
         let Some(expected) = self.local.sequence else {
             return Ok(());
         };
-        if self.local.changed.elapsed() < POLL {
+        if Instant::now() < self.local.read_after {
             return Ok(());
         }
         let Some(trigger) = self.local.trigger.take() else {
@@ -441,16 +484,15 @@ impl Session {
             expected,
             &self.settings.recent,
         );
-        if matches!(read, Err(error) if error == READ_FAILED || error == picture::INVALID) {
+        if let Err(error @ (READ_FAILED | picture::INVALID)) = read
+            && self.local.retry_read(error, Instant::now())
+        {
             // A switch can occur hours after the copy. Measure contention
             // from the first failed read, not from the copy itself. A format
             // that is declared but not rendered yet (for example a bitmap
             // being produced by an IM client) gets the same short retry.
-            let since = self.local.retry_since.get_or_insert_with(Instant::now);
-            if since.elapsed() < Duration::from_secs(1) {
-                self.local.trigger = Some(trigger);
-                return Ok(());
-            }
+            self.local.trigger = Some(trigger);
+            return Ok(());
         }
         self.local.retry_since = None;
         let Some((item, sequence)) = read? else {
@@ -483,7 +525,16 @@ impl Session {
             Item::Image(mut image) => {
                 // The peer may echo the *resized* image, not the original pixels.
                 let original = image.dimensions();
-                let (bytes, w, h) = picture::for_peer(&mut image)?;
+                let Some(bytes) = picture::for_peer(&mut image, || {
+                    self.watch();
+                    self.local.sequence == Some(sequence)
+                        && !self.commands.is_disconnected()
+                        && !self.tx.is_disconnected()
+                })?
+                else {
+                    return Ok(());
+                };
+                let (w, h) = image.dimensions();
                 // History and the outgoing stream retain the same encoded
                 // buffer until the last part is queued or the job is cancelled.
                 let png = std::sync::Arc::new(bytes);
@@ -501,16 +552,19 @@ impl Session {
             Item::Files(paths) => {
                 // File lists travel through the files worker, never the
                 // text/picture wire.
-                if platform::sequence() == self.local.sequence {
+                self.watch();
+                if self.local.sequence == Some(sequence) {
                     self.local.offered = self.events.try_send(Event::Files(paths)).is_ok();
                     if !self.local.offered {
                         self.local.trigger = Some(trigger);
+                        self.local.read_after = Instant::now() + POLL;
                     }
                 }
                 return Ok(());
             }
         };
-        if platform::sequence() != self.local.sequence {
+        self.watch();
+        if self.local.sequence != Some(sequence) {
             return Ok(());
         }
         self.latest = next;
@@ -618,7 +672,9 @@ impl Session {
             }
             writes.push_back((self.tablet, signature, Instant::now()));
         }
-        self.files = None;
+        if self.files.take().is_some() {
+            self.file_status(SUPERSEDED);
+        }
         self.echo = Some((signature, Instant::now()));
         self.local = Local::at(sequence);
         self.local.offered = true;
@@ -897,11 +953,11 @@ impl Session {
                 self.watch();
             }
             Command::SetFiles(paths, expected, live) => {
-                if !self.receives()
-                    || !self.settings.receive_files
-                    || paths.is_empty()
-                    || !self.file_copy_current(expected, &live)
-                {
+                if !self.receives() || !self.settings.receive_files || paths.is_empty() {
+                    self.file_status("已取消写入系统文件剪贴板");
+                    return Ok(());
+                }
+                if !self.file_copy_current(expected, &live) {
                     return Ok(());
                 }
                 let now = Instant::now();
@@ -917,12 +973,13 @@ impl Session {
         Ok(())
     }
 
-    fn file_copy_current(&self, expected: u64, live: &std::sync::Weak<()>) -> bool {
+    fn file_copy_current(&mut self, expected: u64, live: &std::sync::Weak<()>) -> bool {
         if live.upgrade().is_none() {
+            self.file_status("已取消写入系统文件剪贴板");
             return false;
         }
         if self.local.sequence != Some(expected) {
-            let _ = self.events.try_send(Event::FileStatus(SUPERSEDED.into()));
+            self.file_status(SUPERSEDED);
             return false;
         }
         true
@@ -958,7 +1015,7 @@ impl Session {
             }
             Err(error) => error,
         };
-        let _ = self.events.try_send(Event::FileStatus(message.into()));
+        self.file_status(message);
     }
 
     fn pump(&mut self) {
@@ -1022,6 +1079,55 @@ impl Session {
             .map(ImageProgress::Sending)
     }
 
+    fn wait_duration(&self, wait: Duration, notified: bool, now: Instant) -> Duration {
+        if self.local.trigger.is_some()
+            && self.local.sequence.is_some()
+            && self.peer_accepts == Some(true)
+            && self.incoming.is_none()
+            && !self.changed_due
+        {
+            // The deadline can pass between offer() and this wait.
+            wait.min(self.local.read_after.saturating_duration_since(now))
+        } else if wait == POLL
+            && (notified || !self.watching())
+            && self.incoming.is_none()
+            && self.outgoing.is_none()
+            && self.files.is_none()
+            && !self.changed_due
+            && self.pending_file_status.is_none()
+            && !self.history.dirty
+        {
+            IDLE_CHECK
+        } else {
+            wait
+        }
+    }
+
+    fn wait_for_work(
+        &self,
+        changes: Option<&Receiver<()>>,
+        wait: Duration,
+    ) -> Result<Command, RecvTimeoutError> {
+        // Keep the fast path for an image stream with available credit.
+        if wait.is_zero() {
+            return self.commands.recv_timeout(wait);
+        }
+        let changes = changes.filter(|rx| self.watching() && !rx.is_disconnected());
+        let wait = self.wait_duration(wait, changes.is_some(), Instant::now());
+        let Some(changes) = changes else {
+            return self.commands.recv_timeout(wait);
+        };
+        // A second copy during settling or an ACK wait starts its own privacy
+        // interval immediately. The notification carries no clipboard data.
+        flume::Selector::new()
+            .recv(&self.commands, |c| {
+                c.map_err(|_| RecvTimeoutError::Disconnected)
+            })
+            .recv(changes, |_| Err(RecvTimeoutError::Timeout))
+            .wait_timeout(wait)
+            .unwrap_or(Err(RecvTimeoutError::Timeout))
+    }
+
     fn process(&mut self) {
         let mut displayed = None;
         let mut refreshed = Instant::now();
@@ -1043,7 +1149,11 @@ impl Session {
                 while self.commands.recv().is_ok() {}
                 break;
             }
-            self.watch();
+            // Every command is preceded by a fresh sample. Avoid querying
+            // the OS twice per queued command in a burst of image parts.
+            if self.commands.is_empty() || self.changed_due {
+                self.watch();
+            }
             if self.incoming.as_ref().is_some_and(Incoming::expired) {
                 self.drop_input();
                 self.status("图片接收中断，请重新复制");
@@ -1059,11 +1169,15 @@ impl Session {
             {
                 self.changed_due = false;
             }
-            if self.commands.is_empty()
-                && !self.changed_due
-                && let Err(e) = self.offer()
-            {
-                self.status(e);
+            if self.commands.is_empty() && !self.changed_due {
+                if let Err(e) = self.offer() {
+                    self.status(e);
+                }
+                if self.changed_due {
+                    // A copy overtook conversion. Invalidate any previous
+                    // file batch without waiting for the next poll.
+                    continue;
+                }
             }
             if self.commands.is_disconnected() {
                 break;
@@ -1078,6 +1192,7 @@ impl Session {
             {
                 self.history.dirty = true;
             }
+            self.flush_file_status();
             if self.history.dirty && !self.events.is_full() {
                 let mut view = self.history.view();
                 view.peer_accepts = self.peer_accepts;
@@ -1112,17 +1227,8 @@ impl Session {
             } else {
                 POLL
             };
-            // A switch arriving just before the privacy settling deadline
-            // should not restart the entire polling interval.
-            let settle = POLL.saturating_sub(self.local.changed.elapsed());
-            let wait = if self.local.trigger.is_some() && !settle.is_zero() {
-                wait.min(settle)
-            } else {
-                wait
-            };
             #[cfg(windows)]
-            let changes = if self.settings.enabled && (self.settings.send || self.settings.receive)
-            {
+            let changes = if self.watching() {
                 Some(&monitor.get_or_insert_with(platform::Monitor::start).changes)
             } else {
                 monitor = None;
@@ -1130,30 +1236,9 @@ impl Session {
             };
             #[cfg(target_os = "linux")]
             let changes = Some(&events);
-            #[cfg(any(target_os = "linux", windows))]
-            let next = if let Some(changes) = changes.filter(|rx| !rx.is_disconnected())
-                && wait == POLL
-                && self.local.trigger.is_none()
-                && self.incoming.is_none()
-                && self.outgoing.is_none()
-                && self.files.is_none()
-                && !self.changed_due
-                && !self.history.dirty
-            {
-                // Coalesce native notifications while busy. No 125 ms timer
-                // is needed when neither endpoint has a pending clipboard job.
-                flume::Selector::new()
-                    .recv(&self.commands, |c| {
-                        c.map_err(|_| RecvTimeoutError::Disconnected)
-                    })
-                    .recv(changes, |_| Err(RecvTimeoutError::Timeout))
-                    .wait_timeout(Duration::from_secs(3))
-                    .unwrap_or(Err(RecvTimeoutError::Timeout))
-            } else {
-                self.commands.recv_timeout(wait)
-            };
             #[cfg(not(any(target_os = "linux", windows)))]
-            let next = self.commands.recv_timeout(wait);
+            let changes = None;
+            let next = self.wait_for_work(changes, wait);
             match next {
                 Ok(command) => {
                     self.watch();
@@ -1209,6 +1294,7 @@ pub(super) fn run(
         incoming: None,
         outgoing: None,
         files: None,
+        pending_file_status: None,
     }
     .process();
     Ok(())
@@ -1228,6 +1314,22 @@ mod tests {
         assert!(local.offered);
         local.reset(Some(12), false);
         assert!(!local.offered);
+    }
+
+    #[test]
+    fn last_file_receipt_survives_a_busy_clipboard_queue() {
+        let (mut session, _commands, _network) = session_with_pending_offer();
+        let (events, rx) = flume::bounded(1);
+        session.events = events;
+        session.status("busy");
+        session.file_status("old");
+        session.file_status(SUPERSEDED);
+        session.flush_file_status();
+        assert!(matches!(rx.try_recv(), Ok(Event::Status(_))));
+        session.flush_file_status();
+        assert!(matches!(rx.try_recv(), Ok(Event::FileStatus(s)) if s == SUPERSEDED));
+        session.flush_file_status();
+        assert!(rx.is_empty());
     }
 
     fn session_with_pending_offer() -> (Session, Sender<Command>, Receiver<Value>) {
@@ -1265,6 +1367,7 @@ mod tests {
             recent: VecDeque::new(),
             history: History::default(),
             files: None,
+            pending_file_status: None,
             echo: None,
             incoming: None,
             outgoing: Some(Pending {
@@ -1281,6 +1384,72 @@ mod tests {
             }),
         };
         (session, command, network)
+    }
+
+    #[test]
+    fn idle_polling_requires_an_active_session_without_a_change_listener() {
+        let (mut session, _cmd, _network) = session_with_pending_offer();
+        session.outgoing = None;
+        session.request_due = false;
+        let now = Instant::now();
+        assert_eq!(session.wait_duration(POLL, false, now), POLL);
+        assert_eq!(session.wait_duration(POLL, true, now), IDLE_CHECK);
+        session.settings.enabled = false;
+        assert_eq!(session.wait_duration(POLL, false, now), IDLE_CHECK);
+        session.settings.enabled = true;
+        session.observe(Some(2));
+        let due = session.local.read_after;
+        assert_eq!(session.wait_duration(POLL, true, due), POLL);
+        session.changed_due = false;
+        assert_eq!(session.wait_duration(POLL, true, due), Duration::ZERO);
+        session.peer_accepts = None;
+        assert_eq!(session.wait_duration(POLL, true, due), IDLE_CHECK);
+    }
+
+    #[test]
+    fn second_copy_wakes_settling_worker_and_starts_a_full_privacy_interval() {
+        let (mut session, _cmd, _network) = session_with_pending_offer();
+        session.observe(Some(2));
+        let (notify, changes) = flume::bounded(1);
+        notify.try_send(()).unwrap();
+        assert!(matches!(
+            session.wait_for_work(Some(&changes), POLL),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        assert!(changes.is_empty(), "notification was deferred until idle");
+        session.observe(Some(3));
+        assert_eq!(session.local.sequence, Some(3));
+        assert_eq!(session.local.read_after, session.local.changed + POLL);
+        assert!(session.local.trigger == Some(Trigger::Change));
+        assert!(session.outgoing.is_none());
+    }
+
+    #[test]
+    fn read_retry_deadline_survives_switch_and_request_but_not_a_fresh_copy() {
+        let (mut session, _cmd, _network) = session_with_pending_offer();
+        session.observe(Some(2));
+        let first = session.local.read_after + Duration::from_secs(60);
+        assert!(session.local.retry_read(READ_FAILED, first));
+        let next = session.local.read_after;
+        assert_eq!(next, first + Duration::from_millis(25));
+        session.switch();
+        session.wire(json!({"t":"clip.request"})).unwrap();
+        session.offer().unwrap();
+        assert_eq!(session.local.read_after, next);
+        assert!(session.local.trigger == Some(Trigger::Switch));
+        assert!(session.local.retry_read(picture::INVALID, next));
+        assert_eq!(session.local.read_after, next + POLL);
+        let deadline = first + Duration::from_secs(1);
+        assert!(
+            session
+                .local
+                .retry_read(READ_FAILED, deadline - Duration::from_millis(1))
+        );
+        assert_eq!(session.local.read_after, deadline);
+        assert!(!session.local.retry_read(READ_FAILED, deadline));
+        session.observe(Some(3));
+        assert!(session.local.retry_since.is_none());
+        assert_eq!(session.local.read_after, session.local.changed + POLL);
     }
 
     #[test]

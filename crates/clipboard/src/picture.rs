@@ -110,7 +110,11 @@ impl Write for LimitedPng {
     }
 }
 
-fn encode(image: &RgbaImage, limit: usize) -> ClipResult<Vec<u8>> {
+fn encode(
+    image: &RgbaImage,
+    limit: usize,
+    mut current: impl FnMut() -> bool,
+) -> ClipResult<Option<Vec<u8>>> {
     let mut out = LimitedPng {
         data: Vec::new(),
         limit,
@@ -121,26 +125,58 @@ fn encode(image: &RgbaImage, limit: usize) -> ClipResult<Vec<u8>> {
     encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header().map_err(|_| INVALID)?;
     let mut stream = writer.stream_writer().map_err(|_| INVALID)?;
-    stream.write_all(image.as_raw()).map_err(|_| INVALID)?;
+    // Check the generation between blocks of input, even for a highly
+    // compressible screenshot that produces very little output.
+    for block in image.as_raw().chunks(4 * 1024 * 1024) {
+        if !current() {
+            return Ok(None);
+        }
+        stream.write_all(block).map_err(|_| INVALID)?;
+    }
     stream.finish().map_err(|_| INVALID)?;
     writer.finish().map_err(|_| INVALID)?;
-    Ok(out.data)
+    Ok(Some(out.data))
 }
 
 pub fn for_system(image: &RgbaImage) -> ClipResult<Vec<u8>> {
     // Normalizing indexed/16-bit PNGs can increase their compressed size.
-    encode(image, MAX_PNG * 4)
+    encode(image, MAX_PNG * 4, || true)?.ok_or(INVALID)
 }
 
-pub fn for_peer(image: &mut RgbaImage) -> ClipResult<(Vec<u8>, u32, u32)> {
-    for _ in 0..6 {
-        let (w, h) = image.dimensions();
-        if let Ok(bytes) = encode(image, MAX_PNG) {
-            return Ok((bytes, w, h));
+pub fn for_peer(
+    image: &mut RgbaImage,
+    mut current: impl FnMut() -> bool,
+) -> ClipResult<Option<Vec<u8>>> {
+    for attempt in 0..6 {
+        if let Ok(result) = encode(image, MAX_PNG, &mut current) {
+            return Ok(result);
         }
+        if attempt == 5 {
+            break;
+        }
+        if !current() {
+            return Ok(None);
+        }
+        let (w, h) = image.dimensions();
         *image = imageops::thumbnail(image, (w * 2 / 3).max(1), (h * 2 / 3).max(1));
     }
     Err(INVALID)
+}
+
+#[test]
+fn superseded_screenshot_stops_mid_stream_without_downscaling_or_returning_partial_data() {
+    let mut pixels = RgbaImage::new(1025, 1024);
+    let mut checks = 0;
+    let result = for_peer(&mut pixels, || {
+        checks += 1;
+        checks == 1
+    });
+    assert_eq!(result, Ok(None));
+    assert_eq!(checks, 2);
+    assert_eq!(pixels.dimensions(), (1025, 1024));
+    // The block boundary splits a scanline in this image.
+    let png = for_peer(&mut pixels, || true).unwrap().unwrap();
+    assert_eq!(decode(&png).unwrap(), pixels);
 }
 
 #[test]
