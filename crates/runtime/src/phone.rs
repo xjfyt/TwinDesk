@@ -327,6 +327,7 @@ impl Invitation {
             name: self.name.clone(),
             port: 0,
             auto_reconnect: false,
+            direct_only: false,
         };
         thread::scope(|scope| {
             let (control, requests) = flume::bounded(4);

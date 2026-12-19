@@ -66,9 +66,11 @@ pub struct View {
     pub identity: String,
     pub nearby: Vec<Nearby>,
     pub addresses: Vec<std::net::Ipv4Addr>,
+    pub direct_adapters: Vec<(std::net::Ipv4Addr, String)>,
     pub paired: Option<link::Paired>,
     pub discovery_error: Option<String>,
     pub connection: String,
+    pub usb_opening: bool,
     pub code: Option<(String, String)>,
     pub peer: Option<String>,
     pub session: u64,
@@ -109,6 +111,7 @@ impl View {
         self.folders = Default::default();
         self.recent = Default::default();
         self.peer = None;
+        self.usb_opening = false;
         self.code = None;
         self.mode = Mode::Home;
         self.alternate_input = false;
@@ -195,6 +198,7 @@ pub enum Command {
     Outbox(u64, outbox::Edit),
     ClearHistory,
     Connect(SocketAddrV4),
+    Usb(link::usb::Request),
     Confirm(String),
     Cancel,
     Disconnect,
@@ -586,6 +590,7 @@ fn supervise(
         prefs.receive_files = false;
         prefs.save_history = false;
         prefs.auto_reconnect = false;
+        prefs.direct_only = false;
     }
     let clear_recent = || {
         if recent::remove_saved(&dir).is_err() {
@@ -639,6 +644,7 @@ fn supervise(
     });
     let config = link::Config {
         auto_reconnect: prefs.auto_reconnect,
+        direct_only: prefs.direct_only,
         dir: dir.clone(),
         name: name.clone(),
         port,
@@ -798,6 +804,7 @@ fn supervise(
                     let idle = {
                         let v = state.view.lock().unwrap();
                         !companion
+                            && !prefs.direct_only
                             && !v.professional.busy
                             && !v.phone.active
                             && v.phone.paired.as_ref().is_none_or(|p| p.id != id)
@@ -814,6 +821,23 @@ fn supervise(
                     {
                         state.warn("发现服务繁忙，请稍后重试");
                     }
+                }
+                Command::Usb(request) => {
+                    let blocked = {
+                        let v = state.view.lock().unwrap();
+                        companion
+                            || v.usb_opening
+                            || v.professional.busy
+                            || v.alternate_input
+                            || v.mode != Mode::Home
+                            || v.code.is_some()
+                            || v.peer.is_some()
+                    };
+                    if blocked || pending_service.is_some() {
+                        state.warn("请先结束当前连接或操作，再使用 USB 串口");
+                        continue;
+                    }
+                    send(link::Command::Usb(request));
                 }
                 Command::Connect(a) => {
                     if state.view.lock().unwrap().professional.busy {
@@ -903,6 +927,19 @@ fn supervise(
                         });
                         continue;
                     }
+                    let change_route = next.direct_only != prefs.direct_only;
+                    if change_route
+                        && (active.is_some()
+                            || code.is_some()
+                            || pending_service.is_some()
+                            || state.view.lock().unwrap().usb_opening)
+                    {
+                        state.edit(|v| {
+                            v.save_revision += 1;
+                            v.warning = "请先断开主连接或取消配对，再切换直连模式".into();
+                        });
+                        continue;
+                    }
                     if next.folders != prefs.folders || next.device != prefs.device {
                         if state.view.lock().unwrap().mode != Mode::Home {
                             state.edit(|v| {
@@ -950,6 +987,29 @@ fn supervise(
                             v.warning = "无法保存设置，请检查目录和权限".into();
                         });
                         continue;
+                    }
+                    if change_route {
+                        // Do not acknowledge a route switch the session worker never received.
+                        if control
+                            .send_timeout(
+                                link::Command::DirectOnly(next.direct_only),
+                                std::time::Duration::from_millis(250),
+                            )
+                            .is_err()
+                        {
+                            let reverted = prefs.save(&dir).is_ok();
+                            state.edit(|v| {
+                                v.save_revision += 1;
+                                v.warning = if reverted {
+                                    "连接服务繁忙，请稍后重试"
+                                } else {
+                                    "直连设置未生效，请重启并核对设置"
+                                }
+                                .into();
+                            });
+                            continue;
+                        }
+                        let _ = refresh.try_send(discovery::Request::Refresh);
                     }
                     let reset = (prefs.directory != next.directory
                         || prefs.send_files && !next.send_files
@@ -1009,7 +1069,14 @@ fn supervise(
                                     reconnect.try_send(link::Command::Discovered(devices.clone()));
                                 bus.edit(|v| {
                                     v.nearby = devices;
-                                    v.addresses = addresses;
+                                    v.addresses = addresses.keys().copied().collect();
+                                    v.direct_adapters = addresses
+                                        .iter()
+                                        .filter(|(ip, _)| ip.is_link_local())
+                                        .map(|(ip, name)| {
+                                            (*ip, twindesk_session::display_name(name, ""))
+                                        })
+                                        .collect();
                                 })
                             })
                             .is_err()
@@ -1056,11 +1123,22 @@ fn supervise(
                     code = Some(digits.clone());
                     state.edit(|v| v.code = Some((name, digits)));
                 }
+                link::Event::UsbOpening { guest } => state.edit(|v| {
+                    v.usb_opening = true;
+                    v.connection = if guest {
+                        "正在连接 USB 串口…"
+                    } else {
+                        "正在等待 USB 连接，请在另一端点击「发起连接」"
+                    }
+                    .into();
+                }),
                 link::Event::Status(text) => state.edit(|v| v.connection = text),
                 link::Event::Connected {
                     name,
                     id,
                     lan,
+                    direct,
+                    usb,
                     binary,
                     input_lane,
                     fast_files,
@@ -1068,6 +1146,12 @@ fn supervise(
                     outgoing,
                     incoming,
                 } => {
+                    if prefs.direct_only && direct.is_none() && !usb {
+                        // An ordinary login can race an offline mode change.
+                        // Do not construct business workers for that connection.
+                        send(link::Command::Disconnect);
+                        continue;
+                    }
                     if pending_service.is_some() {
                         // Maintenance is already queued. Sending Disconnect
                         // here would cancel the subsequent automatic recovery.
@@ -1089,7 +1173,15 @@ fn supervise(
                         v.settings = Arc::new(prefs.clone());
                         v.peer = Some(name);
                         v.connection = "已连接".into();
-                        let path = if lan { "局域网" } else { "直连" };
+                        let path = if usb {
+                            "USB 串口直连".to_owned()
+                        } else if let Some(ip) = direct {
+                            format!("链路本地直连 · {ip}")
+                        } else if lan {
+                            "局域网".to_owned()
+                        } else {
+                            "直连".to_owned()
+                        };
                         v.transport = format!(
                             "{path} · {}",
                             if binary {

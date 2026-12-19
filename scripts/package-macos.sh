@@ -35,7 +35,8 @@ trap 'rm -rf "$work"' EXIT
 app="$work/TwinDesk.app"
 bin="$app/Contents/MacOS"
 mkdir -p "$bin/helpers" "$app/Contents/Resources" target/installer
-cp LICENSE NOTICE target/helpers/TwinDesk.icns "$app/Contents/Resources/"
+cp LICENSE NOTICE "$app/Contents/Resources/"
+cp crates/desktop/assets/TwinDesk.icns "$app/Contents/Resources/TwinDeskLight.icns"
 cp "target/$target/release/twindesk-desktop" "$bin/TwinDesk"
 cp target/helpers/macshare-helper target/helpers/TwinDesk-media "$bin/helpers/"
 for file in "$bin/TwinDesk" "$bin/helpers/macshare-helper" "$bin/helpers/TwinDesk-media"; do
@@ -51,7 +52,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>org.twindesk.rust</string>
   <key>CFBundleExecutable</key><string>TwinDesk</string>
   <key>CFBundleName</key><string>TwinDesk</string>
-  <key>CFBundleIconFile</key><string>TwinDesk.icns</string>
+  <key>CFBundleIconFile</key><string>TwinDeskLight.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$short</string>
   <key>CFBundleVersion</key><string>$build</string>

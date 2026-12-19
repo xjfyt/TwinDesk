@@ -46,7 +46,9 @@ pub fn transport(text: &str) -> String {
     if !ENGLISH.get() {
         return text.to_owned();
     }
-    text.replace("局域网", "LAN")
+    text.replace("USB 串口直连", "USB serial")
+        .replace("链路本地直连", "Link-local")
+        .replace("局域网", "LAN")
         .replace("直连", "Direct")
         .replace("加密二进制", "Encrypted binary")
         .replace("加密 WSS", "Encrypted WSS")
@@ -759,6 +761,33 @@ fn english(text: &str) -> Option<&'static str> {
         "切换电脑时" => "On switch",
         "立即同步" => "Instant",
         "同步图片" => "Sync images",
+        "两端都需开启共享剪贴板和此选项。复制文件后将自动传输到对方的接收目录。" => {
+            "Enable clipboard sharing and this option on both computers. Copied files transfer automatically to the receiving folder."
+        }
+        "本机发送需开启「共享本机剪贴板」和「发送文件」。" => {
+            "To send, turn on Share this clipboard and Send files on this computer."
+        }
+        "演示期间暂停自动发送文件。" => {
+            "Automatic file sending is paused during presentations."
+        }
+        "对方未接收文件，请在对方开启文件同步和接收权限。" => {
+            "The peer is not accepting files. Check file clipboard sync and receiving permissions there."
+        }
+        "复制后自动发送文件，请等传输完成再粘贴。" => {
+            "Copied files are sent automatically. Wait for the transfer to finish before pasting."
+        }
+        "复制后切换到对方电脑才会发送文件。" => {
+            "After copying, switch to the other computer to send the files."
+        }
+        "本机接收需开启「接收对方的剪贴板」和「接收对方的文件」。" => {
+            "To receive, turn on Receive clipboard and Receive files on this computer."
+        }
+        "对方未自动发送文件，请检查对方的文件同步、发送权限和演示模式。" => {
+            "The peer is not sending files automatically. Check its file clipboard, sending permissions and presentation mode."
+        }
+        "在对方电脑开启同一选项后重新复制，传完即可在本机粘贴。" => {
+            "Enable this option on the peer too. Copy again there, then paste here once the transfer finishes."
+        }
         "写入本机剪贴板" => "Copy to clipboard",
         "选项" => "Options",
         "复制文本" => "Copy text",
@@ -831,6 +860,79 @@ fn english(text: &str) -> Option<&'static str> {
         "浅色" => "Light",
         "深色" => "Dark",
         "语言" | "界面语言" => "Language",
+        "网线或 USB4 网络直连" => "Ethernet or USB4 network only",
+        "USB 串口直连" => "USB serial connection",
+        "扫描串口" => "Scan ports",
+        "重新扫描" => "Rescan",
+        "扫描中…" => "Scanning…",
+        "发起连接" => "Connect",
+        "波特率" => "Baud rate",
+        "两端选择相同速率。先在一端等待，再从另一端发起连接。" => {
+            "Choose the same speed on both computers. Start listening on one, then connect from the other."
+        }
+        "无需网络。使用两端均提供串口的 USB 桥接线，普通双头数据线无法连接两台主机。" => {
+            "No network required. Use a USB bridge that exposes a serial port at each end. A passive cable cannot connect two hosts."
+        }
+        "未发现 USB 串口。请检查桥接线和驱动，确认两端均已出现串口。" => {
+            "No USB serial ports found. Check the bridge and drivers on both computers."
+        }
+        "只选连接两台电脑的桥接线。请勿选择调试器、控制板或其他外设。" => {
+            "Select only the bridge between the computers. Avoid debuggers, controllers and other peripherals."
+        }
+        "无法读取 USB 串口列表" => "Unable to list USB serial ports",
+        "USB 串口已变化，请重新扫描" => "USB serial port changed. Scan again.",
+        "无法打开 USB 串口，请检查驱动、权限和端口占用" => {
+            "Cannot open the port. Check the driver, access permissions and other apps using the port."
+        }
+        "正在连接 USB 串口…" => "Connecting over USB serial…",
+        "正在等待 USB 连接，请在另一端点击「发起连接」" => {
+            "Listening on USB. Click Connect on the other computer."
+        }
+        "USB 握手超时，请先在另一端点击等待" => {
+            "USB handshake timed out. Start listening on the other computer first."
+        }
+        "USB 握手失败，请核对两端速率和角色" => {
+            "USB handshake failed. Check both speeds and roles."
+        }
+        "等待 USB 连接超时" => "Timed out waiting for USB",
+        "请先结束当前连接或操作，再使用 USB 串口" => {
+            "End the current session or operation before using USB serial."
+        }
+        "有线直连" => "Wired direct connection",
+        "本机直连地址" => "Local direct address",
+        "等待直连网卡" => "Waiting for an adapter",
+        "切换前请先断开主连接或取消配对。" => {
+            "Disconnect the main session or cancel pairing before switching."
+        }
+        "用 USB4、雷雳或以太网线连接两台电脑，无需路由器。" => {
+            "Connect two computers with a USB4, Thunderbolt or Ethernet cable. No router needed."
+        }
+        "等待 169.254 地址。请检查雷雳网桥或 USB4 网络适配器，普通充电线无法直连。" => {
+            "Waiting for a 169.254 address. Check Thunderbolt Bridge or the USB4 network adapter. A charging-only cable will not work."
+        }
+        "主连接仅使用 169.254 地址。请选择下方设备，或输入对方的直连地址。" => {
+            "Main session restricted to 169.254 addresses. Select a device below or enter its direct address."
+        }
+        "正在查找直连电脑…" => "Looking for a directly connected computer…",
+        "在另一台电脑上打开 TwinDesk。两端都显示 169.254 地址后，可按地址连接。" => {
+            "Open TwinDesk on the other computer. Once both show 169.254 addresses, you can connect by address."
+        }
+        "有线直连仅接受 169.254.x.x 地址" => {
+            "Wired direct mode requires a 169.254.x.x address"
+        }
+        "请先断开主连接或取消配对，再切换直连模式" => {
+            "Disconnect or cancel pairing before switching direct mode"
+        }
+        "直连设置未生效，请重启并核对设置" => {
+            "Direct mode was not applied. Restart and check your settings."
+        }
+        "未检测到直连地址，请检查线缆和网卡" => {
+            "No direct address detected. Check the cable and adapter."
+        }
+        "请输入对方的直连地址" => "Enter the other computer’s direct address",
+        "无法选择直连网卡" => "Cannot select the direct adapter",
+        "直连网卡已断开" => "Direct adapter disconnected",
+        "无法读取直连网卡" => "Cannot read the direct adapter",
         "自动重新连接" => "Reconnect automatically",
         "软件更新" => "Software update",
         "检查更新" => "Check for updates",
@@ -1392,6 +1494,8 @@ fn english(text: &str) -> Option<&'static str> {
             "Only version, system, status and metrics are copied. Clipboard sync may share this report."
         }
         "近 60 秒往返延迟 P50 / P95" => "RTT P50 / P95 · 60 s",
+        "键鼠 UDP 往返 P50 / P95" => "Input UDP RTT P50 / P95",
+        "本机累计合并的鼠标移动" => "Mouse moves merged locally",
         "键鼠队列峰值 · 当前 / 近 60 秒" => "Input queue peak · latest / 60 s",
         "本机监听尚未就绪" => "Local listener not ready",
         "若持续未就绪，请检查是否已有 TwinDesk 正在运行。" => {
@@ -1412,6 +1516,10 @@ fn english(text: &str) -> Option<&'static str> {
         "键鼠队列曾接近满载" => "Recent input backlog",
         "近一分钟内本机队列曾达到 75%。可暂停大文件发送，观察一分钟后峰值是否下降。" => {
             "The local queue reached at least 75% in the last minute. Try pausing large uploads and compare the peak after a minute."
+        }
+        "键鼠 UDP 延迟波动较大" => "Input UDP latency spikes",
+        "指针可能时停时跳。试用有线网络，拖动窗口时对比两端的键鼠 UDP 延迟。" => {
+            "The pointer may pause and jump. Try Ethernet and compare input UDP latency on both devices while dragging a window."
         }
         "心跳延迟偏高" => "High heartbeat latency",
         "往返延迟中位数达到 80 毫秒。试用有线网络，或暂停大流量任务后对比。" => {

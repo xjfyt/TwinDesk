@@ -2,6 +2,8 @@ mod appearance;
 mod clipboard;
 mod companion;
 mod connection;
+mod usb;
+pub(super) use usb::UsbPanel;
 mod control;
 mod diagnostics;
 mod folders;

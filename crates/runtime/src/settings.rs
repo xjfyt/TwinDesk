@@ -28,6 +28,7 @@ pub struct Preferences {
     pub auto_update: bool,
     pub auto_download: bool,
     pub auto_reconnect: bool,
+    pub direct_only: bool,
     pub device: crate::device::Settings,
     pub folders: crate::folders::Settings,
     pub recent: crate::recent::Settings,
@@ -97,6 +98,7 @@ impl Default for Preferences {
             auto_update: false,
             auto_download: false,
             auto_reconnect: true,
+            direct_only: false,
             device: Default::default(),
             folders: Default::default(),
             recent: Default::default(),
@@ -505,6 +507,18 @@ mod tests {
     }
 
     #[test]
+    fn direct_mode_is_opt_in_and_persists_separately_from_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefs = Preferences::load(dir.path()).unwrap();
+        assert!(!prefs.direct_only);
+        prefs.direct_only = true;
+        prefs.auto_reconnect = false;
+        prefs.save(dir.path()).unwrap();
+        let prefs = Preferences::load(dir.path()).unwrap();
+        assert!(prefs.direct_only && !prefs.auto_reconnect);
+    }
+
+    #[test]
     fn upgrade_reconnects_by_default_but_keeps_disabled_preference() {
         let dir = tempfile::tempdir().unwrap();
         for (raw, enabled) in [
@@ -514,6 +528,7 @@ mod tests {
             fs::write(dir.path().join("settings.json"), raw).unwrap();
             let prefs = Preferences::load(dir.path()).unwrap();
             assert_eq!(prefs.auto_reconnect, enabled);
+            assert!(!prefs.direct_only);
             prefs.save(dir.path()).unwrap();
             assert_eq!(
                 Preferences::load(dir.path()).unwrap().auto_reconnect,

@@ -84,6 +84,7 @@ struct Desktop {
     history_expanded: bool,
     shelf: Vec<PathBuf>,
     quick_history: bool,
+    usb: view::UsbPanel,
 }
 
 impl Desktop {
@@ -285,6 +286,7 @@ impl Desktop {
             history_expanded: false,
             shelf: vec![],
             quick_history: false,
+            usb: Default::default(),
         }
     }
     fn submit(&mut self, cmd: Command, cx: &mut Context<Self>) {
@@ -327,6 +329,11 @@ impl Desktop {
     }
     fn connect(&mut self, cx: &mut Context<Self>) {
         if let Some(a) = Self::parse_address(&self.address.read(cx).value()) {
+            if self.state.settings.direct_only && !a.ip().is_link_local() {
+                self.message = "有线直连仅接受 169.254.x.x 地址".into();
+                cx.notify();
+                return;
+            }
             self.submit(Command::Connect(a), cx);
         } else {
             self.message = "请输入有效的 IPv4 地址，例如 192.168.1.8".into();
@@ -418,6 +425,28 @@ impl Desktop {
     }
 }
 
+// Load the full-colour resource directly. Launch Services can still return
+// the monochrome icon of an older bundle with the same identifier.
+#[cfg(target_os = "macos")]
+fn install_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{NSBundle, ns_string};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(path) = NSBundle::mainBundle()
+        .pathForResource_ofType(Some(ns_string!("TwinDeskLight")), Some(ns_string!("icns")))
+    else {
+        return;
+    };
+    if let Some(image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &path) {
+        image.setTemplate(false);
+        // SAFETY: pass a non-null, retained NSImage on the AppKit main thread.
+        unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-install")) {
@@ -439,6 +468,8 @@ fn main() {
             #[cfg(windows)]
             cx.set_app_identity(taskbar::APP_ID, "TwinDesk");
             gpui_kit::init(cx);
+            #[cfg(target_os = "macos")]
+            install_dock_icon();
             let (initial, minimum) = if cfg!(windows) {
                 (size(px(900.), px(680.)), size(px(720.), px(480.)))
             } else {

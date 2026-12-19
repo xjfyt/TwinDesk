@@ -130,7 +130,8 @@ impl Desktop {
         // session authentication and pairing still run in the runtime.
         let address = saved
             .and_then(|p| p.address)
-            .filter(|_| !online && state.port != 0 && state.code.is_none());
+            .filter(|addr| !state.settings.direct_only || addr.ip().is_link_local())
+            .filter(|_| !online && !state.usb_opening && state.port != 0 && state.code.is_none());
         let status = if online {
             state
                 .stats
@@ -293,31 +294,77 @@ impl Desktop {
             ))
     }
 
+    fn direct_mode(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let state = &self.state;
+        let locked = state.peer.is_some()
+            || state.code.is_some()
+            || state.professional.busy
+            || state.usb_opening;
+        let direct = state.settings.direct_only;
+        let help = if locked {
+            "切换前请先断开主连接或取消配对。"
+        } else if !direct {
+            "用 USB4、雷雳或以太网线连接两台电脑，无需路由器。"
+        } else if !state.addresses.iter().any(|ip| ip.is_link_local()) {
+            "等待 169.254 地址。请检查雷雳网桥或 USB4 网络适配器，普通充电线无法直连。"
+        } else {
+            "主连接仅使用 169.254 地址。请选择下方设备，或输入对方的直连地址。"
+        };
+        card(dark).child(
+            line()
+                .child(details(dark, "网线或 USB4 网络直连", help))
+                .child(
+                    self.switch("网线或 USB4 网络直连", flag!(direct_only), cx)
+                        .disabled(locked || self.saving || state.port == 0),
+                ),
+        )
+    }
+
     fn addresses(&self, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
+        let direct = state.settings.direct_only;
         let mut local = line().child(literal_details(
             dark,
             state.name.clone(),
             tr(if state.port == 0 {
                 "未就绪"
+            } else if direct {
+                "本机直连地址"
             } else {
                 "本机地址"
             }),
         ));
         if state.port != 0 {
-            let mut addresses = div()
-                .v_flex()
-                .flex_none()
-                .gap(px(4.))
-                .when(state.addresses.is_empty(), |el| {
-                    el.child(hint(dark, "无网络连接"))
-                });
+            let mut addresses = div().v_flex().flex_none().gap(px(4.)).when(
+                !state
+                    .addresses
+                    .iter()
+                    .any(|ip| !direct || ip.is_link_local()),
+                |el| {
+                    el.child(hint(
+                        dark,
+                        if direct {
+                            "等待直连网卡"
+                        } else {
+                            "无网络连接"
+                        },
+                    ))
+                },
+            );
             for (i, ip) in state.addresses.iter().enumerate() {
+                if direct && !ip.is_link_local() {
+                    continue;
+                }
                 let addr = if state.port == 47800 {
                     ip.to_string()
                 } else {
                     format!("{ip}:{}", state.port)
                 };
+                let label = state
+                    .direct_adapters
+                    .iter()
+                    .find(|(local, name)| direct && local == ip && !name.is_empty())
+                    .map_or_else(|| addr.clone(), |(_, name)| format!("{name} · {addr}"));
                 addresses = addresses.child(
                     div()
                         .h_flex()
@@ -327,7 +374,7 @@ impl Desktop {
                             div()
                                 .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
                                 .text_size(px(12.))
-                                .child(addr.clone()),
+                                .child(label),
                         )
                         .child(
                             button(("copy-address", i), "复制")
@@ -428,6 +475,17 @@ impl Desktop {
         let mut panel = card(dark);
         if let Some(reason) = &state.discovery_error {
             panel = panel.child(line().child(hint(dark, reason.clone())));
+        } else if state.settings.direct_only
+            && !state
+                .nearby
+                .iter()
+                .any(|d| !d.platform.mobile() && d.addresses.iter().any(|a| a.ip().is_link_local()))
+        {
+            panel = panel.child(line().child(details(
+                dark,
+                "正在查找直连电脑…",
+                "在另一台电脑上打开 TwinDesk。两端都显示 169.254 地址后，可按地址连接。",
+            )));
         } else if state.nearby.is_empty() {
             panel = panel.child(line().child(details(
                 dark,
@@ -458,6 +516,9 @@ impl Desktop {
                     || state.phone.active
                     || state.phone.paired.as_ref().is_some_and(|p| p.id == d.id));
             for &addr in &d.addresses {
+                if state.settings.direct_only && (mobile || !addr.ip().is_link_local()) {
+                    continue;
+                }
                 let id = d.id.clone();
                 let connect = if mobile {
                     let title = if d.invitation_sent && !busy {
@@ -652,8 +713,16 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Sections {
         let state = &self.state;
-        let mut first = stack().child(self.addresses(dark, window, cx));
+        let mut first = stack();
         if state.peer.is_none() && state.code.is_none() {
+            first = first.child(self.usb_panel(dark, cx));
+        }
+        if !state.usb_opening {
+            first = first
+                .child(self.direct_mode(dark, cx))
+                .child(self.addresses(dark, window, cx));
+        }
+        if state.peer.is_none() && state.code.is_none() && !state.usb_opening {
             first = first.child(self.nearby(dark, window, cx));
         }
         first = first.child(self.connection_hero(dark, cx));
@@ -668,7 +737,7 @@ impl Desktop {
         if state.port != 0 && (state.code.is_none() || state.phone.active) {
             sections.push(("手机文件", self.phone_files(dark, window, cx)));
         }
-        if state.port == 0 || state.code.is_some() {
+        if state.port == 0 || state.code.is_some() || state.usb_opening {
             return sections;
         }
         if let Some(saved) = &state.paired {
@@ -685,6 +754,7 @@ impl Desktop {
             if !self.forget
                 && state.peer.is_none()
                 && let Some(addr) = saved.address
+                && (!state.settings.direct_only || addr.ip().is_link_local())
             {
                 forget = forget.child(button("redial", "重新连接").on_click(
                     cx.listener(move |app, _, _, cx| app.submit(Command::Connect(addr), cx)),
