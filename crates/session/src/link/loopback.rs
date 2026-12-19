@@ -19,6 +19,10 @@ impl EndPoint {
     }
 
     fn listen(name: &str, phone: Option<PhoneTarget>) -> Self {
+        Self::invited(name, phone, false)
+    }
+
+    fn invited(name: &str, phone: Option<PhoneTarget>, tablet: bool) -> Self {
         let name = name.to_owned();
         let (cmd, rx) = flume::bounded(8);
         let (tx, events) = flume::bounded(16);
@@ -32,6 +36,7 @@ impl EndPoint {
                 direct_only: false,
             };
             match phone {
+                Some(target) if tablet => run_tablet(config, rx, tx, target),
                 Some(target) => run_phone(config, rx, tx, target),
                 None => run(config, rx, tx),
             }
@@ -334,19 +339,21 @@ fn paired_sessions_preserve_bytes_over_https_in_both_directions() {
 // Rust dialer add its own binary and input capabilities to the handshake.
 #[tokio::test(flavor = "current_thread")]
 async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
-    for (os, dedicated) in [
-        ("android", false),
-        ("ios", false),
-        ("android", true),
-        ("ios", true),
+    for (os, dedicated, tablet) in [
+        ("android", false, false),
+        ("ios", false, false),
+        ("android", true, false),
+        ("ios", true, false),
+        ("android", true, true),
     ] {
         let id = "a2".repeat(16);
-        let host = EndPoint::listen(
+        let host = EndPoint::invited(
             "Desktop",
             dedicated.then(|| PhoneTarget {
                 id: id.clone(),
                 ip: Ipv4Addr::LOCALHOST,
             }),
+            tablet,
         );
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port);
         let (mut socket, fp) = wire::dial(address, None, None).await.unwrap();
@@ -421,28 +428,55 @@ async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
                 _ => {}
             }
         };
+        if tablet {
+            for kind in ["k.kd", "kvm.take", "phone.in", "hub.state", "media.albums"] {
+                wire::send(&mut socket, &json!({"t":kind})).await.unwrap();
+            }
+            for kind in ["phone.info", "phone.input"] {
+                let packet = json!({"t":kind,"on":true});
+                wire::send(&mut socket, &packet).await.unwrap();
+                assert_eq!(session.next(kind), packet);
+            }
+        }
         for message in [
             json!({"t":"clip.policy","accept":true,"images":false}),
             json!({"t":"clip","text":"手机文本"}),
             json!({"t":"file.offer","id":"abc","name":"item","size":3,"drop":"send","batch":"batch","rel":"item","index":0,"count":1,"bytes":3}),
         ] {
             wire::send(&mut socket, &message).await.unwrap();
-            if !dedicated || kind(&message) == "file.offer" {
+            if tablet || !dedicated || kind(&message) == "file.offer" {
                 assert_eq!(session.next(kind(&message)), message);
             }
         }
-        let sent = if dedicated {
+        let sent = if tablet {
+            json!({"t":"phone.in","a":"m","x":23,"y":45})
+        } else if dedicated {
             json!({"t":"file.refuse","id":"abc","why":"not_allowed"})
         } else {
             json!({"t":"clip","text":"桌面文本"})
         };
-        session.send(sent.clone());
+        if tablet {
+            session.2.send(sent.clone()).unwrap();
+        } else {
+            session.send(sent.clone());
+        }
         loop {
             let response = wire::recv(&mut socket, true).await.unwrap();
             if response["t"] != "ping" {
                 assert_eq!(response, sent);
                 break;
             }
+        }
+        if tablet {
+            drop(socket);
+            while !matches!(
+                host.events.recv_timeout(WAIT).unwrap(),
+                Event::Disconnected(_)
+            ) {}
+            assert!(matches!(
+                host.events.recv_timeout(WAIT),
+                Err(flume::RecvTimeoutError::Disconnected)
+            ));
         }
         host.stop();
     }
@@ -454,9 +488,14 @@ async fn phone_listener_rejects_wrong_route_or_platform_before_pairing() {
     for (ip, claimed, os) in [
         (Ipv4Addr::LOCALHOST, "b3".repeat(16), "android"),
         (Ipv4Addr::LOCALHOST, id.clone(), "mac"),
+        (Ipv4Addr::LOCALHOST, id.clone(), "ios"),
         (Ipv4Addr::new(192, 168, 1, 12), id.clone(), "ios"),
     ] {
-        let host = EndPoint::listen("Desktop", Some(PhoneTarget { id: id.clone(), ip }));
+        let host = EndPoint::invited(
+            "Desktop",
+            Some(PhoneTarget { id: id.clone(), ip }),
+            os == "ios" && ip == Ipv4Addr::LOCALHOST,
+        );
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, host.port);
         let (mut socket, _) = wire::dial(address, None, None).await.unwrap();
         wire::send(
@@ -649,4 +688,64 @@ fn usb_wait_is_cancellable_before_tls() {
         }
     }
     host.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn usb_tablet_requires_the_previously_paired_android() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "a4".repeat(16);
+    let token = "ab".repeat(32);
+    let mut store = Store::open(dir.path()).unwrap();
+    store
+        .remember(&id, |p| {
+            p.token_hash = Some(store::sha256(token.as_bytes()))
+        })
+        .unwrap();
+    let fp = store.fp;
+    drop(store);
+    for reconnect in [false, true] {
+        let config = Config {
+            dir: dir.path().into(),
+            name: "Desktop".into(),
+            port: 0,
+            auto_reconnect: false,
+            direct_only: false,
+        };
+        let target = PhoneTarget {
+            id: id.clone(),
+            ip: Ipv4Addr::LOCALHOST,
+        };
+        let (cmd, rx) = flume::bounded(8);
+        let (tx, events) = flume::bounded(16);
+        let worker = thread::spawn(move || run_tablet_usb(config, rx, tx, target));
+        let Event::Ready { port, .. } = events.recv_timeout(WAIT).unwrap() else {
+            panic!()
+        };
+        let host = EndPoint {
+            cmd,
+            events,
+            port,
+            worker,
+        };
+        let (mut socket, _) = wire::dial(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), None, None)
+            .await
+            .unwrap();
+        let msg = if reconnect {
+            json!({"t":"hello","v":1,"id":id,"os":"android","token":token,"fx":1})
+        } else {
+            json!({"t":"pair.start","v":1,"id":id,"os":"android","commit":"aa".repeat(32)})
+        };
+        wire::send(&mut socket, &msg).await.unwrap();
+        let reply = wire::recv(&mut socket, false).await;
+        if reconnect {
+            let reply = reply.unwrap();
+            assert_eq!(reply["t"], "welcome");
+            assert!(reply["fx"].is_string());
+        } else {
+            assert_eq!(reply.unwrap_err().to_string(), "对方拒绝了配对");
+        }
+        drop(socket);
+        host.stop();
+    }
+    assert_eq!(Store::open(dir.path()).unwrap().fp, fp);
 }

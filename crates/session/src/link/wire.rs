@@ -156,7 +156,7 @@ fn options() -> WebSocketConfig {
 pub(super) fn direct_source(addr: SocketAddrV4) -> Result<Ipv4Addr> {
     ensure!(addr.ip().is_link_local(), "有线直连仅接受 169.254.x.x 地址");
     let mut sources = std::collections::BTreeSet::new();
-    for nic in if_addrs::get_if_addrs()
+    for nic in crate::direct::interfaces()
         .context(Interrupted)
         .context("无法读取直连网卡")?
     {
@@ -232,6 +232,10 @@ pub(super) async fn tls(
     timeout(OPEN_TIMEOUT, async {
         let tcp = if let Some(ip) = local {
             let socket = TcpSocket::new_v4()?;
+            #[cfg(target_os = "macos")]
+            crate::direct::pin(&socket, ip)
+                .context(Interrupted)
+                .context("直连网卡已断开")?;
             socket
                 .bind((ip, 0).into())
                 .context(Interrupted)
@@ -385,8 +389,13 @@ pub(super) async fn usb_host(
 }
 
 impl Listener {
+    #[cfg(test)]
     pub async fn bind(port: u16, store: &Store) -> Result<Self> {
-        let bind = if cfg!(test) {
+        Self::bind_at(port, store, true).await
+    }
+
+    pub async fn bind_at(port: u16, store: &Store, loopback: bool) -> Result<Self> {
+        let bind = if loopback || cfg!(test) {
             Ipv4Addr::LOCALHOST
         } else {
             Ipv4Addr::UNSPECIFIED
@@ -523,6 +532,7 @@ fn message_limit(t: &str) -> Option<usize> {
         t if t.starts_with("file.")
             || t.starts_with("files.")
             || t.starts_with("folder.")
+            || matches!(t, "phone.info" | "phone.input")
             || t.starts_with("device.")
             || t.starts_with("notify.") =>
         {

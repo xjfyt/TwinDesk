@@ -112,10 +112,13 @@ pub(super) async fn host(
     let phone_os = if let Some(phone) = control.phone {
         let os = match field(&first, "os") {
             "android" => "android",
-            "ios" => "ios",
+            "ios" if !phone.tablet => "ios",
             _ => return Err(refuse(socket, "pair_refused", "仅接受已邀请的手机").await),
         };
-        if phone.ip != ip || field(&first, "id") != phone.id {
+        if phone.target.ip != ip
+            || field(&first, "id") != phone.target.id
+            || (phone.wired && kind(&first) != "hello")
+        {
             return Err(refuse(socket, "pair_refused", "仅接受已邀请的手机").await);
         }
         Some(os)
@@ -147,7 +150,7 @@ pub(super) async fn host(
     }
     check_version(socket, &hello).await?;
     let id = field(&hello, "id");
-    if control.phone.is_some_and(|phone| id != phone.id)
+    if control.phone.is_some_and(|phone| id != phone.target.id)
         || phone_os.is_some_and(|os| field(&hello, "os") != os)
     {
         return Err(refuse(socket, "bad_message", "手机身份与配对请求不一致").await);

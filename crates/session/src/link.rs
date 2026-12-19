@@ -54,6 +54,13 @@ pub struct PhoneTarget {
     pub ip: Ipv4Addr,
 }
 
+// This role is selected only by the local caller, never by hello fields.
+struct Invited {
+    target: PhoneTarget,
+    tablet: bool,
+    wired: bool,
+}
+
 pub enum Command {
     Connect(SocketAddrV4),
     Usb(usb::Request),
@@ -103,7 +110,7 @@ pub enum Event {
         binary: bool,
         input_lane: bool,
         fast_files: Option<&'static str>,
-        /// Reserved for ordered k.* / kvm.* messages. Bulk backpressure must never fill this queue.
+        /// Reserved for ordered input messages, including Android tablet events. Bulk backpressure must never fill this queue.
         input_outgoing: Sender<Value>,
         outgoing: Sender<Value>,
         incoming: Receiver<Value>,
@@ -123,10 +130,60 @@ pub fn run(config: Config, commands: Receiver<Command>, events: Sender<Event>) -
 /// Listen on a fresh port for the invited phone, using a separate identity.
 /// The caller must hold the dedicated phone profile lock until shutdown.
 pub fn run_phone(
+    config: Config,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    target: PhoneTarget,
+) -> Result<()> {
+    run_invited(config, commands, events, target, false)
+}
+
+/// The Android control invitation has a different local identity from
+/// file-only mobile invitations. Only the selected Android device can reply.
+pub fn run_tablet(
+    config: Config,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    target: PhoneTarget,
+) -> Result<()> {
+    run_invited(config, commands, events, target, true)
+}
+
+/// USB reconnects only. An Android reverse tunnel must never start a
+/// new pairing or publish this temporary port on any network interface.
+pub fn run_tablet_usb(
     mut config: Config,
     commands: Receiver<Command>,
     events: Sender<Event>,
     target: PhoneTarget,
+) -> Result<()> {
+    ensure!(crate::discovery::phone_id(&target.id) && target.ip == Ipv4Addr::LOCALHOST);
+    let store = Store::open(&config.dir)?;
+    ensure!(
+        store.peer().is_some_and(|p| p.id == target.id),
+        "请先在局域网配对平板"
+    );
+    config.port = 0;
+    config.auto_reconnect = false;
+    run_with_store(
+        config,
+        commands,
+        events,
+        store,
+        Some(Invited {
+            target,
+            tablet: true,
+            wired: true,
+        }),
+    )
+}
+
+fn run_invited(
+    mut config: Config,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    target: PhoneTarget,
+    tablet: bool,
 ) -> Result<()> {
     ensure!(
         crate::discovery::phone_id(&target.id)
@@ -136,7 +193,17 @@ pub fn run_phone(
     config.port = 0;
     config.auto_reconnect = false;
     let store = Store::open(&config.dir)?;
-    run_with_store(config, commands, events, store, Some(target))
+    run_with_store(
+        config,
+        commands,
+        events,
+        store,
+        Some(Invited {
+            target,
+            tablet,
+            wired: false,
+        }),
+    )
 }
 
 /// Read or revoke a saved pairing while the caller exclusively owns the
@@ -173,7 +240,7 @@ fn run_with_store(
     commands: Receiver<Command>,
     events: Sender<Event>,
     store: Store,
-    phone: Option<PhoneTarget>,
+    phone: Option<Invited>,
 ) -> Result<()> {
     let mut recovery = Recovery::new(&store, config.auto_reconnect);
     recovery.direct_only = config.direct_only && phone.is_none() && !store.is_machine();
@@ -202,7 +269,7 @@ struct Worker {
     events: Sender<Event>,
     recovery: Recovery,
     manual: Option<SocketAddrV4>,
-    phone: Option<PhoneTarget>,
+    phone: Option<Invited>,
 }
 
 enum Start {
@@ -239,7 +306,7 @@ struct Control<'a> {
     confirm: Cell<Option<(String, oneshot::Sender<()>)>>,
     prompted: Cell<bool>,
     machine: bool,
-    phone: Option<&'a PhoneTarget>,
+    phone: Option<&'a Invited>,
 }
 
 impl Control<'_> {
@@ -281,7 +348,13 @@ impl Worker {
             0
         };
         let mut listener = loop {
-            match Listener::bind(port, &self.store).await {
+            match Listener::bind_at(
+                port,
+                &self.store,
+                self.phone.as_ref().is_some_and(|p| p.wired),
+            )
+            .await
+            {
                 Ok(listener) => break listener,
                 Err(err)
                     if attempts > 0
@@ -648,7 +721,9 @@ impl Worker {
         };
         self.report_pair().await?;
         emit(&self.events, Event::Disconnected(message)).await?;
-        Ok(false)
+        // A tablet invitation grants a single connection, even if the UI
+        // has not yet processed the disconnect notification.
+        Ok(self.phone.as_ref().is_some_and(|invite| invite.tablet))
     }
 }
 
@@ -722,6 +797,7 @@ async fn relay(
     let bridge = fx::Bridge::new(remote.files, normal, inbox.clone());
     let binary = remote.binary;
     let mut lane = remote.lane;
+    let tablet = control.phone.is_some_and(|invite| invite.tablet);
     let lan = wire::tcp(socket)
         .and_then(|tcp| tcp.peer_addr().ok())
         .is_some_and(|addr| matches!(addr.ip(), std::net::IpAddr::V4(ip) if local_network(ip)));
@@ -789,6 +865,14 @@ async fn relay(
                                 ready.push(msg);
                             }
                         }
+                        // A tablet can describe its display and opt-in status.
+                        // It cannot inject input, browse this desktop or use the gallery.
+                        t if tablet && business(t) => {
+                            if t.starts_with("files.") || t.starts_with("clip.")
+                                || matches!(t, "clip" | "phone.input" | "phone.info") {
+                                ready.push(msg);
+                            }
+                        }
                         // The mobile gallery is a narrow file import protocol.
                         // Never route arbitrary media.*, hub.* or desktop actions.
                         t if control.phone.is_some() && business(t) => {
@@ -809,7 +893,12 @@ async fn relay(
                 msg=keys.recv_async() => {
                     let mut msg=msg.context("键鼠通道已关闭")?;
                     sampler.input_peak=sampler.input_peak.max((keys.len()+1).min(64));
-                    ensure!(kind(&msg).starts_with("k.") || kind(&msg).starts_with("kvm."),"键鼠通道收到非输入消息");
+                    let t = kind(&msg);
+                    ensure!(if tablet {
+                        matches!(t, "phone.in" | "phone.pointer" | "phone.input.ask")
+                    } else {
+                        t.starts_with("k.") || t.starts_with("kvm.")
+                    }, "键鼠通道收到非输入消息");
                     let send=if let Some(lane)=&mut lane {lane.outgoing(&mut msg)?} else {true};
                     if send {
                         timeout(SILENCE,urgent.send_async(msg)).await
@@ -860,7 +949,7 @@ async fn relay(
                     burst=burst.saturating_add(1);
                     msg.context("键鼠通道已关闭")?
                 }
-                _ = async { tokio::time::sleep_until(next_part.unwrap()).await }, if next_part.is_some() => {
+                _ = async { if let Some(deadline) = next_part && deadline > tokio::time::Instant::now() { tokio::time::sleep_until(deadline).await } }, if next_part.is_some() => {
                     let (frame,last) = parts.as_mut().unwrap().take();
                     let len = wire::send_frame(&mut write,frame).await?;
                     bridge.traffic.wss(true, len, "usb.part");
@@ -874,7 +963,7 @@ async fn relay(
                     msg?
                 }
             };
-            if control.phone.is_some() {
+            if control.phone.is_some() && !tablet {
                 match kind(&msg) {
                     "fs.list" => *listing.borrow_mut() = msg["path"].as_str().map(str::to_owned),
                     "hub.policy" => *listing.borrow_mut() = None,
@@ -885,7 +974,7 @@ async fn relay(
             let frame = wire::frame(&msg, binary)?;
             if ordinary
                 && let Some(rate) = usb_rate
-                && frame.len() > (rate as usize / 2000).max(96)
+                && frame.len() > usb::slice_size(rate)
             {
                 writer.sent(&msg, frame.len(), started, bridge.traffic.pressure());
                 bridge.traffic.wss(true, 0, kind(&msg));

@@ -2,7 +2,7 @@
 //! saved profile can supply a device path. Scanning never opens a port.
 use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_serial::{SerialPortBuilderExt, SerialPortType, UsbPortInfo};
+use tokio_serial::{SerialPortBuilderExt, UsbPortInfo};
 
 pub(super) trait Stream: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin> Stream for T {}
@@ -55,35 +55,183 @@ impl AsyncWrite for Cable {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Port {
     path: String,
-    info: UsbPortInfo,
+    // The local gadget endpoint has no external USB device descriptor.
+    info: Option<UsbPortInfo>,
+    #[cfg(target_os = "linux")]
+    node: (u64, u64),
 }
 
 impl Port {
     pub fn label(&self) -> String {
-        let product = crate::display_name(self.info.product.as_deref().unwrap_or_default(), "USB");
+        let Some(info) = &self.info else {
+            return format!("{} · USB Gadget", self.path);
+        };
+        let product = crate::display_name(info.product.as_deref().unwrap_or_default(), "USB");
         format!("{} · {}", self.path, product)
     }
 }
 
 pub fn ports() -> Result<Vec<Port>> {
+    #[cfg(target_os = "linux")]
+    let mut ports = linux::scan().context("无法读取 USB 串口列表")?;
+    #[cfg(not(target_os = "linux"))]
     let mut ports = Vec::new();
+    #[cfg(not(target_os = "linux"))]
     for device in tokio_serial::available_ports().context("无法读取 USB 串口列表")? {
         // macOS lists both dial-in and call-out names for the same device.
-        if let SerialPortType::UsbPort(info) = device.port_type
+        if let tokio_serial::SerialPortType::UsbPort(info) = device.port_type
             && (!cfg!(target_os = "macos") || device.port_name.starts_with("/dev/cu."))
         {
             ports.push(Port {
                 path: device.port_name,
-                info,
+                info: Some(info),
             });
         }
     }
     ports.sort_by(|a, b| a.path.cmp(&b.path));
+    ports.dedup_by(|a, b| a.path == b.path);
     ports.truncate(32);
     Ok(ports)
 }
 
-pub const RATES: [u32; 3] = [921_600, 115_200, 3_000_000];
+#[cfg(any(target_os = "linux", test))]
+fn gadget_name(name: &str) -> bool {
+    name.strip_prefix("ttyGS")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// Without libudev the serialport crate requires a "device" link at a
+// particular depth. ttyGS has none, and extra adapter layers can hide the
+// USB interface. Use the kernel's tty class and actual USB ancestry instead.
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{Port, UsbPortInfo, gadget_name};
+    use std::{
+        fs,
+        os::{
+            fd::AsRawFd,
+            unix::fs::{FileTypeExt, MetadataExt},
+        },
+        path::Path,
+    };
+
+    fn node(meta: fs::Metadata) -> Option<(u64, u64)> {
+        meta.file_type()
+            .is_char_device()
+            .then(|| (meta.rdev(), meta.ino()))
+    }
+
+    pub(super) fn matches_open(stream: &tokio_serial::SerialStream, expected: (u64, u64)) -> bool {
+        fs::metadata(format!("/proc/self/fd/{}", stream.as_raw_fd()))
+            .ok()
+            .and_then(node)
+            == Some(expected)
+    }
+
+    fn descriptor(tty: &Path, sys: &Path) -> Option<UsbPortInfo> {
+        let devices = sys.join("devices");
+        let interface = tty
+            .ancestors()
+            .take_while(|dir| dir.starts_with(&devices))
+            .find(|dir| {
+                dir.join("bInterfaceNumber").is_file()
+                    && dir
+                        .join("subsystem")
+                        .canonicalize()
+                        .is_ok_and(|bus| bus == sys.join("bus/usb"))
+            })?;
+        let device = interface.parent()?;
+        let attr = |key| {
+            fs::read_to_string(device.join(key))
+                .ok()
+                .map(|s| s.trim().to_owned())
+        };
+        Some(UsbPortInfo {
+            vid: u16::from_str_radix(&attr("idVendor")?, 16).ok()?,
+            pid: u16::from_str_radix(&attr("idProduct")?, 16).ok()?,
+            serial_number: attr("serial"),
+            manufacturer: attr("manufacturer"),
+            product: attr("product"),
+        })
+    }
+
+    fn port(entry: fs::DirEntry) -> Option<Port> {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        let tty = entry.path().canonicalize().ok()?;
+        if !tty.starts_with("/sys/devices") || tty.file_name()?.to_str()? != name {
+            return None;
+        }
+        let path = format!("/dev/{name}");
+        // Do not follow user-created aliases. ttyGS uses a dynamic major,
+        // so verify the actual character device against the kernel's pair.
+        let node = node(fs::symlink_metadata(&path).ok()?)?;
+        let dev = fs::read_to_string(tty.join("dev")).ok()?;
+        if dev.trim() != format!("{}:{}", libc::major(node.0), libc::minor(node.0)) {
+            return None;
+        }
+        let info = if gadget_name(name) {
+            None
+        } else {
+            Some(descriptor(&tty, Path::new("/sys"))?)
+        };
+        Some(Port { path, info, node })
+    }
+
+    pub(super) fn scan() -> std::io::Result<Vec<Port>> {
+        Ok(fs::read_dir("/sys/class/tty")?
+            .flatten()
+            .filter_map(port)
+            .collect())
+    }
+
+    #[test]
+    fn recognizes_nested_adapters_only_under_usb_interfaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let sys = temp.path().canonicalize().unwrap();
+        let device = sys.join("devices/usb1/1-2");
+        let interface = device.join("1-2:1.0");
+        let tty = interface.join("adapter/ttyUSB0/tty/ttyUSB0");
+        fs::create_dir_all(&tty).unwrap();
+        fs::create_dir_all(sys.join("bus/usb")).unwrap();
+        fs::write(device.join("idVendor"), b"1234\n").unwrap();
+        fs::write(device.join("idProduct"), b"00ab\n").unwrap();
+        fs::write(interface.join("bInterfaceNumber"), b"00\n").unwrap();
+        assert!(descriptor(&tty, &sys).is_none());
+        std::os::unix::fs::symlink(sys.join("bus/usb"), interface.join("subsystem")).unwrap();
+        let info = descriptor(&tty, &sys).unwrap();
+        assert_eq!((info.vid, info.pid), (0x1234, 0xab));
+    }
+
+    #[test]
+    fn plain_files_and_device_aliases_are_not_serial_endpoints() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ttyGS0");
+        fs::write(&path, b"").unwrap();
+        assert!(node(fs::symlink_metadata(path).unwrap()).is_none());
+        let alias = temp.path().join("ttyGS1");
+        std::os::unix::fs::symlink("/dev/null", &alias).unwrap();
+        assert!(node(fs::symlink_metadata(alias).unwrap()).is_none());
+    }
+}
+
+/// Explicit choice for native USB endpoints without an intervening UART.
+/// This is a local scheduling mode, never the B0 hang-up line setting.
+pub const CDC_NATIVE: u32 = 0;
+pub const RATES: [u32; 4] = [921_600, 115_200, 3_000_000, CDC_NATIVE];
+
+fn line_rate(rate: u32) -> u32 {
+    if rate == CDC_NATIVE { 115_200 } else { rate }
+}
+
+pub(super) fn slice_size(rate: u32) -> usize {
+    if rate == CDC_NATIVE {
+        1500
+    } else {
+        // 8N1: about five milliseconds per slice, plus framing.
+        (rate as usize / 2000).clamp(96, 1500)
+    }
+}
 
 pub struct Request {
     port: Port,
@@ -112,10 +260,15 @@ impl Request {
         }
         tokio::task::spawn_blocking(move || {
             ensure!(ports()?.contains(&self.port), "USB 串口已变化，请重新扫描");
-            let stream = tokio_serial::new(&self.port.path, self.rate)
+            let stream = tokio_serial::new(&self.port.path, line_rate(self.rate))
                 .flow_control(tokio_serial::FlowControl::None)
                 .open_native_async()
                 .context("无法打开 USB 串口，请检查驱动、权限和端口占用")?;
+            #[cfg(target_os = "linux")]
+            ensure!(
+                linux::matches_open(&stream, self.port.node),
+                "USB 串口已变化，请重新扫描"
+            );
             Ok(Box::new(Cable(stream)) as Box<dyn Stream>)
         })
         .await
@@ -144,8 +297,7 @@ impl Parts {
         Self {
             frame,
             offset: 0,
-            // 8N1: about five milliseconds per slice, plus framing.
-            size: (rate as usize / 2000).clamp(96, 1500),
+            size: slice_size(rate),
             rate,
             next: tokio::time::Instant::now(),
         }
@@ -166,10 +318,12 @@ impl Parts {
         self.offset = end;
         // Some drivers buffer many writes. Pace large frames even when the
         // host-side write completes immediately, without delaying input.
-        self.next = tokio::time::Instant::now()
-            + std::time::Duration::from_secs_f64(
+        self.next = tokio::time::Instant::now();
+        if self.rate != CDC_NATIVE {
+            self.next += std::time::Duration::from_secs_f64(
                 (part.len() + 32) as f64 * 10. / f64::from(self.rate),
             );
+        }
         (Message::Binary(part.into()), last)
     }
 }
@@ -221,18 +375,45 @@ impl Request {
         Self {
             port: Port {
                 path: String::new(),
-                info: UsbPortInfo {
-                    vid: 0,
-                    pid: 0,
-                    serial_number: None,
-                    manufacturer: None,
-                    product: None,
-                },
+                info: None,
+                #[cfg(target_os = "linux")]
+                node: (0, 0),
             },
             guest,
             rate: RATES[0],
             simulated: Some(Box::new(stream)),
         }
+    }
+}
+
+#[test]
+fn gadget_ttys_have_a_numeric_kernel_index() {
+    assert!(gadget_name("ttyGS0") && gadget_name("ttyGS12"));
+    for name in [
+        "ttyGS",
+        "ttyGS/1",
+        "ttyGS0-extra",
+        "ttyS0",
+        "ttyUSB0",
+        "ttyACM0",
+    ] {
+        assert!(!gadget_name(name));
+    }
+}
+
+#[test]
+fn native_cdc_preserves_tu_framing_without_uart_pacing() {
+    assert_eq!(RATES[0], 921_600);
+    assert_eq!(line_rate(CDC_NATIVE), 115_200);
+    assert_eq!(slice_size(921_600), 460);
+    let frame = Message::Binary(vec![42; 3001].into());
+    let mut parts = Parts::new(frame.clone(), CDC_NATIVE);
+    let mut assembly = Assembly::default();
+    for len in [1503, 1503, 4] {
+        let (piece, last) = parts.take();
+        assert_eq!(piece.len(), len);
+        assert!(parts.next <= tokio::time::Instant::now());
+        assert_eq!(assembly.push(piece).unwrap(), last.then(|| frame.clone()));
     }
 }
 
