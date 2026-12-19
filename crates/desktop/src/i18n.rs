@@ -1009,7 +1009,7 @@ fn english(text: &str) -> Option<&'static str> {
         "两端选择相同速率。先在一端等待，再从另一端发起连接。" => {
             "Choose the same speed on both computers. Start listening on one, then connect from the other."
         }
-        "支持 USB 2.0 桥接线或已配置的 USB 串口设备模式。普通数据线无法连接两个 USB 主机。" => {
+        "支持 USB 2.0 串口桥接线或设备模式。普通线无法直连两台 USB 主机。" => {
             "Supports USB 2.0 serial bridges and configured USB serial gadgets. A plain cable cannot link two USB hosts."
         }
         "未发现串口。USB4 电脑请用上方的网络直连，Android 平板请在「手机与平板」配对。" => {

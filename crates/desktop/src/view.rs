@@ -217,6 +217,8 @@ pub(super) type Sections = Vec<(&'static str, Div)>;
 
 #[derive(Clone, Copy)]
 struct SectionMotion {
+    index: usize,
+    title: &'static str,
     start: Instant,
     from: Pixels,
     to: Pixels,
@@ -224,11 +226,13 @@ struct SectionMotion {
 }
 
 impl SectionMotion {
-    fn new(scroll: &ScrollHandle, index: usize) -> Option<Self> {
+    fn new(scroll: &ScrollHandle, index: usize, title: &'static str) -> Option<Self> {
         let from = scroll.offset().y;
         let top = scroll.bounds_for_item(index)?.top();
         let to = (scroll.bounds().top() - top + px(10.)).clamp(-scroll.max_offset().y, px(0.));
         Some(Self {
+            index,
+            title,
             start: Instant::now(),
             from,
             to,
@@ -241,6 +245,11 @@ impl SectionMotion {
         if scroll.offset().y != self.last {
             return None;
         }
+        // More than one destination can clamp to the end of the page.
+        // Keep the explicitly chosen section until the user scrolls away.
+        if self.last == self.to {
+            return Some(self);
+        }
         let t = if cx.reduce_motion() {
             1.
         } else {
@@ -248,10 +257,9 @@ impl SectionMotion {
         };
         self.last = self.to + (self.from - self.to) * (1. - t).powi(3);
         scroll.set_offset(point(px(0.), self.last));
-        if t >= 1. {
-            return None;
+        if t < 1. {
+            window.request_animation_frame();
         }
-        window.request_animation_frame();
         Some(self)
     }
 }
@@ -1045,10 +1053,16 @@ impl Desktop {
                 Cell::new(None::<SectionMotion>)
             });
             let current = movement.read(cx);
-            if let Some(motion) = current.take() {
+            if let Some(motion) = current.take()
+                && sections
+                    .get(motion.index)
+                    .is_some_and(|s| s.0 == motion.title)
+            {
                 current.set(motion.step(&scroll, window, cx));
             }
-            let active = if scroll.max_offset().y > px(0.)
+            let active = if let Some(motion) = current.get() {
+                motion.index
+            } else if scroll.max_offset().y > px(0.)
                 && -scroll.offset().y >= scroll.max_offset().y - px(2.)
             {
                 sections.len() - 1
@@ -1074,7 +1088,7 @@ impl Desktop {
             } else {
                 (ink.l * 0.9).min(0.40)
             };
-            for (i, (title, _)) in sections.iter().enumerate() {
+            for (i, &(title, _)) in sections.iter().enumerate() {
                 let target = scroll.clone();
                 let movement = movement.clone();
                 links = links.child(
@@ -1094,7 +1108,7 @@ impl Desktop {
                         })
                         .when(i != active, |el| el.hover(|s| s.bg(rgba(0x8080801c))))
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            movement.read(cx).set(SectionMotion::new(&target, i));
+                            movement.read(cx).set(SectionMotion::new(&target, i, title));
                             cx.notify();
                         }))
                         .child(div().min_w_0().truncate().child(tr(title))),

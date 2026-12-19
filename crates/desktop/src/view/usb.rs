@@ -133,7 +133,7 @@ impl Desktop {
                 .child(details(
                     dark,
                     "USB 串口直连",
-                    "支持 USB 2.0 桥接线或已配置的 USB 串口设备模式。普通数据线无法连接两个 USB 主机。",
+                    "支持 USB 2.0 串口桥接线或设备模式。普通线无法直连两台 USB 主机。",
                 ))
                 .child(
                     button("scan-usb", title)
