@@ -1,0 +1,540 @@
+//! A single, explicitly selected Android companion. Neither the main
+//! identity nor the file-only phone identity is accepted on this listener.
+use super::*;
+use anyhow::{bail, ensure};
+use std::time::{Duration, Instant};
+
+const RESEND: Duration = Duration::from_secs(3);
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+fn profile() -> Result<PathBuf> {
+    Ok(settings::profile_dir()?.join("tablet-peer"))
+}
+
+// Only the supervisor performs profile I/O. Check the saved generation again
+// under the profile lock before honoring a delayed "forget" click.
+fn pairing(forget: Option<[u8; 32]>) -> Result<Option<link::Paired>> {
+    let dir = profile()?;
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    let (dir, _lock) = settings::lock_profile(dir)?;
+    let paired = link::phone_pair(&dir, false)?;
+    if let Some(binding) = forget {
+        ensure!(paired.is_some_and(|p| p.binding == binding));
+        return link::phone_pair(&dir, true);
+    }
+    Ok(paired)
+}
+
+pub(super) fn refresh(state: &State, forget: Option<[u8; 32]>) {
+    if forget.is_some() {
+        let v = state.view.lock().unwrap();
+        if v.tablet_active || v.mode != Mode::Home || v.alternate_input || v.professional.busy {
+            return;
+        }
+    }
+    match pairing(forget) {
+        Ok(paired) => state.edit(|v| v.tablet_paired = paired),
+        Err(_) => state.warn("无法更新平板配对，请关闭平板连接后重试"),
+    }
+}
+
+fn eligible(v: &View, id: &str) -> bool {
+    v.settings.multi_device
+        && v.peer.is_some()
+        && v.mode == Mode::Home
+        && !v.alternate_input
+        && !v.professional.busy
+        && !v.via_service
+        && v.presentation_until.is_none()
+        && v.code.is_none()
+        && !v.phone.active
+        && !v.tablet_active
+        && v.paired.as_ref().is_some_and(|p| p.id != id)
+        && v.tablet_paired.as_ref().is_none_or(|p| p.id == id)
+}
+
+fn available(v: &View, id: &str, addr: SocketAddrV4) -> bool {
+    eligible(v, id)
+        && v.nearby.iter().any(|d| {
+            d.id == id
+                && d.platform == discovery::Platform::Android
+                && d.addresses.contains(&addr)
+                && !d.invitation_sent
+        })
+}
+
+pub(super) struct Invitation {
+    pub(super) usb: Option<(tablet_usb::Device, [u8; 32])>,
+    id: String,
+    addr: SocketAddrV4,
+    name: String,
+    session: u64,
+    prefs: Arc<Preferences>,
+    primary: Arc<Mutex<View>>,
+    changed: flume::WeakSender<()>,
+    discovery: flume::WeakSender<discovery::Request>,
+}
+
+impl Runtime {
+    /// Start one independent Android session. Its input bridge cannot drive
+    /// the tablet until the active main session explicitly lends its helper.
+    pub fn start_tablet(&self, id: String, addr: SocketAddrV4) -> Result<Runtime> {
+        self.start_selected_tablet(id, addr, None)
+    }
+
+    pub fn start_tablet_usb(
+        &self,
+        device: tablet_usb::Device,
+        binding: [u8; 32],
+    ) -> Result<Runtime> {
+        let id = self
+            .state
+            .lock()
+            .unwrap()
+            .tablet_paired
+            .as_ref()
+            .filter(|p| p.binding == binding)
+            .map(|p| p.id.clone())
+            .ok_or_else(|| anyhow::anyhow!("请先在局域网配对平板"))?;
+        self.start_selected_tablet(
+            id,
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            Some((device, binding)),
+        )
+    }
+
+    fn start_selected_tablet(
+        &self,
+        id: String,
+        addr: SocketAddrV4,
+        usb: Option<(tablet_usb::Device, [u8; 32])>,
+    ) -> Result<Runtime> {
+        let mut v = self.state.lock().unwrap();
+        let ready = match &usb {
+            Some((_, binding)) => {
+                eligible(&v, &id)
+                    && v.tablet_paired
+                        .as_ref()
+                        .is_some_and(|p| p.binding == *binding)
+            }
+            None => available(&v, &id, addr),
+        };
+        ensure!(!self.companion && ready, "平板或主连接已改变，请刷新后重试");
+        let invite = Invitation {
+            usb,
+            id,
+            addr,
+            name: format!("{} · Tablet", v.name.chars().take(54).collect::<String>()),
+            session: v.session,
+            prefs: v.settings.clone(),
+            primary: self.state.clone(),
+            changed: self.changed.clone(),
+            discovery: self.discovery.clone(),
+        };
+        v.tablet_active = true;
+        drop(v);
+        invite.notify();
+        Ok(Self::start_worker(true, Some(invite)))
+    }
+}
+
+impl Drop for Invitation {
+    fn drop(&mut self) {
+        self.primary.lock().unwrap().tablet_active = false;
+        self.notify();
+    }
+}
+
+impl Invitation {
+    fn notify(&self) {
+        if let Some(changed) = self.changed.upgrade() {
+            let _ = changed.try_send(());
+        }
+    }
+
+    fn valid(&self, connected: bool) -> bool {
+        let v = self.primary.lock().unwrap();
+        v.tablet_active
+            && v.session == self.session
+            && v.peer.is_some()
+            && !v.via_service
+            && !v.phone.active
+            && v.presentation_until.is_none()
+            && (connected || (v.mode == Mode::Home && !v.alternate_input && !v.professional.busy))
+            && v.settings.multi_device
+            && self.discovery.upgrade().is_some()
+            && (Arc::ptr_eq(&v.settings, &self.prefs)
+                || (v.settings.files() == self.prefs.files()
+                    && v.settings.clipboard() == self.prefs.clipboard()
+                    && v.settings.mouse == self.prefs.mouse
+                    && v.settings.keyboard == self.prefs.keyboard
+                    && v.settings.drive == self.prefs.drive))
+    }
+
+    fn send(&self, endpoint: &discovery::Endpoint) -> bool {
+        let (report, sent) = flume::bounded(1);
+        let request =
+            discovery::Request::InvitePhone(self.id.clone(), self.addr, endpoint.clone(), report);
+        self.valid(false)
+            && self
+                .discovery
+                .upgrade()
+                .is_some_and(|s| s.try_send(request).is_ok())
+            && sent.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+    }
+
+    pub(super) fn run(self, commands: Receiver<Command>, state: &State) -> Result<()> {
+        let result = self.run_at(commands, state, profile()?);
+        // Closing during confirmation can race the final Paired event.
+        // Keep the slot reserved until the committed identity is visible.
+        if let Ok(saved) = pairing(None) {
+            self.primary.lock().unwrap().tablet_paired = saved;
+        }
+        result
+    }
+
+    fn run_at(&self, commands: Receiver<Command>, state: &State, dir: PathBuf) -> Result<()> {
+        let (dir, _lock) = settings::lock_profile(dir)?;
+        let paired = link::phone_pair(&dir, false)?;
+        if let Some((_, binding)) = &self.usb {
+            ensure!(
+                paired.as_ref().is_some_and(|p| p.binding == *binding),
+                "平板配对已改变，请重新选择"
+            );
+        }
+        ensure!(paired.is_none_or(|p| p.id == self.id), "请先移除原平板配对");
+        let config = link::Config {
+            dir: dir.clone(),
+            name: self.name.clone(),
+            port: 0,
+            auto_reconnect: false,
+            direct_only: false,
+        };
+        let target = link::PhoneTarget {
+            id: self.id.clone(),
+            ip: *self.addr.ip(),
+        };
+        let mut prefs = (*self.prefs).clone();
+        prefs.revoke_shares();
+        prefs.device = Default::default();
+        prefs.file_clipboard = false;
+        prefs.file_shortcuts = false;
+        prefs.driven = false;
+        prefs.edge_drag = false;
+        prefs.touch_id = false;
+        prefs.save_history = false;
+        prefs.recent.save = false;
+        prefs.auto_reconnect = false;
+        prefs.direct_only = false;
+        state.edit(|v| {
+            v.settings = Arc::new(prefs.clone());
+            v.name = self.name.clone();
+            v.helper_installed = settings::helper().is_file();
+        });
+        let reason = thread::scope(|scope| -> Result<String> {
+            let (control, requests) = flume::bounded(8);
+            let (events, rx) = flume::bounded(16);
+            let runner = if self.usb.is_some() {
+                link::run_tablet_usb
+            } else {
+                link::run_tablet
+            };
+            scope.spawn(move || runner(config, requests, events, target));
+            let mut _tunnel = None;
+            let mut active: Option<Active> = None;
+            let mut endpoint = None;
+            let mut resend = None;
+            let mut deadline = Instant::now() + TIMEOUT;
+            let resume = twindesk_files::ResumeStore::default();
+            enum Next {
+                Ui(Command),
+                Link(link::Event),
+                Stop,
+            }
+            while !commands.is_disconnected() {
+                let now = Instant::now();
+                if !self.valid(active.is_some()) {
+                    return Ok("主连接或共享权限已改变，请重新邀请平板".into());
+                }
+                if active.is_none() && now >= deadline {
+                    return Ok(if self.usb.is_some() {
+                        "USB 连接超时，请打开已配对平板上的 TwinDesk"
+                    } else {
+                        "平板邀请已超时"
+                    }
+                    .into());
+                }
+                if resend.is_some_and(|at| now >= at) {
+                    resend = None;
+                    state.edit(|v| v.tablet_can_resend = true);
+                }
+                let next = flume::Selector::new()
+                    .recv(&commands, |r| r.map(Next::Ui).unwrap_or(Next::Stop))
+                    .recv(&rx, |r| r.map(Next::Link).unwrap_or(Next::Stop))
+                    .wait_timeout(Duration::from_millis(150));
+                let Ok(next) = next else { continue };
+                if commands.is_disconnected() || !self.valid(active.is_some()) {
+                    break;
+                }
+                match next {
+                    Next::Stop => bail!("平板连接已关闭"),
+                    Next::Ui(Command::Disconnect | Command::Cancel) => break,
+                    Next::Ui(Command::ResendTablet) => {
+                        if let Some(listener) = &endpoint
+                            && resend.is_none()
+                            && Instant::now() < deadline
+                        {
+                            let sent = self.send(listener);
+                            resend = Some(Instant::now() + RESEND);
+                            state.edit(|v| {
+                                v.tablet_can_resend = false;
+                                v.connection = if sent {
+                                    "已重新发送邀请，等待对方连接"
+                                } else {
+                                    "未能重发，请确认设备仍在同一局域网"
+                                }
+                                .into();
+                            });
+                        }
+                    }
+                    Next::Ui(Command::Confirm(digits))
+                        if state
+                            .view
+                            .lock()
+                            .unwrap()
+                            .code
+                            .as_ref()
+                            .is_some_and(|p| p.1 == digits) =>
+                    {
+                        control
+                            .try_send(link::Command::Confirm(digits))
+                            .map_err(|_| anyhow::anyhow!("配对已结束"))?;
+                        state.edit(|v| {
+                            v.code = None;
+                            v.connection = "等待对方确认…".into()
+                        });
+                    }
+                    Next::Ui(Command::Act(1, action)) => {
+                        if let Some(a) = &active {
+                            let reset =
+                                matches!(action, Action::CancelFiles).then(|| resume.clear());
+                            a.send(active::Request::Act(action, reset))?;
+                        }
+                    }
+                    Next::Ui(_) => {}
+                    Next::Link(event) => match event {
+                        link::Event::Ready { id, fp, port } => {
+                            if let Some((device, _)) = &self.usb {
+                                state.edit(|v| {
+                                    v.identity = id.clone();
+                                    v.port = port;
+                                    v.connection = "等待已配对平板通过 USB 连接".into();
+                                });
+                                _tunnel = Some(device.connect(&id, port)?);
+                                continue;
+                            }
+                            let listener = discovery::Endpoint {
+                                id: id.clone(),
+                                fp,
+                                port,
+                                name: self.name.clone(),
+                            };
+                            if !self.send(&listener) {
+                                return Ok("未能发出邀请，请刷新后重试".into());
+                            }
+                            endpoint = Some(listener);
+                            resend = Some(Instant::now() + RESEND);
+                            state.edit(|v| {
+                                v.identity = id;
+                                v.port = port;
+                                v.connection = "等待平板连接".into()
+                            });
+                        }
+                        link::Event::Paired(p) => {
+                            self.primary.lock().unwrap().tablet_paired = p.clone();
+                            self.notify();
+                            state.edit(|v| {
+                                v.paired = p;
+                                v.pairing_loaded = true
+                            });
+                        }
+                        link::Event::Code { name, code } => {
+                            deadline = Instant::now() + TIMEOUT;
+                            endpoint = None;
+                            resend = None;
+                            state.edit(|v| {
+                                v.code = Some((name, code));
+                                v.tablet_can_resend = false
+                            });
+                        }
+                        link::Event::Status(s) => state.edit(|v| v.connection = s),
+                        link::Event::Stats(stats) => state.edit(|v| v.stats = stats),
+                        link::Event::Disconnected(s) => return Ok(s),
+                        link::Event::Connected {
+                            name,
+                            id,
+                            lan,
+                            input_outgoing,
+                            outgoing,
+                            incoming,
+                            ..
+                        } => {
+                            ensure!(active.is_none() && id == self.id && lan);
+                            endpoint = None;
+                            resend = None;
+                            let local_id = state.view.lock().unwrap().identity.clone();
+                            state.edit(|v| {
+                                v.code = None;
+                                v.tablet_can_resend = false;
+                                v.peer = Some(name);
+                                v.session = 1;
+                                v.connection = "已连接".into();
+                                v.transport = if self.usb.is_some() {
+                                    "USB · 加密 WSS"
+                                } else {
+                                    "局域网 · 加密 WSS"
+                                }
+                                .into();
+                            });
+                            active = Some(Active::start(
+                                active::Session {
+                                    companion: true,
+                                    input_outgoing,
+                                    profile: dir.clone(),
+                                    local_id,
+                                    peer_id: id,
+                                    resume: resume.clone(),
+                                    #[cfg(any(target_os = "macos", windows))]
+                                    lan,
+                                },
+                                prefs.clone(),
+                                state.clone(),
+                                outgoing,
+                                incoming,
+                            ));
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            Ok("已断开连接".into())
+        })?;
+        state.edit(|v| {
+            v.reset_session();
+            v.port = 0;
+            v.connection = reason;
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desktop() -> (View, String, SocketAddrV4) {
+        let id = "ac".repeat(16);
+        let addr = "192.168.0.12:47800".parse().unwrap();
+        let v = View {
+            peer: Some("Windows".into()),
+            paired: Some(link::Paired {
+                id: "primary".into(),
+                name: "Windows".into(),
+                address: None,
+                binding: [1; 32],
+            }),
+            session: 7,
+            nearby: vec![Nearby {
+                id: id.clone(),
+                platform: discovery::Platform::Android,
+                name: "Tablet".into(),
+                invited: false,
+                invitation_sent: false,
+                addresses: [addr].into(),
+            }],
+            ..Default::default()
+        };
+        (v, id, addr)
+    }
+
+    #[test]
+    fn tablet_needs_a_separate_android_and_an_idle_main_connection() {
+        let (mut v, id, addr) = desktop();
+        Arc::make_mut(&mut v.settings).direct_only = true;
+        assert!(available(&v, &id, addr));
+        assert!(!available(&v, &id, "192.168.0.13:47800".parse().unwrap()));
+        assert!(!available(&v, &"bb".repeat(16), addr));
+        for change in [
+            (|v: &mut View| v.peer = None) as fn(&mut View),
+            |v| v.phone.active = true,
+            |v| v.via_service = true,
+            |v| v.alternate_input = true,
+            |v| v.professional.busy = true,
+            |v| v.tablet_active = true,
+            |v| v.presentation_until = Some(Instant::now()),
+            |v| v.tablet_paired = v.paired.clone(),
+            |v| v.paired.as_mut().unwrap().id = v.nearby[0].id.clone(),
+            |v| v.nearby.clear(),
+            |v| Arc::make_mut(&mut v.settings).multi_device = false,
+        ] {
+            let mut blocked = v.clone();
+            change(&mut blocked);
+            assert!(!available(&blocked, &id, addr));
+        }
+    }
+
+    #[test]
+    fn a_new_session_or_changed_sharing_releases_the_reserved_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, id, addr) = desktop();
+        v.tablet_active = true;
+        let primary = Arc::new(Mutex::new(v.clone()));
+        let (discover, requests) = flume::bounded(1);
+        let (changed, updates) = flume::bounded(1);
+        let invite = Invitation {
+            usb: None,
+            id: id.clone(),
+            addr,
+            name: "Test · Tablet".into(),
+            session: v.session,
+            prefs: v.settings.clone(),
+            primary: primary.clone(),
+            changed: changed.downgrade(),
+            discovery: discover.downgrade(),
+        };
+        for revoke in [
+            (|v: &mut View| v.session += 1) as fn(&mut View),
+            |v| v.presentation_until = Some(Instant::now()),
+            |v| Arc::make_mut(&mut v.settings).clipboard ^= true,
+            |v| Arc::make_mut(&mut v.settings).receive_files ^= true,
+            |v| Arc::make_mut(&mut v.settings).keyboard ^= true,
+        ] {
+            revoke(&mut primary.lock().unwrap());
+            assert!(!invite.valid(true));
+            *primary.lock().unwrap() = v.clone();
+        }
+        let state = State {
+            view: Default::default(),
+            changed: flume::bounded(1).0,
+            history_dirty: flume::bounded(1).0,
+        };
+        let (_keep_alive, commands) = flume::bounded(1);
+        let path = dir.path().to_owned();
+        let worker = thread::spawn(move || invite.run_at(commands, &state, path));
+        let timeout = Duration::from_secs(10);
+        let discovery::Request::InvitePhone(target, ip, endpoint, result) =
+            requests.recv_timeout(timeout).unwrap()
+        else {
+            panic!("missing tablet invitation")
+        };
+        assert_eq!((target, ip), (id, addr));
+        assert_ne!(endpoint.port, 0);
+        result.send(true).unwrap();
+        primary.lock().unwrap().session += 1;
+        updates.recv_timeout(timeout).unwrap();
+        worker.join().unwrap().unwrap();
+        assert!(!primary.lock().unwrap().tablet_active);
+    }
+}

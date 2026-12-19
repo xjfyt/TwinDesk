@@ -61,6 +61,7 @@ fn selected<T>(page: &[T], selection: Selection) -> Option<Vec<&T>> {
 pub struct View {
     pub session: u64,
     pub active: bool,
+    pub can_resend: bool,
     pub target: String,
     pub paired: Option<link::Paired>,
     pub peer: Option<String>,
@@ -78,6 +79,7 @@ pub struct View {
 
 pub enum Action {
     Invite(String, SocketAddrV4),
+    Resend,
     Confirm(String),
     Close,
     Forget,
@@ -155,7 +157,7 @@ impl Manager {
         state: &State,
         discovery: &Sender<discovery::Request>,
     ) {
-        let view = state.view.lock().unwrap();
+        let mut view = state.view.lock().unwrap();
         if view.phone.session != epoch {
             return;
         }
@@ -174,6 +176,21 @@ impl Manager {
         }
         if view.phone.active {
             match &action {
+                Action::Resend
+                    if view.phone.can_resend
+                        && view.phone.peer.is_none()
+                        && view.phone.code.is_none() =>
+                {
+                    // Claim this retry before queuing it, even for a double click.
+                    if let Some(worker) = &self.worker
+                        && worker.commands.try_send(Action::Resend).is_ok()
+                    {
+                        view.phone.can_resend = false;
+                        drop(view);
+                        let _ = state.changed.try_send(());
+                    }
+                    return;
+                }
                 Action::Confirm(code) if view.phone.code.as_ref().is_some_and(|p| p.1 == *code) => {
                 }
                 Action::Send(items)
@@ -239,7 +256,9 @@ impl Manager {
         else {
             return;
         };
-        if view.paired.as_ref().is_some_and(|p| p.id == id)
+        if view.tablet_active
+            || !view.settings.multi_device
+            || view.paired.as_ref().is_some_and(|p| p.id == id)
             || view.phone.paired.as_ref().is_some_and(|p| p.id != id)
             || (!view.settings.send_files && !view.settings.receive_files)
             || device.invitation_sent
@@ -264,7 +283,14 @@ impl Manager {
             settings,
             discovery: discovery.clone(),
         };
+        // Claim the slot under the same lock as start_tablet. The UI can
+        // start a tablet while we join the previous phone worker above.
+        let mut claimed = false;
         state.edit(|v| {
+            if v.tablet_active || !v.settings.multi_device {
+                return;
+            }
+            claimed = true;
             v.phone = View {
                 session: epoch + 1,
                 target: label,
@@ -274,6 +300,9 @@ impl Manager {
                 ..View::default()
             }
         });
+        if !claimed {
+            return;
+        }
         let state = state.clone();
         let thread = thread::spawn(move || {
             // Pair confirmation may have been saved just as the UI closed.
@@ -314,6 +343,20 @@ struct Invitation {
 }
 
 impl Invitation {
+    fn send(&self, endpoint: &discovery::Endpoint, commands: &Receiver<Action>) -> bool {
+        let (report, sent) = flume::bounded(1);
+        // Discovery rechecks that this exact target and route remain fresh.
+        // Closing the invitation also cancels a still queued UDP send.
+        let request =
+            discovery::Request::InvitePhone(self.id.clone(), self.addr, endpoint.clone(), report);
+        self.discovery.try_send(request).is_ok()
+            && flume::Selector::new()
+                .recv(&sent, |r| r.unwrap_or(false))
+                .recv(commands, |_| false)
+                .wait_timeout(Duration::from_secs(2))
+                .unwrap_or(false)
+    }
+
     fn run(self, state: &State, commands: Receiver<Action>) -> Result<String> {
         let (dir, _lock) = settings::lock_profile(self.dir.clone())?;
         let paired = link::phone_pair(&dir, false)?;
@@ -334,6 +377,11 @@ impl Invitation {
             let (events, rx) = flume::bounded(16);
             scope.spawn(move || link::run_phone(config, requests, events, target));
             let mut deadline = Instant::now() + Duration::from_secs(60);
+            // The Android discovery list ages out a single invite in ten seconds.
+            // Reuse the same dedicated listener without extending its lifetime.
+            let mut endpoint = None;
+            let mut resend_at: Option<Instant> = None;
+            let cooldown = Duration::from_secs(3);
             enum Next {
                 Ui(Action),
                 Link(link::Event),
@@ -343,13 +391,34 @@ impl Invitation {
                 let next = flume::Selector::new()
                     .recv(&commands, |r| r.map(Next::Ui).unwrap_or(Next::Stop))
                     .recv(&rx, |r| r.map(Next::Link).unwrap_or(Next::Stop))
-                    .wait_deadline(deadline);
+                    .wait_deadline(resend_at.unwrap_or(deadline).min(deadline));
                 if commands.is_disconnected() {
                     break;
                 }
                 match next {
+                    Err(_) if resend_at.is_some() && Instant::now() < deadline => {
+                        resend_at = None;
+                        state.edit(|v| v.phone.can_resend = true);
+                    }
                     Err(_) => return Ok("手机邀请已超时".into()),
                     Ok(Next::Stop) => bail!("手机文件服务不可用"),
+                    Ok(Next::Ui(Action::Resend)) => {
+                        if let Some(endpoint) = &endpoint
+                            && resend_at.is_none()
+                            && Instant::now() < deadline
+                        {
+                            let sent = self.send(endpoint, &commands);
+                            resend_at = Some(Instant::now() + cooldown);
+                            state.edit(|v| {
+                                v.phone.status = if sent {
+                                    "已重新发送邀请，等待对方连接"
+                                } else {
+                                    "未能重发，请确认设备仍在同一局域网"
+                                }
+                                .into();
+                            });
+                        }
+                    }
                     Ok(Next::Ui(Action::Confirm(code))) => {
                         control
                             .try_send(link::Command::Confirm(code))
@@ -362,39 +431,32 @@ impl Invitation {
                     Ok(Next::Ui(_)) => {}
                     Ok(Next::Link(event)) => match event {
                         link::Event::Ready { id, fp, port } => {
-                            let endpoint = discovery::Endpoint {
+                            let listener = discovery::Endpoint {
                                 id,
                                 fp,
                                 port,
                                 name: self.name.clone(),
                             };
-                            let (report, sent) = flume::bounded(1);
-                            let request = discovery::Request::InvitePhone(
-                                self.id.clone(),
-                                self.addr,
-                                endpoint,
-                                report,
-                            );
-                            // Discovery can expire or change routes while the listener starts.
-                            // Closing the invitation also cancels a still queued UDP send.
-                            let invited = self.discovery.try_send(request).is_ok()
-                                && flume::Selector::new()
-                                    .recv(&sent, |r| r.unwrap_or(false))
-                                    .recv(&commands, |_| false)
-                                    .wait_timeout(Duration::from_secs(2))
-                                    .unwrap_or(false);
+                            let invited = self.send(&listener, &commands);
                             if commands.is_disconnected() {
                                 break;
                             }
                             if !invited {
                                 return Ok("未能发出邀请，请刷新后重试".into());
                             }
+                            endpoint = Some(listener);
+                            resend_at = Some(Instant::now() + cooldown);
                         }
                         link::Event::Paired(p) => state.edit(|v| v.phone.paired = p),
                         link::Event::Status(text) => state.edit(|v| v.phone.status = text),
                         link::Event::Code { name, code } => {
                             deadline = Instant::now() + Duration::from_secs(65);
-                            state.edit(|v| v.phone.code = Some((name, code)));
+                            endpoint = None;
+                            resend_at = None;
+                            state.edit(|v| {
+                                v.phone.can_resend = false;
+                                v.phone.code = Some((name, code));
+                            });
                         }
                         link::Event::Disconnected(reason) => return Ok(reason),
                         link::Event::Connected {
@@ -407,6 +469,7 @@ impl Invitation {
                         } => {
                             ensure!(id == self.id && lan);
                             state.edit(|v| {
+                                v.phone.can_resend = false;
                                 v.phone.code = None;
                                 v.phone.peer = Some(name);
                                 v.phone.status = "已连接".into();
@@ -703,6 +766,62 @@ mod tests {
         let v = state.view.lock().unwrap();
         assert!(!v.phone.active && v.phone.session == 4);
         assert!(v.phone.status.contains("刷新"));
+    }
+
+    #[test]
+    fn tablet_resend_keeps_the_mobile_listener_and_wired_main_session() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state();
+        let id = "ef".repeat(16);
+        let addr = "192.168.1.4:47800".parse().unwrap();
+        state.edit(|v| {
+            Arc::make_mut(&mut v.settings).direct_only = true;
+            v.nearby.push(discovery::Nearby {
+                id: id.clone(),
+                name: "Tablet".into(),
+                platform: discovery::Platform::Android,
+                invited: false,
+                invitation_sent: false,
+                addresses: [addr].into(),
+            });
+        });
+        let mut manager = Manager::new(root.path().join("phone-peer"), &state);
+        let (tx, rx) = flume::bounded(4);
+        let next = || {
+            let discovery::Request::InvitePhone(to, address, endpoint, report) =
+                rx.recv_timeout(Duration::from_secs(3)).unwrap()
+            else {
+                panic!("expected an independent mobile invitation")
+            };
+            assert_eq!(to, id);
+            assert_eq!(address, addr);
+            (endpoint, report)
+        };
+        manager.handle(0, Action::Invite(id.clone(), addr), &state, &tx);
+        let (first, report) = next();
+        manager.handle(1, Action::Resend, &state, &tx);
+        assert!(rx.is_empty());
+        report.try_send(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !state.view.lock().unwrap().phone.can_resend {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        manager.handle(0, Action::Resend, &state, &tx);
+        assert!(rx.is_empty());
+        manager.handle(1, Action::Resend, &state, &tx);
+        manager.handle(1, Action::Resend, &state, &tx);
+        let (retry, pending) = next();
+        assert_eq!(first.port, retry.port);
+        assert_eq!(first.fp, retry.fp);
+        assert_eq!(first.id, retry.id);
+        manager.handle(1, Action::Close, &state, &tx);
+        assert!(pending.is_disconnected() && rx.is_empty());
+        let v = state.view.lock().unwrap();
+        assert!(!v.phone.active && !v.phone.can_resend);
+        assert!(v.settings.direct_only);
+        assert_eq!(v.session, 42);
+        assert_eq!(v.peer.as_deref(), Some("Computer"));
     }
 
     #[test]

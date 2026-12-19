@@ -9,6 +9,8 @@ pub mod media;
 pub mod outbox;
 pub mod phone;
 mod settings;
+mod tablet;
+pub mod tablet_usb;
 #[cfg(target_os = "macos")]
 mod unlock;
 #[cfg(windows)]
@@ -53,6 +55,14 @@ pub struct View {
     pub device: device::View,
     pub media: media::View,
     pub phone: phone::View,
+    /// Primary: a tablet has reserved the additional session.
+    pub tablet_active: bool,
+    pub tablet_paired: Option<link::Paired>,
+    /// Companion: Android only, with a separate invitation and identity.
+    pub tablet: bool,
+    pub tablet_usb: bool,
+    pub tablet_can_resend: bool,
+    pub tablet_status: String,
     pub outbox: outbox::View,
     pub folders: folders::View,
     pub recent: recent::View,
@@ -112,6 +122,8 @@ impl View {
         self.recent = Default::default();
         self.peer = None;
         self.usb_opening = false;
+        self.tablet_can_resend = false;
+        self.tablet_status.clear();
         self.code = None;
         self.mode = Mode::Home;
         self.alternate_input = false;
@@ -193,6 +205,9 @@ pub enum Action {
 pub enum Command {
     Professional(ProOperation),
     Refresh,
+    ProbeMobile(std::net::Ipv4Addr),
+    ResendTablet,
+    ForgetTablet([u8; 32]),
     InviteMobile(String, SocketAddrV4),
     Phone(u64, phone::Action),
     Outbox(u64, outbox::Edit),
@@ -400,26 +415,32 @@ pub struct Runtime {
     companion: bool,
     state: Arc<Mutex<View>>,
     commands: Option<Sender<Command>>,
+    changed: flume::WeakSender<()>,
+    discovery: flume::WeakSender<discovery::Request>,
     pub updates: Receiver<()>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Runtime {
     pub fn start() -> Self {
-        Self::start_worker(false)
+        Self::start_worker(false, None)
     }
 
     /// Independently paired channel. Outbound input requires a live grant
     /// from the main desktop. No clipboard, login service or media workers.
     pub fn start_file_peer() -> Self {
-        Self::start_worker(true)
+        Self::start_worker(true, None)
     }
 
-    fn start_worker(companion: bool) -> Self {
+    fn start_worker(companion: bool, tablet: Option<tablet::Invitation>) -> Self {
+        let (refresh, watch) = flume::bounded(4);
+        let discovery = refresh.downgrade();
         let (commands, rx) = flume::bounded(32);
         let (changed, updates) = flume::bounded(1);
         let (history_dirty, dirty) = flume::bounded(1);
         let state = Arc::new(Mutex::new(View {
+            tablet: tablet.is_some(),
+            tablet_usb: tablet.as_ref().is_some_and(|t| t.usb.is_some()),
             connection: "正在启动…".into(),
             ..View::default()
         }));
@@ -428,8 +449,13 @@ impl Runtime {
             changed,
             history_dirty,
         };
+        let changed = bus.changed.downgrade();
         let worker = thread::spawn(move || {
-            if let Err(e) = supervise(rx, dirty, &bus, companion) {
+            let result = match tablet {
+                Some(invite) => invite.run(rx, &bus),
+                None => supervise(rx, dirty, &bus, companion, refresh, watch),
+            };
+            if let Err(e) = result {
                 bus.edit(|v| {
                     v.already_running = matches!(
                         e.downcast_ref::<std::fs::TryLockError>(),
@@ -446,6 +472,8 @@ impl Runtime {
             companion,
             state,
             commands: Some(commands),
+            discovery,
+            changed,
             updates,
             worker: Some(worker),
         }
@@ -581,6 +609,8 @@ fn supervise(
     dirty: Receiver<()>,
     state: &State,
     companion: bool,
+    refresh: Sender<discovery::Request>,
+    watch: Receiver<discovery::Request>,
 ) -> Result<()> {
     let (dir, _lock) = settings::profile(companion)?;
     let mut prefs = Preferences::load(&dir)?;
@@ -652,7 +682,9 @@ fn supervise(
     let (control, ctrl_rx) = flume::bounded(16);
     let (events, rx) = flume::bounded(32);
     let network = thread::spawn(move || link::run(config, ctrl_rx, events));
-    let (refresh, watch) = flume::bounded(1);
+    if !companion {
+        tablet::refresh(state, None);
+    }
     let mut listener = None;
     let outbox = (!companion).then(|| outbox::Worker::start(dir.clone(), state.clone()));
     let mut phone = (!companion).then(|| phone::Manager::new(dir.join("phone-peer"), state));
@@ -798,6 +830,32 @@ fn supervise(
                 Command::Phone(epoch, action) => {
                     if let Some(phone) = &mut phone {
                         phone.handle(epoch, action, state, &refresh);
+                    }
+                }
+                Command::ForgetTablet(binding) if !companion => {
+                    tablet::refresh(state, Some(binding))
+                }
+                Command::ForgetTablet(_) | Command::ResendTablet => {}
+                Command::ProbeMobile(ip) => {
+                    let available = {
+                        let v = state.view.lock().unwrap();
+                        !companion
+                            && v.settings.multi_device
+                            && !v.tablet_active
+                            && !v.phone.active
+                            && v.mode == Mode::Home
+                            && !v.alternate_input
+                            && !v.professional.busy
+                            && v.code.is_none()
+                            && !v.addresses.contains(&ip)
+                            && discovery::mobile_target(ip)
+                    };
+                    if available
+                        && refresh
+                            .try_send(discovery::Request::ProbeMobile(ip))
+                            .is_err()
+                    {
+                        state.warn("发现服务繁忙，请稍后重试");
                     }
                 }
                 Command::InviteMobile(id, address) => {

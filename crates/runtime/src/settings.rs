@@ -29,6 +29,7 @@ pub struct Preferences {
     pub auto_download: bool,
     pub auto_reconnect: bool,
     pub direct_only: bool,
+    pub multi_device: bool,
     pub device: crate::device::Settings,
     pub folders: crate::folders::Settings,
     pub recent: crate::recent::Settings,
@@ -99,6 +100,7 @@ impl Default for Preferences {
             auto_download: false,
             auto_reconnect: true,
             direct_only: false,
+            multi_device: true,
             device: Default::default(),
             folders: Default::default(),
             recent: Default::default(),
@@ -504,6 +506,14 @@ mod tests {
         old.as_object_mut().unwrap().remove("sharingPeer");
         old["device"]["allowPower"] = true.into();
         assert!(!load(&old).device.share_status);
+    }
+
+    #[test]
+    fn multi_device_discovery_defaults_on_but_respects_existing_opt_out() {
+        let p: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(p.multi_device);
+        let p: Preferences = serde_json::from_str(r#"{"multiDevice":false}"#).unwrap();
+        assert!(!p.multi_device);
     }
 
     #[test]
