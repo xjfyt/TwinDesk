@@ -4,7 +4,7 @@ mod packet;
 
 use super::{stats::Heartbeat, wire::kind};
 use anyhow::{Context, Result};
-use order::{Move, Order, Step, event, number};
+use order::{Burst, Move, Order, event, number};
 use packet::{Codec, MAX, ROOM};
 use serde_json::{Value, json};
 use std::{
@@ -193,19 +193,73 @@ mod tests {
             .seal(MOVE, &Move::default().bytes(), &mut packet)
             .unwrap();
         let mut out = Vec::new();
+        let mut pending = Burst::default();
         let ordinary = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 4), 48000).into();
         let new_port = SocketAddrV4::new(peer, 48001).into();
         assert!(
             !lane
-                .receive(&mut packet[..len], ordinary, &mut None, &mut out)
+                .receive(&mut packet[..len], ordinary, &mut pending, &mut out)
                 .unwrap()
         );
         assert_eq!(lane.peer.ip(), peer);
         assert!(
-            lane.receive(&mut packet[..len], new_port, &mut None, &mut out)
+            lane.receive(&mut packet[..len], new_port, &mut pending, &mut out)
                 .unwrap()
         );
         assert_eq!(lane.peer, new_port);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reordered_live_drag_keeps_turn_before_release_and_ignores_late_duplicates() {
+        let (a, ap) = bind().await.unwrap();
+        let (b, bp) = bind().await.unwrap();
+        let mut host = Lane::new(a, Ipv4Addr::LOCALHOST, bp, &[42; 32], true).unwrap();
+        let mut guest = Lane::new(b, Ipv4Addr::LOCALHOST, ap, &[42; 32], false).unwrap();
+        let mut out = vec![];
+        for mut event in [
+            json!({"t":"kvm.take","route":1}),
+            json!({"t":"k.md","route":1,"b":0}),
+        ] {
+            host.outgoing(&mut event).unwrap();
+            guest.incoming(event, &mut out).unwrap();
+        }
+        let mut packets = vec![];
+        for x in [3., 8., 5., 2.] {
+            host.totals.mn += 1;
+            host.totals.x = x;
+            let mut packet = [0; MAX];
+            let len = host
+                .codec
+                .seal(MOVE, &host.totals.bytes(), &mut packet)
+                .unwrap();
+            packets.push(packet[..len].to_vec());
+        }
+        let addr = host.socket.local_addr().unwrap();
+        let mut pending = Burst::default();
+        for i in [0, 2, 1, 3] {
+            assert!(
+                guest
+                    .receive(&mut packets[i], addr, &mut pending, &mut out)
+                    .unwrap()
+            );
+        }
+        host.pong = Some(Instant::now());
+        let mut up = json!({"t":"k.mu","route":1,"b":0});
+        host.outgoing(&mut up).unwrap();
+        let mut packet = [0; MAX];
+        let len = host.codec.seal(EVENTS, &host.bundle, &mut packet).unwrap();
+        assert!(
+            !guest
+                .receive(&mut packet[..len], addr, &mut pending, &mut out)
+                .unwrap()
+        );
+        guest.incoming(up, &mut out).unwrap();
+        assert_eq!(
+            out.iter().map(kind).collect::<Vec<_>>(),
+            ["kvm.take", "k.md", "k.mm", "k.mm", "k.mu"]
+        );
+        assert_eq!(out[2]["dx"], 8.);
+        assert_eq!(out[3]["dx"], -6.);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -222,7 +276,7 @@ mod tests {
         host.outgoing(&mut down).unwrap();
         guest.incoming(down, &mut out).unwrap();
 
-        let mut pending = None;
+        let mut pending = Burst::default();
         let mut packet = [0; MAX];
         let addr = host.socket.local_addr().unwrap();
         for mn in 1..=MAX_BURST as u32 {
@@ -238,6 +292,7 @@ mod tests {
                     .unwrap()
             );
         }
+        guest.merged += pending.flush(&mut guest.order, &mut out);
         assert_eq!(guest.merged, MAX_BURST as u64 - 1);
         let end = host.totals.x;
         host.totals.mn += 1;
@@ -261,7 +316,7 @@ mod tests {
                 .unwrap()
         );
         guest.incoming(up, &mut out).unwrap();
-        assert!(pending.is_none());
+        assert_eq!(pending.flush(&mut guest.order, &mut out), 0);
         assert_eq!(
             out.iter().map(kind).collect::<Vec<_>>(),
             ["kvm.take", "k.md", "k.mm", "k.mm", "k.mu"]
@@ -879,7 +934,7 @@ impl Lane {
         };
         // Never wait to fill a batch. Stop after the first non-move,
         // and give WSS and timers another turn even under sustained input.
-        let mut pending = None;
+        let mut pending = Burst::default();
         for i in 0..MAX_BURST {
             if !self.receive(&mut buf[..len], addr, &mut pending, out)? || i + 1 == MAX_BURST {
                 break;
@@ -889,9 +944,7 @@ impl Lane {
             };
             (len, addr) = next;
         }
-        if let Some(step) = pending {
-            step.emit(out);
-        }
+        self.merged += pending.flush(&mut self.order, out);
         Ok(None)
     }
 
@@ -899,7 +952,7 @@ impl Lane {
         &mut self,
         packet: &mut [u8],
         addr: SocketAddr,
-        pending: &mut Option<Step>,
+        pending: &mut Burst,
         out: &mut Vec<Value>,
     ) -> Result<bool> {
         if self.pinned_ip && addr.ip() != self.peer.ip() {
@@ -916,17 +969,13 @@ impl Lane {
                 }
                 MOVE => {
                     if let Some(m) = Move::decode(body) {
-                        if let Some(next) = self.order.accept(m) {
-                            self.merged += next.append(pending, out);
-                        }
+                        pending.push(m);
                         return Ok(true);
                     }
                 }
                 EVENTS if !body.is_empty() && body[0] <= 4 => {
                     // Flush motion before the event's own position fence.
-                    if let Some(step) = pending.take() {
-                        step.emit(out);
-                    }
+                    self.merged += pending.flush(&mut self.order, out);
                     let mut rest = &body[1..];
                     for _ in 0..body[0] {
                         if rest.len() < 6 {

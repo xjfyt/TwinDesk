@@ -68,16 +68,48 @@ impl Move {
     }
 }
 
+// Only reorder authenticated totals that were already in the socket in
+// this read. Once Order consumes a later total it cannot recover a corner
+// from a lower sequence without replaying movement.
+#[derive(Default)]
+pub(super) struct Burst {
+    moves: [Move; MAX_BURST],
+    len: usize,
+}
+
+impl Burst {
+    pub fn push(&mut self, m: Move) {
+        self.moves[self.len] = m;
+        self.len += 1;
+    }
+
+    pub fn flush(&mut self, order: &mut Order, out: &mut Vec<Value>) -> u64 {
+        let moves = &mut self.moves[..std::mem::take(&mut self.len)];
+        moves.sort_unstable_by_key(|m| (m.route, m.mn, m.es));
+        let mut pending = None;
+        let mut merged = 0;
+        for &m in moves.iter() {
+            if let Some(step) = order.accept(m) {
+                merged += step.append(&mut pending, out);
+            }
+        }
+        if let Some(step) = pending {
+            step.emit(out);
+        }
+        merged
+    }
+}
+
 // Only combine already received, nearly straight steps. Keep corners,
 // reversals and large jumps distinct so a drag can still hit an edge.
-pub(super) struct Step {
+struct Step {
     route: u32,
     dx: f64,
     dy: f64,
 }
 
 impl Step {
-    pub fn append(self, pending: &mut Option<Self>, out: &mut Vec<Value>) -> u64 {
+    fn append(self, pending: &mut Option<Self>, out: &mut Vec<Value>) -> u64 {
         if pending.as_mut().is_some_and(|step| step.merge(&self)) {
             return 1;
         }
@@ -104,7 +136,7 @@ impl Step {
         true
     }
 
-    pub fn emit(self, out: &mut Vec<Value>) {
+    fn emit(self, out: &mut Vec<Value>) {
         out.push(json!({"t":"k.mm","route":self.route,"dx":self.dx,"dy":self.dy}));
     }
 }
@@ -164,7 +196,7 @@ impl Order {
         }
     }
 
-    pub fn accept(&mut self, m: Move) -> Option<Step> {
+    fn accept(&mut self, m: Move) -> Option<Step> {
         if m.route > self.latest_route {
             if self.early.is_none_or(|e| e.route != m.route || e.mn < m.mn) {
                 self.early = Some(m);
@@ -281,6 +313,41 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_move_never_holds_a_burst_or_rewinds_a_later_crossing() {
+        let mut order = Order::default();
+        let mut burst = Burst::default();
+        let mut out = vec![];
+        let sample = |route, mn, x| Move {
+            route,
+            mn,
+            x,
+            ..Move::default()
+        };
+        order
+            .process(json!({"t":"kvm.take","route":1}), false, &mut out)
+            .unwrap();
+        burst.push(sample(1, 3, 5.));
+        burst.flush(&mut order, &mut out);
+        assert_eq!(out[1]["dx"], 5.);
+        // A late turn from a previous read must not move back to x=8.
+        burst.push(sample(1, 2, 8.));
+        burst.push(sample(1, 4, 2.));
+        burst.flush(&mut order, &mut out);
+        assert_eq!(out[2]["dx"], -3.);
+        order
+            .process(json!({"t":"kvm.release","route":1}), false, &mut out)
+            .unwrap();
+        order
+            .process(json!({"t":"kvm.take","route":2}), false, &mut out)
+            .unwrap();
+        burst.push(sample(2, 1, 7.));
+        burst.push(sample(1, 5, 42.));
+        burst.flush(&mut order, &mut out);
+        assert_eq!(out.len(), 6);
+        assert_eq!(out[5], json!({"t":"k.mm","route":2,"dx":7.,"dy":0.}));
+    }
 
     #[test]
     fn delayed_press_replays_drag_turn_before_buffered_release() {
