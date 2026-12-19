@@ -717,38 +717,7 @@ impl Desktop {
         let extra = self.file_peer.as_ref().map(|runtime| runtime.snapshot());
         let heading = if let Some(target) = companion::targets::input_target(state, extra.as_ref())
         {
-            let home = state.alternate_input || state.mode != Mode::Home;
-            let epoch = state.session;
-            let line = line()
-                .child(device(dark, !target.extra && self.peer_is_mac(), false))
-                .child(literal_details(
-                    dark,
-                    target.name.to_owned(),
-                    tr(target.status),
-                ))
-                .child(
-                    button("devices-primary", target.action)
-                        .disabled(
-                            !home
-                                && (!state.controls.can_take
-                                    || self.saving
-                                    || state.professional.busy),
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let action = if home {
-                                Action::Home
-                            } else {
-                                Action::Input(twindesk_runtime::InputAction::Take)
-                            };
-                            app.submit(Command::Act(epoch, action), cx);
-                        })),
-                );
-            div()
-                .v_flex()
-                .child(line)
-                .when(!target.help.is_empty(), |el| {
-                    el.child(literal_hint(dark, target.help).pb(px(8.)))
-                })
+            self.devices_heading(dark, target, extra.as_ref(), window, cx)
         } else {
             row("请先连接主设备。").child(
                 button("devices-connect", "连接")

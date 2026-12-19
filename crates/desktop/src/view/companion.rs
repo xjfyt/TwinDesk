@@ -6,6 +6,7 @@ use twindesk_runtime::{Bluetooth, Runtime, View};
 
 mod directions;
 pub(super) mod targets;
+mod topology;
 use targets::{Position, same_worker, selection_blocker, side_label};
 
 fn tablet_hint(peer: &View) -> &'static str {
@@ -79,6 +80,14 @@ fn switch_blocker(state: &View) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn can_arrange(v: &View, peer: Option<&View>) -> bool {
+    v.mode == Mode::Home
+        && !v.alternate_input
+        && !v.professional.busy
+        && v.port != 0
+        && peer.is_none_or(|p| p.port != 0 && p.mode == Mode::Home && !p.alternate_input)
 }
 
 fn edge_blocker(state: &View) -> Option<&'static str> {
@@ -234,10 +243,11 @@ impl Desktop {
         &self,
         dark: bool,
         layout: Layout,
-        tablet: bool,
+        peer: Option<&View>,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = &self.state.settings;
+        let paired = peer.is_some();
         let positions = |device: Position, cx: &mut Context<Self>| {
             let mut directions = segments(dark);
             let selected = device.side(p);
@@ -249,20 +259,25 @@ impl Desktop {
                         selected == side,
                         dark,
                     )
-                    .disabled(self.saving)
+                    .disabled(self.saving || selected == side)
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.edit_layout(layout, |p| device.place(p, side), cx)
+                        app.edit_layout(layout, |p| topology::place(device, p, side, paired), cx)
                     })),
                 );
             }
             directions
         };
+        let primary = row("主设备方位")
+            .flex_wrap()
+            .child(positions(Position::Primary, cx));
+        let Some(peer) = peer else { return primary };
         let same = p.side == p.companion_side;
         let actions = row(if same {
             "两台设备方位相同"
         } else {
             "两台设备的相对位置"
         })
+        .flex_wrap()
         .when(!same, |row| {
             row.child(
                 button("layout-swap", "交换方位")
@@ -287,13 +302,14 @@ impl Desktop {
         });
         div()
             .v_flex()
-            .child(row("主设备方位").child(positions(Position::Primary, cx)))
+            .child(primary)
             .child(
-                row(if tablet {
+                row(if peer.tablet {
                     "平板方位"
                 } else {
                     "第三台方位"
                 })
+                .flex_wrap()
                 .child(positions(Position::Extra, cx)),
             )
             .child(actions)
@@ -654,11 +670,7 @@ impl Desktop {
         let mut body = div().v_flex().pb(px(8.));
         let layout = Layout::read(&self.state, Some(peer));
         let idle = !self.state.alternate_input && peer.mode == Mode::Home && !peer.alternate_input;
-        let can_edit = idle
-            && self.state.mode == Mode::Home
-            && !self.state.professional.busy
-            && self.state.port != 0
-            && peer.port != 0;
+        let can_edit = can_arrange(&self.state, Some(peer));
         let blocker = selection_blocker(&self.state, peer);
         let can_switch =
             can_edit && !self.saving && blocker.is_none() && (!peer.tablet || peer.tablet_ready);
@@ -702,8 +714,8 @@ impl Desktop {
                 ));
             }
         }
-        if can_edit {
-            body = body.child(self.companion_position(dark, layout, peer.tablet, cx));
+        if can_edit && (self.page != Page::Devices || self.state.peer.is_none()) {
+            body = body.child(self.companion_position(dark, layout, Some(peer), cx));
             if self.state.edge_enabled {
                 body = body.child(hint(dark, "调整布局或手动切换目标会关闭本次触边和互切。"));
             }
