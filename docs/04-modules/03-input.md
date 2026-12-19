@@ -3,7 +3,7 @@
 > **对应代码** — `crates/input/src/`、`crates/session/src/link/lane.rs`、`crates/session/src/link/lane/order.rs`、`crates/core/src/crossing.rs`、`crates/drag/src/`、`crates/runtime/src/active.rs`、`crates/runtime/src/active/ahead.rs`、`crates/desktop/src/view/control.rs`、`crates/desktop/src/view/companion.rs`、`crates/desktop/src/shortcuts.rs`
 >
 > **维护提示** — 输入接管、系统助手、拖动协议或平台差异变化时更新
-> **最后验证** — 2026-12-19（TD-157 在 macOS ARM64 回归同轮乱序、跨轮迟到及松开。TD-149 在 macOS ARM64 模拟快速折返、助手积压和释放。macOS ARM64 通过 TD-056 模拟队列测试、TD-060、TD-070、TD-089、TD-100、TD-112、TD-118、TD-125、TD-127、TD-137 权限、输入及通道定向测试和对应模块严格 Clippy，未做慢盘和跨机实测）
+> **最后验证** — 2026-12-20（TD-179 至 TD-182 多设备接口与授权核对。TD-157 在 macOS ARM64 回归同轮乱序、跨轮迟到及松开。TD-149 在 macOS ARM64 模拟快速折返、助手积压和释放。macOS ARM64 通过 TD-056 模拟队列测试、TD-060、TD-070、TD-089、TD-100、TD-112、TD-118、TD-125、TD-127、TD-137 权限、输入及通道定向测试和对应模块严格 Clippy，未做慢盘和跨机实测）
 
 ## 一、输入归属
 
