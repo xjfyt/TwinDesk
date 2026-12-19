@@ -3,6 +3,8 @@
 //! helper as a local command, even if the object contains a `cmd` field.
 mod ahead;
 mod presentation;
+mod tablet_clip;
+mod tablet_input;
 
 #[cfg(target_os = "macos")]
 use super::unlock;
@@ -532,6 +534,8 @@ enum Next {
     Failed,
     Request(Request),
     Wire(Value),
+    TabletInput(Value),
+    TabletClipboard(String),
     Input(input::Event),
     Files(files::Event),
     Clipboard(clip::Event),
@@ -714,7 +718,9 @@ fn serve(
                     );
                     state.edit(|v| v.alternate_input = false);
                 }
-                Next::Failed => anyhow::bail!("共享服务退出"),
+                Next::Failed | Next::TabletInput(_) | Next::TabletClipboard(_) => {
+                    anyhow::bail!("共享服务退出")
+                }
                 Next::Wire(m) => {
                     // Existing heartbeats carry no client data. Use them as a
                     // cheap local retry tick without delaying control traffic.
@@ -1038,7 +1044,32 @@ fn serve_companion(
     let mut deadline: Option<std::time::Instant> = None;
     let mut returning = false;
     thread::scope(|scope| {
-        let input_wire = session.input_outgoing;
+        let tablet = state.view.lock().unwrap().tablet;
+        // Tablet and desktop are mutually exclusive roles for this independent
+        // connection. Only locally synthesized acknowledgements reach input.
+        let mut adapter = None;
+        let mut clipboard = None;
+        let input_wire = if tablet {
+            let (tx, rx) = flume::bounded(256);
+            let wire = session.input_outgoing;
+            adapter = Some(worker(scope, 16, move |incoming, events| {
+                tablet_input::run(rx, events, wire, incoming);
+                Ok(())
+            }));
+            if prefs.clipboard && (prefs.send_clip || prefs.receive_clip) {
+                let config = prefs.clone();
+                let out = outgoing.clone();
+                clipboard = Some(worker(scope, 16, move |incoming, events| {
+                    tablet_clip::run(config, session.local_id, out, incoming, events);
+                    Ok(())
+                }));
+            } else {
+                outgoing.try_send(serde_json::json!({"t":"clip.policy","accept":false,"images":false,"files":false,"queue":false}))?;
+            }
+            tx
+        } else {
+            session.input_outgoing
+        };
         let mut idle = prefs.input();
         idle.driven = false;
         idle.drive = false;
@@ -1054,10 +1085,9 @@ fn serve_companion(
                 input_wire,
             )
         });
-        // Enforce the role here as well as at profile load. A future caller
-        // passing ordinary desktop preferences cannot grant receive access.
+        // Only the selected Android session may also receive ordinary files.
         let settings = files::Settings {
-            receive: false,
+            receive: tablet && prefs.receive_files,
             copy: false,
             paste: false,
             auto_copy: false,
@@ -1072,6 +1102,16 @@ fn serve_companion(
             let mut selector = flume::Selector::new();
             if let Some(active) = &grant {
                 selector = selector.recv(&active.revoked, |_| Next::Restore);
+            }
+            if let Some(bridge) = &adapter {
+                selector = selector.recv(&bridge.events, |m| {
+                    m.map(Next::TabletInput).unwrap_or(Next::Failed)
+                });
+            }
+            if let Some(clip) = &clipboard {
+                selector = selector.recv(&clip.events, |s| {
+                    s.map(Next::TabletClipboard).unwrap_or(Next::Failed)
+                });
             }
             let selector = selector
                 .recv(&input.events, |v| {
@@ -1155,6 +1195,12 @@ fn serve_companion(
                 }
                 Next::Input(event) => match event {
                     input::Event::Mode(mode) => {
+                        if mode == Mode::Driving
+                            && grant.is_some()
+                            && let Some(clip) = &clipboard
+                        {
+                            clip.push(serde_json::json!({"t":"local.tablet.switch"}))?;
+                        }
                         if grant.as_ref().is_some_and(|g| g.handoff.is_some()) {
                             if mode == Mode::Driving {
                                 deadline = None;
@@ -1169,18 +1215,43 @@ fn serve_companion(
                     input::Event::Status(text) if grant.is_some() => state.edit(|v| v.input = text),
                     _ => {}
                 },
+                Next::TabletInput(m) => input.push(input::Command::Wire(m))?,
+                Next::TabletClipboard(status) => state.edit(|v| v.clipboard = status),
                 Next::Wire(m) => {
                     let t = m["t"].as_str().unwrap_or_default();
                     if t.starts_with("files.") || t.starts_with("file.") {
                         files.push(files::Command::Wire(m))?;
-                    } else if t.starts_with("kvm.")
-                        || t.starts_with("k.")
-                        || matches!(t, "ping" | "pong")
+                    } else if matches!(t, "ping" | "pong")
+                        || (!tablet && (t.starts_with("kvm.") || t.starts_with("k.")))
                     {
                         input.push(input::Command::Wire(m))?;
+                    } else if matches!(t, "phone.info" | "phone.input")
+                        && let Some(bridge) = &adapter
+                    {
+                        if t == "phone.input" {
+                            state.edit(|v| {
+                                v.tablet_status = if m["via"] == "adb" {
+                                    "请在 Android 上将输入方式改为自动或无障碍服务。"
+                                } else if m["on"] == true {
+                                    "Android 无障碍服务已就绪，可切换键鼠目标。"
+                                } else {
+                                    "键鼠需要 Android full 版，并在系统无障碍设置中开启 TwinDesk。"
+                                }
+                                .into()
+                            });
+                        }
+                        bridge.push(m)?;
+                    } else if (t == "clip" || t.starts_with("clip."))
+                        && let Some(clip) = &clipboard
+                    {
+                        clip.push(m)?;
                     }
                 }
-                Next::Files(files::Event::Completed { name, bytes, .. }) => state.edit(|v| {
+                Next::Files(files::Event::Completed {
+                    name,
+                    bytes,
+                    received: false,
+                }) => state.edit(|v| {
                     v.files = format!("已发送 {} · {}", name, crate::transfer_size(bytes));
                     v.progress[0] = None;
                     meters[0] = Meter::default();
