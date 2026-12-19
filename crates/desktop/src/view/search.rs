@@ -17,7 +17,8 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Connection, "网线或 USB4 网络直连", "", "有线 雷电 网桥 ethernet direct thunderbolt"),
     (Page::Connection, "已配对", "已配对", "配对码 解绑 忘记 pair unpair forget"),
     (Page::Connection, "附近", "", "ip 端口 搜索 局域网 发现 lan discovery port address"),
-    (Page::Devices, "主设备", "主设备", "立即接管 返回本机 take home"),
+    (Page::Devices, "当前键鼠目标", "当前键鼠目标", "主设备 立即接管 返回本机 take home"),
+    (Page::Devices, "共享方向", "共享方向", "收发 权限 共享状态 设备列表 鼠标 位置 permissions direction device list"),
     (Page::Devices, "多设备连接", "多设备连接", "多机协作 mesh multi-device"),
     (Page::Devices, "平板协作", "手机与平板", "android 安卓 反控 触控板 adb usb tablet"),
     (Page::Devices, "额外设备", "额外设备", "第三台电脑 多设备 键鼠互切 multi device switch"),
@@ -40,7 +41,7 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Clipboard, "同步图片", "", "截图 screenshot image"),
     (Page::Clipboard, "隐私与记录", "", "最近 历史 收藏 敏感 history favorites privacy"),
     (Page::Files, "发送文件", "", "文件传输 发送文件夹 send transfer folder"),
-    (Page::Files, "文件暂存架", "", "多设备发送 批量 shelf delivery"),
+    (Page::Files, "文件暂存架", "", "多设备发送 批量 暂存架发给 多选 接收设备 shelf delivery recipients"),
     (Page::Files, "离线待发箱", "离线待发箱", "待发送 队列 offline queue"),
     (Page::Files, "在电脑间拖动文件", "设置", "拖放 拖拽 drag drop"),
     (Page::Files, "接收对方的文件", "", "接收权限 receive"),
@@ -49,7 +50,7 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Files, "使用自定义文件快捷键", "设置", "启用 快捷键 custom shortcuts"),
     (Page::Folders, "共享文件夹", "", "目录同步 文件同步 folder sync"),
     (Page::Media, "影音共享", "", "屏幕共享 摄像头 系统声音 麦克风 投屏 音频 screen share camera audio microphone mirror"),
-    (Page::Activity, "活动", "", "动态 事件 历史记录 recent events activity history"),
+    (Page::Activity, "活动", "", "动态 事件 历史记录 时间线 预览与搜索 recent events activity history timeline preview"),
     (Page::Overview, "任务接续", "", "网页 继续 视频链接 browser web handoff resume"),
     (Page::Overview, "网络唤醒", "", "唤醒电脑 wol wake lan"),
     (Page::Overview, "本机授权", "", "控制音量 锁屏 休眠 lock sleep"),
@@ -58,7 +59,7 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Diagnostics, "系统权限", "", "原生助手 授权 helper permissions"),
     #[cfg(target_os = "macos")]
     (Page::Diagnostics, "输入监控", "", "辅助功能 mac accessibility input monitoring"),
-    (Page::Diagnostics, "诊断", "", "网络诊断 延迟 性能 卡顿 弱网 ping rtt udp latency performance"),
+    (Page::Diagnostics, "诊断", "", "网络诊断 延迟 性能 卡顿 弱网 鼠标间隔 抖动 ping rtt udp latency performance mouse gaps jitter p99"),
     (Page::General, "界面语言", "外观", "中文 英文 english chinese"),
     (Page::General, "外观", "外观", "深色 暗色 浅色 主题 颜色 dark mode light theme color"),
     (Page::General, "登录时启动 TwinDesk", "启动与窗口", "开机 自启动 后台 托盘 login startup tray"),
@@ -429,6 +430,9 @@ mod tests {
         assert_eq!(matches("剪贴板")[0].label, "剪贴板");
         assert_eq!(matches("clipboard")[0].label, "剪贴板");
         assert_eq!(matches("hostname")[0].section, "关于");
+        assert_eq!(matches("主设备 立即接管")[0].section, "当前键鼠目标");
+        assert_eq!(matches("共享方向")[0].section, "共享方向");
+        assert!(matches("timeline")[0].page() == Page::Activity);
         assert!(matches("no such setting 76543210").is_empty());
     }
 

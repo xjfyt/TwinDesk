@@ -226,6 +226,58 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "没有可发送的普通文件，空目录和链接会被跳过" => {
             "No regular files to send. Empty folders and links are skipped."
         }
+        "主设备方位" => "Primary position",
+        "方位以本机为中心。选择另一台设备所在的方位会交换位置。" => {
+            "Positions are relative to this computer. Choose an occupied side to swap the two devices."
+        }
+        "本次连接尚未启用额外触边" => "Edge switching to the extra computer is off",
+        "已允许触边进入额外电脑" => "Edge switching to the extra computer is allowed",
+        "请先切换到普通桌面助手再控制平板。" => {
+            "Switch to the standard desktop helper before controlling the tablet."
+        }
+        "请先结束演示再控制平板。" => {
+            "End the presentation before controlling the tablet."
+        }
+        "从对方屏幕左侧慢推返回本机" => {
+            "Move slowly past the left edge of the other screen to return"
+        }
+        "从对方屏幕右侧慢推返回本机" => {
+            "Move slowly past the right edge of the other screen to return"
+        }
+        "从对方屏幕上方慢推返回本机" => {
+            "Move slowly past the top edge of the other screen to return"
+        }
+        "从对方屏幕下方慢推返回本机" => {
+            "Move slowly past the bottom edge of the other screen to return"
+        }
+        "暂存架发给" => "Send shelf items to",
+        "拖到这里发送给这台设备" => "Drop here to send to this device",
+        "接收设备" => "Recipients",
+        "请选择接收设备，可多选。单项发送和全部发送使用相同的选择。" => {
+            "Select one or more recipients for individual items or the entire shelf."
+        }
+        "目标设备正在接收本机文件，请等当前发送结束。" => {
+            "Wait for the current send to finish before sending more shelf items."
+        }
+        "接收设备选择已改变，请核对后再发送" => {
+            "The selected recipients changed. Review them before sending."
+        }
+        "暂存架内容已改变，请核对后再发送" => {
+            "The shelf changed. Review the items before sending."
+        }
+        "请核对接收端和下方传输状态，再点「继续发送」处理剩余项目。" => {
+            "Check the receiving device and the status below, then click Resume to send the remaining items."
+        }
+        "进度暂时没有变化，请检查两端连接和发送方是否暂停。无需重复添加文件。" => {
+            "No progress yet. Check both connections and whether the sender paused. No need to add the files again."
+        }
+        "等待保存确认超时，请检查接收端。继续时将跳过该文件，发送剩余项目" => {
+            "Save confirmation timed out. Check the receiving device. Resume to skip this file and send the remaining items."
+        }
+        "暂停" => "Pause",
+        "继续" => "Resume",
+        "取消传输" => "Cancel transfer",
+        "已复制到本机剪贴板" => "Copied to the local clipboard.",
         "共享方向" => "Sharing directions",
         "设备" => "Device",
         "键鼠" => "Input",
@@ -2350,8 +2402,8 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "已连接 · 网络拥塞" => "Connected · Congested",
         " · 等待传输进度" => " · Waiting for progress",
         " · 正在校验和保存" => " · Verifying and saving",
-        "网络不稳定，已优先保障键鼠。连接稳定后自动提速。" => {
-            "Input has priority while the network is unstable. Transfers will speed up automatically."
+        "为保障键鼠响应，已暂时降低发送速度。负载缓解后自动提速。" => {
+            "Transfers are temporarily slowed to keep input responsive. Speed recovers automatically as load eases."
         }
         "文件接收停滞，已保留断点，等待对方继续发送" => {
             "Receive stalled. Progress was saved. Waiting for the sender to resume."

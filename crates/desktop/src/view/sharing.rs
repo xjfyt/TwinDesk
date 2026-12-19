@@ -1,5 +1,8 @@
+mod targets;
+
 use super::*;
 use crate::delivery::Recipient;
+use targets::{ShelfPlan, Target};
 use twindesk_runtime::{Progress, transfer_size as size};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,24 +13,31 @@ pub(super) enum Tab {
 }
 
 pub(super) fn progress_text(p: &Progress, received: bool, paused: bool) -> String {
-    let direction = tr(if received {
+    format!(
+        "{} {} · {}",
+        progress_direction(received, paused),
+        p.title,
+        progress_detail(p, received, paused)
+    )
+}
+
+fn progress_direction(received: bool, paused: bool) -> &'static str {
+    tr(if received {
         "正在接收"
     } else if paused {
         "发送已暂停"
     } else {
         "正在发送"
-    });
+    })
+}
+
+fn progress_detail(p: &Progress, received: bool, paused: bool) -> String {
     let percent = p
         .bytes
         .saturating_mul(100)
         .checked_div(p.total)
         .unwrap_or(100);
-    let mut label = format!(
-        "{direction} {} · {percent}% · {} / {}",
-        p.title,
-        size(p.bytes),
-        size(p.total)
-    );
+    let mut label = format!("{percent}% · {} / {}", size(p.bytes), size(p.total));
     if paused && !received {
         return label;
     }
@@ -55,6 +65,27 @@ pub(super) fn progress_text(p: &Progress, received: bool, paused: bool) -> Strin
         label.push_str(&format!(" · {}/s · {} {eta}", size(p.speed), tr("剩余约")));
     }
     label
+}
+
+// A pause only suspends our ordinary sends. Never advise the recipient to
+// restart a completed transfer while the peer is still saving or verifying it.
+fn transfer_advice(state: &twindesk_runtime::View) -> Option<&'static str> {
+    state.peer.as_ref()?;
+    if state.paused && state.sending {
+        return Some("请核对接收端和下方传输状态，再点「继续发送」处理剩余项目。");
+    }
+    if state.stats.pressure != 0 && state.sending {
+        return Some("为保障键鼠响应，已暂时降低发送速度。负载缓解后自动提速。");
+    }
+    if state
+        .progress
+        .iter()
+        .flatten()
+        .any(|(p, _)| p.bytes < p.total && p.waiting())
+    {
+        return Some("进度暂时没有变化，请检查两端连接和发送方是否暂停。无需重复添加文件。");
+    }
+    None
 }
 
 impl Desktop {
@@ -170,62 +201,32 @@ impl Desktop {
         div().h_flex().flex_none().child(bar)
     }
 
-    fn send_zone(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+    fn send_zone(&self, dark: bool, targets: &[Target], cx: &mut Context<Self>) -> Div {
         let state = &self.state;
-        let extra = self.file_peer.as_ref().map(|r| r.snapshot());
-        let mut targets = Vec::with_capacity(3);
-        if let Some(name) = &state.peer {
-            targets.push(("主设备", name, Recipient::Primary(state.session)));
-        }
-        if let (Some(runtime), Some(v)) = (&self.file_peer, &extra)
-            && let Some(name) = &v.peer
-        {
-            targets.push((
-                "额外设备",
-                name,
-                Recipient::Extra(v.session, runtime.updates.clone()),
-            ));
-        }
-        if let Some(name) = &state.phone.peer {
-            targets.push(("手机文件", name, Recipient::Phone(state.phone.session)));
-        }
         if targets.is_empty() {
             return card(dark).pb(px(12.)).child(self.offline_zone(dark, cx));
         }
         let multiple = targets.len() > 1;
         let mut panel = card(dark).pb(px(12.));
         if multiple {
-            let mut group = row("多设备发送").gap(px(6.)).flex_wrap();
-            let mut selected = Vec::new();
-            for (index, (role, _, to)) in targets.iter().enumerate() {
-                let checked = self.delivery_selection.iter().any(|r| to.matches(r));
-                let disabled = to.disabled(self, extra.as_ref());
-                if checked {
-                    selected.push(to.clone());
-                }
-                let target = to.clone();
-                group = group.child(
-                    button(("multi-recipient", index), *role)
-                        .aria_selected(checked)
-                        .when(checked, |b| b.primary())
-                        .disabled(disabled && !checked)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            target.toggle(&mut app.delivery_selection);
-                            cx.notify();
-                        })),
-                );
-            }
-            panel = panel.child(group);
-            if selected.len() < 2 {
+            panel = panel.child(self.recipient_buttons(targets, false, cx));
+            let recipients = targets::selected(targets, &self.delivery_selection);
+            if recipients.as_ref().is_none_or(|v| v.len() < 2) {
                 panel = panel.child(
                     hint(
                         dark,
-                        "选中至少两个设备后，可一次选择文件或文件夹。下方各行仍单独发送。",
+                        if recipients.is_none() {
+                            "连接已改变，请核对接收设备后再发送"
+                        } else {
+                            "选中至少两个设备后，可一次选择文件或文件夹。下方各行仍单独发送。"
+                        },
                     )
                     .pb(px(8.)),
                 );
-            } else {
-                let disabled = selected.iter().any(|to| to.disabled(self, extra.as_ref()));
+            } else if let Some(selected) = recipients {
+                let disabled = targets
+                    .iter()
+                    .any(|t| t.disabled && selected.iter().any(|to| t.to.matches(to)));
                 let mut actions = row(
                     if selected.iter().any(|to| matches!(to, Recipient::Phone(_))) {
                         "发给所选设备，含手机时最多 64 项"
@@ -241,10 +242,7 @@ impl Desktop {
                         primary(("multi-choose", usize::from(folders)), label)
                             .disabled(disabled)
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                if targets
-                                    .iter()
-                                    .all(|to| app.delivery_selection.iter().any(|r| to.matches(r)))
-                                {
+                                if targets::same_selection(&targets, &app.delivery_selection) {
                                     app.delivery_selection.clear();
                                     let group = Recipient::Group(targets.clone());
                                     app.choose(
@@ -264,11 +262,14 @@ impl Desktop {
             }
             panel = panel.child(divider(dark));
         }
-        for (index, (role, name, to)) in targets.into_iter().enumerate() {
+        for (index, target) in targets.iter().enumerate() {
             if index > 0 {
                 panel = panel.child(divider(dark));
             }
-            let disabled = to.disabled(self, extra.as_ref());
+            let disabled = target.disabled;
+            let role = target.role;
+            let name = &target.name;
+            let to = target.to.clone();
             let mut actions = line()
                 .gap(px(8.))
                 .child(dot(good(dark), 7.))
@@ -286,7 +287,7 @@ impl Desktop {
                 ("选择文件夹…", Choose::Folders(to.clone())),
             ] {
                 actions = actions.child(
-                    button((label, index), label)
+                    button((label, target.key()), label)
                         .disabled(disabled)
                         .on_click(cx.listener(move |app, _, _, cx| app.choose(kind.clone(), cx))),
                 );
@@ -298,12 +299,12 @@ impl Desktop {
             } else if matches!(to, Recipient::Phone(_)) {
                 "拖到这里发送给手机，最多 64 项"
             } else if multiple {
-                "拖到这里发送给这台电脑"
+                "拖到这里发送给这台设备"
             } else {
                 "将文件或文件夹拖到这里发送"
             };
             let zone = div()
-                .id(("send-zone", index))
+                .id(("send-zone", target.key()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -426,7 +427,7 @@ impl Desktop {
         let state = &self.state;
         // A click can be delivered after a reconnect and a state refresh.
         let epoch = state.session;
-        let mut transfer = row(if state.paused {
+        let status = if state.paused {
             "发送已暂停"
         } else if state.progress[1].is_some() && (state.sending || state.progress[0].is_some()) {
             "正在双向传输"
@@ -438,7 +439,17 @@ impl Desktop {
             "暂无传输"
         } else {
             "传输状态"
-        });
+        };
+        let mut transfer = line().child(
+            div()
+                .v_flex()
+                .min_w_0()
+                .flex_1()
+                .child(tr(status))
+                .when_some(state.peer.as_ref(), |el, name| {
+                    el.child(literal_hint(dark, format!("{} · {name}", tr("主设备"))).truncate())
+                }),
+        );
         if state.sending {
             let pause = !state.paused;
             transfer = transfer.child(
@@ -464,14 +475,15 @@ impl Desktop {
         );
         card(dark)
             .child(transfer)
-            .when(
-                state.stats.pressure != 0 && state.sending && !state.paused,
-                |card| {
-                    card.child(
-                        hint(dark, "网络不稳定，已优先保障键鼠。连接稳定后自动提速。").pb(px(8.)),
-                    )
-                },
-            )
+            .when_some(transfer_advice(state), |card, advice| {
+                card.child(
+                    line().child(hint(dark, advice).min_w_0().flex_1()).child(
+                        button("transfer-diagnostics", "连接诊断").ghost().on_click(
+                            cx.listener(|app, _, _, cx| app.navigate(Page::Diagnostics, cx)),
+                        ),
+                    ),
+                )
+            })
             .children(
                 state
                     .progress
@@ -491,9 +503,24 @@ impl Desktop {
                                 .v_flex()
                                 .gap(px(5.))
                                 .pb(px(12.))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .gap(px(8.))
+                                        .min_w_0()
+                                        .child(dot(color, 6.))
+                                        .child(hint(dark, progress_direction(i == 1, state.paused)))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .child(item.title.clone()),
+                                        ),
+                                )
                                 .child(literal_hint(
                                     dark,
-                                    progress_text(item, i == 1, state.paused),
+                                    progress_detail(item, i == 1, state.paused),
                                 ))
                                 .child(
                                     div()
@@ -598,13 +625,12 @@ impl Desktop {
             .child(titled("传输", card(dark).child(edge)))
     }
 
-    fn shelf(&self, dark: bool, cx: &mut Context<Self>) -> Div {
-        let local = self.state.mode == Mode::Home;
-        let session = self.state.session;
-        let disabled = !local
-            || self.state.peer.is_none()
-            || !self.state.settings.send_files
-            || self.state.sending;
+    fn shelf(&self, dark: bool, targets: &[Target], cx: &mut Context<Self>) -> Div {
+        let local = self.state.mode == Mode::Home && !self.state.alternate_input;
+        let plan = Arc::new(ShelfPlan::new(targets, &self.delivery_selection));
+        let disabled = !plan.ready() || self.shelf.is_empty();
+        let bulk = plan.clone();
+        let paths = self.shelf.clone();
         let mut body = card(dark)
             .child(
                 div()
@@ -623,6 +649,8 @@ impl Desktop {
             )
             .child(
                 line()
+                    .flex_wrap()
+                    .gap(px(6.))
                     .child(
                         button("shelf-files", "添加文件").disabled(!local).on_click(
                             cx.listener(|app, _, _, cx| app.choose(Choose::ShelfFiles, cx)),
@@ -647,28 +675,24 @@ impl Desktop {
                     .child(
                         button(
                             "send-shelf",
-                            if self.state.phone.peer.is_some() || self.file_peer.is_some() {
-                                "发送给主设备"
-                            } else {
-                                "全部发送"
-                            },
+                            format!("{} ({})", tr("全部发送"), paths.len()),
                         )
-                        .disabled(disabled || self.shelf.is_empty())
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if app.state.session == session
-                                && app.runtime.snapshot().mode == Mode::Home
-                            {
-                                app.send(app.shelf.clone(), cx);
-                            }
-                        })),
+                        .disabled(disabled)
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| bulk.submit(app, &paths, true, cx)),
+                        ),
                     ),
             );
-        if self.state.phone.peer.is_some() {
-            body = body
-                .child(divider(dark))
-                .child(self.phone_transfer(dark, cx));
+        if !self.shelf.is_empty() {
+            if plan.picker {
+                body = body.child(self.recipient_buttons(targets, true, cx));
+            }
+            if !plan.hint.is_empty() {
+                body = body.child(literal_hint(dark, plan.hint.clone()).pb(px(10.)));
+            }
         }
         for (index, path) in self.shelf.iter().enumerate() {
+            let plan = plan.clone();
             let source = path.clone();
             let remove = source.clone();
             body = body.child(divider(dark)).child(
@@ -691,12 +715,7 @@ impl Desktop {
                         button(("send-staged", index), "发送")
                             .disabled(disabled)
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                if app.state.session == session
-                                    && app.runtime.snapshot().mode == Mode::Home
-                                    && app.shelf.contains(&source)
-                                {
-                                    app.send(vec![source.clone()], cx);
-                                }
+                                plan.submit(app, std::slice::from_ref(&source), false, cx)
                             })),
                     )
                     .child(
@@ -772,13 +791,20 @@ impl Desktop {
             .gap(px(14.))
             .child(self.sharing_direction(dark, true, outgoing))
             .child(self.sharing_direction(dark, false, incoming));
+        let targets = self.transfer_targets();
         stack()
-            .child(self.send_zone(dark, cx))
+            .child(self.send_zone(dark, &targets, cx))
             .when(
                 state.sending || state.progress.iter().any(Option::is_some),
                 |el| el.child(titled("传输", self.transfers(dark, cx))),
             )
-            .child(titled("文件暂存架", self.shelf(dark, cx)))
+            .child(titled("文件暂存架", self.shelf(dark, &targets, cx)))
+            .when(state.phone.peer.is_some(), |el| {
+                el.child(titled(
+                    "手机文件",
+                    card(dark).child(self.phone_transfer(dark, cx)),
+                ))
+            })
             .when(
                 state.settings.multi_device || self.file_peer.is_some(),
                 |el| el.child(titled("额外设备", self.companion(dark, cx))),
@@ -793,5 +819,27 @@ impl Desktop {
                 |el| el.child(titled("传输", self.transfers(dark, cx))),
             )
             .child(self.history(dark, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transfer_advice;
+    use twindesk_runtime::View;
+
+    #[test]
+    fn guidance_follows_the_primary_connection_only() {
+        let mut state = View {
+            sending: true,
+            ..Default::default()
+        };
+        state.stats.pressure = 2;
+        assert!(transfer_advice(&state).is_none());
+        state.peer = Some("peer".into());
+        assert!(transfer_advice(&state).unwrap().contains("键鼠"));
+        state.paused = true;
+        assert!(transfer_advice(&state).unwrap().contains("继续发送"));
+        state.sending = false;
+        assert!(transfer_advice(&state).is_none());
     }
 }
