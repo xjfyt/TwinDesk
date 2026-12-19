@@ -19,6 +19,8 @@ TD-114　`Preferences.direct_only` 对应配置项 `directOnly`，旧配置默�
 
 `View.phone.backup.revision` 对应手动相簿任务的 `Albums`、`Previous`、`Next`、`Start(index)` 与 `Stop`。文件线程的 `Event::Done(PathBuf, Option<String>)` 在校验完成后返回本机路径和可选批次，批次仅用于匹配请求。
 
+`Runtime::control_tablet`（TD-129、TD-130）同时校验主会话和目标实例。传入 `TabletControl::Take` 请求正向接管，传入 `TabletControl::AllowRemote` 允许平板前台遥控本机。额外运行时的 `View.tablet_ready`、`tablet_reason`、`tablet_keyboard` 表示平板接收输入的条件，`tablet_reverse` 表示本次已允许反向控制。两者均独立于触边授权。具体交互见[键鼠](../04-modules/03-input.md)。
+
 主连接通过 `select_input_target(session, Some((&peer, peer_session, side)))` 切换，传 `None` 收回。两条连接均检查会话代次。主连接的 `View.alternate_input` 表示已让出助手，目标连接的同名字段表示已获得授权。两者均不代表对端已接受接管。恢复主连接前等待目标释放助手。拒绝、断线或会话变化会使旧授权失效。
 
 `arm_input_edge(session, Some((&peer, peer_session, side)))` 开启当前连接的第二个触边方向，传 `None` 关闭。`View.controls.extra_available` 表示本机助手和屏幕布局支持，`View.edge_enabled` 表示已登记触边方向。目标会话结束时撤销登记。`arm_peer_shortcut` 启用快捷键互切，已有同一目标授权时可用 `arm_peer_through` 再启用快速穿屏。对应状态为 `peer_shortcut`、`peer_through`。`WatchTarget`、`AcquireTarget` 与 `input::Handoff` 只在本机线程间传递，额外连接不持有主连接的永久授权。

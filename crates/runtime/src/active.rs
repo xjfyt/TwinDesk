@@ -5,6 +5,7 @@ mod ahead;
 mod presentation;
 mod tablet_clip;
 mod tablet_input;
+mod tablet_reverse;
 
 #[cfg(target_os = "macos")]
 use super::unlock;
@@ -468,14 +469,32 @@ fn lend(
     target: &super::InputTarget,
     handoff: Option<input::Handoff>,
 ) -> Result<Option<Lending>> {
+    let reverse = target.tablet_control == Some(super::TabletControl::AllowRemote);
     {
         let view = state.view.lock().unwrap();
+        if target.tablet_control.is_some()
+            && (handoff.is_some()
+                || view.via_service
+                || !view.tablet_active
+                || !router.settings.multi_device
+                || view.presentation_until.is_some()
+                || target.side != router.settings.companion_side)
+        {
+            drop(view);
+            state.warn("平板连接或控制权限已改变，请返回本机后重试。");
+            return Ok(None);
+        }
+        if reverse && !router.settings.driven {
+            drop(view);
+            state.warn("请先在鼠标设置中允许对方控制本机。");
+            return Ok(None);
+        }
         if router.mode != Mode::Home
             || view.controls.locked
             || view.controls.direct.exclusive()
             || view.professional.busy
             || !router.settings.mouse
-            || !router.settings.drive
+            || (!reverse && !router.settings.drive)
             || view.peer.is_none()
         {
             drop(view);
@@ -495,8 +514,11 @@ fn lend(
     let mut settings = router.settings.input();
     settings.side = target.side;
     settings.along = 0;
-    settings.driven = false;
+    settings.driven = reverse;
+    settings.drive = !reverse;
     let grant = super::InputGrant {
+        tablet_reverse: reverse,
+        take_now: target.tablet_control == Some(super::TabletControl::Take),
         handoff: handoff.clone(),
         settings: Box::new(settings),
         revoked,
@@ -752,6 +774,7 @@ fn serve(
                 }
                 Next::Request(Request::Save(p, epoch)) => {
                     let changed = p.input() != router.settings.input()
+                        || p.multi_device != router.settings.multi_device
                         || p.companion_side != router.settings.companion_side;
                     if changed && armed.is_some() {
                         armed = arm(&router, state, None, token, false, false)?;
@@ -1046,7 +1069,11 @@ fn serve_companion(
     thread::scope(|scope| {
         let tablet = state.view.lock().unwrap().tablet;
         // Tablet and desktop are mutually exclusive roles for this independent
-        // connection. Only locally synthesized acknowledgements reach input.
+        // connection. Only locally rebuilt tablet events reach input.
+        let mut reverse = tablet_reverse::Reverse::default();
+        let replies = session.input_outgoing.clone();
+        let mut forward_policy = None;
+        let mut waiting_take = false;
         let mut adapter = None;
         let mut clipboard = None;
         let input_wire = if tablet {
@@ -1142,6 +1169,21 @@ fn serve_companion(
                 Next::Request(Request::Act(Action::AcquireTarget(next), _))
                     if grant.is_none() && !next.revoked.is_disconnected() =>
                 {
+                    // A reverse grant is distinct from both an outbound visit
+                    // and an ordinary desktop companion. Fail closed on a mixed
+                    // request, including one left over from an older pairing.
+                    if next.settings.driven != next.tablet_reverse
+                        || next.tablet_reverse
+                            && (!tablet
+                                || next.settings.drive
+                                || !next.settings.enabled
+                                || next.handoff.is_some()
+                                || next.take_now)
+                        || next.take_now && (next.handoff.is_some() || !next.settings.drive)
+                    {
+                        state.warn("键鼠授权与当前设备不匹配，请重新选择目标");
+                        continue;
+                    }
                     input.push(input::Command::Settings((*next.settings).clone()))?;
                     grant = Some(next);
                     let handoff = grant.as_ref().unwrap().handoff.as_ref();
@@ -1151,10 +1193,20 @@ fn serve_companion(
                         FocusChange::Acquire
                     };
                     if focus(&input, change, handoff)? {
-                        deadline =
-                            handoff.map(|_| std::time::Instant::now() + Duration::from_secs(1));
+                        let selected = grant.as_ref().unwrap();
+                        waiting_take = selected.take_now;
+                        let now = std::time::Instant::now();
+                        deadline = if selected.tablet_reverse {
+                            reverse.begin(selected.settings.keyboard)?;
+                            Some(now + Duration::from_secs(30))
+                        } else if waiting_take {
+                            Some(now + Duration::from_secs(3))
+                        } else {
+                            handoff.map(|_| now + Duration::from_secs(1))
+                        };
                         state.edit(|v| {
                             v.alternate_input = true;
+                            v.tablet_reverse = selected.tablet_reverse;
                             v.warning.clear();
                         });
                     } else {
@@ -1168,30 +1220,48 @@ fn serve_companion(
                 }
                 Next::Restore => {
                     let handoff = grant.as_ref().and_then(|g| g.handoff.as_ref());
+                    let reverse_selected = reverse.selected();
+                    reverse.end(&input, &replies)?;
                     ensure!(
                         focus(&input, FocusChange::Release, handoff)?,
                         "无法释放额外连接的输入"
                     );
-                    if deadline.is_some() {
-                        state.warn("触边接管超时，请检查对方是否允许控制");
+                    if reverse_selected && let Some(policy) = forward_policy.clone() {
+                        input.push(input::Command::Wire(policy))?;
                     }
+                    if !returning && deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+                        state.warn(if reverse_selected {
+                            "平板控制超时，请打开 Android 的遥控页后重新允许"
+                        } else if tablet {
+                            "平板接管超时，请检查 Android 的无障碍服务和光标设置"
+                        } else {
+                            "键鼠接管超时，请检查对方是否允许控制"
+                        });
+                    }
+                    waiting_take = false;
                     returning = false;
                     deadline = None;
                     state.edit(|v| {
                         v.mode = Mode::Home;
                         v.alternate_input = false;
+                        v.tablet_reverse = false;
                         v.input.clear();
                         v.controls = Default::default();
                     });
                     grant.take();
                 }
                 Next::Request(Request::Act(Action::Input(input::InputAction::Take), _))
-                    if grant.is_some() =>
+                    if grant.is_some() && !reverse.selected() =>
                 {
+                    waiting_take = false;
                     input.push(input::Command::Local(input::InputAction::Take))?;
                 }
                 Next::Request(Request::Act(Action::Home, _)) if grant.is_some() => {
-                    input.push(input::Command::Home)?;
+                    if reverse.selected() || grant.as_ref().is_some_and(|g| g.take_now) {
+                        returning = true;
+                    } else {
+                        input.push(input::Command::Home)?;
+                    }
                 }
                 Next::Input(event) => match event {
                     input::Event::Mode(mode) => {
@@ -1201,8 +1271,12 @@ fn serve_companion(
                         {
                             clip.push(serde_json::json!({"t":"local.tablet.switch"}))?;
                         }
-                        if grant.as_ref().is_some_and(|g| g.handoff.is_some()) {
+                        if grant
+                            .as_ref()
+                            .is_some_and(|g| g.handoff.is_some() || g.take_now)
+                        {
                             if mode == Mode::Driving {
+                                waiting_take = false;
                                 deadline = None;
                             }
                             if mode == Mode::Home && deadline.is_none() {
@@ -1211,11 +1285,47 @@ fn serve_companion(
                         }
                         state.edit(|v| v.mode = mode);
                     }
-                    input::Event::Controls(controls) => state.edit(|v| v.controls = controls),
+                    input::Event::Controls(controls) => {
+                        if waiting_take && controls.can_take {
+                            waiting_take = false;
+                            input.push(input::Command::Local(input::InputAction::Take))?;
+                        }
+                        if reverse.selected()
+                            && (controls.emergency || controls.locked || controls.service_ready)
+                        {
+                            returning = true;
+                        }
+                        state.edit(|v| v.controls = controls);
+                    }
                     input::Event::Status(text) if grant.is_some() => state.edit(|v| v.input = text),
                     _ => {}
                 },
-                Next::TabletInput(m) => input.push(input::Command::Wire(m))?,
+                Next::TabletInput(mut m) => {
+                    if m["t"] == "local.tablet.input" {
+                        returning = reverse.local(&m["m"], &input, &replies)?;
+                        if returning && m["m"]["t"] == "kvm.refuse" {
+                            state.warn("本机暂时无法接受平板控制，请检查键鼠权限和锁定状态");
+                        }
+                        if reverse.active() {
+                            deadline = None;
+                        }
+                    } else if m["t"] == "kvm.policy" {
+                        let ready = m["driven"] == true;
+                        let reason = m["tabletReason"].as_str().unwrap_or("waiting");
+                        state.edit(|v| {
+                            v.tablet_ready = ready;
+                            v.tablet_keyboard = m["keyboard"] == true;
+                            v.tablet_reason = reason.to_owned();
+                        });
+                        m["drive"] = Value::Bool(false);
+                        forward_policy = Some(m.clone());
+                        if !reverse.selected() {
+                            input.push(input::Command::Wire(m))?;
+                        }
+                    } else if !reverse.selected() {
+                        input.push(input::Command::Wire(m))?;
+                    }
+                }
                 Next::TabletClipboard(status) => state.edit(|v| v.clipboard = status),
                 Next::Wire(m) => {
                     let t = m["t"].as_str().unwrap_or_default();
@@ -1225,21 +1335,11 @@ fn serve_companion(
                         || (!tablet && (t.starts_with("kvm.") || t.starts_with("k.")))
                     {
                         input.push(input::Command::Wire(m))?;
-                    } else if matches!(t, "phone.info" | "phone.input")
+                    } else if tablet && t.starts_with("remote.") {
+                        returning = reverse.remote(&m, &input, &replies)?;
+                    } else if matches!(t, "phone.info" | "phone.input" | "kvm.link" | "pair.sync")
                         && let Some(bridge) = &adapter
                     {
-                        if t == "phone.input" {
-                            state.edit(|v| {
-                                v.tablet_status = if m["via"] == "adb" {
-                                    "请在 Android 上将输入方式改为自动或无障碍服务。"
-                                } else if m["on"] == true {
-                                    "Android 无障碍服务已就绪，可切换键鼠目标。"
-                                } else {
-                                    "键鼠需要 Android full 版，并在系统无障碍设置中开启 TwinDesk。"
-                                }
-                                .into()
-                            });
-                        }
                         bridge.push(m)?;
                     } else if (t == "clip" || t.starts_with("clip."))
                         && let Some(clip) = &clipboard
@@ -1285,6 +1385,7 @@ fn fast_crossing_requires_the_same_live_shortcut_grant() {
     let (b, _second) = flume::bounded(1);
     let (watch, ended) = flume::bounded(0);
     let target = |commands: &Sender<_>, session| super::InputTarget {
+        tablet_control: None,
         commands: commands.downgrade(),
         session,
         side: Side::Right,

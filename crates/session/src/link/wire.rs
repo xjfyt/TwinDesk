@@ -524,6 +524,9 @@ pub(super) fn error(code: &str, message: &str) -> Value {
 fn message_limit(t: &str) -> Option<usize> {
     Some(match t {
         "clip.image" => MAX_PNG_BASE64 + MAX_AUTH,
+        "phone.info" => 1024 * 1024,
+        "remote.hello" | "remote.release" | "remote.mm" | "remote.md" | "remote.mu"
+        | "remote.wh" | "remote.kd" | "remote.ku" | "pair.sync" => MAX_AUTH,
         "media.hello" | "media.offer" | "media.accept" | "media.stop" | "media.ack" => MAX_AUTH,
         "media.frame" | "media.audio" | "clip.image.part" => 512 * 1024,
         "clip" | "clip.text" | "drag.start" | "fclip.offer" => 2 * 1024 * 1024,
@@ -532,7 +535,7 @@ fn message_limit(t: &str) -> Option<usize> {
         t if t.starts_with("file.")
             || t.starts_with("files.")
             || t.starts_with("folder.")
-            || matches!(t, "phone.info" | "phone.input")
+            || t == "phone.input"
             || t.starts_with("device.")
             || t.starts_with("notify.") =>
         {
@@ -568,6 +571,9 @@ fn route_large(text: &str) -> Result<bool> {
     };
     // Optional list extensions may exceed the receiving platform's limits.
     // Discard the list without ending the authenticated desktop session.
+    if header.t == "phone.info" {
+        return Ok(text.len() <= limit);
+    }
     if matches!(header.t.as_ref(), "clip.queue" | "fs.list") {
         return Ok(text.len() <= limit && lists::valid(&header.t, text));
     }
@@ -648,6 +654,17 @@ pub(super) async fn receive_frame(
                 message_limit(kind(&value)).is_none_or(|limit| text.len() <= limit),
                 "消息超过该类型的大小限制"
             );
+        }
+        // Android may include a base64 wallpaper. The input session only
+        // consumes display metrics. Never retain the wallpaper in a queue.
+        if online && kind(&value) == "phone.info" {
+            let mut display = json!({});
+            for key in ["w", "h", "rot", "dpi"] {
+                if let Some(n) = value["display"][key].as_u64() {
+                    display[key] = n.into();
+                }
+            }
+            return Ok((json!({"t":"phone.info","display":display}), text.len()));
         }
         match kind(&value) {
             "" => bail!("消息缺少类型"),

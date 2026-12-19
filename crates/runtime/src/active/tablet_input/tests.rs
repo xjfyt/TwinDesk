@@ -7,7 +7,7 @@ fn setup() -> (Adapter, Receiver<Value>, Receiver<Value>) {
         to_input,
         outgoing,
         screen: None,
-        allowed: false,
+        policy: policy::Policy::default(),
         drive: false,
         entry: Side::Left,
         last_route: 0,
@@ -28,6 +28,7 @@ fn start() -> (Adapter, Receiver<Value>, Receiver<Value>) {
     assert_eq!(policy["driven"], true);
     assert_eq!(policy["drive"], false);
     tx.local(json!({"t":"kvm.policy","drive":true})).unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["t"], "local.tablet.input");
     tx.local(
         json!({"t":"kvm.take","route":1,"side":"right","offset":0.25,
         "mouse":true,"keyboard":true,"crossingModifierV1":true,"crossingFlags":8}),
@@ -54,9 +55,11 @@ fn tablet_can_neither_take_control_nor_override_disabled_accessibility() {
     tx.phone(json!({"t":"phone.input","on":false})).unwrap();
     assert_eq!(feedback.try_recv().unwrap()["driven"], false);
     tx.local(json!({"t":"kvm.policy","drive":false})).unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["t"], "local.tablet.input");
     assert!(wire.is_empty());
     for _ in 0..2 {
         tx.local(json!({"t":"kvm.policy","drive":true})).unwrap();
+        assert_eq!(feedback.try_recv().unwrap()["t"], "local.tablet.input");
     }
     assert_eq!(wire.try_recv().unwrap()["t"], "phone.input.ask");
     tx.local(json!({"t":"kvm.take","route":1})).unwrap();
@@ -174,6 +177,7 @@ fn local_focus_is_required_even_if_tablet_accessibility_is_ready() {
         .unwrap();
     assert_eq!(feedback.try_recv().unwrap()["t"], "kvm.refuse");
     tx.local(json!({"t":"kvm.policy","drive":true})).unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["t"], "local.tablet.input");
     tx.local(json!({"t":"kvm.take","route":2,"mouse":true}))
         .unwrap();
     assert_eq!(feedback.try_recv().unwrap()["t"], "kvm.accept");
@@ -184,4 +188,123 @@ fn local_focus_is_required_even_if_tablet_accessibility_is_ready() {
     tx.local(json!({"t":"kvm.policy","drive":false})).unwrap();
     assert_eq!(feedback.try_recv().unwrap()["t"], "kvm.home");
     assert_eq!(wire.try_recv().unwrap()["on"], false);
+}
+
+#[test]
+fn negotiated_policy_waits_for_the_tablets_own_switches_and_honors_revocation() {
+    let (mut tx, feedback, wire) = setup();
+    tx.phone(json!({"t":"phone.input","on":true,"via":"auto","tabletPolicy":true}))
+        .unwrap();
+    assert_eq!(
+        wire.try_recv().unwrap(),
+        json!({"t":"phone.input.ask","tabletPolicy":true,"checkOnly":true})
+    );
+    assert_eq!(feedback.try_recv().unwrap()["tabletReason"], "waiting");
+    tx.phone(json!({"t":"phone.input","on":true,"via":"phone"}))
+        .unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["driven"], false);
+    tx.phone(
+        json!({"t":"phone.input","on":true,"via":"auto","tabletPolicy":true,
+        "linked":true,"cursor":false,"keyboard":false}),
+    )
+    .unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["tabletReason"], "paused");
+    tx.phone(json!({"t":"pair.sync","feature":"cursor","dir":"out","on":true}))
+        .unwrap();
+    assert!(feedback.is_empty());
+    tx.phone(json!({"t":"pair.sync","feature":"cursor","dir":"in","on":true}))
+        .unwrap();
+    let status = feedback.try_recv().unwrap();
+    assert_eq!(status["tabletReason"], "ready");
+    assert_eq!(status["keyboard"], false);
+    tx.local(json!({"t":"kvm.policy","drive":true})).unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["t"], "local.tablet.input");
+    tx.local(json!({"t":"kvm.take","route":3,"mouse":true,"keyboard":true}))
+        .unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["keyboard"], false);
+    assert_eq!(wire.try_recv().unwrap()["on"], true);
+    tx.local(json!({"t":"k.kd","route":3,"code":"KeyV"}))
+        .unwrap();
+    assert!(wire.is_empty());
+    tx.phone(json!({"t":"kvm.link","on":false})).unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["t"], "kvm.home");
+    assert_eq!(feedback.try_recv().unwrap()["tabletReason"], "paused");
+    assert_eq!(wire.try_recv().unwrap()["on"], false);
+    tx.phone(json!({"t":"pair.sync","key":"keyboard","value":true}))
+        .unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["driven"], false);
+    assert!(tx.route.is_none());
+}
+
+#[test]
+fn tablet_pointer_tuning_and_keyboard_revocation_apply_during_control() {
+    let (mut tx, feedback, wire) = start();
+    for m in [
+        json!({"t":"pair.sync","key":"speed","value":2.}),
+        json!({"t":"pair.sync","key":"speed","value":1000000.}),
+        json!({"t":"pair.sync","key":"reverseScroll","value":true}),
+    ] {
+        tx.phone(m).unwrap();
+        assert_eq!(feedback.try_recv().unwrap()["tabletReason"], "ready");
+    }
+    tx.local(json!({"t":"k.mm","route":1,"dx":-20})).unwrap();
+    assert_eq!(tx.route.as_ref().unwrap().point(), (1896, 300));
+    tx.local(json!({"t":"k.wh","route":1,"dy":1,"mode":"line"}))
+        .unwrap();
+    tx.local(json!({"t":"k.md","route":1,"b":0})).unwrap();
+    assert_eq!(wire.try_recv().unwrap()["v"], 1.);
+    assert_eq!(wire.try_recv().unwrap()["x"], 1896);
+    assert_eq!(wire.try_recv().unwrap()["a"], "d");
+    tx.phone(json!({"t":"pair.sync","key":"keyboard","value":false}))
+        .unwrap();
+    assert_eq!(feedback.try_recv().unwrap()["t"], "kvm.home");
+    assert_eq!(feedback.try_recv().unwrap()["keyboard"], false);
+    assert_eq!(wire.try_recv().unwrap()["on"], false);
+    assert!(wire.is_empty());
+}
+
+#[test]
+fn manual_take_returns_across_the_declared_layout_and_feedback_is_local_only() {
+    for (side, dx, dy) in [
+        ("top", 0, 700),
+        ("bottom", 0, -700),
+        ("right", -700, 0),
+        ("left", 700, 0),
+    ] {
+        let (mut tx, feedback, wire) = setup();
+        tx.phone(json!({"t":"phone.input","on":true,"via":"phone"}))
+            .unwrap();
+        assert_eq!(feedback.try_recv().unwrap()["driven"], true);
+        tx.local(json!({"t":"kvm.layout","pcSide":side,"along":120,"extra":"unused"}))
+            .unwrap();
+        assert_eq!(
+            wire.try_recv().unwrap(),
+            json!({"t":"kvm.layout","pcSide":side})
+        );
+        for event in [
+            json!({"t":"kvm.policy","drive":true}),
+            json!({"t":"kvm.accept","route":1}),
+            json!({"t":"kvm.refuse","route":1}),
+            json!({"t":"kvm.home","route":1}),
+        ] {
+            tx.phone(event.clone()).unwrap();
+            assert!(feedback.is_empty());
+            tx.local(event.clone()).unwrap();
+            assert_eq!(
+                feedback.try_recv().unwrap(),
+                json!({"t":"local.tablet.input","m":event})
+            );
+        }
+        tx.local(json!({"t":"kvm.take","route":1,"mouse":true}))
+            .unwrap();
+        assert_eq!(feedback.try_recv().unwrap()["t"], "kvm.accept");
+        assert_eq!(wire.try_recv().unwrap()["on"], true);
+        tx.local(json!({"t":"k.mm","route":1,"dx":dx,"dy":dy}))
+            .unwrap();
+        assert_eq!(
+            feedback.try_recv().unwrap(),
+            json!({"t":"kvm.home","route":1,"offset":0.5})
+        );
+        assert_eq!(wire.try_recv().unwrap()["on"], false);
+    }
 }

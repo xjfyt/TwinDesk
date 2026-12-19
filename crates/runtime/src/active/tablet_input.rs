@@ -2,6 +2,7 @@
 //! The paired tablet supplies display metrics and its accessibility status,
 //! never a desktop command. The session's real ping/pong remains the watchdog.
 mod keys;
+mod policy;
 #[cfg(test)]
 mod tests;
 
@@ -170,7 +171,12 @@ impl Route {
         (self.push > 12.).then_some(offset)
     }
 
-    fn event(&mut self, m: &Value, out: &Sender<Value>) -> Result<Option<f64>, ()> {
+    fn event(
+        &mut self,
+        m: &Value,
+        out: &Sender<Value>,
+        policy: &policy::Policy,
+    ) -> Result<Option<f64>, ()> {
         let t = m["t"].as_str().unwrap_or_default();
         let dx = m["dx"].as_f64().unwrap_or(0.);
         let dy = m["dy"].as_f64().unwrap_or(0.);
@@ -180,7 +186,9 @@ impl Route {
         let key =
             |k: u32, meta: u32| send(out, json!({"t":"phone.in","a":"k","k":k,"m":meta,"d":1}));
         match t {
-            "k.mm" if self.mouse => return Ok(self.move_by(dx, dy)),
+            "k.mm" if self.mouse => {
+                return Ok(self.move_by(dx * policy.speed(), dy * policy.speed()));
+            }
             "k.md" | "k.mu" if self.mouse => {
                 if self.dirty {
                     self.pointer(out)?;
@@ -201,7 +209,7 @@ impl Route {
                 }
             }
             "k.wh" if self.mouse && !self.down => {
-                let units = if m["mode"] == "line" { 1. } else { 40. };
+                let units = policy.scroll_sign() * if m["mode"] == "line" { 1. } else { 40. };
                 self.scroll[0] = (self.scroll[0] - dx / units).clamp(-16., 16.);
                 self.scroll[1] = (self.scroll[1] - dy / units).clamp(-16., 16.);
                 self.scroll_at
@@ -226,7 +234,7 @@ struct Adapter {
     to_input: Sender<Value>,
     outgoing: Sender<Value>,
     screen: Option<Screen>,
-    allowed: bool,
+    policy: policy::Policy,
     drive: bool,
     entry: Side,
     last_route: u64,
@@ -251,11 +259,12 @@ impl Adapter {
     }
 
     fn policy(&self) -> Sent {
-        let ready = self.allowed && self.screen.is_some();
+        let reason = self.policy.reason(self.screen.is_some());
+        let ready = reason == "ready";
         send(
             &self.to_input,
             json!({"t":"kvm.policy","os":"android","drive":false,"driven":ready,
-            "keyboard":ready,"mouse":ready,"bleInputV2":false}),
+            "keyboard":ready && self.policy.keyboard(),"mouse":ready,"bleInputV2":false, "tabletReason":reason}),
         )
     }
 
@@ -277,48 +286,78 @@ impl Adapter {
                 }
             }
             Some("phone.input") => {
-                self.allowed = m["on"] == true && m["via"] != "adb";
-                if !self.allowed {
-                    self.close(true, None)?;
+                if self.policy.input(&m) {
+                    send(
+                        &self.outgoing,
+                        json!({"t":"phone.input.ask","tabletPolicy":true,"checkOnly":true}),
+                    )?;
                 }
             }
+            Some("pair.sync" | "kvm.link") if self.policy.change(&m) => {}
             _ => return Ok(()),
         }
+        if self.route.as_ref().is_some_and(|r| {
+            self.policy.reason(self.screen.is_some()) != "ready"
+                || r.keyboard && !self.policy.keyboard()
+        }) {
+            self.close(true, None)?;
+        }
         self.policy()
+    }
+
+    // Only this local worker can generate the feedback used by the reverse
+    // route. Do not reflect a tablet-supplied command to the input worker.
+    fn feedback(&self, m: Value) -> Sent {
+        send(&self.to_input, json!({"t":"local.tablet.input","m":m}))
     }
 
     fn local(&mut self, m: Value) -> Sent {
         let id = m["route"].as_u64().unwrap_or_default();
         match m["t"].as_str() {
             Some("kvm.layout") => {
-                self.entry = match m["pcSide"].as_str() {
-                    Some("left") => Side::Right,
-                    Some("top") => Side::Bottom,
-                    Some("bottom") => Side::Top,
-                    _ => Side::Left,
+                let Ok(side) = serde_json::from_value::<Side>(m["pcSide"].clone()) else {
+                    return Ok(());
                 };
+                self.entry = match side {
+                    Side::Left => Side::Right,
+                    Side::Right => Side::Left,
+                    Side::Top => Side::Bottom,
+                    Side::Bottom => Side::Top,
+                };
+                send(&self.outgoing, json!({"t":"kvm.layout","pcSide":side}))?;
             }
             Some("kvm.policy") => {
                 let previously = self.drive;
                 self.drive = m["drive"] == true;
                 if !self.drive {
                     self.close(true, None)?;
-                } else if !self.allowed && !previously {
-                    send(&self.outgoing, json!({"t":"phone.input.ask"}))?;
+                } else if !previously
+                    && self.policy.reason(self.screen.is_some()) == "accessibility"
+                {
+                    send(
+                        &self.outgoing,
+                        json!({"t":"phone.input.ask","tabletPolicy":true}),
+                    )?;
                 }
+                self.feedback(m)?;
             }
+            Some("kvm.accept" | "kvm.refuse" | "kvm.home") => self.feedback(m)?,
             Some("kvm.take") if id > self.last_route => {
                 self.last_route = id;
-                let Some(screen) = self
-                    .screen
-                    .filter(|_| self.drive && self.allowed && self.route.is_none())
-                else {
+                let Some(screen) = self.screen.filter(|_| {
+                    self.drive
+                        && self.policy.reason(true) == "ready"
+                        && self.route.is_none()
+                        && (m["mouse"] != false
+                            || (self.policy.keyboard() && m["keyboard"] == true))
+                }) else {
                     return send(
                         &self.to_input,
                         json!({"t":"kvm.refuse","route":id,"why":"not_allowed"}),
                     );
                 };
                 let mut route = Route::start(id, &m, screen, self.entry);
+                route.keyboard &= self.policy.keyboard();
                 if route.mouse {
                     route.pointer(&self.outgoing)?;
                 }
@@ -337,7 +376,7 @@ impl Adapter {
             }
             Some(t) if t.starts_with("k.") || t == "kvm.caps" => {
                 if let Some(r) = self.route.as_mut().filter(|r| r.id == id)
-                    && let Some(offset) = r.event(&m, &self.outgoing)?
+                    && let Some(offset) = r.event(&m, &self.outgoing, &self.policy)?
                 {
                     self.close(true, Some(offset))?;
                 }
@@ -394,7 +433,7 @@ pub(super) fn run(
         to_input,
         outgoing,
         screen: None,
-        allowed: false,
+        policy: policy::Policy::default(),
         drive: false,
         entry: Side::Left,
         last_route: 0,

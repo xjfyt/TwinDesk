@@ -62,7 +62,10 @@ pub struct View {
     pub tablet: bool,
     pub tablet_usb: bool,
     pub tablet_can_resend: bool,
-    pub tablet_status: String,
+    pub tablet_reason: String,
+    pub tablet_ready: bool,
+    pub tablet_keyboard: bool,
+    pub tablet_reverse: bool,
     pub outbox: outbox::View,
     pub folders: folders::View,
     pub recent: recent::View,
@@ -123,7 +126,10 @@ impl View {
         self.peer = None;
         self.usb_opening = false;
         self.tablet_can_resend = false;
-        self.tablet_status.clear();
+        self.tablet_reason.clear();
+        self.tablet_ready = false;
+        self.tablet_keyboard = false;
+        self.tablet_reverse = false;
         self.code = None;
         self.mode = Mode::Home;
         self.alternate_input = false;
@@ -158,13 +164,22 @@ pub struct Unlock {
 
 /// Only local Runtime handles can create the two halves of a focus handoff.
 /// They are never decoded from incoming messages or saved to disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TabletControl {
+    Take,
+    AllowRemote,
+}
+
 pub struct InputTarget {
+    tablet_control: Option<TabletControl>,
     commands: flume::WeakSender<Command>,
     session: u64,
     side: twindesk_core::crossing::Side,
 }
 
 pub struct InputGrant {
+    tablet_reverse: bool,
+    take_now: bool,
     handoff: Option<twindesk_input::Handoff>,
     settings: Box<twindesk_input::Settings>,
     revoked: Receiver<()>,
@@ -483,7 +498,7 @@ impl Runtime {
         session: u64,
         target: Option<(&Runtime, u64, twindesk_core::crossing::Side)>,
     ) -> Result<()> {
-        self.target(session, target, Action::SelectTarget)
+        self.target(session, target, None, Action::SelectTarget)
     }
 
     pub fn arm_input_edge(
@@ -491,7 +506,7 @@ impl Runtime {
         session: u64,
         target: Option<(&Runtime, u64, twindesk_core::crossing::Side)>,
     ) -> Result<()> {
-        self.target(session, target, |target| {
+        self.target(session, target, None, |target| {
             Action::ArmTarget(target, false, false)
         })
     }
@@ -501,7 +516,7 @@ impl Runtime {
         session: u64,
         target: (&Runtime, u64, twindesk_core::crossing::Side),
     ) -> Result<()> {
-        self.target(session, Some(target), |target| {
+        self.target(session, Some(target), None, |target| {
             Action::ArmTarget(target, true, false)
         })
     }
@@ -522,15 +537,27 @@ impl Runtime {
                 "请先返回本机并启用互切"
             );
         }
-        self.target(session, Some(target), |target| {
+        self.target(session, Some(target), None, |target| {
             Action::ArmTarget(target, true, true)
         })
+    }
+
+    /// The direction is chosen by a local click for the current tablet only.
+    /// It is never restored on reconnect or inherited by an edge grant.
+    pub fn control_tablet(
+        &self,
+        session: u64,
+        target: (&Runtime, u64, twindesk_core::crossing::Side),
+        direction: TabletControl,
+    ) -> Result<()> {
+        self.target(session, Some(target), Some(direction), Action::SelectTarget)
     }
 
     fn target(
         &self,
         session: u64,
         target: Option<(&Runtime, u64, twindesk_core::crossing::Side)>,
+        tablet_control: Option<TabletControl>,
         action: fn(Option<InputTarget>) -> Action,
     ) -> Result<()> {
         anyhow::ensure!(!self.companion, "请从主连接切换键鼠");
@@ -544,7 +571,15 @@ impl Runtime {
                     && !view.alternate_input,
                 "目标连接已改变"
             );
+            if let Some(direction) = tablet_control {
+                anyhow::ensure!(view.tablet, "请选择已连接的平板");
+                anyhow::ensure!(
+                    direction != TabletControl::Take || view.tablet_ready,
+                    "平板尚未允许键鼠控制，请检查平板上的光标与无障碍设置。"
+                );
+            }
             Some(InputTarget {
+                tablet_control,
                 session: epoch,
                 side,
                 commands: peer
@@ -647,16 +682,7 @@ fn supervise(
         let status = professional::run(ProOperation::Refresh);
         state.edit(|v| v.professional = status);
     }
-    let device_name = std::env::var("TWINDESK_NAME")
-        .ok()
-        .or_else(|| hostname::get().ok()?.into_string().ok())
-        .unwrap_or_default();
-    let name = twindesk_session::display_name(&device_name, "TwinDesk");
-    let name = if companion {
-        twindesk_session::display_name(&format!("{name} · 2"), "TwinDesk · 2")
-    } else {
-        name
-    };
+    let name = prefs.local_name(companion)?;
     let port = if companion {
         0
     } else {
@@ -1429,6 +1455,8 @@ mod tests {
             let (revoke, revoked) = flume::bounded(0);
             let (released_tx, released) = flume::bounded(0);
             let grant = InputGrant {
+                tablet_reverse: false,
+                take_now: false,
                 handoff: None,
                 settings: Box::new(settings),
                 revoked,

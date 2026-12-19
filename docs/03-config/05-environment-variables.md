@@ -1,9 +1,9 @@
 # 环境变量与数据目录
 
-> **对应代码** — `crates/runtime/src/settings.rs`、`crates/runtime/src/lib.rs`、`crates/session/src/discovery.rs`
+> **对应代码** — `crates/runtime/src/settings.rs`、`crates/runtime/src/lib.rs`、`crates/session/src/discovery.rs`、`crates/desktop/src/general.rs`
 >
 > **维护提示** — 环境变量、存储位置、默认值和接收权限变化时更新
-> **最后验证** — 2026-12-18（源码核对）
+> **最后验证** — 2026-12-19（TD-131，本机名称优先级与配置读写测试）
 
 ## 一、启动参数
 
@@ -12,12 +12,16 @@
 | 名称 | 默认 | 用途 |
 |---|---|---|
 | `TWINDESK_PROFILE` | 系统本地数据目录下的 `TwinDesk-Rust` | 绝对路径，隔离身份、配对和设置 |
-| `TWINDESK_NAME` | 主机名 | 对外广播的显示名称 |
+| `TWINDESK_NAME` | 已保存的本机名称，留空时使用系统主机名 | 覆盖桌面应用对外广播的显示名称 |
 | `TWINDESK_PORT` | `47800` | WSS 监听端口，手工拨号未填写端口时使用 47800 |
 | `TWINDESK_DISCOVERY_PORT` | `47801` | UDP 广播、发现和响应，两端须一致 |
 | `TWINDESK_HELPER` | 可执行文件同级 `helpers/`，开发构建回退到 `target/helpers/` | 本地助手的绝对路径 |
 
 ## 二、持久化
+
+**本机名称（TD-131）**　将键鼠切回本机，在「通用 → 关于 → 本机名称」填写便于辨认的名称，保存后退出并重开 TwinDesk。附近设备可以看到这个名称。清空输入框并保存可恢复系统主机名。名称保存在 `settings.json` 的 `deviceName` 字段，最多 54 个字符，不能含换行、控制字符或双向文本控制符。额外电脑、手机和平板连接会附加各自的标记。修改显示名称不会更改系统主机名、配对身份或授权。
+
+如果进程环境设置了 `TWINDESK_NAME`，应用优先使用该值，移除变量并重启后可继续编辑。Windows 登录前运行的机器节点仍使用系统主机名。
 
 默认目录为 macOS `~/Library/Application Support/TwinDesk-Rust`、Windows `%LOCALAPPDATA%\TwinDesk-Rust`、Linux `$XDG_DATA_HOME/TwinDesk-Rust`（通常是 `~/.local/share/TwinDesk-Rust`）。`desktop.lock` 防止重复打开同一配置。`settings.json` 通过同目录临时文件落盘后替换。配置损坏会提示错误，不自动打开权限。
 

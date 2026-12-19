@@ -6,6 +6,30 @@ use std::{net::Ipv4Addr, thread};
 
 const WAIT: Duration = Duration::from_secs(15);
 
+#[test]
+fn tablet_rejects_desktop_routes_and_unrelated_permissions() {
+    for t in [
+        "kvm.take",
+        "kvm.release",
+        "k.mm",
+        "k.kd",
+        "kvm.policy",
+        "remote.state",
+        "local.tablet.input",
+    ] {
+        assert!(!tablet_message(
+            &serde_json::json!({"t":t,"route":1,"on":true})
+        ));
+    }
+    assert!(!tablet_message(
+        &serde_json::json!({"t":"pair.sync","feature":"cursor","dir":"out","on":true})
+    ));
+    assert!(!tablet_message(
+        &serde_json::json!({"t":"kvm.link","on":"false"})
+    ));
+    assert!(tablet_message(&serde_json::json!({"t":"remote.hello"})));
+}
+
 struct EndPoint {
     cmd: Sender<Command>,
     events: Receiver<Event>,
@@ -432,7 +456,25 @@ async fn mobile_v1_pairing_needs_both_confirmations_and_keeps_json() {
             for kind in ["k.kd", "kvm.take", "phone.in", "hub.state", "media.albums"] {
                 wire::send(&mut socket, &json!({"t":kind})).await.unwrap();
             }
-            for kind in ["phone.info", "phone.input"] {
+            let metrics = json!({"w":1920,"h":1080,"dpi":240,"rot":0});
+            wire::send(
+                &mut socket,
+                &json!({"t":"phone.info","display":metrics,
+                "wallpaper":"w".repeat(150_000)}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                session.next("phone.info"),
+                json!({"t":"phone.info","display":metrics})
+            );
+            for kind in [
+                "phone.input",
+                "remote.hello",
+                "remote.mm",
+                "remote.release",
+                "kvm.link",
+            ] {
                 let packet = json!({"t":kind,"on":true});
                 wire::send(&mut socket, &packet).await.unwrap();
                 assert_eq!(session.next(kind), packet);

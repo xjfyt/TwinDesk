@@ -20,6 +20,8 @@ pub const RETURN_KEYS: [[&str; 3]; 4] = [
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub device_name: String,
     pub theme: u8,
     pub simple_style: bool,
     pub accent: u8,
@@ -91,6 +93,7 @@ impl Default for Preferences {
             .map(|p| p.join("TwinDesk"))
             .unwrap_or_default();
         Self {
+            device_name: String::new(),
             theme: 0,
             simple_style: false,
             accent: 13,
@@ -159,6 +162,40 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    // Leave room for " · Tablet" and " · 2" within the wire name limit.
+    pub const MAX_DEVICE_NAME: usize = 54;
+
+    pub fn valid_device_name(name: &str) -> bool {
+        name.chars().count() <= Self::MAX_DEVICE_NAME
+            && name == name.trim()
+            && !name.contains(['\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}'])
+            && twindesk_session::display_name(name, "") == name
+    }
+
+    pub(crate) fn local_name(&self, companion: bool) -> Result<String> {
+        let override_name = env::var("TWINDESK_NAME").ok();
+        let name = if companion && override_name.is_none() {
+            // The extra session shares only the public label. Its own
+            // settings, grants and pairing identity stay independent.
+            #[derive(Deserialize)]
+            struct Label {
+                #[serde(default, rename = "deviceName")]
+                name: String,
+            }
+            match fs::read(profile_dir()?.join("settings.json")) {
+                Ok(bytes) => serde_json::from_slice::<Label>(&bytes)?.name,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e).context("无法读取本机名称"),
+            }
+        } else {
+            self.device_name.clone()
+        };
+        ensure!(Self::valid_device_name(&name), "本机名称无效");
+        Ok(resolve_name(override_name, name, companion, || {
+            hostname::get().ok()?.into_string().ok()
+        }))
+    }
+
     pub fn return_key(&self) -> Option<(usize, usize)> {
         RETURN_KEYS.iter().enumerate().find_map(|(family, keys)| {
             keys.iter()
@@ -338,6 +375,7 @@ impl Preferences {
         Ok(prefs)
     }
     fn validate(&self) -> Result<()> {
+        ensure!(Self::valid_device_name(&self.device_name), "本机名称无效");
         self.recent.validate().map_err(anyhow::Error::msg)?;
         ensure!(
             !self.receive_files || self.directory.is_absolute(),
@@ -375,6 +413,24 @@ impl Preferences {
         tmp.persist(dir.join("settings.json"))?;
         Ok(())
     }
+}
+
+fn resolve_name(
+    override_name: Option<String>,
+    name: String,
+    companion: bool,
+    hostname: impl FnOnce() -> Option<String>,
+) -> String {
+    let raw = override_name
+        .or_else(|| (!name.is_empty()).then_some(name))
+        .or_else(hostname)
+        .unwrap_or_default();
+    let mut label = twindesk_session::display_name(&raw, "TwinDesk");
+    if companion {
+        label = label.chars().take(60).collect();
+        label.push_str(" · 2");
+    }
+    label
 }
 
 pub(crate) fn profile_dir() -> Result<PathBuf> {
@@ -453,6 +509,42 @@ pub(crate) fn helper() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_name_is_optional_and_never_changes_pairing_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), "{}").unwrap();
+        let mut p = Preferences::load(dir.path()).unwrap();
+        assert!(p.device_name.is_empty());
+        p.sharing_peer = Some("paired".into());
+        p.device_name = "工作台 🖱".into();
+        p.save(dir.path()).unwrap();
+        assert_eq!(Preferences::load(dir.path()).unwrap(), p);
+        for invalid in ["x\ny", "x\u{202e}y", "x\u{2028}y", "\u{200f}", " x", " "] {
+            assert!(!Preferences::valid_device_name(invalid));
+        }
+        assert!(Preferences::valid_device_name(&"界".repeat(54)));
+        p.device_name = "界".repeat(55);
+        assert!(p.save(dir.path()).is_err());
+        assert_eq!(
+            Preferences::load(dir.path()).unwrap().device_name,
+            "工作台 🖱"
+        );
+    }
+
+    #[test]
+    fn public_name_prefers_environment_then_profile_then_hostname() {
+        let host = || Some("host".into());
+        assert_eq!(resolve_name(None, String::new(), false, host), "host");
+        assert_eq!(resolve_name(None, "工作台".into(), false, host), "工作台");
+        assert_eq!(
+            resolve_name(Some("external".into()), "工作台".into(), true, host),
+            "external · 2"
+        );
+        let long = resolve_name(None, String::new(), true, || Some("界".repeat(70)));
+        assert_eq!(long.chars().count(), 64);
+        assert!(long.ends_with(" · 2"));
+    }
 
     #[test]
     fn system_copy_is_independent_of_custom_hotkeys_and_respects_directions() {

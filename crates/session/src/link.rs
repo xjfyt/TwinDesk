@@ -731,6 +731,25 @@ fn local_network(ip: std::net::Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local()
 }
 
+// Android remote.* is an offer to the tablet adapter, never a direct
+// input command. Raw desktop k.* and kvm.take are intentionally excluded.
+fn tablet_message(msg: &Value) -> bool {
+    let t = kind(msg);
+    match t {
+        "pair.sync" => {
+            (msg["feature"] == "cursor" && msg["dir"] == "in" && msg["on"].is_boolean())
+                || matches!(
+                    msg["key"].as_str(),
+                    Some("keyboard" | "speed" | "reverseScroll")
+                )
+        }
+        "kvm.link" => msg["on"].is_boolean(),
+        "clip" | "phone.info" | "phone.input" | "remote.hello" | "remote.release" | "remote.mm"
+        | "remote.wh" | "remote.md" | "remote.mu" | "remote.kd" | "remote.ku" => true,
+        _ => t.starts_with("files.") || t.starts_with("clip."),
+    }
+}
+
 fn business(kind: &str) -> bool {
     !matches!(
         kind,
@@ -865,11 +884,9 @@ async fn relay(
                                 ready.push(msg);
                             }
                         }
-                        // A tablet can describe its display and opt-in status.
-                        // It cannot inject input, browse this desktop or use the gallery.
+                        // Only the selected tablet session owns a remote adapter.
                         t if tablet && business(t) => {
-                            if t.starts_with("files.") || t.starts_with("clip.")
-                                || matches!(t, "clip" | "phone.input" | "phone.info") {
+                            if tablet_message(&msg) {
                                 ready.push(msg);
                             }
                         }
@@ -895,7 +912,7 @@ async fn relay(
                     sampler.input_peak=sampler.input_peak.max((keys.len()+1).min(64));
                     let t = kind(&msg);
                     ensure!(if tablet {
-                        matches!(t, "phone.in" | "phone.pointer" | "phone.input.ask")
+                        matches!(t, "phone.in" | "phone.pointer" | "phone.input.ask" | "remote.state" | "kvm.layout")
                     } else {
                         t.starts_with("k.") || t.starts_with("kvm.")
                     }, "键鼠通道收到非输入消息");

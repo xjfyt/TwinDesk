@@ -170,7 +170,8 @@ impl Invitation {
                     && v.settings.clipboard() == self.prefs.clipboard()
                     && v.settings.mouse == self.prefs.mouse
                     && v.settings.keyboard == self.prefs.keyboard
-                    && v.settings.drive == self.prefs.drive))
+                    && v.settings.drive == self.prefs.drive
+                    && v.settings.driven == self.prefs.driven))
     }
 
     fn send(&self, endpoint: &discovery::Endpoint) -> bool {

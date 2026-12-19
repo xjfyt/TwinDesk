@@ -41,7 +41,15 @@ fn executable() -> Option<PathBuf> {
     }
     // Finder-launched apps don't normally have Homebrew on PATH.
     #[cfg(target_os = "macos")]
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    dirs.extend(
+        [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/share/android-commandlinetools/platform-tools",
+            "/usr/local/share/android-commandlinetools/platform-tools",
+        ]
+        .map(PathBuf::from),
+    );
     if let Some(path) = env::var_os("PATH") {
         dirs.extend(env::split_paths(&path));
     }
