@@ -156,25 +156,29 @@ def main(command):
         raise ValueError(f"{tag} is already taken. Check for drafts and re-run all jobs.")
     os.chdir("packages")
     assets = verify_packages(version)
-    notes = f"""请先核对下载包与本页 SHA256SUMS.txt 的 SHA-256 摘要。仓库已更名为 xjfyt/TwinDesk。Beta.7 及更早版本请从这里手动下载安装一次，后续可在「通用 → 软件更新」检查。
+    notes = f"""## 多设备协作
 
-本版改进 Windows 与 macOS 的有线直连发现。本页同时提供六个桌面安装包和移动端测试包。请在两台电脑上同时升级，使用配套的程序与助手。
+- 在「多设备」中拖动在线设备调整方位。可共用一条边，按上下或左右半区进入不同设备。启用触边、互切和快速穿屏后，松开按键，快速推过返回边的中间三分之一可直达另一台远端。慢推返回本机。
+- 剪贴板自动发送可选主设备、平板、两者或暂停。切换后请重新复制。跨系统复制文件需在两端启用「同步系统剪贴板中的文件」并核对方向，等接收完成后再粘贴。平板文件请用普通传输。
+- 文件可以拖到「共享方向」里的设备行，传输可按设备暂停、继续和取消。多台设备同时发来同名文件时，接收端会尝试另存为带编号的文件。
+- 平板使用键鼠位置时，额外电脑可保留独立文件连接。在「文件共享 → 传输」还可选中刚收到的文件，核对目标后手动转发。
+- 改进鼠标拖动和弱网下的传输调度，补充 macOS 权限检查、设备搜索及平板无障碍引导。实际延迟和跨平台兼容性仍需在你的设备上验证。
 
-「连接」页支持链路本地网络直连和实验性 USB 串口直连。后者支持提供双端串口的 USB 2.0 桥接线或已配置的 USB CDC 设备模式，普通双头 Type-C 数据线无法直接连接两台 USB 主机。实体线缆兼容性和跨系统拖放仍待双机验证。详见[直连说明]({repo}/blob/{sha}/docs/04-modules/02-link.md)。
+## 下载和升级
 
-**Windows**：按系统架构下载 x64 或 ARM64 安装包。安装包未做发行签名。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。直接运行新安装包，在本机确认升级即可。正常的同目录交互升级会暂时停止并恢复原本运行的 TwinDesk 登录服务，保留原授权和配对。升级期间远程键鼠会短暂中断。若旧版应用内提示移除服务，请直接运行此页的新版安装包。建议两台电脑升级到同一版本。可在「影音」单独选择安装 MttVDD 虚拟显示驱动，安装后会持续保留设备。已有 VddSwitch 时检查其切换策略。
-**macOS 13+**：Apple Silicon 选 arm64，Intel 选 x64。解压后将 TwinDesk.app 放入「应用程序」。若已有原版同名应用，请放入单独的子目录，避免覆盖。此包使用临时签名，未公证。
-**Linux（实验性，Ubuntu 24.04）**：x86_64 选 x64，aarch64 选 arm64。解压 tar.gz 后以普通用户运行 `./TwinDesk/TwinDesk`，保留 helpers 目录。建议使用 X11，支持可选跨屏拖放，Wayland 剪贴板需兼容的数据控制协议或 XWayland 桥接。常驻需要桌面托盘支持。
+建议所有设备一起升级。请核对同一条发布中 `SHA256SUMS.txt` 的文件摘要。桌面包按版本和架构命名，移动包沿用原生客户端版本 {os.environ['MOBILE_VERSION']}，附[上游基线](https://github.com/InukaAsith/TwinDesk/tree/{os.environ['UPSTREAM_SHA']})对应的修订源码及许可。
 
-Windows 和 macOS 新配置默认同步剪贴板中的文本、图片和文件。升级保留原有选择。要用系统复制粘贴文件，请在两端开启共享剪贴板和「剪贴板 → 选项 → 同步系统剪贴板中的文件」，按提示核对收发权限，重新复制并等传输完成后再粘贴。
+- **Windows**　选择 x64 或 ARM64 的 EXE。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。安装包未做发行签名。同目录交互升级会暂时中断键鼠共享，保留授权和配对。
+- **macOS 13+**　Apple Silicon 选 arm64，Intel 选 x64。解压后将 TwinDesk.app 放入「应用程序」。使用临时签名，未公证。如果升级后无法穿屏，请在系统设置中复核「辅助功能」与「输入监控」，然后重启 TwinDesk。
+- **Linux**　Ubuntu 24.04 实验性支持。解压对应的 tar.gz，保留 helpers 目录，以普通用户运行 `./TwinDesk/TwinDesk`。建议使用 X11。
+- **Android 10+**　仅提供一个 Android-full.apk 完整包。本版开始使用固定发行证书。0.1.2 和更早版本使用临时证书，首次迁移可能需要备份后卸载旧版，这会清除本地数据，需要重新配对和授权。已安装同一固定证书测试版的设备请先尝试覆盖升级。
+- **iPhone 和 iPad**　需要 iOS/iPadOS 16+。IPA 未签名，需要自行签名安装。请从本仓库的发布页获取更新，iOS 内置链接仍指向上游。
 
-**手机和平板测试包**（[原生客户端 {os.environ['MOBILE_VERSION']}](https://github.com/InukaAsith/TwinDesk/tree/{os.environ['UPSTREAM_SHA']})，附对应源码及许可）
+## 首次连接
 
-- Android 10+ 只提供 **Android-full.apk** 完整包。平板键鼠需手动启用 TwinDesk 无障碍服务，无需开启通知读取或短信权限。从本仓库首个固定签名版本起，较新构建可覆盖同签名安装。旧临时签名版本可能需要先备份再重装一次，卸载会清除本地数据。
-- iPhone 和 iPad 需要 iOS/iPadOS 16+。IPA 未签名，需要自行签名后安装。
-- Android 应用内检查本仓库正式版。预发布包请从本页手动下载。
-- 保留电脑主连接，在「连接 → 手机与平板」选择「平板协作」，核对「· Tablet」邀请与配对码。剪贴板和文件遵循共享设置，切换键鼠目标后可控制 Android。若只需文件，选「仅传文件」。
-- Android 平板首次通过局域网完成「平板协作」配对后，也可通过普通 USB 数据线重连。电脑需安装 adb，平板需手动授权 USB 调试。[跨端使用说明]({repo}/blob/{sha}/docs/04-modules/02-link.md)
+电脑互连后，选择「多设备 → 手机与平板 → 平板协作」，核对「· Tablet」邀请和配对码。Android 平板需要手动启用无障碍服务和光标共享。配对后可用普通 USB 数据线重连，电脑需要 adb，平板需要授权 USB 调试。还可单独邀请另一台手机「仅传文件」。
+
+两台电脑有线连接可选 USB4 网络、以太网或支持双端串口的桥接线。普通双头 Type-C 数据线无法直接连接两台 USB 主机。[连接与限制]({repo}/blob/{sha}/docs/04-modules/02-link.md) · [多设备使用指南]({repo}/blob/{sha}/docs/11-hosts/01-desktop/01-overview.md)
 
 Android versionCode: {os.environ.get("ANDROID_VERSION_CODE", "")}
 Android certificate SHA-256: {os.environ.get("ANDROID_CERT_SHA256", "")}
