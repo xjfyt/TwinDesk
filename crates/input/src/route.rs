@@ -813,12 +813,9 @@ impl Worker {
         }
         self.extra_edge = edge;
         self.switch_enabled = shortcut && edge.is_some();
-        self.through_side = (through
-            && self.switch_enabled
-            && self.settings.crossing_modifier.is_empty()
-            && (self.split_edge()
-                || edge.is_some_and(|(_, side)| side == self.settings.layout().reverse().side)))
-        .then_some(self.settings.side);
+        self.through_side =
+            (through && self.switch_enabled && self.settings.crossing_modifier.is_empty())
+                .then_some(self.settings.side);
         self.configure()
     }
 

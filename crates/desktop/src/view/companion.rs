@@ -113,11 +113,7 @@ fn edge_blocker(state: &View) -> Option<&'static str> {
 const THROUGH_HELP: &str = "松开按键，朝本机快速推过远端屏幕边缘的中间三分之一，直达另一台电脑。慢推或从边缘其他位置返回本机。";
 
 fn through_blocker(state: &View) -> Option<&'static str> {
-    if state.settings.companion_side != state.settings.side
-        && state.settings.companion_side != opposite(state.settings.side)
-    {
-        Some("请将两台远端放在同一侧，或分别放在左右、上下两侧。")
-    } else if state.settings.crossing_modifier != 0 {
+    if state.settings.crossing_modifier != 0 {
         Some("请在「触边切换」中将「按住键跨屏」设为「无」。")
     } else if !state.edge_enabled || !state.peer_shortcut || !state.settings.keyboard {
         Some("请先启用互切，再按需开启快速穿屏。")
@@ -330,6 +326,8 @@ impl Desktop {
                 dark,
                 if same {
                     "两台设备共用一条边。快速穿屏会将指针移到目标屏幕中央。"
+                } else if p.companion_side != opposite(p.side) {
+                    "两台设备位于相邻方向。快速穿屏会将指针移到目标屏幕中央。"
                 } else {
                     "方位以本机为中心。选择另一台设备所在的方位会交换位置。"
                 },
@@ -1147,7 +1145,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn quick_crossing_requires_shortcut_shared_or_opposite_edges_and_no_modifier() {
+    fn quick_crossing_requires_shortcut_and_no_modifier_in_all_layouts() {
         let mut v = View::default();
         std::sync::Arc::make_mut(&mut v.settings).side = Side::Left;
         std::sync::Arc::make_mut(&mut v.settings).companion_side = Side::Right;
@@ -1163,6 +1161,8 @@ mod layout_tests {
         assert!(through_blocker(&v).is_some());
         std::sync::Arc::make_mut(&mut v.settings).crossing_modifier = 0;
         std::sync::Arc::make_mut(&mut v.settings).companion_side = Side::Left;
+        assert!(through_blocker(&v).is_none());
+        std::sync::Arc::make_mut(&mut v.settings).keyboard = false;
         assert!(through_blocker(&v).is_some());
     }
 

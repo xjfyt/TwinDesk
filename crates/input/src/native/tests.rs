@@ -826,9 +826,13 @@ fn revoked_return_restores_helper_without_taking_peer() {
 }
 
 fn push_pointer(worker: &mut Worker, dx: f64) {
+    push_delta(worker, dx, 1.);
+}
+
+fn push_delta(worker: &mut Worker, dx: f64, dy: f64) {
     for _ in 0..2 {
         worker
-            .helper_event("ev", &json!({"ev":{"t":"k.mm","dx":dx,"dy":1}}))
+            .helper_event("ev", &json!({"ev":{"t":"k.mm","dx":dx,"dy":dy}}))
             .unwrap();
     }
 }
@@ -846,8 +850,16 @@ fn same_side_fast_push_lands_in_the_center_to_avoid_bouncing_back() {
 }
 
 #[test]
-fn local_tablet_crossing_can_return_to_the_primary_in_both_layouts() {
-    for side in [Side::Left, Side::Right] {
+fn adjacent_fast_push_centers_both_ways_and_honors_revocation() {
+    for side in [Side::Top, Side::Bottom] {
+        direct_roundtrip(false, Switch::Desktop, side);
+        direct_roundtrip(true, Switch::Desktop, side);
+    }
+}
+
+#[test]
+fn local_tablet_crossing_can_return_to_the_primary_in_all_layouts() {
+    for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
         direct_roundtrip(false, Switch::Tablet, side);
         direct_roundtrip(true, Switch::Tablet, side);
     }
@@ -951,7 +963,7 @@ fn direct_roundtrip(revoke: bool, switch: Switch, extra_side: Side) {
     let through = !matches!(switch, Switch::Shortcut);
     let tablet = matches!(switch, Switch::Tablet);
     let (mut main, mut primary) = driving_pair_with_permissions(true, through);
-    let split = extra_side == main.worker.settings.side;
+    let opposite = extra_side == main.worker.settings.layout().reverse().side;
     main.worker.focus = Focus::initial(true);
     main.worker.path = Some("simulated".into());
     main.worker.portal_capable = true;
@@ -1003,7 +1015,7 @@ fn direct_roundtrip(revoke: bool, switch: Switch, extra_side: Side) {
     assert!(main.worker.helper.is_none());
     confirm_visit(&mut extra.worker, &main.native, &screens);
     let take = extra.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
-    if through && !split {
+    if through && opposite {
         assert_eq!(take["offset"], 0.4);
         assert_eq!(take["side"], "left");
     } else {
@@ -1014,7 +1026,13 @@ fn direct_roundtrip(revoke: bool, switch: Switch, extra_side: Side) {
         .wire(json!({"t":"kvm.accept","route":take["route"],"keyboard":true,"heartbeat":!tablet,"crossingModifierV1":true}))
         .unwrap();
     if through {
-        push_pointer(&mut extra.worker, if split { 80. } else { -80. });
+        let (dx, dy) = match extra_side {
+            Side::Left => (80., 1.),
+            Side::Right => (-80., 1.),
+            Side::Top => (1., 80.),
+            Side::Bottom => (1., -80.),
+        };
+        push_delta(&mut extra.worker, dx, dy);
         if tablet {
             let id = take["route"].as_u64().unwrap();
             extra.worker.tablet_return(id + 1, 0.6).unwrap();
@@ -1057,7 +1075,7 @@ fn direct_roundtrip(revoke: bool, switch: Switch, extra_side: Side) {
         return;
     }
     let take = main.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
-    if through && !split {
+    if through && opposite {
         assert_eq!(take["offset"], 0.6);
         assert_eq!(take["side"], "right");
     } else {
@@ -1823,6 +1841,28 @@ fn same_side_reserves_the_midpoint_even_if_the_portal_cannot_fire() {
         assert_eq!(take["t"], "kvm.take");
         assert_eq!(take["offset"], 0.49);
     }
+}
+
+#[test]
+fn adjacent_edges_require_both_grants_and_no_crossing_modifier() {
+    let (mut main, _) = split_desktop(
+        Side::Right,
+        json!([{"id":"0","x":0,"y":0,"w":1920,"h":1080}]),
+    );
+    let worker = &mut main.worker;
+    worker.settings.crossing_modifier = "";
+    let target = Some((22, Side::Bottom));
+    worker.arm_target(target, true, false).unwrap();
+    assert!(!worker.through_available());
+    worker.arm_target(target, false, true).unwrap();
+    assert!(!worker.through_available());
+    worker.arm_target(target, true, true).unwrap();
+    assert!(worker.through_available());
+    worker.settings.crossing_modifier = "shift";
+    assert!(!worker.through_available());
+    worker.settings.crossing_modifier = "";
+    worker.arm_target(None, true, true).unwrap();
+    assert!(!worker.through_available());
 }
 
 #[test]

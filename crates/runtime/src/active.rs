@@ -352,17 +352,12 @@ impl Armed {
     // The second opt-in must refer to the same live companion, not merely
     // another runtime whose local session counter happens to match.
     fn may_enable_through(&self, target: &super::InputTarget, prefs: &Preferences) -> bool {
-        use twindesk_core::crossing::Side::*;
         self.shortcut
             && !self.ended.is_disconnected()
             && self.target.session == target.session
             && self.target.side == target.side
             && prefs.crossing_modifier == 0
-            && (prefs.side == target.side
-                || matches!(
-                    (prefs.side, target.side),
-                    (Left, Right) | (Right, Left) | (Top, Bottom) | (Bottom, Top)
-                ))
+            && prefs.companion_side == target.side
             && self
                 .target
                 .commands
@@ -1615,7 +1610,10 @@ fn fast_crossing_requires_the_same_live_shortcut_grant() {
     prefs.side = Side::Right;
     assert!(bound.may_enable_through(&target(&a, 1), &prefs));
     prefs.side = Side::Top;
+    assert!(bound.may_enable_through(&target(&a, 1), &prefs));
+    prefs.companion_side = Side::Bottom;
     assert!(!bound.may_enable_through(&target(&a, 1), &prefs));
+    prefs.companion_side = Side::Right;
     prefs.side = Side::Left;
     prefs.crossing_modifier = 1;
     assert!(!bound.may_enable_through(&target(&a, 1), &prefs));

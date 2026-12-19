@@ -794,6 +794,10 @@ mod tests {
         let shared = return_edge(&host, Some(&extra)).unwrap();
         assert_eq!(shared.side, Side::Bottom);
         assert!(shared.through);
+        Arc::make_mut(&mut host.settings).companion_side = Side::Right;
+        let adjacent = return_edge(&host, Some(&extra)).unwrap();
+        assert_eq!(adjacent.side, Side::Left);
+        assert!(adjacent.through);
         extra.tablet_keyboard = false;
         assert!(!return_edge(&host, Some(&extra)).unwrap().through);
         extra.tablet_keyboard = true;
