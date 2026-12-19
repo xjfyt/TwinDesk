@@ -512,6 +512,7 @@ fn lend(
     settings.driven = reverse;
     settings.drive = !reverse;
     let grant = super::InputGrant {
+        _slot: target.slot.clone(),
         tablet_reverse: reverse,
         take_now: target.tablet_control == Some(super::TabletControl::Take),
         handoff: handoff.clone(),
@@ -1600,6 +1601,7 @@ fn fast_crossing_requires_the_same_live_shortcut_grant() {
     let (b, _second) = flume::bounded(1);
     let (watch, ended) = flume::bounded(0);
     let target = |commands: &Sender<_>, session| super::InputTarget {
+        slot: std::sync::Arc::new(()),
         tablet_control: None,
         commands: commands.downgrade(),
         session,

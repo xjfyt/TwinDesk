@@ -231,6 +231,7 @@ pub enum TabletControl {
 }
 
 pub struct InputTarget {
+    slot: Arc<()>,
     tablet_control: Option<TabletControl>,
     commands: flume::WeakSender<Command>,
     session: u64,
@@ -238,6 +239,7 @@ pub struct InputTarget {
 }
 
 pub struct InputGrant {
+    _slot: Arc<()>,
     tablet_reverse: bool,
     take_now: bool,
     handoff: Option<twindesk_input::Handoff>,
@@ -492,6 +494,7 @@ impl State {
 }
 
 pub struct Runtime {
+    input_slot: Option<Arc<()>>,
     companion: bool,
     state: Arc<Mutex<View>>,
     commands: Option<Sender<Command>>,
@@ -551,6 +554,7 @@ impl Runtime {
             }
         });
         Self {
+            input_slot: Some(Arc::new(())),
             companion,
             state,
             commands: Some(commands),
@@ -561,6 +565,20 @@ impl Runtime {
             worker: Some(worker),
         }
     }
+    /// A pending target selection, armed edge, or live grant holds a clone.
+    /// Reject parking until all are gone, even between helper acknowledgments.
+    pub fn set_pc_file_only(&mut self, files_only: bool) -> bool {
+        if !self.companion || self.state.lock().unwrap().tablet {
+            return false;
+        }
+        match (&self.input_slot, files_only) {
+            (Some(slot), true) if Arc::strong_count(slot) == 1 => self.input_slot = None,
+            (None, false) => self.input_slot = Some(Arc::new(())),
+            _ => return false,
+        }
+        true
+    }
+
     pub fn select_input_target(
         &self,
         session: u64,
@@ -647,6 +665,10 @@ impl Runtime {
                 );
             }
             Some(InputTarget {
+                slot: peer
+                    .input_slot
+                    .clone()
+                    .context("额外电脑当前仅用于发送文件")?,
                 tablet_control,
                 session: epoch,
                 side,
@@ -1474,6 +1496,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parked_pc_cannot_accept_an_input_grant_and_pending_grants_prevent_parking() {
+        fn runtime(companion: bool) -> (Runtime, Receiver<Command>) {
+            let (tx, rx) = flume::bounded(2);
+            let runtime = Runtime {
+                companion,
+                input_slot: Some(Arc::new(())),
+                state: Arc::new(Mutex::new(View {
+                    session: 1,
+                    peer: Some("desktop".into()),
+                    ..Default::default()
+                })),
+                commands: Some(tx),
+                discovery: flume::bounded(1).0.downgrade(),
+                changed: flume::bounded(1).0.downgrade(),
+                tablet_settings: flume::bounded(1).1,
+                updates: flume::bounded(1).1,
+                worker: None,
+            };
+            (runtime, rx)
+        }
+        let (mut main, queue) = runtime(false);
+        let (mut pc, _pc_queue) = runtime(true);
+        let select = |pc: &Runtime| {
+            main.select_input_target(1, Some((pc, 1, twindesk_core::crossing::Side::Right)))
+        };
+        assert!(select(&pc).is_ok());
+        assert!(!pc.set_pc_file_only(true));
+        drop(queue.try_recv().unwrap());
+        assert!(pc.set_pc_file_only(true));
+        assert!(select(&pc).is_err() && queue.is_empty());
+        assert!(pc.set_pc_file_only(false));
+        assert!(select(&pc).is_ok());
+        assert!(!main.set_pc_file_only(true));
+    }
+
+    #[test]
     fn progress_snapshots_share_settings_until_the_next_edit() {
         let mut current = View::default();
         Arc::make_mut(&mut current.settings)
@@ -1565,6 +1623,7 @@ mod tests {
             let (revoke, revoked) = flume::bounded(0);
             let (released_tx, released) = flume::bounded(0);
             let grant = InputGrant {
+                _slot: Arc::new(()),
                 tablet_reverse: false,
                 take_now: false,
                 handoff: None,
