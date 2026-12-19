@@ -3,7 +3,7 @@
 > **对应代码** — `crates/runtime/src/device.rs`、`crates/runtime/src/device/`、`crates/desktop/src/view/overview.rs`、`crates/desktop/src/view/overview/handoff.rs`、`crates/desktop/src/view/notifications.rs`、`crates/runtime/src/active/presentation.rs`、`crates/desktop/src/view/overview/permissions.rs`
 >
 > **维护提示** — TD-007、TD-015、TD-065、TD-073、TD-083、TD-094，变更桌面握手、授权范围、助手命令、应用过滤或唤醒地址保存方式时同步
-> **最后验证** — 2026-12-18（Windows 运行 runtime 库测试与设备模块测试，TD-065 在 macOS 完成设备模块测试与桌面编译检查，TD-073 和 TD-094 在 macOS 运行模块测试，未做双机验收）
+> **最后验证** — 2026-12-19（TD-148 在 macOS 测试通知权限撤回和时间线筛选。Windows 运行 runtime 库测试与设备模块测试，TD-065 在 macOS 完成设备模块测试与桌面编译检查，TD-073 和 TD-094 在 macOS 运行模块测试，未做双机验收）
 
 ## 一、概览与授权
 
@@ -41,6 +41,8 @@ macOS 通过 `pmset -g batt` 读取电源，Windows 使用 `GetSystemPowerStatus
 仅使用本机枚举的活动网卡或用户保存的六字节单播地址。对方不能指定目的 IP、主机名或端口。程序不修改网卡、固件或系统节能设置。
 
 ## 三、通知同步
+
+TD-148 将本机接收时间附在现有最近 8 条通知上，供[活动页](../11-hosts/01-desktop/01-overview.md)排序。时间来自本机接收时刻，不使用对方上报的时间排序。活动和通知页面在显示前都会重新核对连接类型、接收授权、应用列表、优先应用和预览权限。关闭预览后，即使工作线程还没有发来新快照，也不会展示或搜索旧正文。没有新增通知存储或发送权限。
 
 仅适用于主连接。Rust 桌面之间按应用双向确认。Linux 只接收 Windows 和 macOS 发来的通知，直接在「最近通知」中查看，没有系统横幅。原版客户端使用下方单独的接收设置。
 

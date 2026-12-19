@@ -170,16 +170,15 @@ impl Desktop {
                     v.received
                 ),
             )));
-            for item in &v.recent {
-                let (id, body) = (&item.app, &item.body);
+            for (id, body, _) in v.visible_notices(p) {
                 recent = recent.child(divider(dark)).child(
                     line()
                         .child(dot(rgb(ACCENT), 6.))
-                        .child(div().flex_1().min_w_0().truncate().child(id.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(id.to_owned()))
                         .child(if body.is_empty() {
                             hint(dark, "有新通知")
                         } else {
-                            literal_hint(dark, body.clone()).flex_1().min_w_0()
+                            literal_hint(dark, body.to_owned()).flex_1().min_w_0()
                         }),
                 );
             }

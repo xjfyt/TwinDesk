@@ -9,7 +9,7 @@ use twindesk_runtime::recent::{
 };
 
 mod search;
-use search::Matches;
+pub(super) use search::Matches;
 
 const PEER_NOT_RECEIVING: &str = "对方未接收文件，请在对方开启文件同步和接收权限。";
 const PEER_NOT_SENDING: &str = "对方未自动发送文件，请检查对方的文件同步、发送权限和演示模式。";

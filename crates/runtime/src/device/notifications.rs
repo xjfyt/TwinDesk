@@ -7,10 +7,45 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 pub struct Notice {
     pub app: String,
     pub body: String,
+    // Time of local acceptance. Never order the timeline by a peer's clock.
+    received_ms: u64,
     original: Option<(u64, u64)>,
 }
 
 impl View {
+    /// Settings and device snapshots arrive independently. Apply revocations
+    /// even before the notification worker publishes its redacted snapshot.
+    pub fn visible_notices<'a>(
+        &'a self,
+        p: &'a Settings,
+    ) -> impl Iterator<Item = (&'a str, &'a str, u64)> {
+        self.recent.iter().filter_map(move |n| {
+            if !self.can_receive_notifications()
+                || self.original_notifications != n.original.is_some()
+            {
+                return None;
+            }
+            let (allowed, preview) = if self.original_notifications {
+                (
+                    p.receive_original_notifications
+                        && p.original_apps.contains(&n.app)
+                        && (!p.priority_only || p.priority_apps.contains(&n.app)),
+                    p.receive_original_preview,
+                )
+            } else {
+                (p.allows(&n.app), p.receive_preview)
+            };
+            if !allowed {
+                return None;
+            }
+            Some((
+                n.app.as_str(),
+                if preview { n.body.as_str() } else { "" },
+                n.received_ms,
+            ))
+        })
+    }
+
     pub fn notification_ready(&self) -> bool {
         self.ready || self.notification_only || self.original_notifications
     }
@@ -95,6 +130,10 @@ impl Session {
             Notice {
                 app: app.to_owned(),
                 body,
+                received_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
                 original,
             },
         );
@@ -133,5 +172,48 @@ impl Session {
             self.helper = native::Helper::open(true, self.settings.send_preview).ok();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_notices_recheck_policy_while_worker_snapshot_is_stale() {
+        let mut p = Settings {
+            receive_notifications: true,
+            receive_preview: true,
+            ..Default::default()
+        };
+        p.receive_apps.insert("app".into());
+        let mut v = View {
+            ready: true,
+            recent: vec![Notice {
+                app: "app".into(),
+                body: "preview".into(),
+                received_ms: 33,
+                original: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(v.visible_notices(&p).next(), Some(("app", "preview", 33)));
+        p.receive_preview = false;
+        assert_eq!(v.visible_notices(&p).next(), Some(("app", "", 33)));
+        p.priority_only = true;
+        assert!(v.visible_notices(&p).next().is_none());
+        p.priority_apps.insert("app".into());
+        p.receive_notifications = false;
+        assert!(v.visible_notices(&p).next().is_none());
+        v.original_notifications = true;
+        p.receive_original_notifications = true;
+        p.original_apps.insert("app".into());
+        assert!(v.visible_notices(&p).next().is_none());
+        v.recent[0].original = Some((1, u64::MAX));
+        assert_eq!(v.visible_notices(&p).next(), Some(("app", "", 33)));
+        p.receive_original_preview = true;
+        assert_eq!(v.visible_notices(&p).next(), Some(("app", "preview", 33)));
+        p.original_apps.clear();
+        assert!(v.visible_notices(&p).next().is_none());
     }
 }

@@ -6,7 +6,7 @@ type Hits = Arc<[(usize, usize)]>;
 const SYNC_LIMIT: usize = 128 * 1024;
 
 #[derive(Default)]
-pub(super) struct Matches {
+pub(in crate::view) struct Matches {
     source: Option<Weak<[Entry]>>,
     query: String,
     hits: Hits,
@@ -15,7 +15,7 @@ pub(super) struct Matches {
 }
 
 impl Matches {
-    pub(super) fn lookup(
+    pub(in crate::view) fn lookup(
         &mut self,
         entries: &Arc<[Entry]>,
         query: String,
