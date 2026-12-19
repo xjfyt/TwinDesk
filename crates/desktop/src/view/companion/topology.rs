@@ -32,6 +32,115 @@ fn receiver(v: &View, extra: Option<&View>) -> Option<Screen> {
     })
 }
 
+// Saved roles are display-only. Only a live worker may participate in a
+// placement, selection, handoff or swap. Do not store any extra identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Saved<'a> {
+    role: &'static str,
+    name: &'a str,
+}
+
+fn saved_primary(v: &View) -> Option<Saved<'_>> {
+    if v.peer.is_some() || v.code.is_some() {
+        return None;
+    }
+    Some(Saved {
+        role: "主设备",
+        name: &v.paired.as_ref()?.name,
+    })
+}
+
+fn saved_extra<'a>(v: &'a View, extra: Option<&'a View>) -> Option<Saved<'a>> {
+    if !v.settings.multi_device || v.code.is_some() {
+        return None;
+    }
+    let (saved, tablet) = if let Some(peer) = extra {
+        if peer.peer.is_some() || peer.code.is_some() {
+            return None;
+        }
+        (peer.paired.as_ref()?, peer.tablet)
+    } else {
+        // A tablet listener exits on disconnect, unlike a desktop worker.
+        // A new occupant always replaces this hint, even during pairing.
+        (v.tablet_paired.as_ref()?, true)
+    };
+    if v.paired.as_ref().is_some_and(|main| main.id == saved.id) {
+        return None;
+    }
+    Some(Saved {
+        role: if tablet { "平板" } else { "额外电脑" },
+        name: &saved.name,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReturnEdge {
+    screen: Screen,
+    side: Side,
+    through: bool,
+}
+
+fn return_edge(v: &View, extra: Option<&View>) -> Option<ReturnEdge> {
+    let p = &v.settings;
+    if v.peer.is_none()
+        || !p.mouse
+        || !p.drive
+        || p.crossing_modifier != 0
+        || v.controls.edges.iter().any(Option::is_some)
+        || v.controls.locked
+        || v.controls.emergency
+        || v.controls.direct.exclusive()
+    {
+        return None;
+    }
+    let screen = receiver(v, extra)?;
+    let side = match screen {
+        Screen::Primary => opposite(p.side),
+        Screen::Extra => opposite(p.companion_side),
+        Screen::Here => return None,
+    };
+    let through = v.peer_through
+        && through_blocker(v).is_none()
+        && extra.is_some_and(|peer| {
+            peer.peer.is_some()
+                && !peer.tablet_reverse
+                && (!peer.tablet
+                    || (screen == Screen::Primary
+                        && v.tablet_active
+                        && p.multi_device
+                        && !v.via_service
+                        && v.presentation_until.is_none()
+                        && peer.tablet_ready))
+        });
+    Some(ReturnEdge {
+        screen,
+        side,
+        through,
+    })
+}
+
+impl ReturnEdge {
+    fn strip(self) -> Div {
+        let third = relative(1. / 3.);
+        let mark = div().absolute().rounded_full().bg(if self.through {
+            rgb(0xe5a300)
+        } else {
+            rgb(ACCENT)
+        });
+        let (start, span) = if self.through {
+            (third, third)
+        } else {
+            (relative(0.1), relative(0.8))
+        };
+        match self.side {
+            Side::Top => mark.top(px(0.)).left(start).w(span).h(px(3.)),
+            Side::Bottom => mark.bottom(px(0.)).left(start).w(span).h(px(3.)),
+            Side::Left => mark.left(px(0.)).top(start).h(span).w(px(3.)),
+            Side::Right => mark.right(px(0.)).top(start).h(span).w(px(3.)),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Drag {
     device: Position,
@@ -88,6 +197,8 @@ struct Map<'a> {
     peer: Option<&'a View>,
     layout: Layout,
     active: Option<Screen>,
+    saved: [Option<Saved<'a>>; 2],
+    edge: Option<ReturnEdge>,
     dark: bool,
     edit: bool,
     saving: bool,
@@ -109,7 +220,8 @@ impl Map<'_> {
             .justify_center()
             .w_full()
             .min_w_0()
-            .h(px(52.))
+            .h(px(if self.edit { 52. } else { 66. }))
+            .relative()
             .px(px(5.))
             .gap(px(2.))
             .border_1()
@@ -149,6 +261,53 @@ impl Map<'_> {
                     .text_size(px(12.))
                     .child(name.to_owned()),
             )
+            .when(
+                !self.edit && (screen != Screen::Here || self.state.peer.is_some()),
+                |el| {
+                    let status = match screen {
+                        Screen::Here
+                            if self.state.mode == Mode::Driven
+                                || self.peer.is_some_and(|p| {
+                                    p.mode == Mode::Driven && p.alternate_input
+                                }) =>
+                        {
+                            "由对方控制"
+                        }
+                        Screen::Here if active => "键鼠在本机",
+                        Screen::Here if self.active.is_some() => "正在控制对方",
+                        Screen::Here => "正在交接键鼠…",
+                        _ => "已连接",
+                    };
+                    el.child(hint(self.dark, status).truncate().max_w_full())
+                },
+            )
+            .when_some(
+                self.edge.filter(|edge| edge.screen == screen),
+                |el, edge| el.child(edge.strip()),
+            )
+    }
+
+    fn offline(&self, saved: Saved<'_>) -> Div {
+        div()
+            .v_flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .min_w_0()
+            .h(px(66.))
+            .px(px(5.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .border_1()
+            .border_dashed()
+            .border_color(muted(self.dark).alpha(0.52))
+            .child(hint(self.dark, saved.role).truncate().max_w_full())
+            .child(
+                literal_hint(self.dark, saved.name.to_owned())
+                    .truncate()
+                    .max_w_full(),
+            )
+            .child(hint(self.dark, "未连接").truncate().max_w_full())
     }
 
     fn slot(&self, side: Side, cx: &Context<Desktop>) -> Div {
@@ -190,6 +349,14 @@ impl Map<'_> {
                     )
                 });
             items = items.child(tile);
+        }
+        if !self.edit {
+            let p = &self.state.settings;
+            for (position, saved) in [(p.side, self.saved[0]), (p.companion_side, self.saved[1])] {
+                if let Some(item) = saved.filter(|_| position == side) {
+                    items = items.child(self.offline(item));
+                }
+            }
         }
         if !occupied && self.edit {
             items = items.child(
@@ -234,8 +401,11 @@ impl Map<'_> {
                 .child(self.slot(side, cx))
                 .child(blank())
         };
-        let show =
-            |side| self.edit || p.side == side || self.peer.is_some() && p.companion_side == side;
+        let show = |side| {
+            self.edit
+                || (self.state.peer.is_some() || self.saved[0].is_some()) && p.side == side
+                || (self.peer.is_some() || self.saved[1].is_some()) && p.companion_side == side
+        };
         div()
             .v_flex()
             .w_full()
@@ -257,10 +427,59 @@ impl Map<'_> {
                     .child(self.slot(Side::Right, cx)),
             )
             .when(show(Side::Bottom), |el| el.child(row(Side::Bottom)))
+            .when(!self.edit && self.saved.iter().any(Option::is_some), |el| {
+                el.child(hint(
+                    self.dark,
+                    "虚线表示未连接设备的预设方位，不占用触边。",
+                ))
+            })
+            .when(self.edge.is_some_and(|edge| edge.through), |el| {
+                el.child(hint(
+                    self.dark,
+                    "慢推返回本机。松开按键后快速推过黄色短线，可尝试直达另一台设备。",
+                ))
+            })
     }
 }
 
 impl Desktop {
+    pub(in crate::view) fn disconnected_devices_heading(
+        &self,
+        dark: bool,
+        extra: Option<&View>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let v = &self.state;
+        let peer = extra.filter(|p| p.peer.is_some());
+        let connect = row("请先连接主设备。").child(
+            button("devices-connect", "连接")
+                .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Connection, cx))),
+        );
+        let saved = [saved_primary(v), saved_extra(v, extra)];
+        if peer.is_none() && saved.iter().all(Option::is_none) {
+            return connect;
+        }
+        let map = Map {
+            state: v,
+            peer,
+            layout: Layout::read(v, peer),
+            active: None,
+            saved,
+            edge: None,
+            dark,
+            edit: false,
+            saving: false,
+            worker: None,
+        };
+        div()
+            .v_flex()
+            .child(map.draw(cx))
+            .child(connect)
+            .when(peer.is_some(), |el| {
+                el.child(hint(dark, "主设备未连接，额外设备的键鼠切换暂不可用。").pb(px(8.)))
+            })
+    }
+
     pub(in crate::view) fn devices_heading(
         &self,
         dark: bool,
@@ -283,6 +502,8 @@ impl Desktop {
             peer,
             layout,
             active: receiver(v, peer),
+            saved: [None, saved_extra(v, extra)],
+            edge: return_edge(v, peer),
             dark,
             edit: editing,
             saving: self.saving,
@@ -385,6 +606,106 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{Arc, Mode, Position, Screen, Side, View, can_arrange, place, receiver};
+
+    fn saved(name: &str) -> twindesk_session::link::Paired {
+        twindesk_session::link::Paired {
+            id: name.into(),
+            name: name.into(),
+            binding: [1; 32],
+            address: None,
+        }
+    }
+
+    #[test]
+    fn offline_screens_use_only_saved_roles_and_never_fill_a_live_slot() {
+        use super::{saved_extra, saved_primary};
+        let mut host = View {
+            paired: Some(saved("main")),
+            tablet_paired: Some(saved("tablet")),
+            ..Default::default()
+        };
+        Arc::make_mut(&mut host.settings).multi_device = true;
+        assert_eq!(saved_primary(&host).unwrap().name, "main");
+        assert_eq!(saved_extra(&host, None).unwrap().name, "tablet");
+        host.peer = Some("main".into());
+        assert!(saved_primary(&host).is_none());
+        // The same extra slot is opening an unrelated desktop connection.
+        let mut extra = View::default();
+        assert!(saved_extra(&host, Some(&extra)).is_none());
+        extra.paired = Some(saved("other"));
+        assert_eq!(saved_extra(&host, Some(&extra)).unwrap().name, "other");
+        assert!(super::Layout::read(&host, Some(&extra)).extra.is_none());
+        extra.peer = Some("other".into());
+        assert!(saved_extra(&host, Some(&extra)).is_none());
+        extra.peer = None;
+        extra.code = Some(("pending".into(), "123456".into()));
+        assert!(saved_extra(&host, Some(&extra)).is_none());
+        host.tablet_paired = Some(saved("main"));
+        assert!(saved_extra(&host, None).is_none());
+        host.tablet_paired = Some(saved("tablet"));
+        Arc::make_mut(&mut host.settings).multi_device = false;
+        assert!(saved_extra(&host, None).is_none());
+    }
+
+    #[test]
+    fn fast_return_requires_a_live_destination_and_an_armed_opposite_edge() {
+        use super::{ReturnEdge, return_edge};
+        let mut host = View {
+            peer: Some("primary".into()),
+            mode: Mode::Driving,
+            edge_enabled: true,
+            peer_shortcut: true,
+            peer_through: true,
+            ..Default::default()
+        };
+        let p = Arc::make_mut(&mut host.settings);
+        p.side = Side::Top;
+        p.companion_side = Side::Bottom;
+        p.mouse = true;
+        p.keyboard = true;
+        p.drive = true;
+        p.crossing_modifier = 0;
+        let mut extra = View::default();
+        assert_eq!(
+            return_edge(&host, Some(&extra)),
+            Some(ReturnEdge {
+                screen: Screen::Primary,
+                side: Side::Bottom,
+                through: false
+            })
+        );
+        extra.peer = Some("peer".into());
+        assert!(return_edge(&host, Some(&extra)).unwrap().through);
+        host.peer_shortcut = false;
+        assert!(!return_edge(&host, Some(&extra)).unwrap().through);
+        host.peer_shortcut = true;
+        extra.tablet = true;
+        Arc::make_mut(&mut host.settings).multi_device = true;
+        assert!(!return_edge(&host, Some(&extra)).unwrap().through);
+        extra.tablet_ready = true;
+        assert!(!return_edge(&host, Some(&extra)).unwrap().through);
+        host.tablet_active = true;
+        assert!(return_edge(&host, Some(&extra)).unwrap().through);
+        host.alternate_input = true;
+        host.mode = Mode::Home;
+        assert!(return_edge(&host, Some(&extra)).is_none());
+        extra.alternate_input = true;
+        extra.mode = Mode::Driving;
+        assert_eq!(
+            return_edge(&host, Some(&extra)),
+            Some(ReturnEdge {
+                screen: Screen::Extra,
+                side: Side::Top,
+                through: false
+            })
+        );
+        host.controls.edges.push(Some((Side::Left, 0)));
+        assert!(return_edge(&host, Some(&extra)).is_none());
+        host.controls.edges.clear();
+        extra.tablet_reverse = true;
+        extra.mode = Mode::Driven;
+        assert!(return_edge(&host, Some(&extra)).is_none());
+    }
 
     #[test]
     fn map_only_highlights_an_established_input_destination() {

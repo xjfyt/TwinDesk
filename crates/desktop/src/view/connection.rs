@@ -719,10 +719,7 @@ impl Desktop {
         {
             self.devices_heading(dark, target, extra.as_ref(), window, cx)
         } else {
-            row("请先连接主设备。").child(
-                button("devices-connect", "连接")
-                    .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Connection, cx))),
-            )
+            self.disconnected_devices_heading(dark, extra.as_ref(), cx)
         };
         sections.push(("当前键鼠目标", card(dark).child(heading)));
         sections.extend(self.device_sections(dark, extra.as_ref(), window, cx));

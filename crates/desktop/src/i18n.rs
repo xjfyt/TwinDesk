@@ -618,6 +618,15 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         }
         "随手发" => "Drop",
         "与主连接电脑互发文字和链接，不改动剪贴板。" => {
+        "虚线表示未连接设备的预设方位，不占用触边。" => {
+            "Dashed outlines show saved positions. Disconnected devices do not reserve an edge."
+        }
+        "慢推返回本机。松开按键后快速推过黄色短线，可尝试直达另一台设备。" => {
+            "Move slowly to return here. Release all keys and buttons, then push quickly past the yellow mark to try switching directly to the other device."
+        }
+        "主设备未连接，额外设备的键鼠切换暂不可用。" => {
+            "Connect the primary device before switching input to an extra device."
+        }
             "Exchange text and links with your primary computer without changing either clipboard."
         }
         "先连接一台支持随手发的电脑。手机、平板和额外设备不会收到消息。" => {
