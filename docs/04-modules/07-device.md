@@ -3,9 +3,11 @@
 > **对应代码** — `crates/runtime/src/device.rs`、`crates/runtime/src/device/`、`crates/runtime/src/chat.rs`、`crates/desktop/src/view/chat.rs`、`crates/desktop/src/view/overview.rs`、`crates/desktop/src/view/overview/handoff.rs`、`crates/desktop/src/view/notifications.rs`、`crates/runtime/src/active/presentation.rs`、`crates/desktop/src/view/overview/permissions.rs`
 >
 > **维护提示** — TD-007、TD-015、TD-065、TD-073、TD-083、TD-094，变更桌面握手、授权范围、助手命令、应用过滤或唤醒地址保存方式时同步
-> **最后验证** — 2026-12-19（TD-167 验证消息握手与独立目标选择。TD-160、TD-162 在 macOS ARM64 验证时段边界、会话授权与送达。TD-148 在 macOS 测试通知权限撤回和时间线筛选。Windows 运行 runtime 库测试与设备模块测试，TD-065 在 macOS 完成设备模块测试与桌面编译检查，TD-073 和 TD-094 在 macOS 运行模块测试，未做双机验收）
+> **最后验证** — 2026-12-26（TD-188 在 Windows x64 验证设备助手启动、只读查询、拒绝键盘请求与关管道退出，未测试通知投递或实际电源操作）
 
 ## 一、概览与授权
+
+**Windows 设备助手（TD-188）**。查询设备状态、执行已授权的快捷操作和通知同步时，运行时为普通助手指定 `--device-only`。此进程跳过键鼠钩子、光标守护、拖放和剪贴板监听。它只接受读取音量、调节输出音量、锁屏、息屏、睡眠、监听通知和显示通知的本机指令。实际操作仍需通过原有的配对、授权与确认。共享键鼠使用独立的输入助手。
 
 设备状态、快捷操作和本机通知发送适用于 macOS 和 Windows 用户桌面。Linux 的「概览」提供连接入口和[网页接续](#五链接接续)，「通知」可接收对方的通知，不启动系统状态和通知助手。先在「连接」完成配对，等两台电脑上的 TwinDesk 桌面端都就绪。将键鼠切回本机，在「概览 → 本机授权」分别选择要提供的能力。「共享本机系统、电源和音量」默认开启，其余开关初始关闭；只有对端明确发送空状态时，概览才显示已关闭。缺失或异常的状态显示为暂时无法读取。断开保留授权，忘记或更换配对时清除远程操作、唤醒及通知授权，保留只读状态开关。仅允许查看状态不会授予操作权限。
 

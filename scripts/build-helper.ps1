@@ -83,6 +83,7 @@ try {
     Invoke-SourceGit sparse-checkout set --no-cone @paths
     Invoke-SourceGit checkout -q --detach $revision
     Invoke-SourceGit apply --whitespace=error "$PSScriptRoot\windows-keyboard.patch"
+    Invoke-SourceGit apply --whitespace=error "$PSScriptRoot\windows-device.patch"
 
     $src = Join-Path $SourceRoot 'windows-helper\src'
     if (-not (Test-Path -LiteralPath (Join-Path $src 'Program.cs') -PathType Leaf)) {

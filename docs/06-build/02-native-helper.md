@@ -5,10 +5,11 @@
 > - `scripts/build-helper.sh` — 编译 macOS 单设备 Swift 助手或 Linux 单设备 C 助手
 > - `scripts/build-helper.ps1`、`scripts/windows-tools.ps1`、`scripts/Enrollment.cs` — Windows 工具链、单设备助手、登录服务、Agent 和凭据提供程序
 > - `scripts/windows-keyboard.patch`、`scripts/WindowsKeyboardTests.cs` — Windows 修饰键交接、注入释放和隔离测试
+> - `scripts/windows-device.patch`、`crates/runtime/src/device/native.rs` — Windows 设备助手的启动参数与命令范围
 > - `crates/desktop/assets/TwinDesk.icns`、`crates/desktop/assets/TwinDesk.ico`、`crates/desktop/build.rs` — macOS 应用图标、Windows 安装器与桌面可执行文件图标（浅色彩色版）
 >
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径、图标来源或标准流协议变化时更新本文档
-> **最后验证** — 2026-12-26（TD-187 在 Windows x64 使用 Windows PowerShell 5.1 和 SDK 10.0.26100.0 构建助手并运行模拟键盘测试，未验证 ARM64）
+> **最后验证** — 2026-12-26（TD-187、TD-188 在 Windows x64 使用 Windows PowerShell 5.1 和 SDK 10.0.26100.0 构建助手，验证模拟键盘交接和设备模式，未验证 ARM64）
 
 TD-116　macOS 包将仓库浅色 ICNS 作为 `TwinDeskLight.icns` 写入 Resources，并以 `CFBundleIconFile` 指定。桌面启动后在 AppKit 主线程直接读取该资源，将图像设为非模板并设置运行中的 Dock 图标。未修改菜单栏模板图标、系统外观或用户的 Dock 偏好。
 
@@ -50,6 +51,8 @@ TD-118　构建时仅在临时副本应用 `scripts/mac-drag.patch`，并在 Win
 TD-187　构建时在固定提交的临时副本应用 `windows-keyboard.patch`，覆盖普通助手、登录节点助手及服务的组合键清理。编译正式助手前，脚本在另一份临时副本替换钩子传递和输入注入调用，用模拟事件分别运行普通及 `MULTI;FULLKVM` 测试。测试不安装钩子，不发送系统按键，不随程序分发。测试失败会停止构建。凭据提供程序按 UTF-8 编译，避免中文代码页错误解析源码中的省略号。
 
 开发时修改上述补丁后需要重新运行 `build-helper.ps1`，仅重新编译 Rust 程序不会替换助手。更换上游版本时核对 `Capture.cs`、`Crossing.cs`、`Inject.cs`、`Service.cs` 及 `Native.cs` 中的注入标记。
+
+TD-188　`windows-device.patch` 在普通助手的 `Program.cs` 增加 `--device-only`。此入口的 `ready` 消息包含 `deviceOnly:true` 和 `clipWatch:false`，无需初始化键鼠或光标守护。构建测试核对[设备助手](../04-modules/07-device.md)允许的命令，不执行音量、电源或通知操作。更新时应配套替换桌面程序和助手，旧助手可能忽略此参数。
 
 TD-112　构建脚本仅改写临时检出的 `Inject.cs` 和 `Screens.cs` 中的指针定位与屏幕查找逻辑。普通助手和登录节点助手都使用这份源码。屏幕查找直接遍历当前屏幕，避免每次构造矩形数组。更换上游版本时需核对替换位置，并验证普通桌面拖窗、多屏边界和锁屏定位回退。
 

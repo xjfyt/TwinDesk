@@ -86,7 +86,9 @@ impl Helper {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
+            // This worker must not install a second set of keyboard/mouse
+            // hooks or launch a cursor guard when it queries system status.
+            cmd.arg("--device-only").creation_flags(0x0800_0000);
         }
         let child = cmd
             .stdin(Stdio::piped())

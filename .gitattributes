@@ -1,7 +1,7 @@
 * text=auto
 *.rs text eol=lf
 *.sh text eol=lf
-scripts/windows-keyboard.patch text eol=lf
+scripts/windows-*.patch text eol=lf
 .githooks/* text eol=lf
 *.png binary
 crates/display-setup/mttvdd/*/* binary

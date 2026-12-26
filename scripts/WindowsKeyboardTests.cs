@@ -212,6 +212,25 @@ namespace MacShare
             Check(sent.Count == 7, "failed down claimed a local key");
         }
 
+        static void DeviceCommands()
+        {
+            // Validate the device pipe without executing any of its actions.
+            var cmd = new Dictionary<string, object>();
+            foreach (string name in new[] { "capture", "inject", "kvmConfig", "releaseAll", "deckAppOpen", "deckVolume", "deckSys" })
+                Check(!Program.DeviceCommand(name, cmd), "unexpected device command: " + name);
+            foreach (string name in new[] { "deckAudio", "notifWatch", "toastDone" })
+                Check(Program.DeviceCommand(name, cmd), "missing device command: " + name);
+            cmd["input"] = true;
+            Check(!Program.DeviceCommand("deckVolume", cmd), "microphone control");
+            cmd["input"] = false;
+            Check(Program.DeviceCommand("deckVolume", cmd), "output volume");
+            foreach (string action in new[] { "lock", "sleep", "screenoff", "darkmode" })
+            {
+                cmd["what"] = action;
+                Check(Program.DeviceCommand("deckSys", cmd) == (action != "darkmode"), action);
+            }
+        }
+
         static int Main()
         {
             try
@@ -225,6 +244,7 @@ namespace MacShare
                 Hotkey();
                 RepeatedHandoffs();
                 FailedRelease();
+                DeviceCommands();
                 Console.WriteLine("Windows keyboard tests passed.");
                 return 0;
             }
