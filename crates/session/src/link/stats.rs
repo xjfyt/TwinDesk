@@ -14,6 +14,8 @@ use tokio::time::Instant;
 /// datagrams and HTTPS file bodies, including protocol heartbeats.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
+    /// Local monotonic time of the sample, independent of peer clocks and UI polling.
+    pub sampled_at: Option<std::time::Instant>,
     pub rtt_ms: Option<u64>,
     /// Smoothed absolute differences between successive authenticated RTT samples.
     pub jitter_ms: Option<u64>,
@@ -427,6 +429,7 @@ impl Sampler {
             let (udp_p50_ms, udp_p95_ms, udp_samples) =
                 lane.map(|l| l.probes.percentiles(now)).unwrap_or_default();
             let _ = events.try_send(Event::Stats(Stats {
+                sampled_at: Some(now.into_std()),
                 udp_p50_ms,
                 udp_p95_ms,
                 udp_samples,
@@ -554,6 +557,7 @@ mod tests {
             panic!()
         };
         assert_eq!((first.input_peak, first.pressure), (64, 2));
+        assert_eq!(first.sampled_at, Some(s.last.into_std()));
         // A weaker burst cannot override the preceding congestion level.
         s.input_queue(&traffic, 11);
         assert_eq!(traffic.pressure(), 2);

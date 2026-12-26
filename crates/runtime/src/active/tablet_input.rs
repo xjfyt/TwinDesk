@@ -264,7 +264,8 @@ impl Adapter {
         send(
             &self.to_input,
             json!({"t":"kvm.policy","os":"android","drive":false,"driven":ready,
-            "keyboard":ready && self.policy.keyboard(),"mouse":ready,"bleInputV2":false, "tabletReason":reason}),
+            "keyboard":ready && self.policy.keyboard(),"mouse":ready,"bleInputV2":false,
+            "tabletReason":reason,"tabletKeyboardReported":self.policy.keyboard_reported()}),
         )
     }
 

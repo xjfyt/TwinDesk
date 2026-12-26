@@ -22,7 +22,7 @@ pub mod touch_id;
 
 use anyhow::{Context, Result, bail};
 pub use bluetooth::Bluetooth;
-pub use controls::{Controls, InputAction};
+pub use controls::{Controls, InputAction, ReportedInput};
 use flume::{Receiver, Sender};
 pub use geometry::publish_wayland_displays;
 use geometry::{Layout, Monitors};

@@ -191,6 +191,54 @@ fn local_focus_is_required_even_if_tablet_accessibility_is_ready() {
 }
 
 #[test]
+fn tablet_keyboard_report_refreshes_the_view_even_when_routing_is_unchanged() {
+    use crate::{State, View, active::publish_tablet_policy};
+    use std::sync::{Arc, Mutex};
+
+    let (mut tx, feedback, wire) = setup();
+    let (changed, updates) = flume::bounded(1);
+    let state = State {
+        view: Arc::new(Mutex::new(View {
+            tablet: true,
+            ..Default::default()
+        })),
+        changed,
+        history_dirty: flume::bounded(1).0,
+    };
+    for (message, enabled, reported) in [
+        (
+            json!({"t":"phone.input","on":true,"via":"auto"}),
+            true,
+            false,
+        ),
+        (
+            json!({"t":"pair.sync","key":"keyboard","value":true}),
+            true,
+            true,
+        ),
+        (
+            json!({"t":"pair.sync","key":"keyboard","value":false}),
+            false,
+            true,
+        ),
+    ] {
+        tx.phone(message).unwrap();
+        let status = feedback.try_recv().unwrap();
+        assert_eq!(status["t"], "kvm.policy");
+        publish_tablet_policy(&state, &status);
+        updates.try_recv().unwrap();
+        let v = state.view.lock().unwrap();
+        assert!(v.tablet_ready && !v.tablet_reverse && !v.alternate_input);
+        assert_eq!(v.tablet_keyboard, enabled);
+        assert_eq!(v.tablet_keyboard_reported, reported);
+    }
+    assert!(wire.is_empty() && tx.route.is_none());
+    let mut v = state.view.lock().unwrap();
+    v.reset_session();
+    assert!(!v.tablet_keyboard_reported && !v.tablet_keyboard && !v.tablet_ready);
+}
+
+#[test]
 fn negotiated_policy_waits_for_the_tablets_own_switches_and_honors_revocation() {
     let (mut tx, feedback, wire) = setup();
     tx.phone(json!({"t":"phone.input","on":true,"via":"auto","tabletPolicy":true}))
@@ -208,7 +256,9 @@ fn negotiated_policy_waits_for_the_tablets_own_switches_and_honors_revocation() 
         "linked":true,"cursor":false,"keyboard":false}),
     )
     .unwrap();
-    assert_eq!(feedback.try_recv().unwrap()["tabletReason"], "paused");
+    let paused = feedback.try_recv().unwrap();
+    assert_eq!(paused["tabletReason"], "paused");
+    assert_eq!(paused["tabletKeyboardReported"], true);
     tx.phone(json!({"t":"pair.sync","feature":"cursor","dir":"out","on":true}))
         .unwrap();
     assert!(feedback.is_empty());
@@ -217,6 +267,7 @@ fn negotiated_policy_waits_for_the_tablets_own_switches_and_honors_revocation() 
     let status = feedback.try_recv().unwrap();
     assert_eq!(status["tabletReason"], "ready");
     assert_eq!(status["keyboard"], false);
+    assert_eq!(status["tabletKeyboardReported"], true);
     tx.local(json!({"t":"kvm.policy","drive":true})).unwrap();
     assert_eq!(feedback.try_recv().unwrap()["t"], "local.tablet.input");
     tx.local(json!({"t":"kvm.take","route":3,"mouse":true,"keyboard":true}))

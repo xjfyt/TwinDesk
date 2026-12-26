@@ -79,6 +79,11 @@ impl Policy {
         self.keyboard != Some(false)
     }
 
+    // Legacy tablets can receive keys without advertising a keyboard switch.
+    pub fn keyboard_reported(&self) -> bool {
+        self.keyboard.is_some()
+    }
+
     pub fn speed(&self) -> f64 {
         self.speed.unwrap_or(1.)
     }

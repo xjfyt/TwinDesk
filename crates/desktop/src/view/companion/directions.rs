@@ -1,6 +1,7 @@
 //! Local permissions and observed activity, never a claim about remote consent.
 //! Only live peers have rows. Invitations and remembered pairings are not routes.
 use super::*;
+mod diagnosis;
 mod drop_status;
 mod file_drop;
 mod help;
@@ -251,10 +252,11 @@ fn device_row(
     app: &Desktop,
     role: Role,
     zone: file_drop::Zone,
+    expanded: &Entity<Option<Recipient>>,
     split: bool,
     dark: bool,
     cx: &mut Context<Desktop>,
-) -> Option<Div> {
+) -> Option<(Div, Option<Div>)> {
     let v = &app.state;
     let (title, name, side, features) = match role {
         Role::Primary => (
@@ -296,6 +298,26 @@ fn device_row(
             label.push_str(tr(half(side, matches!(role, Role::Primary))));
         }
     }
+    let (inspect, report) = diagnosis::inspector(app, role, &zone.recipient, expanded, dark, cx);
+    let report = report.map(|details| {
+        div()
+            .v_flex()
+            .gap(px(6.))
+            .pt(px(8.))
+            .child(
+                div()
+                    .h_flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{} · {}", tr("设备诊断"), tr(title))),
+                    )
+                    .child(literal_hint(dark, name.to_owned()).min_w_0().truncate()),
+            )
+            .child(details)
+    });
     let identity = div()
         .h_flex()
         .gap(px(8.))
@@ -311,7 +333,8 @@ fn device_row(
                 .flex_1()
                 .truncate(),
         )
-        .child(zone.badge(dark, features[2][0]));
+        .child(zone.badge(dark, features[2][0]))
+        .child(inspect);
     let mut channels = div().h_flex().gap(px(4.)).child(
         div()
             .v_flex()
@@ -350,7 +373,7 @@ fn device_row(
         .line_height(px(18.))
         .child(identity)
         .child(channels.child(drop_status::cell(app, role, cx)));
-    Some(zone.wrap(row, cx))
+    Some((zone.wrap(row, cx), report))
 }
 
 impl Desktop {
@@ -364,10 +387,23 @@ impl Desktop {
         let v = &self.state;
         let split = split_edge(v, extra);
         let secondary = self.secondary_pc.as_ref().map(|r| r.snapshot());
-        let rows: Vec<_> = file_drop::zones(self, extra, secondary.as_ref(), window, cx)
+        let expanded = window.use_keyed_state("device-diagnostics", cx, |_, _| None::<Recipient>);
+        let zones = file_drop::zones(self, extra, secondary.as_ref(), window, cx);
+        if expanded.read(cx).as_ref().is_some_and(|old| {
+            !zones
+                .iter()
+                .flatten()
+                .any(|(_, zone)| old.matches(&zone.recipient))
+        }) {
+            expanded.update(cx, |selected, _| *selected = None);
+        }
+        if expanded.read(cx).is_some() && window.is_window_active() {
+            diagnosis::refresh_age(window, cx);
+        }
+        let rows: Vec<_> = zones
             .into_iter()
             .flatten()
-            .filter_map(|(role, zone)| device_row(self, role, zone, split, dark, cx))
+            .filter_map(|(role, zone)| device_row(self, role, zone, &expanded, split, dark, cx))
             .collect();
         if rows.is_empty() {
             return None;
@@ -390,9 +426,14 @@ impl Desktop {
                 );
         }
         let mut panel = card(dark).child(header);
-        for row in rows {
+        // Keep variable-height guidance below every drop target. A fresh
+        // network sample must never shift another recipient under a drag.
+        let mut report = None;
+        for (row, details) in rows {
             panel = panel.child(divider(dark)).child(row);
+            report = report.or(details);
         }
+        panel = panel.when_some(report, |p, report| p.child(divider(dark)).child(report));
         Some(
             panel.child(divider(dark)).child(
                 hint(

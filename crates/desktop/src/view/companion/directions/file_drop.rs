@@ -18,7 +18,9 @@ fn same_rows(left: &Roster, right: &Roster) -> bool {
 pub(super) struct Zone {
     index: usize,
     pub(super) file_only_pc: bool,
-    target: Result<Recipient, &'static str>,
+    // A live device can be inspected even when sending files is disabled.
+    pub(super) recipient: Recipient,
+    target: Result<(), &'static str>,
 }
 
 pub(super) fn zones<'a>(
@@ -73,12 +75,12 @@ pub(super) fn zones<'a>(
             Err(UNAVAILABLE)
         } else {
             to.validate_row(main, to.file_slot(app, extra, secondary))
-                .map(|_| to)
         };
         Some((
             role,
             Zone {
                 index,
+                recipient: to,
                 target,
                 file_only_pc,
             },
@@ -89,7 +91,9 @@ pub(super) fn zones<'a>(
 impl Zone {
     pub(super) fn badge(&self, dark: bool, status: Access) -> Div {
         let (label, color) = match (&self.target, status) {
-            (Ok(Recipient::Phone(_)), _) => ("拖入文件 · 最多 64 项", rgb(ACCENT)),
+            (Ok(()), _) if matches!(self.recipient, Recipient::Phone(_)) => {
+                ("拖入文件 · 最多 64 项", rgb(ACCENT))
+            }
             (Ok(_), _) => ("拖入文件", rgb(ACCENT)),
             (_, Active) => ("正在发送", good(dark)),
             (_, Paused) => ("发送已暂停", muted(dark)),
@@ -114,7 +118,9 @@ impl Zone {
             })
             .on_drop(cx.listener(move |app, paths: &ExternalPaths, _, cx| {
                 let result = match &self.target {
-                    Ok(to) if app.page == Page::Devices => app.send_row(to, paths.paths()),
+                    Ok(()) if app.page == Page::Devices => {
+                        app.send_row(&self.recipient, paths.paths())
+                    }
                     Err(reason) => Err((*reason).into()),
                     _ => Err(CHANGED.into()),
                 };

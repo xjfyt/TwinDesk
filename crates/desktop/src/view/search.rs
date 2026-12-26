@@ -24,6 +24,7 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Devices, "剪贴板发送目标", "剪贴板发送目标", "自动发送 分组 暂停 仅主设备 仅平板 clipboard target automatic pause"),
     (Page::Devices, "平板共享范围", "平板共享范围", "安卓 独立权限 剪贴板 图片 文件 收发 tablet clipboard files permissions"),
     (Page::Devices, "共享方向", "共享方向", "收发 权限 共享状态 设备列表 鼠标 位置 permissions direction device list"),
+    (Page::Devices, "设备诊断", "共享方向", "单台设备 主设备 额外电脑 平板 手机文件 连接状态 网络采样 延迟 键鼠权限 peer diagnostics device rtt"),
     (Page::Devices, "多设备连接", "多设备连接", "多机协作 mesh multi-device"),
     (Page::Devices, "平板协作", "手机与平板", "android 安卓 反控 触控板 adb usb tablet"),
     (Page::Devices, "额外设备", "额外设备", "第三台电脑 多设备 键鼠互切 multi device switch"),
@@ -476,6 +477,9 @@ mod tests {
         assert_eq!(matches("hostname")[0].section, "关于");
         assert_eq!(matches("主设备 立即接管")[0].section, "当前键鼠目标");
         assert_eq!(matches("共享方向")[0].section, "共享方向");
+        assert!(matches("诊断")[0].page() == Page::Diagnostics);
+        assert_eq!(matches("平板 诊断")[0].section, "共享方向");
+        assert_eq!(matches("device diagnostics")[0].label, "设备诊断");
         assert!(matches("timeline")[0].page() == Page::Activity);
         assert!(matches("drop messages")[0].page() == Page::Chat);
         assert_eq!(

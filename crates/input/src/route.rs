@@ -753,12 +753,14 @@ impl Worker {
 
     fn peer_policy(&mut self, m: &Value) -> Result<()> {
         let mut peer = self.peer;
+        let previous_report = self.controls.reported_input;
         if m["t"] == "kvm.link" {
             let Some(on) = m["on"].as_bool() else {
                 return Ok(());
             };
             peer.linked = on;
         } else {
+            self.controls.reported_input = crate::ReportedInput::policy(m);
             peer.drive = m["drive"] == true;
             peer.driven = m["driven"] == true;
             peer.mouse = m["mouse"] != false;
@@ -797,6 +799,10 @@ impl Worker {
             }
             self.publish_controls();
             self.configure()?;
+        } else if self.controls.reported_input != previous_report {
+            // The first report may agree with every legacy routing default.
+            // Publish the observation without reconfiguring the helper.
+            self.publish_controls();
         }
         Ok(())
     }
@@ -1131,8 +1137,15 @@ impl Worker {
         }
         if r.keyboard && m["keyboard"] == false {
             // Native edge capture cannot drop just its keyboard mid-route.
-            self.home(true, None)?;
+            use crate::ReportedInput;
             self.peer.keyboard = false;
+            self.controls.reported_input = match self.controls.reported_input {
+                ReportedInput::Both => ReportedInput::Mouse,
+                ReportedInput::Keyboard => ReportedInput::Unavailable,
+                other => other,
+            };
+            self.home(true, None)?;
+            self.publish_controls();
             self.configure()?;
             self.status("对端仅允许鼠标，请再次跨屏");
             return Ok(());

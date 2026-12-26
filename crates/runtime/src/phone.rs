@@ -60,6 +60,7 @@ fn selected<T>(page: &[T], selection: Selection) -> Option<Vec<&T>> {
 #[derive(Clone, Default)]
 pub struct View {
     pub session: u64,
+    pub stats: link::Stats,
     pub active: bool,
     pub can_resend: bool,
     /// Public address information for the currently invited phone only.
@@ -389,13 +390,17 @@ impl Invitation {
             let cooldown = Duration::from_secs(3);
             enum Next {
                 Ui(Action),
-                Link(link::Event),
+                // Only the short invitation handshake uses this selector.
+                // Full network snapshots need not inflate every UI event.
+                Link(Box<link::Event>),
                 Stop,
             }
             while !commands.is_disconnected() {
                 let next = flume::Selector::new()
                     .recv(&commands, |r| r.map(Next::Ui).unwrap_or(Next::Stop))
-                    .recv(&rx, |r| r.map(Next::Link).unwrap_or(Next::Stop))
+                    .recv(&rx, |r| {
+                        r.map(Box::new).map(Next::Link).unwrap_or(Next::Stop)
+                    })
                     .wait_deadline(resend_at.unwrap_or(deadline).min(deadline));
                 if commands.is_disconnected() {
                     break;
@@ -434,7 +439,7 @@ impl Invitation {
                         });
                     }
                     Ok(Next::Ui(_)) => {}
-                    Ok(Next::Link(event)) => match event {
+                    Ok(Next::Link(event)) => match *event {
                         link::Event::Ready { id, fp, port } => {
                             let listener = discovery::Endpoint {
                                 id,
@@ -492,6 +497,7 @@ impl Invitation {
                                 self.settings,
                                 state,
                                 commands,
+                                &rx,
                                 incoming,
                                 outgoing,
                                 &self.dir,
@@ -511,6 +517,7 @@ fn serve(
     settings: files::Settings,
     state: &State,
     commands: Receiver<Action>,
+    link_events: &Receiver<link::Event>,
     incoming: Receiver<Value>,
     outgoing: Sender<Value>,
     dir: &Path,
@@ -521,6 +528,7 @@ fn serve(
     outgoing.try_send(json!({"t":"drag.policy","accept":false}))?;
     enum Next {
         Wire(Value),
+        Link(link::Event),
         File(files::Event),
         Ui(Action),
         Stop,
@@ -541,6 +549,7 @@ fn serve(
         while !commands.is_disconnected() && !incoming.is_disconnected() {
             let selector = flume::Selector::new()
                 .recv(&commands, |r| r.map(Next::Ui).unwrap_or(Next::Stop))
+                .recv(link_events, |r| r.map(Next::Link).unwrap_or(Next::Stop))
                 .recv(&incoming, |r| r.map(Next::Wire).unwrap_or(Next::Stop))
                 .recv(&rx, |r| r.map(Next::File).unwrap_or(Next::Stop));
             let next =
@@ -581,6 +590,14 @@ fn serve(
             }
             let cmd = match next {
                 Next::Stop => break,
+                // The authenticated phone connection has its own sampler. Until
+                // this queue is drained, the link skips newer observations.
+                Next::Link(link::Event::Stats(stats)) => {
+                    state.edit(|v| v.phone.stats = stats);
+                    continue;
+                }
+                Next::Link(link::Event::Disconnected(_)) => break,
+                Next::Link(_) => continue,
                 Next::Ui(Action::Forward(receipt)) => files::Command::Forward(receipt),
                 Next::Ui(Action::Send(items)) => files::Command::Send(items),
                 Next::Ui(Action::Pause(on)) => files::Command::Pause(on),
@@ -764,10 +781,12 @@ mod tests {
         assert_ne!(endpoint.port, 0);
         assert!(endpoint.name.ends_with(" · Mobile"));
         report.try_send(true).unwrap();
+        state.edit(|v| v.phone.stats.rtt_ms = Some(23));
         manager.handle(1, Action::Close, &state, &tx);
         manager.handle(0, invite(), &state, &tx);
         let v = state.view.lock().unwrap();
         assert!(!v.phone.active && v.phone.session == 2 && rx.is_empty());
+        assert_eq!(v.phone.stats, link::Stats::default());
         assert_eq!(v.peer.as_deref(), Some("Computer"));
         assert_eq!(v.session, 42);
         assert!(!root.path().join("session-v1").exists());
@@ -843,6 +862,55 @@ mod tests {
     }
 
     #[test]
+    fn phone_samples_are_independent_of_the_primary_session() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state();
+        state.edit(|v| {
+            v.stats.rtt_ms = Some(3);
+            v.phone.active = true;
+            v.phone.peer = Some("phone".into());
+        });
+        let (_commands, cmd) = flume::bounded(1);
+        let (_wire, incoming) = flume::bounded(1);
+        let (outgoing, rx) = flume::bounded(8);
+        let (events, samples) = flume::bounded(3);
+        for rtt in [72, 29] {
+            events
+                .try_send(link::Event::Stats(link::Stats {
+                    rtt_ms: Some(rtt),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        events
+            .try_send(link::Event::Disconnected("done".into()))
+            .unwrap();
+        drop(events);
+        let settings = file_settings(&Preferences {
+            directory: root.path().to_owned(),
+            ..Default::default()
+        });
+        serve(
+            settings,
+            &state,
+            cmd,
+            &samples,
+            incoming,
+            outgoing,
+            root.path(),
+        )
+        .unwrap();
+        assert!(samples.is_empty());
+        assert!(rx.drain().all(|msg| msg["accept"] == false));
+        let mut v = state.view.lock().unwrap();
+        assert_eq!(v.stats.rtt_ms, Some(3));
+        assert_eq!(v.phone.stats.rtt_ms, Some(29));
+        v.reset_session();
+        assert_eq!(v.stats, link::Stats::default());
+        assert_eq!(v.phone.stats.rtt_ms, Some(29));
+    }
+
+    #[test]
     fn phone_can_exchange_files_without_clipboard_or_input() {
         let root = tempfile::tempdir().unwrap();
         let prefs = Preferences {
@@ -855,8 +923,20 @@ mod tests {
         let (commands, cmd) = flume::bounded(4);
         let (wire, incoming) = flume::bounded(16);
         let (outgoing, rx) = flume::bounded(16);
+        let (_report, samples) = flume::bounded(1);
         thread::scope(|scope| {
-            scope.spawn(|| serve(settings, &state, cmd, incoming, outgoing, root.path()).unwrap());
+            scope.spawn(|| {
+                serve(
+                    settings,
+                    &state,
+                    cmd,
+                    &samples,
+                    incoming,
+                    outgoing,
+                    root.path(),
+                )
+                .unwrap()
+            });
             let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
             assert_eq!(next()["accept"], false);
             assert_eq!(next()["accept"], false);
@@ -908,9 +988,19 @@ mod tests {
         let (commands, cmd) = flume::bounded(4);
         let (wire, incoming) = flume::bounded(16);
         let (outgoing, rx) = flume::bounded(16);
+        let (_report, samples) = flume::bounded(1);
         thread::scope(|scope| {
             scope.spawn(|| {
-                serve(settings, &state, cmd, incoming, outgoing, profile.path()).unwrap()
+                serve(
+                    settings,
+                    &state,
+                    cmd,
+                    &samples,
+                    incoming,
+                    outgoing,
+                    profile.path(),
+                )
+                .unwrap()
             });
             let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
             let wait = |ready: fn(&BackupView) -> bool| {

@@ -16,6 +16,7 @@ pub(super) use topology::split_hint;
 
 fn tablet_hint(peer: &View) -> &'static str {
     match peer.tablet_reason.as_str() {
+        "ready" if !peer.tablet_keyboard_reported => "平板鼠标已就绪，键盘权限未声明。",
         "ready" if peer.tablet_keyboard => "平板已允许鼠标和键盘。",
         "ready" => "平板已允许鼠标。要打字，请在平板的「键盘」页打开共享。",
         "paused" => "请在平板的「光标」页打开共享，允许这台电脑使用鼠标和键盘。",
@@ -1169,6 +1170,8 @@ mod layout_tests {
         v.tablet_reason = "paused".into();
         assert!(super::tablet_hint(&v).contains("光标"));
         v.tablet_reason = "ready".into();
+        assert!(super::tablet_hint(&v).contains("未声明"));
+        v.tablet_keyboard_reported = true;
         assert!(super::tablet_hint(&v).contains("要打字"));
         v.tablet_keyboard = true;
         assert_eq!(super::tablet_hint(&v), "平板已允许鼠标和键盘。");

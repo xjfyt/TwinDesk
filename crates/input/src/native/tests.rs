@@ -509,6 +509,86 @@ fn dequeued_emergency_survives_connection_loss_before_dispatch() {
 }
 
 #[test]
+fn diagnostics_distinguish_legacy_defaults_from_explicit_input_reports() {
+    use crate::ReportedInput::*;
+    let mut d = desktop(true);
+    d.worker.path = Some("simulated".into());
+    let report = |d: &Desktop| {
+        d.events
+            .drain()
+            .find_map(|event| match event {
+                Event::Controls(c) => Some(c.reported_input),
+                _ => None,
+            })
+            .unwrap()
+    };
+    d.worker.publish_controls();
+    assert_eq!(report(&d), Unknown);
+    for (policy, expected) in [
+        (
+            json!({"t":"kvm.policy","drive":true,"driven":true,"mouse":true,"keyboard":true}),
+            Both,
+        ),
+        (json!({"t":"kvm.link","on":false}), Unavailable),
+        (json!({"t":"kvm.link","on":true}), Both),
+        (
+            json!({"t":"kvm.policy","driven":true,"mouse":true,"keyboard":false}),
+            Mouse,
+        ),
+        (
+            json!({"t":"kvm.policy","driven":true,"mouse":false,"keyboard":true}),
+            Keyboard,
+        ),
+        (json!({"t":"kvm.policy","driven":false}), Unavailable),
+        (
+            json!({"t":"kvm.policy","driven":true,"keyboard":true}),
+            Unknown,
+        ),
+        (
+            json!({"t":"kvm.policy","driven":true,"mouse":true,"keyboard":true}),
+            Both,
+        ),
+    ] {
+        d.worker.wire(policy).unwrap();
+        assert_eq!(report(&d), expected);
+    }
+    assert!(d.worker.route.is_none());
+    assert!(d.wire.drain().all(|m| m["t"] != "kvm.take"));
+}
+
+#[test]
+fn accepting_without_keyboard_downgrades_the_report_until_a_new_policy() {
+    use crate::ReportedInput::*;
+    for (mouse, before, after) in [(true, Both, Mouse), (false, Keyboard, Unavailable)] {
+        let mut d = desktop(mouse);
+        d.worker.path = Some("simulated".into());
+        let policy =
+            json!({"t":"kvm.policy","drive":true,"driven":true,"mouse":mouse,"keyboard":true});
+        d.worker.wire(policy.clone()).unwrap();
+        assert_eq!(d.worker.controls.reported_input, before);
+        for config in d.native.drain().filter(|m| m["cmd"] == "kvmConfig") {
+            d.worker
+                .native_message(json!({"id":config["id"],"ok":true}))
+                .unwrap();
+        }
+        d.worker.helper_event("hotkey", &Value::Null).unwrap();
+        let take = d.wire.drain().find(|m| m["t"] == "kvm.take").unwrap();
+        d.events.drain().for_each(drop);
+        d.worker
+            .wire(json!({"t":"kvm.accept","route":take["route"],"keyboard":false}))
+            .unwrap();
+        assert!(d.worker.route.is_none());
+        assert!(
+            d.events
+                .drain()
+                .any(|e| matches!(e, Event::Controls(c) if c.reported_input == after))
+        );
+        d.worker.wire(policy).unwrap();
+        assert_eq!(d.worker.controls.reported_input, before);
+    }
+}
+
+#[test]
 fn local_revoke_survives_a_full_helper_queue_during_release() {
     for (driven, keyboard) in [(false, true), (true, false)] {
         let (_, mut peer) = driving_pair();

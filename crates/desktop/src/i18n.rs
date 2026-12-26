@@ -1696,6 +1696,36 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "正在监听" => "Listening",
         "未就绪" => "Not ready",
         "连接诊断" => "Connection diagnostics",
+        "设备诊断" => "Device diagnostics",
+        "不可用" => "Unavailable",
+        "鼠标和键盘" => "Mouse and keyboard",
+        "允许收发文件" => "Send and receive files",
+        "仅接收文件" => "Receive files only",
+        "文件收发已关闭" => "File transfers off",
+        "秒前" => "s ago",
+        "等待采样" => "Waiting for a sample",
+        "网络采样" => "Network sample",
+        "网络采样暂未更新，显示的是上次读数。" => {
+            "No recent network sample. Showing the last reading."
+        }
+        "这台设备的网络有波动，传输速度可能暂时下降。" => {
+            "This device’s network is fluctuating. Transfers may slow down."
+        }
+        "这台设备的网络拥塞。可暂停大文件传输再观察。" => {
+            "This device’s network is congested. Try pausing large transfers."
+        }
+        "本机控制设置" => "Local controls",
+        "对方接收能力" => "Peer accepts",
+        "本机文件权限" => "Local file permissions",
+        "平板鼠标已就绪，键盘权限未声明。" => {
+            "The tablet mouse is ready. Keyboard access is unknown."
+        }
+        "尚未收到对方的键鼠设置。旧版可能不提供这项信息。" => {
+            "Waiting for the peer’s input settings. Older versions may not report them."
+        }
+        "对方暂不接受控制。请在对方电脑检查共享开关、锁定状态和助手是否就绪。" => {
+            "The peer isn’t accepting control. Check sharing, input lock and helper status on that computer."
+        }
         "往返延迟" => "Round-trip time",
         "发送速率" => "Upload rate",
         "接收速率" => "Download rate",

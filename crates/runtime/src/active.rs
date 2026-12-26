@@ -1124,6 +1124,16 @@ fn companion_files(prefs: &Preferences, tablet: bool) -> files::Settings {
     }
 }
 
+fn publish_tablet_policy(state: &State, policy: &Value) {
+    let reason = policy["tabletReason"].as_str().unwrap_or("waiting");
+    state.edit(|v| {
+        v.tablet_ready = policy["driven"] == true;
+        v.tablet_keyboard = policy["keyboard"] == true;
+        v.tablet_keyboard_reported = policy["tabletKeyboardReported"] == true;
+        v.tablet_reason = reason.to_owned();
+    });
+}
+
 fn serve_companion(
     session: Session,
     mut prefs: Preferences,
@@ -1437,13 +1447,7 @@ fn serve_companion(
                             deadline = None;
                         }
                     } else if m["t"] == "kvm.policy" {
-                        let ready = m["driven"] == true;
-                        let reason = m["tabletReason"].as_str().unwrap_or("waiting");
-                        state.edit(|v| {
-                            v.tablet_ready = ready;
-                            v.tablet_keyboard = m["keyboard"] == true;
-                            v.tablet_reason = reason.to_owned();
-                        });
+                        publish_tablet_policy(state, &m);
                         m["drive"] = Value::Bool(false);
                         forward_policy = Some(m.clone());
                         if !reverse.selected() {

@@ -5,8 +5,37 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use twindesk_core::crossing::Display;
 
+/// A declaration from this session, never an authorization to take control.
+/// Older peers can omit the policy. Their compatibility defaults are not reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReportedInput {
+    #[default]
+    Unknown,
+    Unavailable,
+    Mouse,
+    Keyboard,
+    Both,
+}
+
+impl ReportedInput {
+    pub(super) fn policy(m: &Value) -> Self {
+        match (
+            m["driven"].as_bool(),
+            m["mouse"].as_bool(),
+            m["keyboard"].as_bool(),
+        ) {
+            (Some(false), _, _) | (Some(true), Some(false), Some(false)) => Self::Unavailable,
+            (Some(true), Some(true), Some(true)) => Self::Both,
+            (Some(true), Some(true), Some(false)) => Self::Mouse,
+            (Some(true), Some(false), Some(true)) => Self::Keyboard,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Controls {
+    pub reported_input: ReportedInput,
     /// Confirmed by the current helper's configuration reply. This is
     /// independent of service installation and network connectivity.
     pub helper_ready: bool,
@@ -78,6 +107,9 @@ impl Worker {
     pub(super) fn publish_controls(&self) {
         if self.path.is_some() {
             let mut view = self.controls.clone();
+            if !self.peer.linked {
+                view.reported_input = ReportedInput::Unavailable;
+            }
             view.emergency = self.emergency;
             view.helper_ready = !self.emergency && self.helper.as_ref().is_some_and(|h| h.ready);
             #[cfg(windows)]

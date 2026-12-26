@@ -43,7 +43,9 @@ use std::{
 use twindesk_core::Mode;
 use twindesk_input::professional;
 pub use twindesk_input::professional::{Operation as ProOperation, Status as ProStatus};
-pub use twindesk_input::{Bluetooth, Controls, DirectPad, InputAction, publish_wayland_displays};
+pub use twindesk_input::{
+    Bluetooth, Controls, DirectPad, InputAction, ReportedInput, publish_wayland_displays,
+};
 use twindesk_session::{
     discovery::{self, Nearby},
     link,
@@ -74,6 +76,8 @@ pub struct View {
     pub tablet_reason: String,
     pub tablet_ready: bool,
     pub tablet_keyboard: bool,
+    /// The tablet explicitly reported its keyboard switch in this session.
+    pub tablet_keyboard_reported: bool,
     pub tablet_reverse: bool,
     pub tablet_deck: tablet_deck::View,
     pub tablet_preview: tablet_preview::View,
@@ -185,6 +189,7 @@ impl View {
         self.tablet_reason.clear();
         self.tablet_ready = false;
         self.tablet_keyboard = false;
+        self.tablet_keyboard_reported = false;
         self.tablet_reverse = false;
         self.tablet_deck = Default::default();
         self.tablet_preview = Default::default();
