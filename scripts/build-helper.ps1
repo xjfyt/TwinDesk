@@ -45,12 +45,18 @@ function Test-Keyboard {
     # input to the build machine. Only the test copy has stubbed Win32 calls.
     $testSrc = Join-Path $work 'keyboard-tests'
     Copy-Item -LiteralPath $src -Destination $testSrc -Recurse
-    foreach ($edit in @(@('Capture.cs', 'CallNextHookEx'), @('Inject.cs', 'SendInput'))) {
-        $file, $call = $edit
+    $edits = @(
+        @('Capture.cs', 'Native.CallNextHookEx(', 'KeyboardStub.CallNextHookEx('),
+        @('Inject.cs', 'Native.SendInput(', 'KeyboardStub.SendInput('),
+        @('Capture.cs', 'Environment.TickCount', 'KeyboardStub.TickCount'),
+        @('CaptureMulti.cs', 'Environment.TickCount', 'KeyboardStub.TickCount')
+    )
+    foreach ($edit in $edits) {
+        $file, $match, $replacement = $edit
         $path = Join-Path $testSrc $file
         $text = [IO.File]::ReadAllText($path)
-        if (!$text.Contains("Native.$call(")) { throw "Missing $call in $file." }
-        [IO.File]::WriteAllText($path, $text.Replace("Native.$call(", "KeyboardStub.$call("))
+        if (!$text.Contains($match)) { throw "Missing $match in $file." }
+        [IO.File]::WriteAllText($path, $text.Replace($match, $replacement))
     }
     $options = $references + @('/main:MacShare.Capture', "$PSScriptRoot\WindowsKeyboardTests.cs")
     foreach ($mode in @('desktop', 'agent')) {
