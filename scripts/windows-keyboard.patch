@@ -1,0 +1,211 @@
+diff --git a/windows-helper/src/Capture.cs b/windows-helper/src/Capture.cs
+index 36cba92..5e1b38c 100644
+--- a/windows-helper/src/Capture.cs
++++ b/windows-helper/src/Capture.cs
+@@ -134,7 +134,8 @@ namespace MacShare
+         // Held back while capturing: a hotkey press is sent only when another
+         // key or a click follows (a shortcut); a plain tap never reaches the other computer.
+         uint hkPending; string hkPendingCode;
+-        readonly HashSet<uint> hkLocal = new HashSet<uint>(), hkRemote = new HashSet<uint>(); // pressed at home / sent over
++        readonly HashSet<uint> hkRemote = new HashSet<uint>();
++        bool swallowedAltGrCtrl;
+
+         readonly Action<Dictionary<string, object>> emit;
+         Native.HookProc mouseProc, keyProc; // kept in fields so the GC never collects them
+@@ -597,12 +598,30 @@ namespace MacShare
+             // over: Right Alt does, and the other side's layout makes that AltGr (Option on a Mac); sent,
+             // it was a Ctrl there too (Cmd on a Mac: AltGr+E was Cmd+Option+E, not €). With Right Alt as
+             // the hotkey it doesn't break the double-tap, and it never counts for a Ctrl hotkey.
+-            bool fakeCtrl = k.vkCode == 0xA2 && k.scanCode == 0x21D;
+-            if (!fakeCtrl) NoteModifier(k.vkCode, down); // hold-to-cross and the emergency shortcut (Crossing.cs)
+-            if (!fakeCtrl) NotePortalKey(code, down); // a portal's key held (Portals.cs)
++            if (k.vkCode == 0xA2 && k.scanCode == 0x21D)
++            {
++                bool swallow = down ? capturing && capKeys : swallowedAltGrCtrl;
++                swallowedAltGrCtrl = down && swallow;
++                return swallow ? (IntPtr)1 : Native.CallNextHookEx(keyHook, nCode, wParam, lParam);
++            }
++            // A pinch shares its VK with real Ctrl. Pair only injected events,
++            // before they can change physical flags, hotkeys or release ownership.
++            if ((k.flags & Native.LLKHF_INJECTED) != 0 && BitOf(k.vkCode) == 2)
++            {
++                // A fresh injected press also supersedes a lost pinch release.
++                if (padCtrl.Remove(k.vkCode) && !down) return (IntPtr)1;
++                if (down && capturing && pad != null && pad.Pinching)
++                {
++                    padCtrl.Add(k.vkCode);
++                    return (IntPtr)1;
++                }
++            }
++            bool repeat = down && modDown.Contains(k.vkCode) && !swallowVks.Contains(k.vkCode);
++            NoteModifier(k.vkCode, down);
++            NotePortalKey(code, down);
+             if (CheckEmergency(k.vkCode, code, down)) return (IntPtr)1;
+             if (emergencyVks.Contains(k.vkCode)) { if (!down) emergencyVks.Remove(k.vkCode); return (IntPtr)1; } // the emergency key's repeats and release
+-            bool hotkey = !fakeCtrl && DetectHotkey(k.vkCode, down);
++            bool hotkey = DetectHotkey(k.vkCode, down);
+
+             // Still held from over there (#248): its auto-repeat presses stay here too, or Windows would
+             // have the key down and never see it come up (its release is swallowed). A press after 1.5 s
+@@ -614,43 +633,39 @@ namespace MacShare
+                 swallowVks.Remove(k.vkCode); swallowSeen.Remove(k.vkCode);
+             }
+             if (!down && swallowVks.Remove(k.vkCode)) { swallowSeen.Remove(k.vkCode); return (IntPtr)1; }
+-            // The Ctrl Windows injects for a touchpad pinch (Ctrl+wheel) stays here.
+-            bool ctrl = k.vkCode == 0xA2 || k.vkCode == 0xA3 || k.vkCode == 0x11;
+-            if (ctrl && !down && padCtrl.Remove(k.vkCode)) return (IntPtr)1;
+-            if (ctrl && down && capturing && (k.flags & Native.LLKHF_INJECTED) != 0 && pad != null && pad.Pinching) { padCtrl.Add(k.vkCode); return (IntPtr)1; }
+
+-            bool isHk = HotkeyVks.Contains(k.vkCode);
+             if (capturing && capKeys)
+             {
+-                if (fakeCtrl) return (IntPtr)1;
+-                if (isHk)
++                // A modifier already down at the edge belongs to Windows, even
++                // when the hook started after its press. Keep reporting k.mod,
++                // but never turn its repeat or release into a remote key.
++                if ((!down || repeat) && BitOf(k.vkCode) != 0 && !heldVks.Contains(k.vkCode))
+                 {
+-                    IntPtr r = (IntPtr)1;
+-                    if (hkLocal.Contains(k.vkCode)) // pressed at home: it is released at home
+-                    {
+-                        if (!down) hkLocal.Remove(k.vkCode);
+-                        r = IntPtr.Zero;
+-                    }
+-                    else if (down)
++                    if (hotkey) FireHotkey();
++                    return Native.CallNextHookEx(keyHook, nCode, wParam, lParam);
++                }
++                // Both sides of a double-tap key can be down. Even an unsent
++                // tap belongs to capture and must not leak an up on return.
++                if (down) heldVks.Add(k.vkCode); else heldVks.Remove(k.vkCode);
++                if (HotkeyVks.Contains(k.vkCode))
++                {
++                    if (down)
+                     {
+                         if (!hkRemote.Contains(k.vkCode)) { hkPending = k.vkCode; hkPendingCode = code; } // wait: a shortcut sends it
+                     }
+                     else if (hkRemote.Remove(k.vkCode))
+                     {
+-                        heldVks.Remove(k.vkCode);
+                         if (code != null) { Dictionary<string, object> e = K("k.ku"); e["code"] = code; Forward(e); }
+                     }
+                     else if (hkPending == k.vkCode) hkPending = 0; // a plain tap: never sent
+                     if (hotkey) FireHotkey();
+-                    return r == IntPtr.Zero ? Native.CallNextHookEx(keyHook, nCode, wParam, lParam) : r;
++                    return (IntPtr)1;
+                 }
+                 if (down) FlushHotkey();
+-                if (down) heldVks.Add(k.vkCode); else heldVks.Remove(k.vkCode);
+                 if (code != null) { Dictionary<string, object> e = K(down ? "k.kd" : "k.ku"); e["code"] = code; Forward(e); }
+                 if (hotkey) FireHotkey();
+                 return (IntPtr)1;
+             }
+-            if (isHk) { if (down) hkLocal.Add(k.vkCode); else hkLocal.Remove(k.vkCode); }
+             if (hotkey) FireHotkey();
+             return Native.CallNextHookEx(keyHook, nCode, wParam, lParam);
+         }
+@@ -662,7 +677,6 @@ namespace MacShare
+             hkPending = 0;
+             if (vk == 0 || !capturing || !capKeys || hkPendingCode == null) return;
+             hkRemote.Add(vk);
+-            heldVks.Add(vk);
+             Dictionary<string, object> e = K("k.kd");
+             e["code"] = hkPendingCode;
+             Forward(e);
+diff --git a/windows-helper/src/Inject.cs b/windows-helper/src/Inject.cs
+index 142d04d..a88506e 100644
+--- a/windows-helper/src/Inject.cs
++++ b/windows-helper/src/Inject.cs
+@@ -49,12 +49,12 @@ namespace MacShare
+         }
+
+         static readonly Native.INPUT[] one = new Native.INPUT[1]; // reused: no array per injected event
+-        static void Send(Native.INPUT input)
++        static bool Send(Native.INPUT input)
+         {
+             lock (one)
+             {
+                 one[0] = input;
+-                Native.SendInput(1, one, Size);
++                return Native.SendInput(1, one, Size) == 1;
+             }
+         }
+
+@@ -382,8 +382,21 @@ namespace MacShare
+             else if (down) modsOnly = false;
+             int scan = Keys.Scan(code);
+             if (scan < 0) return;
+-            if (down) heldScans.Add(scan); else heldScans.Remove(scan);
+-            SendScan(scan, down);
++            if (down)
++            {
++                if (SendScan(scan, true)) heldScans.Add(scan);
++            }
++            else ReleaseScan(scan);
++        }
++
++        // A desktop transition can reject an up. Only forget keys Windows
++        // accepted, so releaseAll can retry after the desktop becomes usable.
++        void ReleaseScan(int scan)
++        {
++            // Retry a rejected up once for a known press, before the next
++            // shortcut. Still pass explicit ups through on a replaced agent.
++            if (SendScan(scan, false) || (heldScans.Contains(scan) && SendScan(scan, false)))
++                heldScans.Remove(scan);
+         }
+
+         // A modifier down here that isn't down where the keys are typed lost its key-up on the way: let go,
+@@ -406,17 +419,17 @@ namespace MacShare
+                 for (int j = 0; j < 2; j++)
+                 {
+                     int scan = Keys.Scan(ModCodes[k][j]);
+-                    bool ours = heldScans.Remove(scan);
++                    bool ours = heldScans.Contains(scan);
+                     bool stuck = k < ModVks.Length && !(k == 1 && altGr) && (Native.GetAsyncKeyState(ModVks[k][j]) & 0x8000) != 0;
+                     if (!ours && !stuck) continue;
+                     tapDown.Remove(ModCodes[k][j]);
+                     Console.Error.WriteLine("[inject] " + ModCodes[k][j] + " was still down here, not where the keys are typed: let go");
+-                    SendScan(scan, false);
++                    ReleaseScan(scan);
+                 }
+             }
+         }
+
+-        static void SendScan(int scan, bool down)
++        static bool SendScan(int scan, bool down)
+         {
+             Native.INPUT i = new Native.INPUT();
+             i.type = Native.INPUT_KEYBOARD;
+@@ -430,7 +443,7 @@ namespace MacShare
+                 i.u.ki.dwFlags = Native.KEYEVENTF_EXTENDEDKEY | (down ? 0 : Native.KEYEVENTF_KEYUP);
+             }
+             i.u.ki.dwExtraInfo = Native.MARK;
+-            Send(i);
++            return Send(i);
+         }
+
+         static string Kind(string code)
+@@ -491,8 +504,7 @@ namespace MacShare
+         public void ReleaseAll()
+         {
+             CursorShow.Reset(); // the drive ended: the next one checks the pointer again
+-            foreach (int s in new List<int>(heldScans)) SendScan(s, false);
+-            heldScans.Clear();
++            foreach (int s in new List<int>(heldScans)) ReleaseScan(s);
+             tapDown.Clear();
+             modsOnly = swallowSpace = false;
+             if (captionHeld) { captionHeld = false; heldButtons.Remove(0); } // never pressed here: nothing to release
+diff --git a/windows/fullkvm/service/Service.cs b/windows/fullkvm/service/Service.cs
+index 10fc33c..c800ad3 100644
+--- a/windows/fullkvm/service/Service.cs
++++ b/windows/fullkvm/service/Service.cs
+@@ -431,6 +431,8 @@ namespace TwinDesk.FullKvm
+                             if (c.TryGetValue("id", out id)) ToClient("{\"id\":" + Win.Json.Serialize(id) + ",\"ok\":false,\"error\":\"not allowed through Full KVM\"}");
+                             continue;
+                         }
++                        // Do not carry a previous route's Ctrl+Alt into the next Delete.
++                        if (cmd == "releaseAll") ctrl = alt = false;
+                         if (cmd == "inject" && Sas(c)) continue;
+                         string clean = Win.Json.Serialize(c);
+                         if (Array.IndexOf(Replayed, cmd) >= 0) kept[cmd] = clean;

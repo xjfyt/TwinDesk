@@ -87,37 +87,47 @@ pub(super) fn paste_key(expected: Target, manual: &'static str) -> Result<(), &'
         {
             return Err(manual);
         }
-        let keys = [
-            (VK_CONTROL, 0),
-            (VK_V, 0),
-            (VK_V, KEYEVENTF_KEYUP),
-            (VK_CONTROL, KEYEVENTF_KEYUP),
-        ]
-        .map(|(key, flags)| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: key,
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
-        });
-        let sent = SendInput(4, keys.as_ptr(), size_of::<INPUT>() as i32);
-        if sent != 4 {
-            if sent != 0 {
-                // A short write must not leave our Ctrl or V held.
-                let release = if sent == 2 { &keys[2..] } else { &keys[3..] };
-                SendInput(
-                    release.len() as u32,
-                    release.as_ptr(),
-                    size_of::<INPUT>() as i32,
-                );
-            }
-            return Err(manual);
-        }
+        send_paste(|keys| {
+            SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) as usize
+        })
+        .then_some(())
+        .ok_or(manual)
     }
-    Ok(())
+}
+
+fn send_paste(mut send: impl FnMut(&[INPUT]) -> usize) -> bool {
+    // Match windows-helper/src/Native.cs MARK. A local paste must not
+    // enter the physical hotkey or forwarding path during a handoff.
+    const HELPER_MARK: usize = 0x4D53_0000;
+    let keys = [
+        (VK_CONTROL, 0),
+        (VK_V, 0),
+        (VK_V, KEYEVENTF_KEYUP),
+        (VK_CONTROL, KEYEVENTF_KEYUP),
+    ]
+    .map(|(key, flags)| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: flags,
+                dwExtraInfo: HELPER_MARK,
+                ..Default::default()
+            },
+        },
+    });
+    let release = match send(&keys) {
+        4 => return true,
+        2 => &keys[2..],
+        1 | 3 => &keys[3..],
+        _ => return false,
+    };
+    // Even cleanup can be a short write. Give each remaining up one
+    // independent retry, so a rejected V-up cannot strand Ctrl.
+    for key in release.iter().skip(send(release)) {
+        send(std::slice::from_ref(key));
+    }
+    false
 }
 
 pub(super) fn registration(change: Option<bool>) -> io::Result<bool> {
@@ -172,4 +182,39 @@ pub(super) fn registration(change: Option<bool>) -> io::Result<bool> {
     let _ = child.kill();
     let _ = child.wait();
     Err(io::Error::other("资源管理器菜单操作超时"))
+}
+
+#[test]
+fn paste_marks_local_input_and_retries_only_unreleased_keys() {
+    for (sent, cleaned, retry) in [
+        (0, 0, vec![]),
+        (1, 1, vec![VK_CONTROL]),
+        (2, 0, vec![VK_V, VK_CONTROL, VK_V, VK_CONTROL]),
+        (2, 1, vec![VK_V, VK_CONTROL, VK_CONTROL]),
+        (3, 0, vec![VK_CONTROL, VK_CONTROL]),
+        (4, 0, vec![]),
+    ] {
+        let mut calls = 0;
+        let mut ups = Vec::new();
+        let ok = send_paste(|keys| {
+            calls += 1;
+            for key in keys {
+                assert_eq!(key.r#type, INPUT_KEYBOARD);
+                // All entries in this batch are initialized as keyboard input.
+                let key = unsafe { key.Anonymous.ki };
+                assert_eq!(key.dwExtraInfo, 0x4D53_0000);
+                if calls > 1 {
+                    assert_eq!(key.dwFlags, KEYEVENTF_KEYUP);
+                    ups.push(key.wVk);
+                }
+            }
+            match calls {
+                1 => sent,
+                2 => cleaned,
+                _ => keys.len(),
+            }
+        });
+        assert_eq!(ok, sent == 4);
+        assert_eq!(ups, retry);
+    }
 }

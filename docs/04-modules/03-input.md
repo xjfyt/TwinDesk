@@ -1,9 +1,9 @@
 # 键鼠与跨屏拖放
 
-> **对应代码** — `crates/input/src/`、`crates/session/src/link/lane.rs`、`crates/session/src/link/lane/order.rs`、`crates/core/src/crossing.rs`、`crates/drag/src/`、`crates/runtime/src/active.rs`、`crates/runtime/src/active/ahead.rs`、`crates/desktop/src/view/control.rs`、`crates/desktop/src/view/companion.rs`、`crates/desktop/src/shortcuts.rs`
+> **对应代码** — `crates/input/src/`、`crates/session/src/link/lane.rs`、`crates/session/src/link/lane/order.rs`、`crates/core/src/crossing.rs`、`crates/drag/src/`、`crates/runtime/src/active.rs`、`crates/runtime/src/active/ahead.rs`、`crates/desktop/src/view/control.rs`、`crates/desktop/src/view/companion.rs`、`crates/desktop/src/shortcuts.rs`、`crates/desktop/src/integration/windows.rs`、`scripts/windows-keyboard.patch`
 >
 > **维护提示** — 输入接管、系统助手、拖动协议或平台差异变化时更新
-> **最后验证** — 2026-12-20（TD-179 至 TD-182 多设备接口与授权核对。TD-157 在 macOS ARM64 回归同轮乱序、跨轮迟到及松开。TD-149 在 macOS ARM64 模拟快速折返、助手积压和释放。macOS ARM64 通过 TD-056 模拟队列测试、TD-060、TD-070、TD-089、TD-100、TD-112、TD-118、TD-125、TD-127、TD-137 权限、输入及通道定向测试和对应模块严格 Clippy，未做慢盘和跨机实测）
+> **最后验证** — 2026-12-26（TD-187 在 Windows x64 模拟普通助手和登录节点助手的修饰键交接，未做双机和安全桌面实测。既往记录见[迭代台账](../08-progress/04-iteration-ledger.md)）
 
 ## 一、输入归属
 
@@ -66,6 +66,12 @@ Windows 普通模式受 UIPI 限制，不能向管理员窗口可靠注入键鼠
 - **仅切键盘**：双方需开启键盘共享。本机即使关闭共享鼠标，也会按「鼠标」中的控制方向启用助手，只接受键盘路线。`kvm.policy.mouse` 缺失时兼容旧端；`kvm.take` 的 `mouse:false` 不移动指针，不接收鼠标、手势或拖放。再次双击收回。
 
 接收端可分别指定左右 Ctrl、系统键、Alt 和 Shift 的映射。指定目标优先于跨系统交换；多个源键映射到同一个目标时，最后一个松开才释放目标。更改映射会先收回现有路线。
+
+**Windows 跨屏松键（TD-187）**。在本机按住 Ctrl、Alt、Shift 或 Win 跨屏，进入对端后松开，Windows 仍会收到本机的松键。助手继续报告触边状态，避免给对端发送没有对应按下的松键。在对端按下、回到本机后才松开的键仍由原路线负责清理。左右键分别跟踪，AltGr 的模拟左 Ctrl 和触控板缩放产生的 Ctrl 单独处理。
+
+被控端注入松键失败时，助手对已成功按下的键立即重试一次。若仍失败，保留记录供后续 `releaseAll` 重试。不会定时强制松开本机所有修饰键。自动粘贴的 Ctrl+V 使用助手的注入标记，避免被当成本机热键或发往对端。
+
+旧版若在返回后仍像按住 Ctrl，先收回键鼠，再分别按下并松开左右 Ctrl。验证修复时，在空白文本框内交替用左右 Ctrl 按住触边，在对端松开后返回，输入字母应正常显示。再反向测试按住 Ctrl 时断开、返回后松开，以及双击收回和触控板缩放。
 
 **键盘交接（TD-037）**。在 Windows 与 macOS 普通桌面之间共享键盘时，双方通过 `lockEchoV1` 协商锁定键回传。本机在控制期间按下并松开 Caps Lock 或 Num Lock，对端注入后读取助手能报告的状态。本机只接受当前路线、最新序号、本人操作过的键，结束捕获并释放输入后再应用。macOS 只回报 Caps Lock。没有收到确认就返回时，本机保留原状态。旧版本、仅鼠标、蓝牙和登录服务路线不启用回传。
 

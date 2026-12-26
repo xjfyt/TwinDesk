@@ -40,6 +40,28 @@ function Build-Executable {
     if ($LASTEXITCODE -ne 0) { throw "csc.exe failed for $RelativePath ($LASTEXITCODE)." }
 }
 
+function Test-Keyboard {
+    # Exercise the real hook and injector without installing hooks or sending
+    # input to the build machine. Only the test copy has stubbed Win32 calls.
+    $testSrc = Join-Path $work 'keyboard-tests'
+    Copy-Item -LiteralPath $src -Destination $testSrc -Recurse
+    foreach ($edit in @(@('Capture.cs', 'CallNextHookEx'), @('Inject.cs', 'SendInput'))) {
+        $file, $call = $edit
+        $path = Join-Path $testSrc $file
+        $text = [IO.File]::ReadAllText($path)
+        if (!$text.Contains("Native.$call(")) { throw "Missing $call in $file." }
+        [IO.File]::WriteAllText($path, $text.Replace("Native.$call(", "KeyboardStub.$call("))
+    }
+    $options = $references + @('/main:MacShare.Capture', "$PSScriptRoot\WindowsKeyboardTests.cs")
+    foreach ($mode in @('desktop', 'agent')) {
+        if ($mode -eq 'agent') { $options += '/define:MULTI;FULLKVM' }
+        $name = "keyboard-$mode.exe"
+        Build-Executable $name $testSrc $options
+        & (Join-Path $work $name)
+        if ($LASTEXITCODE -ne 0) { throw "Windows keyboard tests failed ($mode)." }
+    }
+}
+
 $repo = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $repo 'target'
 $work = Join-Path $target "helper.$([guid]::NewGuid().ToString('N'))"
@@ -60,6 +82,7 @@ try {
     Invoke-SourceGit fetch --depth=1 --no-tags --filter=blob:none origin $revision
     Invoke-SourceGit sparse-checkout set --no-cone @paths
     Invoke-SourceGit checkout -q --detach $revision
+    Invoke-SourceGit apply --whitespace=error "$PSScriptRoot\windows-keyboard.patch"
 
     $src = Join-Path $SourceRoot 'windows-helper\src'
     if (-not (Test-Path -LiteralPath (Join-Path $src 'Program.cs') -PathType Leaf)) {
@@ -123,6 +146,7 @@ Native.POINT landed;
         [IO.File]::WriteAllText($capture, $source.Replace($marker, "$guard`r`n                $marker"))
     }
 
+    Test-Keyboard
     $helper = 'helpers\macshare-winhelper.exe'
     Build-Executable $helper $src $references
     # Media has no command dispatcher or privileged entry point. Reuse only
@@ -242,7 +266,8 @@ Native.POINT landed;
     }
     Push-Location (Join-Path $SourceRoot 'windows\fullkvm\unlock')
     try {
-        & cmd.exe /d /c 'call "%TD_VCVARS%" %TD_PLATFORM% %TD_SDK% && cl /nologo /LD /MT /O2 /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE TwinDeskUnlock.cpp /Fe:TwinDeskUnlock.dll /link /DEF:TwinDeskUnlock.def'
+        # UTF-8 string literals must also compile on Chinese Windows (CP936).
+        & cmd.exe /d /c 'call "%TD_VCVARS%" %TD_PLATFORM% %TD_SDK% && cl /nologo /LD /MT /O2 /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE TwinDeskUnlock.cpp /Fe:TwinDeskUnlock.dll /link /DEF:TwinDeskUnlock.def'
         if ($LASTEXITCODE -ne 0) { throw "Cannot build the $($tools.Arch) credential provider." }
         Assert-NativeMachine (Resolve-Path 'TwinDeskUnlock.dll').ProviderPath $tools.Arch
         Move-Item -LiteralPath 'TwinDeskUnlock.dll' -Destination (Join-Path $work $provider)

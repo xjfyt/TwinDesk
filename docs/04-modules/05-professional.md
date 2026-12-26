@@ -1,9 +1,9 @@
 # Windows 登录、UAC 与生物识别
 
-> **对应代码** — `crates/input/src/professional/`、`crates/input/src/native/service.rs`、`crates/runtime/src/`、`crates/desktop/src/view.rs`、`scripts/windows.iss`、`scripts/UpgradeServices.cs`
+> **对应代码** — `crates/input/src/professional/`、`crates/input/src/native/service.rs`、`crates/runtime/src/`、`crates/desktop/src/view.rs`、`scripts/windows.iss`、`scripts/UpgradeServices.cs`、`scripts/windows-keyboard.patch`
 >
 > **维护提示** — 服务注册、安装路径、输入通道、授权范围、连接切换或失败恢复策略发生变化时同步
-> **最后验证** — 2026-12-18（TD-053，核对服务启动状态、通道刷新和空闲检测，待双机穿屏验收）
+> **最后验证** — 2026-12-26（TD-187 在 Windows x64 构建服务并模拟释放组合键，未操作实际安全桌面）
 
 ## 一、操作与范围
 
@@ -26,6 +26,8 @@ Windows x64 和 ARM64 安装包均默认包含上游 [Full KVM](https://github.c
 配对和网络会话仍在用户端。键鼠启用后，先验证本机服务的随机挑战响应并等待 Agent 就绪，再发送本机构造的键鼠配置。配置应答到达后才报告通道已接通。普通助手负责屏幕枚举、键盘布局、资源管理器拖入和 OLE 交付。只有经过筛选的输入命令和本地拖动协作消息走服务通道。剪贴板、文件内容和网络指令不直接发给服务。
 
 服务断开或握手失败时会结束当前输入路由，退回普通助手。当前通道按助手实际配置应答显示「已连接 · 普通模式」或「已连接 · 登录与 UAC」，也会区分正在连接、紧急停止和键鼠切到额外设备。管理员批准提示只在尚未启用时说明。
+
+TD-187　服务收到 `releaseAll` 时，同时清除本轮用于判断 Ctrl+Alt+Del 的 Ctrl 和 Alt 状态。即使收回时仍按住这两个键，下一轮单独按 Delete 也不会沿用上一轮的组合键。
 
 **管理员窗口在前台时无法从本机穿屏**（TD-053）。请在控制端查看「本机键鼠通道」。如果系统服务在应用首次读取状态后才完成启动，旧版可能一直使用普通助手。新版主桌面在后台查询已启用服务的运行状态，启动等待期间约每 3 秒检查一次，正常运行时约每 15 秒一次。发现变化后重新核实安装目录和服务归属，按「刷新」相同的流程在空闲时重新接入。不会主动启用服务或更改授权。额外连接、自定义助手及独立测试配置不使用该监测。
 
