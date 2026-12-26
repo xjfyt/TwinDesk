@@ -124,6 +124,21 @@ pub enum Command {
     DragHelper(Value),
 }
 
+impl Command {
+    // A timeout can fail between dequeue and dispatch. Permissions outlive
+    // the old helper, unlike input, take requests and delayed acknowledgements.
+    fn survives_expiry_failure(&self) -> bool {
+        match self {
+            Self::Settings(_)
+            | Self::DragPolicy(_)
+            | Self::ArmTarget(..)
+            | Self::Local(InputAction::Lock(_)) => true,
+            Self::Wire(m) => matches!(m["t"].as_str(), Some("kvm.policy" | "kvm.link" | "bye")),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     Cross(EdgeHit),
@@ -404,9 +419,7 @@ impl Worker {
             if let Err(error) = self.expire_route().and_then(|()| self.tick_drag()) {
                 self.preserve_emergency(&wake);
                 self.failed(error)?;
-                // Discard stale helper samples. Keep changes in local target
-                // authorization, especially a disarm after losing the peer.
-                if !matches!(wake, Some(Wake::Command(Command::ArmTarget(..)))) {
+                if !matches!(&wake, Some(Wake::Command(c)) if c.survives_expiry_failure()) {
                     continue;
                 }
             }
@@ -625,38 +638,40 @@ impl Worker {
     }
 
     fn apply(&mut self, next: Settings) -> Result<()> {
+        // The runtime sends changes only once. Commit them before releasing
+        // the old route: a congested pipe can fail and restart the helper.
+        let old = std::mem::replace(&mut self.settings, next);
+        let active = self.settings.active();
         if !self.focus.active() {
-            if !next.active() {
+            if !active {
                 self.emergency = false;
             }
-            self.settings = next;
             return self.policy();
         }
         if self.direct.is_some()
-            && (next.drive != self.settings.drive
-                || next.driven != self.settings.driven
-                || !next.enabled)
+            && (old.drive != self.settings.drive
+                || old.driven != self.settings.driven
+                || !self.settings.enabled)
         {
             self.close_direct(true)?;
         }
-        let old = &self.settings;
-        let changed_layout = old.side != next.side || old.along != next.along;
-        let rearm = old.resistance_px != next.resistance_px || old.take_back != next.take_back;
-        if next.active() && self.focus.stopped() {
+        if active && self.focus.stopped() {
             self.emergency = true;
             self.status("已紧急收回键鼠，请关闭后重新开启共享");
         }
-        if !next.active() || self.emergency {
+        if !active || self.emergency {
             self.restart_at = None;
             self.restart_delay = RESTART_MIN;
             self.stop();
-            if !next.active() {
+            if !active {
                 self.focus.set_stopped(false);
                 self.emergency = false;
             }
-            self.settings = next;
             return self.policy();
         }
+        let next = &self.settings;
+        let changed_layout = old.side != next.side || old.along != next.along;
+        let rearm = old.resistance_px != next.resistance_px || old.take_back != next.take_back;
         if self.route.as_ref().is_some_and(|r| {
             old.enabled != next.enabled
                 || old.keyboard != next.keyboard
@@ -675,7 +690,6 @@ impl Worker {
         }) {
             self.home(true, None)?;
         }
-        self.settings = next;
         self.app_excluded = self.excluded();
         let starting = self.helper.is_none();
         if starting {

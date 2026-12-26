@@ -776,6 +776,9 @@ impl Worker {
             {
                 self.cancel_handoff();
             }
+            // Recovery must retain a revocation even if home cannot enqueue
+            // the release on the helper or network pipe.
+            self.peer = peer;
             if self.route.as_ref().is_some_and(|r| {
                 !peer.linked
                     || (r.mode == Mode::Driving && !peer.driven)
@@ -786,7 +789,6 @@ impl Worker {
             }) {
                 self.home(true, None)?;
             }
-            self.peer = peer;
             if !peer.ble_available || !peer.linked {
                 self.retire_bluetooth()?;
             }

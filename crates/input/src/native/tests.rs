@@ -509,6 +509,110 @@ fn dequeued_emergency_survives_connection_loss_before_dispatch() {
 }
 
 #[test]
+fn local_revoke_survives_a_full_helper_queue_during_release() {
+    for (driven, keyboard) in [(false, true), (true, false)] {
+        let (_, mut peer) = driving_pair();
+        peer.worker.path = Some("simulated".into());
+        let mut next = peer.worker.settings.clone();
+        next.driven = driven;
+        next.keyboard = keyboard;
+        while !peer.native.is_full() {
+            peer.worker.native(Value::Null).unwrap();
+        }
+        let error = peer.worker.apply(next.clone()).unwrap_err();
+        peer.worker.failed(error).unwrap();
+        assert!(peer.worker.route.is_none() && peer.worker.restart_at.is_some());
+        assert_eq!(peer.worker.settings, next);
+
+        // A keyboard-only take now needs the revoked permission in either case.
+        let fresh = desktop(true);
+        peer.worker.helper = fresh.worker.helper;
+        peer.worker
+            .wire(json!({"t":"kvm.take","route":2,"mouse":false,"keyboard":true}))
+            .unwrap();
+        assert!(
+            peer.wire
+                .drain()
+                .any(|m| m["t"] == "kvm.refuse" && m["route"] == 2)
+        );
+        assert!(fresh.native.is_empty());
+    }
+}
+
+#[test]
+fn peer_revoke_survives_a_full_wire_queue_during_release() {
+    for revoke in [
+        json!({"t":"kvm.link","on":false}),
+        json!({"t":"kvm.policy","drive":true,"driven":false,"keyboard":true}),
+    ] {
+        let (mut driver, _) = driving_pair();
+        driver.worker.path = Some("simulated".into());
+        while !driver.wire.is_full() {
+            driver.worker.outgoing.try_send(Value::Null).unwrap();
+        }
+        let error = driver.worker.wire(revoke).unwrap_err();
+        driver.wire.drain().for_each(drop);
+        driver.worker.failed(error).unwrap();
+        assert!(driver.native.drain().any(|m| m["cmd"] == "releaseAll"));
+        assert!(driver.worker.route.is_none() && driver.worker.restart_at.is_some());
+        let fresh = desktop(true);
+        driver.worker.helper = fresh.worker.helper;
+        driver
+            .worker
+            .helper_event("edge", &json!({"offset":0.5}))
+            .unwrap();
+        assert!(driver.worker.route.is_none());
+        assert!(driver.wire.drain().all(|m| m["t"] != "kvm.take"));
+        assert!(
+            fresh
+                .native
+                .drain()
+                .any(|m| m["cmd"] == "capture" && m["on"] == false)
+        );
+    }
+}
+
+fn dispatch_during_drag_expiry(command: crate::Command) -> Worker {
+    use crate::Command;
+    let (_, mut peer) = driving_pair();
+    peer.worker.path = Some(std::path::PathBuf::new());
+    let (_messages, messages) = flume::bounded(1);
+    peer.worker.helper.as_mut().unwrap().messages = messages;
+    peer.worker.next_display_check = Instant::now() + Duration::from_secs(60);
+    peer.worker
+        .expect_drag(&json!({"drag":{"count":1}}))
+        .unwrap();
+    peer.worker.incoming_drag.as_mut().unwrap().waiting = Some(Instant::now());
+    // The timeout fails to report cancellation just after reading a command.
+    drop(peer.events);
+    let (tx, commands) = flume::bounded(2);
+    tx.try_send(command).unwrap();
+    tx.try_send(Command::Wire(json!({"t":"bye"}))).unwrap();
+    peer.worker.listen(&commands).unwrap();
+    assert!(peer.worker.helper.is_none() && peer.worker.route.is_none());
+    assert!(peer.native.drain().any(|m| m["cmd"] == "releaseAll"));
+    peer.worker
+}
+
+#[test]
+fn drag_expiry_failure_keeps_policy_changes_but_drops_a_stale_take() {
+    use crate::Command;
+    let mut disabled = desktop(true).worker.settings;
+    disabled.enabled = false;
+    disabled.keyboard = false;
+    let stopped = dispatch_during_drag_expiry(Command::Settings(disabled.clone()));
+    assert_eq!(stopped.settings, disabled);
+    assert!(stopped.restart_at.is_none());
+    let locked = dispatch_during_drag_expiry(Command::Local(InputAction::Lock(true)));
+    assert!(locked.controls.locked);
+    let policy =
+        dispatch_during_drag_expiry(Command::Wire(json!({"t":"kvm.policy","drive":false})));
+    assert!(!policy.peer.drive);
+    let stale = dispatch_during_drag_expiry(Command::Wire(json!({"t":"kvm.take","route":2})));
+    assert_eq!(stale.peer_route, 1);
+}
+
+#[test]
 fn dead_helper_preempts_wire_backlog_and_only_preserves_emergency() {
     use crate::Command;
     let (commands, requests) = flume::bounded(1);
