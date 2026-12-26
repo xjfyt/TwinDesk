@@ -6,6 +6,10 @@ use std::{
     process::{Child, Stdio},
 };
 
+const EVENT_CAPACITY: usize = 64;
+// One overflow warning plus replies for the watcher, poll, volume read and action.
+const NOTICE_LIMIT: usize = EVENT_CAPACITY - 5;
+
 pub(super) enum Event {
     Audio {
         volume: Option<u8>,
@@ -15,6 +19,7 @@ pub(super) enum Event {
     Done(bool),
     Readable(bool),
     Notification(String, String),
+    NoticesSkipped,
 }
 
 // Skip icon, microphone, device names, error strings and all
@@ -66,6 +71,41 @@ fn decode(line: &[u8], include_text: bool) -> Option<Event> {
     }
 }
 
+fn read(mut stdout: impl BufRead, output: Sender<Event>, include_text: bool) {
+    let mut line = Vec::new();
+    let mut warned = false;
+    while !output.is_disconnected() {
+        line.clear();
+        if (&mut stdout)
+            .take(256 * 1024)
+            .read_until(b'\n', &mut line)
+            .is_err()
+            || !line.ends_with(b"\n")
+        {
+            break;
+        }
+        let Some(event) = decode(&line, include_text) else {
+            continue;
+        };
+        if matches!(event, Event::Notification(..)) {
+            // Keep draining stdout during a burst. Don't let a toast close
+            // the helper or displace a reply carrying an operation result.
+            let queued = output.len();
+            if queued >= NOTICE_LIMIT {
+                if !warned && queued == NOTICE_LIMIT {
+                    let _ = output.try_send(Event::NoticesSkipped);
+                    warned = true;
+                }
+                continue;
+            }
+            warned = false;
+        }
+        if output.try_send(event).is_err() {
+            break;
+        }
+    }
+}
+
 pub(super) struct Helper {
     child: Child,
     tx: Sender<Value>,
@@ -96,10 +136,10 @@ impl Helper {
             .stderr(Stdio::null())
             .spawn()?;
         let (tx, rx) = flume::bounded(8);
-        let (output, events) = flume::bounded(64);
+        let (output, events) = flume::bounded(EVENT_CAPACITY);
         let mut h = Self { child, tx, events };
         let mut stdin = h.child.stdin.take().context("助手输入不可用")?;
-        let mut stdout = BufReader::new(h.child.stdout.take().context("助手输出不可用")?);
+        let stdout = BufReader::new(h.child.stdout.take().context("助手输出不可用")?);
         thread::Builder::new()
             .name("device-stdin".into())
             .spawn(move || {
@@ -111,25 +151,7 @@ impl Helper {
             })?;
         thread::Builder::new()
             .name("device-stdout".into())
-            .spawn(move || {
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    if (&mut stdout)
-                        .take(256 * 1024)
-                        .read_until(b'\n', &mut line)
-                        .is_err()
-                        || !line.ends_with(b"\n")
-                    {
-                        break;
-                    }
-                    if let Some(e) = decode(&line, include_text)
-                        && output.try_send(e).is_err()
-                    {
-                        break;
-                    }
-                }
-            })?;
+            .spawn(move || read(stdout, output, include_text))?;
         if watch {
             h.tx.try_send(json!({"cmd":"notifWatch","on":true,"id":2,"self":["org.twindesk.rust","TwinDesk"]}))?;
         }
@@ -194,6 +216,37 @@ pub(super) fn popup(_helper: Option<&Helper>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notification_burst_leaves_room_for_all_helper_replies() {
+        let mut stream = "{\"event\":\"notif\",\"app\":\"chat\",\"body\":\"private\"}\n"
+            .repeat(EVENT_CAPACITY * 4);
+        stream.push_str(concat!(
+            "{\"id\":2,\"ok\":true,\"readable\":true}\n",
+            "{\"id\":1,\"ok\":true,\"volume\":0.4}\n",
+            "{\"id\":4,\"ok\":true,\"volume\":0.5}\n",
+            "{\"id\":3,\"ok\":false}\n",
+        ));
+        let (output, events) = flume::bounded(EVENT_CAPACITY);
+        read(stream.as_bytes(), output, false);
+        for _ in 0..NOTICE_LIMIT {
+            assert!(matches!(
+                events.try_recv(),
+                Ok(Event::Notification(app, body)) if app == "chat" && body.is_empty()
+            ));
+        }
+        assert!(matches!(events.try_recv(), Ok(Event::NoticesSkipped)));
+        assert!(matches!(events.try_recv(), Ok(Event::Readable(true))));
+        for (level, adjust) in [(40, false), (50, true)] {
+            assert!(matches!(
+                events.try_recv(),
+                Ok(Event::Audio { volume: Some(v), adjusting, .. })
+                    if v == level && adjusting == adjust
+            ));
+        }
+        assert!(matches!(events.try_recv(), Ok(Event::Done(false))));
+        assert!(events.is_empty());
+    }
 
     #[test]
     fn only_output_level_and_mute_are_controllable() {

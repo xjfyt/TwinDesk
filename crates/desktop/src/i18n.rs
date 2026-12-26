@@ -555,6 +555,9 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         }
         "当前在勿扰时段内" => "Quiet hours active",
         "当前不在勿扰时段内" => "Outside quiet hours",
+        "队列繁忙，部分新通知未同步。" => {
+            "The queue was busy. Some new notifications weren’t synced."
+        }
         "无法确认本地时间或时段，已暂停横幅。" => {
             "Local time or schedule unavailable. Banners are paused."
         }

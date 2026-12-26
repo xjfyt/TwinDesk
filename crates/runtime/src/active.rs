@@ -119,6 +119,34 @@ impl<C, E> Port<C, E> {
     }
 }
 
+impl Port<device::Command, device::View> {
+    fn push_wire(&self, message: Value) -> Result<()> {
+        if message["t"] != "notify.item" {
+            return self.push(device::Command::Wire(message));
+        }
+        // A slow system banner must not stall input routing. Leave room for
+        // a policy change and an action reply. Legacy notices have ordered
+        // updates and removals, so only notify.item can be skipped.
+        let depth = self.cmd.len();
+        if depth > 0
+            && self
+                .cmd
+                .capacity()
+                .is_some_and(|cap| cap.saturating_sub(depth) <= 2)
+        {
+            ensure!(!self.cmd.is_disconnected(), "共享队列已不可用");
+            return Ok(());
+        }
+        match self.cmd.try_send(device::Command::Wire(message)) {
+            Ok(()) | Err(flume::TrySendError::Full(_)) => Ok(()),
+            Err(flume::TrySendError::Disconnected(_)) => anyhow::bail!("共享队列已不可用"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
 struct Router {
     #[cfg(any(target_os = "macos", windows))]
     unlock: Option<Sender<unlock::Request>>,
@@ -184,7 +212,7 @@ impl Router {
             || matches!(t, "rz.policy" | "rz.offer" | "rz.clear")
             || matches!(t, "notif" | "notif.policy" | "notif.gone")
         {
-            self.device.push(device::Command::Wire(m))
+            self.device.push_wire(m)
         } else if t.starts_with("k.") || t.starts_with("kvm.") || matches!(t, "ping" | "pong") {
             self.input.push(input::Command::Wire(m))
         } else if t == "clip" || t.starts_with("clip.") {

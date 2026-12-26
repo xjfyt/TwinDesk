@@ -8,6 +8,81 @@ fn pair(settings: Settings) -> (Session, Receiver<Value>) {
 }
 
 #[test]
+fn busy_queue_reserves_control_replies_and_refreshes_only_current_status() {
+    let (tx, rx) = flume::bounded(8);
+    let mut s = Session::new(Settings::default(), tx);
+    s.view.ready = true;
+    s.view.local.volume = Some(72);
+    for _ in 0..6 {
+        s.wire.try_send(Value::Null).unwrap();
+    }
+    s.publish().unwrap();
+    assert!(s.state_pending);
+    // A slow local banner finished while settings and free space arrived.
+    // Neither an overdue poll nor an early retry can bypass the inbox.
+    let queued: Vec<_> = rx.drain().collect();
+    s.tick(false).unwrap();
+    assert!(s.state_pending && rx.is_empty());
+    for message in queued {
+        s.wire.try_send(message).unwrap();
+    }
+    // Revoke sharing before the queued traffic drains. This also makes
+    // subsequent ticks independent of any real helper or system probe.
+    s.configure(Settings {
+        share_status: false,
+        ..Default::default()
+    })
+    .unwrap();
+    s.wire(json!({"t":"device.act","id":1,"action":"lock"}))
+        .unwrap();
+    s.tick(true).unwrap();
+    let queued: Vec<_> = rx.drain().collect();
+    assert_eq!(queued.len(), 8);
+    assert_eq!(queued[6]["t"], "notify.policy");
+    assert_eq!(queued[7], json!({"t":"device.result","id":1,"ok":false}));
+    s.tick(true).unwrap();
+    s.tick(true).unwrap();
+    let latest = rx.try_recv().unwrap();
+    assert_eq!(latest["t"], "device.state");
+    assert_eq!(latest.get("status"), Some(&Value::Null));
+    assert!(!s.state_pending && rx.is_empty());
+}
+
+#[test]
+fn congested_notifications_are_neither_counted_nor_replayed() {
+    let app = "chat".to_owned();
+    let (tx, rx) = flume::bounded(1);
+    let mut s = Session::new(
+        Settings {
+            send_notifications: true,
+            send_preview: true,
+            send_apps: Apps::from([app.clone()]),
+            ..Default::default()
+        },
+        tx,
+    );
+    s.view.ready = true;
+    s.view.peer_receives = true;
+    s.view.peer_preview = true;
+    s.view.readable = Some(true);
+    s.view.allowed.insert(app.clone());
+    let event = |body: &str| native::Event::Notification(app.clone(), body.into());
+    s.wire.try_send(Value::Null).unwrap();
+    s.local(event("old")).unwrap();
+    assert_eq!(s.view.notice, NOTICES_SKIPPED);
+    assert_eq!(s.view.sent, 0);
+    assert_eq!(rx.try_recv().unwrap(), Value::Null);
+    s.local(event("new")).unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        json!({"t":"notify.item","app":"chat","seq":1,"preview":"new"})
+    );
+    assert_eq!(s.view.sent, 1);
+    drop(rx);
+    assert!(s.local(event("closed")).is_err());
+}
+
+#[test]
 fn login_node_never_completes_desktop_handshake() {
     let (outgoing, wire) = flume::bounded(8);
     let p = Settings {

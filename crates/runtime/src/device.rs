@@ -21,6 +21,7 @@ pub use system::{probe, wake};
 
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 pub const MAX_APPS: usize = 48;
+const NOTICES_SKIPPED: &str = "队列繁忙，部分新通知未同步。";
 type Apps = BTreeSet<String>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -231,6 +232,7 @@ struct Session {
     helper: Option<native::Helper>,
     macs: Vec<[u8; 6]>,
     next_poll: Instant,
+    state_pending: bool,
     probe_due: Option<Instant>,
     pending: Option<(u64, Instant)>,
     executing: Option<(u64, Instant)>,
@@ -255,6 +257,7 @@ impl Session {
             helper: None,
             macs: vec![],
             next_poll: Instant::now(),
+            state_pending: false,
             probe_due: None,
             pending: None,
             executing: None,
@@ -276,17 +279,43 @@ impl Session {
             .map_err(|_| anyhow::anyhow!("设备消息队列不可用"))
     }
 
-    fn publish(&self) -> Result<()> {
+    // Only snapshots and notifications may yield to a busy shared queue.
+    // Keep room for a policy change and an action reply. Other workers can
+    // race this check, so a full queue at the actual send is also transient.
+    fn try_update(&self, build: impl FnOnce() -> Value) -> Result<bool> {
+        let depth = self.wire.len();
+        if depth > 0
+            && self
+                .wire
+                .capacity()
+                .is_some_and(|cap| cap.saturating_sub(depth) <= 2)
+            && !self.wire.is_disconnected()
+        {
+            return Ok(false);
+        }
+        match self.wire.try_send(build()) {
+            Ok(()) => Ok(true),
+            Err(flume::TrySendError::Full(_)) => Ok(false),
+            Err(flume::TrySendError::Disconnected(_)) => anyhow::bail!("设备消息队列不可用"),
+        }
+    }
+
+    fn publish(&mut self) -> Result<()> {
         if !self.view.ready {
             return Ok(());
         }
         let p = &self.settings;
-        self.send(json!({
-            "t":"device.state", "status":p.share_status.then_some(self.view.local),
-            "audio":p.allow_audio && self.view.helper,
-            "power":p.allow_power && self.view.helper,
-            "macs":self.macs,
-        }))
+        // Never queue a private snapshot for retry. Rebuild it under the
+        // current permissions when the worker next finds room.
+        self.state_pending = !self.try_update(|| {
+            json!({
+                "t":"device.state", "status":p.share_status.then_some(self.view.local),
+                "audio":p.allow_audio && self.view.helper,
+                "power":p.allow_power && self.view.helper,
+                "macs":self.macs,
+            })
+        })?;
+        Ok(())
     }
 
     fn policy(&self) -> Result<()> {
@@ -322,6 +351,9 @@ impl Session {
         if !p.send_notifications {
             self.view.discovered.clear();
             self.view.allowed.clear();
+            if self.view.notice == NOTICES_SKIPPED {
+                self.view.notice = "";
+            }
         }
         self.view.allowed.retain(|id| p.send_apps.contains(id));
         let (receive, preview) = if self.view.original_notifications {
@@ -408,7 +440,7 @@ impl Session {
         Ok(())
     }
 
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self, inbox_idle: bool) -> Result<()> {
         let now = Instant::now();
         if self.pending.is_some_and(|(_, end)| now >= end) {
             self.pending = None;
@@ -423,9 +455,17 @@ impl Session {
                 .is_some_and(|h| h.events.is_disconnected())
         {
             self.reset_helper()?;
-            self.publish()?;
+            self.state_pending = true;
+        }
+        // A setting change may have reached the inbox while the previous
+        // action was blocked. Never flush a pending snapshot ahead of it.
+        if self.state_pending && !inbox_idle {
+            return Ok(());
         }
         if now < self.next_poll {
+            if self.state_pending {
+                self.publish()?;
+            }
             return Ok(());
         }
         self.next_poll = now + Duration::from_secs(15);
@@ -478,6 +518,7 @@ impl Session {
             }
             native::Event::Done(ok) => self.finish(ok)?,
             native::Event::Readable(ok) => self.view.readable = Some(ok),
+            native::Event::NoticesSkipped => self.view.notice = NOTICES_SKIPPED,
             native::Event::Notification(id, body) => {
                 let p = &self.settings;
                 if !p.send_notifications || self.view.readable != Some(true) || !app_id(&id) {
@@ -490,13 +531,19 @@ impl Session {
                     && p.send_apps.contains(&id)
                     && self.view.allowed.contains(&id)
                 {
-                    self.sequence += 1;
-                    let mut item = json!({"t":"notify.item","app":id,"seq":self.sequence});
-                    if p.send_preview && self.view.peer_preview && !body.is_empty() {
-                        item["preview"] = Value::String(preview(&body));
+                    let sequence = self.sequence + 1;
+                    if self.try_update(|| {
+                        let mut item = json!({"t":"notify.item","app":id,"seq":sequence});
+                        if p.send_preview && self.view.peer_preview && !body.is_empty() {
+                            item["preview"] = Value::String(preview(&body));
+                        }
+                        item
+                    })? {
+                        self.sequence = sequence;
+                        self.view.sent = self.view.sent.saturating_add(1);
+                    } else {
+                        self.view.notice = NOTICES_SKIPPED;
                     }
-                    self.send(item)?;
-                    self.view.sent = self.view.sent.saturating_add(1);
                 }
             }
         }
@@ -708,7 +755,7 @@ pub fn run(
     let mut previous = View::default();
     while !commands.is_disconnected() && !events.is_disconnected() && !s.wire.is_disconnected() {
         if s.view.ready {
-            s.tick()?;
+            s.tick(commands.is_empty())?;
         } else if s.view.can_send_notifications() {
             s.tick_notifications()?;
         }
