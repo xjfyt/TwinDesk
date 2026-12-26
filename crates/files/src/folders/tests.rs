@@ -714,6 +714,161 @@ fn peer_gate_limits_and_no_unsolicited_writes() {
 }
 
 #[test]
+fn stopped_upload_withdraws_queued_chunks_reuse_and_end() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("file"), vec![1; transfer::REGION]).unwrap();
+    let caps = SyncCaps {
+        delta: true,
+        ..Default::default()
+    };
+    let scan = Scan::start(root.clone(), Some(caps), None, false).unwrap();
+    let items = loop {
+        if let Some(result) = scan.poll() {
+            break result.unwrap().0;
+        }
+        thread::yield_now();
+    };
+    let item = &items["file"];
+    let mut session = Session {
+        remote: token(),
+        up: Some(Upload::new(token(), &root, item, true).unwrap()),
+        ..Default::default()
+    };
+    session.step(Instant::now()).unwrap();
+    assert!(matches!(session.wire.front(), Some(Message::Chunk { .. })));
+    let id = session.up.as_ref().unwrap().id.clone();
+    let other = token();
+    session.wire.push_back(Message::Credit {
+        id: other.clone(),
+        received: 4,
+    });
+    session.wire.push_back(Message::List {
+        epoch: session.remote.clone(),
+    });
+    session.receive(Message::Stop { id }).unwrap();
+    assert!(session.up.is_none());
+    assert!(matches!(session.wire.pop_front(), Some(Message::Credit { id, .. }) if id == other));
+    assert!(matches!(
+        session.wire.pop_front(),
+        Some(Message::List { .. })
+    ));
+    assert!(session.wire.is_empty());
+
+    let blocks = base64_simd::STANDARD.encode_to_string(item.blocks.as_flattened());
+    let incremental = || {
+        let mut up = Upload::new(token(), &root, item, true).unwrap();
+        up.compare_blocks(item, &blocks);
+        up
+    };
+    session.up = Some(incremental());
+    session.step(Instant::now()).unwrap();
+    assert!(matches!(session.wire.front(), Some(Message::Reuse { .. })));
+    let deadline = session.up.as_ref().unwrap().at + TIMEOUT;
+    let stopped = session.up.as_ref().unwrap().id.clone();
+    session.step(deadline + Duration::from_millis(1)).unwrap();
+    assert!(matches!(session.wire.pop_front(), Some(Message::Stop { id }) if id == stopped));
+    assert!(session.up.is_none() && session.wire.is_empty());
+
+    session.up = Some(incremental());
+    session.step(Instant::now()).unwrap();
+    assert!(matches!(
+        session.wire.pop_front(),
+        Some(Message::Reuse { .. })
+    ));
+    session.step(Instant::now()).unwrap();
+    assert!(matches!(session.wire.front(), Some(Message::End { .. })));
+    let id = session.up.as_ref().unwrap().id.clone();
+    session.receive(Message::Stop { id }).unwrap();
+    assert!(session.up.is_none() && session.wire.is_empty());
+
+    // When End is still local the receiver would otherwise wait with an open
+    // temporary file. Once it has left this queue, allow validation to finish.
+    for handed_off in [false, true] {
+        session.up = Some(incremental());
+        session.step(Instant::now()).unwrap();
+        assert!(matches!(
+            session.wire.pop_front(),
+            Some(Message::Reuse { .. })
+        ));
+        session.step(Instant::now()).unwrap();
+        assert!(matches!(session.wire.front(), Some(Message::End { .. })));
+        if handed_off {
+            session.wire.pop_front();
+        }
+        let up = session.up.as_ref().unwrap();
+        let stopped = up.id.clone();
+        let expired = up.at + TIMEOUT + Duration::from_millis(1);
+        session.step(expired).unwrap();
+        session.step(expired).unwrap();
+        if !handed_off {
+            assert!(
+                matches!(session.wire.pop_front(), Some(Message::Stop { id }) if id == stopped)
+            );
+        }
+        assert!(session.up.is_none() && session.wire.is_empty());
+    }
+}
+
+#[test]
+fn stopped_download_withdraws_unsent_request_or_credit() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let entry = Entry {
+        path: "file".into(),
+        size: 5 * 64 * 1024,
+        dir: false,
+        hash: String::new(),
+        changed: false,
+        removed: false,
+    };
+    let mut session = Session {
+        remote: token(),
+        ..Default::default()
+    };
+    session.pull(entry.clone(), root.clone(), false).unwrap();
+    let (reply, request) = flume::bounded(1);
+    session.read = Some(reply);
+    assert!(matches!(session.wire.front(), Some(Message::Get { .. })));
+    session.action(Action::Mount(false)).unwrap();
+    assert!(request.is_disconnected());
+    assert!(!session.view.busy && session.down.is_none() && session.wire.is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+    let data = base64_simd::STANDARD.encode_to_string(vec![1; 64 * 1024]);
+    for peer_stopped in [true, false] {
+        session.pull(entry.clone(), root.clone(), false).unwrap();
+        let Some(Message::Get { id, .. }) = session.wire.pop_front() else {
+            panic!("expected request");
+        };
+        for seq in 0..4 {
+            session.block(id.clone(), seq, Some(data.clone())).unwrap();
+        }
+        assert!(matches!(
+            session.wire.front(),
+            Some(Message::Credit { received: 4, .. })
+        ));
+        let other = token();
+        session.wire.push_back(Message::Done { id: other.clone() });
+        if peer_stopped {
+            session.receive(Message::Stop { id: id.clone() }).unwrap();
+        } else {
+            let deadline = session.down.as_ref().unwrap().at + TIMEOUT;
+            session.step(deadline + Duration::from_millis(1)).unwrap();
+        }
+        assert!(!session.view.busy && session.down.is_none());
+        assert!(matches!(session.wire.pop_front(), Some(Message::Done { id }) if id == other));
+        if !peer_stopped {
+            assert!(
+                matches!(session.wire.pop_front(), Some(Message::Stop { id: stopped }) if stopped == id)
+            );
+        }
+        assert!(session.wire.is_empty());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn invalid_digest_cancel_and_late_destination_never_clobber() {
     let d = tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
@@ -936,7 +1091,7 @@ fn refresh_during_scan_keeps_a_full_check_pending_without_refreshing_share() {
         ..Default::default()
     };
     session.start();
-    session.step().unwrap();
+    session.step(Instant::now()).unwrap();
     assert!(session.sync.scan.is_some());
     session.view.share = Some("shared".into());
     session.action(Action::SyncNow).unwrap();
@@ -954,7 +1109,7 @@ fn refresh_during_scan_keeps_a_full_check_pending_without_refreshing_share() {
     assert!(session.sync.requested);
     let now = Instant::now();
     session.sync.next_page = Some((PAGE, now));
-    session.step().unwrap();
+    session.step(Instant::now()).unwrap();
     assert!(session.sync.scan.is_some());
     assert!(session.sync.next_page.is_none());
     assert!(!session.sync.requested);

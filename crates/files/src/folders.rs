@@ -248,6 +248,11 @@ enum Message {
     Unavailable { epoch: String, sync: bool },
 }
 
+enum StopOrigin {
+    Local,
+    Peer,
+}
+
 #[derive(Default)]
 struct Listing {
     scan: Option<Scan>,
@@ -468,7 +473,7 @@ impl Session {
         if self.read.take().is_some()
             && let Some(down) = self.down.take()
         {
-            self.wire.push_back(Message::Stop { id: down.id });
+            self.stop_download(down.id, StopOrigin::Local);
             self.view.busy = false;
         }
         self.mount = None;
@@ -662,10 +667,10 @@ impl Session {
             }
             Message::Stop { id } => {
                 if self.up.as_ref().is_some_and(|u| u.id == id) {
-                    self.up = None;
+                    self.stop_upload(StopOrigin::Peer);
                 }
                 if self.down.as_ref().is_some_and(|d| d.id == id) {
-                    self.failed();
+                    self.failed(StopOrigin::Peer);
                 }
             }
             Message::Done { id } if self.up.as_ref().is_some_and(|u| u.id == id && u.sent) => {
@@ -715,11 +720,11 @@ impl Session {
     // Never retry a remote stop, a timeout, cancellation or a changed grant.
     fn retry_full(&mut self) -> Result<()> {
         if !self.down.as_ref().is_some_and(Download::incremental) {
-            self.failed();
+            self.failed(StopOrigin::Local);
             return Ok(());
         }
         let down = self.down.take().unwrap();
-        self.wire.push_back(Message::Stop { id: down.id });
+        self.stop_download(down.id, StopOrigin::Local);
         self.full_only = true;
         self.view.busy = false;
         self.notify("增量校验未通过，正在重新接收完整文件");
@@ -996,10 +1001,45 @@ impl Session {
         });
     }
 
-    fn failed(&mut self) {
+    // The router may be full while we process a stop. Withdraw only this
+    // transfer's pending frames, leaving the opposite direction in order.
+    fn stop_upload(&mut self, origin: StopOrigin) {
+        let Some(up) = self.up.take() else { return };
+        // Upload::sent means End was built. Until it actually leaves our
+        // queue the receiver still needs a terminal message on a local abort.
+        let mut waiting = !up.sent;
+        self.wire.retain(|msg| {
+            if matches!(msg, Message::End { id, .. } if *id == up.id) {
+                waiting = true;
+                return false;
+            }
+            !matches!(msg, Message::Chunk { id, .. } | Message::Reuse { id, .. } if *id == up.id)
+        });
+        if waiting && matches!(origin, StopOrigin::Local) {
+            self.wire.push_back(Message::Stop { id: up.id });
+        }
+    }
+
+    fn stop_download(&mut self, id: String, origin: StopOrigin) {
+        let mut notify_peer = matches!(origin, StopOrigin::Local);
+        self.wire.retain(|msg| match msg {
+            Message::Get { id: pending, .. } if *pending == id => {
+                // This request never reached the router.
+                notify_peer = false;
+                false
+            }
+            Message::Credit { id: pending, .. } if *pending == id => false,
+            _ => true,
+        });
+        if notify_peer {
+            self.wire.push_back(Message::Stop { id });
+        }
+    }
+
+    fn failed(&mut self, origin: StopOrigin) {
         self.read = None;
         let down = self.down.take().unwrap();
-        self.wire.push_back(Message::Stop { id: down.id });
+        self.stop_download(down.id, origin);
         self.view.busy = false;
         if down.sync {
             self.skipped += 1;
@@ -1039,18 +1079,18 @@ impl Session {
         })
     }
 
-    fn step(&mut self) -> Result<()> {
+    fn step(&mut self, now: Instant) -> Result<()> {
         if self.read.as_ref().is_some_and(Sender::is_disconnected) {
-            self.failed();
+            self.failed(StopOrigin::Local);
         }
         if let Some(up) = &self.up
-            && up.at.elapsed() > TIMEOUT
+            && now.saturating_duration_since(up.at) > TIMEOUT
         {
-            self.up = None;
+            self.stop_upload(StopOrigin::Local);
         }
         if let Some(down) = &mut self.down {
-            if down.at.elapsed() > TIMEOUT {
-                self.failed();
+            if now.saturating_duration_since(down.at) > TIMEOUT {
+                self.failed(StopOrigin::Local);
             } else if down.ready() {
                 let down = self.down.take().unwrap();
                 self.view.busy = false;
@@ -1081,7 +1121,7 @@ impl Session {
                             }
                         }
                         Err(e) => {
-                            self.wire.push_back(Message::Stop { id });
+                            self.stop_download(id, StopOrigin::Local);
                             if sync {
                                 self.skipped += 1;
                                 self.report();
@@ -1218,10 +1258,7 @@ impl Session {
         {
             match up.next() {
                 Ok(msg) => self.wire.push_back(msg),
-                Err(_) => {
-                    self.wire.push_back(Message::Stop { id: up.id.clone() });
-                    self.up = None;
-                }
+                Err(_) => self.stop_upload(StopOrigin::Local),
             }
         }
         Ok(())
@@ -1288,7 +1325,7 @@ pub fn run(
             },
             _ => Ok(()),
         };
-        if let Err(error) = result.and_then(|_| s.step()) {
+        if let Err(error) = result.and_then(|_| s.step(Instant::now())) {
             s.notify(error.to_string());
         }
     }
