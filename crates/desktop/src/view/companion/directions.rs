@@ -623,7 +623,10 @@ mod tests {
         assert!(matches!(reason(&v), Some((Page::Mouse, "共享", _))));
         v.controls.locked = false;
         v.controls.helper_ready = false;
-        assert!(matches!(reason(&v), Some((Page::Diagnostics, "", _))));
+        assert!(matches!(
+            reason(&v),
+            Some((Page::Diagnostics, "系统权限", _))
+        ));
         v.alternate_input = true;
         assert!(matches!(
             reason(&v),

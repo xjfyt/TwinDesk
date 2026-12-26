@@ -1,4 +1,6 @@
 mod assessment;
+#[cfg(windows)]
+mod modifiers;
 
 use super::*;
 use crate::i18n::tr;
@@ -106,17 +108,17 @@ impl Desktop {
         dark: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Sections {
         let v = &self.state;
         let english = v.settings.language == 1;
-        let mut body = stack();
+        let mut body = Vec::new();
         if !v.settings.setup_complete {
             let help = if english {
                 "Check local access, then open TwinDesk on the other computer on this network. Select it under Connection and confirm the same six digits on both screens."
             } else {
                 "先检查这台电脑的权限，再在同一网络的另一台电脑打开 TwinDesk。进入「连接」选择对方，核对两块屏幕上的六位数字后分别确认。"
             };
-            body = body.child(titled(
+            body.push((
                 "首次使用",
                 card(dark)
                     .child(self.language_picker(dark, cx))
@@ -149,7 +151,7 @@ impl Desktop {
                     )))
                 },
             );
-        body = body.child(titled(
+        body.push((
             "主连接快照",
             rows(
                 dark,
@@ -275,7 +277,12 @@ impl Desktop {
                 "键鼠共享建议使用 X11 会话。Wayland 下取决于桌面环境和输入设备权限。文件传输可独立使用。"
             }).pb(px(12.)));
         }
-        body = body.child(titled("系统权限", checks));
+        body.push(("系统权限", checks));
+        #[cfg(windows)]
+        body.push((
+            "修饰键",
+            card(dark).child(modifiers::panel(v, dark, _window, cx)),
+        ));
         let ips = v
             .addresses
             .iter()
@@ -311,7 +318,7 @@ impl Desktop {
         }
         #[cfg(windows)]
         if let Some(process) = process_metrics(dark, _window, cx) {
-            body = body.child(titled("桌面进程", process));
+            body.push(("桌面进程", process));
         }
         let mut metrics = card(dark);
         if v.peer.is_none() {
@@ -380,8 +387,9 @@ impl Desktop {
             }
             metrics = metrics.child(hint(dark, "连续移动鼠标时对比两端。统计近 60 秒各方向最近 512 次移动间隔，忽略至少 250 毫秒的停顿。少于 20 次仅显示最大值。间隔包含操作节奏，不代表端到端延迟。"));
         }
-        body.child(titled("网络", network))
-            .child(titled("连接诊断", metrics))
+        body.push(("网络", network));
+        body.push(("连接诊断", metrics));
+        body
     }
 }
 

@@ -176,7 +176,7 @@ impl Desktop {
                 .child(diagnostics::network_status(dark, &state.stats).child(
                     button("overview-network", "连接诊断").on_click(cx.listener(
                         |app, _, _, cx| {
-                            app.navigate(Page::Diagnostics, cx);
+                            app.jump_to_section(Page::Diagnostics, "连接诊断", cx);
                         },
                     )),
                 ));

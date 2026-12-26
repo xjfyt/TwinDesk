@@ -1101,7 +1101,7 @@ impl Desktop {
             Page::Clipboard => vec![("", self.clipboard(dark, window, cx))],
             Page::Notifications => vec![("", self.notifications(dark, window, cx))],
             Page::Folders => vec![("", self.folders(dark, window, cx))],
-            Page::Diagnostics => vec![("", self.diagnostics(dark, window, cx))],
+            Page::Diagnostics => self.diagnostics(dark, window, cx),
             Page::Files => {
                 let tab =
                     window.use_keyed_state("file-settings", cx, |_, _| sharing::Tab::Transfer);

@@ -338,7 +338,9 @@ impl Desktop {
                 line().child(hint(dark, advice).min_w_0().flex_1()).child(
                     button("transfer-diagnostics", "连接诊断")
                         .ghost()
-                        .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Diagnostics, cx))),
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.jump_to_section(Page::Diagnostics, "连接诊断", cx)
+                        })),
                 ),
             );
         }

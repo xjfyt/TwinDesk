@@ -80,7 +80,7 @@ fn input_blocker(v: &View, role: Role, out: bool) -> Guide {
         } else {
             "请安装原生助手，并在系统设置中授予输入控制权限。"
         };
-        return (Page::Diagnostics, "", tip);
+        return (Page::Diagnostics, "系统权限", tip);
     }
     mouse("请确认主设备已允许控制，且双方的键鼠助手已就绪。")
 }

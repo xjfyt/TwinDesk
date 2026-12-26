@@ -71,9 +71,12 @@ const SETTINGS: &[(Page, &str, &str, &str)] = &[
     (Page::Overview, "本机授权", "", "控制音量 锁屏 休眠 lock sleep"),
     (Page::Overview, "概览", "", "电量 设备状态 音量 电源 battery status power volume"),
     (Page::Notifications, "发送通知预览", "", "消息 提醒 messages alerts"),
-    (Page::Diagnostics, "系统权限", "", "原生助手 授权 helper permissions"),
+    (Page::Diagnostics, "系统权限", "系统权限", "原生助手 授权 helper permissions"),
+    (Page::Diagnostics, "连接诊断", "连接诊断", "心跳往返 传输速率 鼠标间隔 队列峰值 网络波动 RTT UDP P95 P99"),
+    #[cfg(windows)]
+    (Page::Diagnostics, "检查修饰键", "修饰键", "Windows Ctrl Alt Shift Win 按键卡住 键盘 自检 stuck modifiers control"),
     #[cfg(target_os = "macos")]
-    (Page::Diagnostics, "输入监控", "", "辅助功能 mac accessibility input monitoring"),
+    (Page::Diagnostics, "输入监控", "系统权限", "辅助功能 mac accessibility input monitoring"),
     (Page::Diagnostics, "诊断", "", "网络诊断 延迟 性能 卡顿 弱网 鼠标间隔 抖动 ping rtt udp latency performance mouse gaps jitter p99"),
     (Page::General, "界面语言", "外观", "中文 英文 english chinese"),
     (Page::General, "外观", "外观", "深色 暗色 浅色 主题 颜色 dark mode light theme color"),
@@ -487,6 +490,25 @@ mod tests {
             cfg!(any(target_os = "macos", windows))
         );
         assert!(matches("no such setting 76543210").is_empty());
+    }
+
+    #[test]
+    fn diagnostics_search_targets_the_visible_group() {
+        let sections = vec![
+            ("主连接快照", super::div()),
+            ("系统权限", super::div()),
+            ("修饰键", super::div()),
+            ("连接诊断", super::div()),
+        ];
+        assert_eq!(matches("系统权限")[0].section_index(&sections), 1);
+        assert_eq!(matches("队列峰值")[0].section_index(&sections), 3);
+        let check = matches("Ctrl 卡住");
+        assert_eq!(!check.is_empty(), cfg!(windows));
+        #[cfg(windows)]
+        {
+            assert_eq!(check[0].label, "检查修饰键");
+            assert_eq!(check[0].section_index(&sections), 2);
+        }
     }
 
     #[test]

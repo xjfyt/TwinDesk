@@ -14,7 +14,8 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+            SendInput, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+            VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
             GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
@@ -22,6 +23,30 @@ use windows_sys::Win32::{
         },
     },
 };
+
+/// Called once on a local diagnostic click. Windows reports logical key
+/// state, which does not distinguish a physical press from an injected one.
+pub(crate) fn pressed_modifiers() -> Vec<&'static str> {
+    // SAFETY: only the eight fixed virtual-key codes below are passed by value.
+    modifier_names(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) })
+}
+
+fn modifier_names(mut state: impl FnMut(u16) -> i16) -> Vec<&'static str> {
+    [
+        (VK_LCONTROL, "左 Ctrl"),
+        (VK_RCONTROL, "右 Ctrl"),
+        (VK_LSHIFT, "左 Shift"),
+        (VK_RSHIFT, "右 Shift"),
+        (VK_LMENU, "左 Alt"),
+        (VK_RMENU, "右 Alt"),
+        (VK_LWIN, "左 Win"),
+        (VK_RWIN, "右 Win"),
+    ]
+    .into_iter()
+    // Only the high bit indicates down. Ignore the recent-press bit.
+    .filter_map(|(vk, label)| (state(vk) < 0).then_some(label))
+    .collect()
+}
 
 pub(super) fn target() -> Option<Target> {
     let mut class = [0u16; 128];
@@ -182,6 +207,53 @@ pub(super) fn registration(change: Option<bool>) -> io::Result<bool> {
     let _ = child.kill();
     let _ = child.wait();
     Err(io::Error::other("资源管理器菜单操作超时"))
+}
+
+#[test]
+fn modifier_check_reads_only_the_eight_sides_once() {
+    let mut checked = Vec::new();
+    let names = modifier_names(|vk| {
+        checked.push(vk);
+        i16::MIN
+    });
+    assert_eq!(
+        checked,
+        [
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LWIN,
+            VK_RWIN
+        ]
+    );
+    assert_eq!(
+        names,
+        [
+            "左 Ctrl",
+            "右 Ctrl",
+            "左 Shift",
+            "右 Shift",
+            "左 Alt",
+            "右 Alt",
+            "左 Win",
+            "右 Win"
+        ]
+    );
+}
+
+#[test]
+fn modifier_check_ignores_press_history_and_preserves_sides() {
+    assert!(modifier_names(|_| 1).is_empty());
+    let names = modifier_names(|vk| match vk {
+        VK_RCONTROL | VK_LSHIFT => i16::MIN,
+        VK_RMENU | VK_LWIN => i16::MIN | 1,
+        VK_LCONTROL => 1,
+        _ => 0,
+    });
+    assert_eq!(names, ["右 Ctrl", "左 Shift", "右 Alt", "左 Win"]);
 }
 
 #[test]

@@ -12,6 +12,8 @@ mod platform;
 #[cfg(windows)]
 #[path = "integration/windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub(super) use platform::pressed_modifiers;
 
 use super::{
     Desktop, Page,

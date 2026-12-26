@@ -1097,7 +1097,7 @@ impl Desktop {
         }
         if self.state.settings.modifier_map != [0; 8] {
             items.push(
-                row("恢复全部修饰键").child(
+                row("恢复默认修饰键映射").child(
                     button("reset-modifiers", "重置")
                         .disabled(self.saving || self.state.port == 0)
                         .on_click(
@@ -1106,6 +1106,14 @@ impl Desktop {
                 ),
             );
         }
+        #[cfg(windows)]
+        items.push(row("切回本机后按键异常").child(
+            button("open-modifier-diagnostics", "前往诊断").on_click(cx.listener(
+                |app, _, _, cx| {
+                    app.jump_to_section(Page::Diagnostics, "修饰键", cx);
+                },
+            )),
+        ));
         rows(dark, items)
     }
 

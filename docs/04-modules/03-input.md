@@ -3,7 +3,7 @@
 > **对应代码** — `crates/input/src/`、`crates/session/src/link/lane.rs`、`crates/session/src/link/lane/order.rs`、`crates/core/src/crossing.rs`、`crates/drag/src/`、`crates/runtime/src/active.rs`、`crates/runtime/src/active/ahead.rs`、`crates/desktop/src/view/control.rs`、`crates/desktop/src/view/companion.rs`、`crates/desktop/src/shortcuts.rs`、`crates/desktop/src/integration/windows.rs`、`scripts/windows-keyboard.patch`
 >
 > **维护提示** — 输入接管、系统助手、拖动协议或平台差异变化时更新
-> **最后验证** — 2026-12-26（Windows x64 模拟 TD-189 队列满载和拖放超时期间撤销权限，以及 TD-187 普通助手与登录节点助手的修饰键交接。未做双机和安全桌面实测。既往记录见[迭代台账](../08-progress/04-iteration-ledger.md)）
+> **最后验证** — 2026-12-26（Windows x64 模拟 TD-193 修饰键检查、TD-189 队列满载和超时期间撤权，以及 TD-187 普通助手与登录节点助手的修饰键交接。未做双机和安全桌面实测。既往记录见[迭代台账](../08-progress/04-iteration-ledger.md)）
 
 ## 一、输入归属
 
@@ -59,6 +59,10 @@ Windows 普通模式受 UIPI 限制，不能向管理员窗口可靠注入键鼠
 | 收回控制 | 被控时可用本机鼠标收回；控制对方时可左右摇动本机鼠标或触控板返回，Windows 另有三档力度。 |
 
 ### 2、键盘与快捷键（TD-007）
+
+**Windows 修饰键自检（TD-193）**。切回本机后，如果按字母仍像在用快捷键，先松开所有键，再用鼠标点「诊断 → 修饰键 → 检查修饰键」。也可以从「键盘 → 前往诊断」进入。若仍有键显示按下，单独按下再松开提示的那一侧，然后重新检查。「恢复默认修饰键映射」只重置映射设置。
+
+只有诊断页在前台、显示和实时会话一致、键鼠由本机使用且已退出演示和手柄直通时，按钮才可读取状态。可以离线检查。每次点按只读取左右 Ctrl、Shift、Alt 和 Win 的 [GetAsyncKeyState 高位](https://learn.microsoft.com/zh-cn/windows/win32/api/winuser/nf-winuser-getasynckeystate)。结果仅表示 Windows 当时报告的状态，无法判断按下的来源，也不能排除单个应用自身的快捷键状态异常。失焦、离开页面、切换控制或会话后清除，前台约 15 秒后自动隐藏。没有后台按键轮询、按键注入、日志或摘要记录。
 
 双击返回键默认右 Alt / Option，可换为 Control、Shift 或系统键，选择左、右或两侧。控制中双击始终收回。键鼠在本机时，默认双击无动作，也可选择：
 

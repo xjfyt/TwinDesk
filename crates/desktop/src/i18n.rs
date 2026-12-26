@@ -1823,7 +1823,9 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "对方的修饰键" => "Peer modifier",
         "左键映射" => "Left key",
         "右键映射" => "Right key",
-        "恢复全部修饰键" => "Reset modifiers",
+        "恢复默认修饰键映射" => "Restore default modifier mappings",
+        "切回本机后按键异常" => "Unexpected key behavior after returning",
+        "前往诊断" => "Open diagnostics",
         "双击返回键" => "Double-tap key",
         "在本机双击时" => "Double-tap here",
         "不切换" => "Stay here",
@@ -1839,6 +1841,20 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "输入法跟随键盘" => "Follow keyboard input source",
         "文件快捷键" => "File shortcuts",
         "刚刚" => "Just now",
+        "检查修饰键" => "Check modifiers",
+        "检查时 Windows 未报告有修饰键按下。" => {
+            "Windows reported no modifiers down at the time of the check."
+        }
+        "检查时 Windows 报告按下的键" => "Keys reported down at the time of the check",
+        "请先收回键鼠、停止手柄直通并退出演示模式。" => {
+            "Return input to this computer, stop gamepad passthrough and exit presentation mode first."
+        }
+        "若已松手，请单独按下再松开上面显示的键，然后重新检查。" => {
+            "If you’ve let go, tap and release each listed key separately, then check again."
+        }
+        "松开 Ctrl、Shift、Alt 和 Win 后，用鼠标点击检查。只检查一次，不会模拟按键。" => {
+            "Release Ctrl, Shift, Alt and Win, then click with your mouse. This is a one-time check. It won't simulate keystrokes."
+        }
         "仅复制到本机" => "Copy locally only",
         "取消收藏" => "Unfavorite",
         "删除" => "Delete",
