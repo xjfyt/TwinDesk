@@ -75,19 +75,29 @@ $work = Join-Path $target "helper.$([guid]::NewGuid().ToString('N'))"
 try {
     # Always use the pinned commit, including with a local Git source.
     $revision = '3f1671592f6dd94fff7ad9b9904aca481a447766'
-    $origin = if ($SourceRoot) {
-        (Resolve-Path -LiteralPath $SourceRoot).ProviderPath
-    } else {
-        'https://github.com/InukaAsith/TwinDesk.git'
-    }
     $paths = @('/LICENSE', '/windows-helper/src/', '/windows-helper/pad/', '/windows/fullkvm/service/', '/windows/fullkvm/unlock/')
+    $localSource = if ($SourceRoot) { (Resolve-Path -LiteralPath $SourceRoot).ProviderPath }
     $SourceRoot = Join-Path $work 'src'
     [void][IO.Directory]::CreateDirectory($SourceRoot)
     Invoke-SourceGit init -q
-    Invoke-SourceGit remote add origin $origin
-    Invoke-SourceGit fetch --depth=1 --no-tags --filter=blob:none origin $revision
-    Invoke-SourceGit sparse-checkout set --no-cone @paths
-    Invoke-SourceGit checkout -q --detach $revision
+    if ($localSource) {
+        # Borrow objects without fetching from a partial clone. A local fetch
+        # can itself ask for missing, unrelated objects and recurse. Only the
+        # temporary repo has an index to update, and it has no remote.
+        $objects = & git -C $localSource rev-parse --git-path objects
+        if ($LASTEXITCODE -ne 0 -or !$objects) { throw "Invalid local Git source: $localSource" }
+        if (![IO.Path]::IsPathRooted($objects)) { $objects = Join-Path $localSource $objects }
+        $objects = (Resolve-Path -LiteralPath $objects).ProviderPath.Replace('\', '/')
+        $alternates = Join-Path $SourceRoot '.git\objects\info\alternates'
+        [IO.File]::WriteAllText($alternates, $objects + [char]10, [Text.UTF8Encoding]::new($false))
+        $wanted = $paths | ForEach-Object { $_.TrimStart('/') }
+        Invoke-SourceGit restore "--source=$revision" --staged --worktree -- @wanted
+    } else {
+        Invoke-SourceGit remote add origin 'https://github.com/InukaAsith/TwinDesk.git'
+        Invoke-SourceGit fetch --depth=1 --no-tags --filter=blob:none origin $revision
+        Invoke-SourceGit sparse-checkout set --no-cone @paths
+        Invoke-SourceGit checkout -q --detach $revision
+    }
     Invoke-SourceGit apply --whitespace=error "$PSScriptRoot\windows-keyboard.patch"
     Invoke-SourceGit apply --whitespace=error "$PSScriptRoot\windows-device.patch"
 
@@ -298,5 +308,11 @@ Native.POINT landed;
         Write-Host "Built $destination ($($tools.Arch), SDK $($tools.SdkVersion))"
     }
 } finally {
-    Remove-Item -LiteralPath $work -Recurse -Force
+    $scratch = Get-Item -LiteralPath $work -Force
+    if ($scratch.Parent.FullName -ne (Resolve-Path -LiteralPath $target).ProviderPath -or
+        $scratch.Name -notmatch '^helper\.[0-9a-f]{32}$' -or
+        ($scratch.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected helper work directory: $work"
+    }
+    Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
 }

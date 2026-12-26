@@ -9,7 +9,7 @@
 > - `crates/desktop/assets/TwinDesk.icns`、`crates/desktop/assets/TwinDesk.ico`、`crates/desktop/build.rs` — macOS 应用图标、Windows 安装器与桌面可执行文件图标（浅色彩色版）
 >
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径、图标来源或标准流协议变化时更新本文档
-> **最后验证** — 2026-12-26（TD-187、TD-188 在 Windows x64 使用 Windows PowerShell 5.1 和 SDK 10.0.26100.0 构建助手，验证模拟键盘交接和设备模式，未验证 ARM64）
+> **最后验证** — 2026-12-26（TD-194 在 Windows x64 使用 Windows PowerShell 5.1 和 SDK 10.0.26100.0，禁止网络取源后从部分克隆重建两种助手。TD-187、TD-188 已验证模拟键盘交接和设备模式，未验证 ARM64）
 
 TD-116　macOS 包将仓库浅色 ICNS 作为 `TwinDeskLight.icns` 写入 Resources，并以 `CFBundleIconFile` 指定。桌面启动后在 AppKit 主线程直接读取该资源，将图像设为非模板并设置运行中的 Dock 图标。未修改菜单栏模板图标、系统外观或用户的 Dock 偏好。
 
@@ -23,6 +23,8 @@ TD-118　构建时仅在临时副本应用 `scripts/mac-drag.patch`，并在 Win
 
 1. **在线构建**：安装 Git 2.37 或更新版本并确保可访问 GitHub。脚本每次在 `target/helper.*` 临时目录内浅拉取固定提交，稀疏检出本平台源码、所需头文件及 `LICENSE`，直接调用本机编译器。脚本退出时清理临时目录。
 2. **本地构建**：Mac 和 Linux 直接读取含 `mac-helper/` 或 `linux-helper/` 的工作目录，不校验提交，复现时请使用上述提交的干净副本。Windows 仍需 Git 2.37 或更新版本，`-SourceRoot` 必须指向含上述提交的本地 Git 仓库。脚本从该仓库提取固定提交到临时目录，不使用工作区改动。
+
+**TD-194　Windows 本地取源**。临时仓库通过 Git 对象目录读取本地源码，只还原 `LICENSE`、`windows-helper/src/`、`windows-helper/pad/`、`windows/fullkvm/service/` 和 `windows/fullkvm/unlock/`。不会从本地部分克隆再次拉取整个提交，也不会写入来源仓库的索引或工作区。使用部分克隆时须让这五处的对象在本地可用。对象不足会在编译前退出，保留已有助手。需要在线取源时省略 `-SourceRoot`。
 
 两种方式都不执行上游构建脚本。图标不再取自上游检出：macOS 使用本仓库 `crates/desktop/assets/TwinDesk.icns`，Windows 使用本仓库 `crates/desktop/assets/TwinDesk.ico`（均为浅色彩色 TwinDesk 图标），构建时分别复制到 `target/helpers/TwinDesk.icns` 或 `target/helpers/TwinDesk.ico` 供打包使用。Windows 桌面可执行文件还由 `crates/desktop/build.rs` 在编译期通过 winresource 嵌入同一图标（资源 ID 为 `1`，GPUI 的 Windows 后端按此 ID 加载）和产品版本信息，因此资源管理器、标题栏、任务栏、快捷方式和安装器均显示浅色 TwinDesk 图标，不依赖 Internet 或上游图标文件。运行助手无需保留源码目录，也无需安装 Node.js 或 Electron。源码与编译参数固定后，编译器和 SDK 版本仍会影响二进制结果。
 
