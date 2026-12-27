@@ -18,11 +18,13 @@ namespace MacShare
 
         public static int Reject;
         public static readonly List<Native.KEYBDINPUT> Sent = new List<Native.KEYBDINPUT>();
+        public static List<Native.MOUSEINPUT> MouseSent;
         public static uint SendInput(uint count, Native.INPUT[] keys, int size)
         {
-            if (count != 1 || keys[0].type != Native.INPUT_KEYBOARD)
-                throw new Exception("Unexpected injection");
-            Sent.Add(keys[0].u.ki);
+            if (count != 1) throw new Exception("Unexpected batch");
+            if (keys[0].type == Native.INPUT_KEYBOARD) Sent.Add(keys[0].u.ki);
+            else if (MouseSent != null && keys[0].type == Native.INPUT_MOUSE) MouseSent.Add(keys[0].u.mi);
+            else throw new Exception("Unexpected injection");
             if (Reject == 0) return 1;
             Reject--;
             return 0;
@@ -60,7 +62,9 @@ namespace MacShare
             return new Capture(delegate(Dictionary<string, object> message) {
                 if ((string)message["event"] != "ev") { trace.Add((string)message["event"]); return; }
                 var ev = (Dictionary<string, object>)message["ev"];
-                trace.Add(ev["t"] + " " + (ev.ContainsKey("code") ? ev["code"] : ev["flags"]));
+                string field = ev.ContainsKey("code") ? "code" : ev.ContainsKey("b") ? "b" :
+                    ev.ContainsKey("mode") ? "mode" : "flags";
+                trace.Add(ev["t"] + " " + ev[field]);
             });
         }
 
@@ -140,6 +144,7 @@ namespace MacShare
             var trace = new List<string>();
             var c = Recording(trace);
             c.HotkeyVks = new HashSet<uint> { LeftCtrl };
+            c.DoubleTapMs = 10000;
             c.Begin(false, true);
             Check(Native.MARK == new IntPtr(0x4D530000), "update the Rust send_paste marker");
             Check(c.Local(LeftCtrl, 0x1D, true, Native.LLKHF_INJECTED, true), "own injection");
@@ -148,6 +153,8 @@ namespace MacShare
             Check(!c.Local(0x43, 0x2E, false) && !c.Local(LeftCtrl, 0x1D, false), "remote shortcut up");
             Check(String.Join(",", trace) == "k.kd ControlLeft,k.kd KeyC,k.ku KeyC,k.ku ControlLeft",
                 "hotkey chord order");
+            Check(!c.Local(LeftCtrl, 0x1D, true) && !c.Local(LeftCtrl, 0x1D, false) &&
+                  c.Capturing && trace.Count == 4, "shortcut counted as a tap");
             c = Recording(trace);
             trace.Clear();
             c.DoubleTapMs = 10000;
@@ -200,6 +207,87 @@ namespace MacShare
             return Local(modifierVks[i], modifierScans[i], down, modifierFlags[i]);
         }
 
+        static void OverlappingHotkeys()
+        {
+            string[] names = { "ControlLeft", "ControlRight", "MetaLeft", "MetaRight",
+                               "AltLeft", "AltRight", "ShiftLeft", "ShiftRight" };
+            for (int first = 0; first < names.Length; first++)
+            {
+                int second = first ^ 1;
+                for (int order = 0; order < 2; order++)
+                {
+                    int released = first ^ order, held = released ^ 1;
+                    var trace = new List<string>();
+                    var c = Recording(trace);
+                    c.HotkeyVks = new HashSet<uint> { modifierVks[first], modifierVks[second] };
+                    c.DoubleTapMs = 10000;
+                    c.Begin(false, true);
+                    Check(!c.LocalModifier(first, true) && !c.LocalModifier(second, true) &&
+                          !c.LocalModifier(second, true) && !c.LocalModifier(released, false),
+                          "overlapping hotkey leaked");
+                    Check(trace.Count == 0, "pending tap sent without a shortcut");
+                    Check(!c.Local(0x43, 0x2E, true) && !c.Local(0x43, 0x2E, false) &&
+                          !c.LocalModifier(held, false), "shortcut leaked");
+                    Check(String.Join(",", trace) == "k.kd " + names[held] + ",k.kd KeyC,k.ku KeyC,k.ku " + names[held],
+                          "lost held side: " + names[held] + " / " + String.Join(",", trace));
+
+                    // A shortcut is not half of a double tap. Two clean taps on
+                    // alternating sides still return, even after overlapping keys.
+                    trace.Clear();
+                    Check(!c.LocalModifier(first, true) && !c.LocalModifier(first, false) &&
+                          c.Capturing && trace.Count == 0, "shortcut armed a double tap");
+                    Check(!c.LocalModifier(second, true) && !c.LocalModifier(second, false) &&
+                          !c.Capturing && String.Join(",", trace) == "hotkey", "alternating taps");
+                }
+            }
+        }
+
+        // Feed the hook directly. Never park the host pointer or install a hook.
+        void LocalMouse(int msg, uint mouseData = 0)
+        {
+            var mouse = new Native.MSLLHOOKSTRUCT { mouseData = mouseData };
+            IntPtr data = Marshal.AllocHGlobal(Marshal.SizeOf(mouse));
+            try
+            {
+                Marshal.StructureToPtr(mouse, data, false);
+                capMouse = true;
+                Check(MouseHook(0, (IntPtr)msg, data) != IntPtr.Zero, "mouse event leaked");
+            }
+            finally { capMouse = false; Marshal.FreeHGlobal(data); }
+        }
+
+        static void HotkeyClick()
+        {
+            var trace = new List<string>();
+            var c = Recording(trace);
+            c.HotkeyVks = new HashSet<uint> { LeftCtrl, RightCtrl };
+            c.DoubleTapMs = 10000;
+            c.Begin(false, true);
+            Check(!c.LocalModifier(0, true) && !c.LocalModifier(0, false), "initial tap");
+            Check(!c.LocalModifier(1, true) && !c.LocalModifier(0, true), "both Ctrl presses");
+            Check(!c.Local(LeftCtrl, 0x21D, true) && !c.Local(LeftCtrl, 0x21D, false), "AltGr leaked");
+            c.LocalMouse(Native.WM_LBUTTONDOWN);
+            c.LocalMouse(Native.WM_LBUTTONUP);
+            Check(!c.LocalModifier(1, true) && !c.LocalModifier(1, false) && c.Capturing,
+                  "overlapping Ctrl triggered return");
+            Check(!c.Local(0x43, 0x2E, true) && !c.Local(0x43, 0x2E, false) &&
+                  !c.LocalModifier(0, false), "Ctrl+C leaked after click");
+            Check(String.Join(",", trace) == "k.kd ControlRight,k.kd ControlLeft,k.md 0,k.mu 0," +
+                  "k.ku ControlRight,k.kd KeyC,k.ku KeyC,k.ku ControlLeft", "click order or repeated Ctrl");
+
+            foreach (int msg in new[] { Native.WM_MOUSEWHEEL, Native.WM_MOUSEHWHEEL })
+            {
+                trace.Clear();
+                Check(!c.LocalModifier(1, true) && !c.LocalModifier(1, false), "wheel initial tap");
+                Check(!c.LocalModifier(0, true), "wheel modifier leaked");
+                c.LocalMouse(msg, 120u << 16);
+                c.LocalMouse(msg, 120u << 16);
+                Check(!c.LocalModifier(0, false) && c.Capturing, "wheel completed a double tap");
+                Check(String.Join(",", trace) == "k.kd ControlLeft,k.wh line,k.wh line,k.ku ControlLeft",
+                      "missing or repeated Ctrl before wheel");
+            }
+        }
+
         static void ModifierCombinations()
         {
             // Each side of Ctrl, Win, Alt and Shift has two independent choices:
@@ -237,7 +325,7 @@ namespace MacShare
                         Check(c.LocalModifier(i, false) == home, "wrong release on return");
                     }
                     Check(c.LocalCrossingBits() == 0 && c.heldVks.Count == 0 && c.swallowVks.Count == 0 &&
-                          c.swallowSeen.Count == 0 && c.hkPending == 0 && c.hkRemote.Count == 0, "residual keys");
+                          c.swallowSeen.Count == 0 && c.hkPending.Count == 0 && c.hkHeld.Count == 0, "residual keys");
                 }
             }
         }
@@ -353,6 +441,59 @@ namespace MacShare
             Check(sent.Count == 7, "failed down claimed a local key");
         }
 
+        static void FailedButtonRelease()
+        {
+            // Go straight to button delivery to avoid querying the live pointer,
+            // window title bars or elevation. SendInput is replaced by the stub.
+            var injector = new Injector();
+            var sent = KeyboardStub.MouseSent = new List<Native.MOUSEINPUT>();
+            uint[] down = { Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_RIGHTDOWN,
+                            Native.MOUSEEVENTF_MIDDLEDOWN, Native.MOUSEEVENTF_XDOWN, Native.MOUSEEVENTF_XDOWN };
+            uint[] up = { Native.MOUSEEVENTF_LEFTUP, Native.MOUSEEVENTF_RIGHTUP,
+                          Native.MOUSEEVENTF_MIDDLEUP, Native.MOUSEEVENTF_XUP, Native.MOUSEEVENTF_XUP };
+            uint[] data = { 0, 0, 0, Native.XBUTTON1, Native.XBUTTON2 };
+            for (int b = 0; b < up.Length; b++)
+            {
+                sent.Clear();
+                Check(injector.SendButton(b, true), "mouse press rejected");
+                KeyboardStub.Reject = 1;
+                injector.Button(b, false);
+                injector.ReleaseAll();
+                Check(sent.Count == 3 && sent[0].dwFlags == down[b], "missing press or retry");
+                for (int i = 0; i < sent.Count; i++)
+                    Check((i == 0 || sent[i].dwFlags == up[b]) && sent[i].mouseData == data[b] &&
+                          sent[i].dwExtraInfo == Native.MARK, "wrong mouse button or marker");
+
+                sent.Clear();
+                injector.SendButton(b, true);
+                KeyboardStub.Reject = 4;
+                injector.Button(b, false);
+                injector.ReleaseAll();
+                injector.ReleaseAll();
+                injector.ReleaseAll();
+                Check(sent.Count == 6 && sent[5].dwFlags == up[b] && sent[5].mouseData == data[b],
+                      "rejected mouse up lost or retried after success");
+
+                sent.Clear();
+                KeyboardStub.Reject = 1;
+                Check(!injector.SendButton(b, true), "rejected mouse down tracked");
+                injector.ReleaseAll();
+                KeyboardStub.Reject = 1;
+                injector.Button(b, false);
+                injector.ReleaseAll();
+                Check(sent.Count == 2, "retried a mouse button we did not press");
+            }
+            // The watchdog must report only the successful releases.
+            injector.SendButton(0, true);
+            injector.SendButton(4, true);
+            KeyboardStub.Reject = 2;
+            var first = injector.ReleaseButtons();
+            var second = injector.ReleaseButtons();
+            Check(first.Count == 1 && second.Count == 1 && first[0] != second[0] &&
+                  injector.ReleaseButtons().Count == 0, "wrong watchdog release report");
+            KeyboardStub.MouseSent = null;
+        }
+
         static void DeviceCommands()
         {
             // Validate the device pipe without executing any of its actions.
@@ -383,11 +524,14 @@ namespace MacShare
                 Ownership();
                 SyntheticCtrl();
                 Hotkey();
+                OverlappingHotkeys();
+                HotkeyClick();
                 RepeatedHandoffs();
                 ModifierCombinations();
                 SwitchWhileHeld();
                 RandomizedHandoffs();
                 FailedRelease();
+                FailedButtonRelease();
                 DeviceCommands();
                 EmergencyReturn();
                 Console.WriteLine("Windows keyboard tests passed.");

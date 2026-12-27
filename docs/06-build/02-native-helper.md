@@ -10,7 +10,7 @@
 > - `crates/desktop/assets/TwinDesk.icns`、`crates/desktop/assets/TwinDesk.ico`、`crates/desktop/build.rs` — macOS 应用图标、Windows 安装器与桌面可执行文件图标（浅色彩色版）
 >
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径、图标来源或标准流协议变化时更新本文档
-> **最后验证** — 2026-12-27（TD-195 在 macOS ARM64 运行松键测试并编译 ARM64、x64 助手，未做双机实测。Windows 验证见[迭代台账](../08-progress/04-iteration-ledger.md)）
+> **最后验证** — 2026-12-27（TD-201、TD-204 Windows 助手与模拟注入代码复核，实际结果见 Windows 构建。既往验证见[迭代台账](../08-progress/04-iteration-ledger.md)）
 
 TD-116　macOS 包将仓库浅色 ICNS 作为 `TwinDeskLight.icns` 写入 Resources，并以 `CFBundleIconFile` 指定。桌面启动后在 AppKit 主线程直接读取该资源，将图像设为非模板并设置运行中的 Dock 图标。未修改菜单栏模板图标、系统外观或用户的 Dock 偏好。
 
@@ -52,6 +52,10 @@ TD-195　在已有拖放补丁后应用[上游松键修复](https://github.com/I
 产物为 `target/helpers/macshare-helper`。Intel 架构可指定 `--arch x64`。每次只生成一个架构，两个架构共用同一路径。仅在临时源码副本中将 Touch ID 密钥目录改为 `TwinDesk-Rust/unlock`，与原版隔离。
 
 ### 2、Windows
+
+TD-201　[Windows 助手补丁](../../scripts/windows-keyboard.patch)同时修改普通捕获和登录节点捕获。更换基线时需一并核对 `Capture.cs` 和 `CaptureMulti.cs` 的开始、停止和松键处理。[模拟测试](../../scripts/WindowsKeyboardTests.cs)增加左右 Ctrl、Alt、Shift、Win 的两种松开顺序、重复按键、鼠标组合操作和双击返回。
+
+TD-204　模拟注入用例覆盖鼠标左、中、右键、两个侧键、拒绝按下、连续拒绝松开、成功后不重复释放，以及 Ctrl 配合双向滚轮。构建脚本在测试副本中用桩函数代替系统注入。
 
 TD-187　构建时在固定提交的临时副本应用 `windows-keyboard.patch`，覆盖普通助手、登录节点助手及服务的组合键清理。编译正式助手前，脚本在另一份临时副本替换钩子传递、输入注入调用和重复按键计时，用模拟事件分别运行普通及 `MULTI;FULLKVM` 测试。包括八个左右修饰键的组合枚举和固定种子的 100 万步随机交接。测试不安装钩子，不发送系统按键，不随程序分发。测试失败会停止构建。凭据提供程序按 UTF-8 编译，避免中文代码页错误解析源码中的省略号。
 

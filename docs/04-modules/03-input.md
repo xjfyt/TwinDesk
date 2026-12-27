@@ -3,7 +3,7 @@
 > **对应代码** — `crates/input/src/`、`crates/session/src/link/lane.rs`、`crates/session/src/link/lane/order.rs`、`crates/core/src/crossing.rs`、`crates/drag/src/`、`crates/runtime/src/active.rs`、`crates/runtime/src/active/ahead.rs`、`crates/desktop/src/view/control.rs`、`crates/desktop/src/view/companion.rs`、`crates/desktop/src/shortcuts.rs`、`crates/desktop/src/integration/windows.rs`、`scripts/windows-keyboard.patch`、`scripts/mac-keyboard.patch`
 >
 > **维护提示** — 输入接管、系统助手、拖动协议或平台差异变化时更新
-> **最后验证** — 2026-12-27（TD-195 在 macOS ARM64 验证松键归属，未做双机实测。Windows 模拟结果见[迭代台账](../08-progress/04-iteration-ledger.md)）
+> **最后验证** — 2026-12-27（TD-201、TD-204 Windows 键鼠补丁复核，模拟测试由 Windows 构建运行。既往验证见[迭代台账](../08-progress/04-iteration-ledger.md)）
 
 ## 一、输入归属
 
@@ -59,6 +59,10 @@ Windows 普通模式受 UIPI 限制，不能向管理员窗口可靠注入键鼠
 | 收回控制 | 被控时可用本机鼠标收回；控制对方时可左右摇动本机鼠标或触控板返回，Windows 另有三档力度。 |
 
 ### 2、键盘与快捷键（TD-007）
+
+**Windows 左右快捷键（TD-201）**　双击返回键设置为左右均可时，助手分别记住两侧的按键。按住左 Ctrl，再按下并松开右 Ctrl，此时按 C 仍应发送左 Ctrl+C。两侧都按住时按键或点击鼠标，助手会按原顺序转发按下事件。重叠按键和组合操作不计入双击，两次单独轻按可以左右交替。需[重新构建原生助手](../06-build/02-native-helper.md)。
+
+**Windows 鼠标松键与滚轮（TD-204）**　接收端仅记录 Windows 已接受的鼠标按下事件。若松开失败，会立即再试一次。仍未成功时保留记录，等待空闲检查或收回控制时再次释放。控制端使用双击返回键配合普通滚轮时，先发送按住的键，再发送横向或纵向滚动。触控板手势仍单独处理。
 
 **macOS 跨屏松键（TD-195）**　在 Mac 上按住键跨屏，如果重复按下事件已经发到对端，松开时也会通知对端。仅在本机按下的键仍在本机松开。等待系统会话处理的模拟按键沿用同一路径，避免松键早于按下到达。更新后需[重新构建原生助手](../06-build/02-native-helper.md)。
 

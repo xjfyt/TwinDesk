@@ -1,18 +1,62 @@
 diff --git a/windows-helper/src/Capture.cs b/windows-helper/src/Capture.cs
-index 36cba92..5e1b38c 100644
+index 36cba92..24fe861 100644
 --- a/windows-helper/src/Capture.cs
 +++ b/windows-helper/src/Capture.cs
-@@ -134,7 +134,8 @@ namespace MacShare
-         // Held back while capturing: a hotkey press is sent only when another
-         // key or a click follows (a shortcut); a plain tap never reaches the other computer.
-         uint hkPending; string hkPendingCode;
+@@ -129,12 +129,12 @@ namespace MacShare
+         DateTime lastCross = DateTime.MinValue, arrivalAt;
+         string arrivalSide; double arrivalInward;
+
+-        // hotkey double-tap
+-        bool hkDown; DateTime lastTapUp = DateTime.MinValue;
+-        // Held back while capturing: a hotkey press is sent only when another
+-        // key or a click follows (a shortcut); a plain tap never reaches the other computer.
+-        uint hkPending; string hkPendingCode;
 -        readonly HashSet<uint> hkLocal = new HashSet<uint>(), hkRemote = new HashSet<uint>(); // pressed at home / sent over
-+        readonly HashSet<uint> hkRemote = new HashSet<uint>();
++        uint tapKey; DateTime lastTapUp = DateTime.MinValue;
++        // Remember the original DOM code until release. Both sides can be
++        // held at once; only the pending subset still needs a down, in order.
++        readonly Dictionary<uint, string> hkHeld = new Dictionary<uint, string>(2);
++        readonly List<uint> hkPending = new List<uint>(2);
 +        bool swallowedAltGrCtrl;
 
          readonly Action<Dictionary<string, object>> emit;
          Native.HookProc mouseProc, keyProc; // kept in fields so the GC never collects them
-@@ -597,12 +598,30 @@ namespace MacShare
+@@ -265,7 +265,7 @@ namespace MacShare
+             capturing = true; capMouse = mouse; capKeys = keys;
+             CrossingReset();
+             heldVks.Clear(); heldButtons.Clear();
+-            hkPending = 0; hkRemote.Clear();
++            ResetHotkeys();
+             Touch();
+             if (mouse)
+             {
+@@ -308,7 +308,7 @@ namespace MacShare
+             foreach (uint vk in heldVks) { swallowVks.Add(vk); swallowSeen[vk] = stopAt; }
+             foreach (int b in heldButtons) swallowButtons.Add(b);
+             heldVks.Clear(); heldButtons.Clear();
+-            hkPending = 0; hkRemote.Clear(); // a sent hotkey's release is in swallowVks (heldVks) now
++            ResetHotkeys();
+             if (capMouse)
+             {
+                 parkPad.Uncover();
+@@ -519,6 +519,7 @@ namespace MacShare
+             bool down = msg == Native.WM_LBUTTONDOWN || msg == Native.WM_RBUTTONDOWN || msg == Native.WM_MBUTTONDOWN || msg == Native.WM_XBUTTONDOWN;
+             bool up = msg == Native.WM_LBUTTONUP || msg == Native.WM_RBUTTONUP || msg == Native.WM_MBUTTONUP || msg == Native.WM_XBUTTONUP;
+
++            if (down) CancelTap(); // a modifier-click is not a tap
+             if (up && button >= 0 && swallowButtons.Remove(button)) return (IntPtr)1;
+             if (down && !capturing && (m.flags & Native.LLMHF_INJECTED) == 0) NoteLocal(0, 0, true); // a click here while driven
+             if (ShelfWatch && !capturing) ShelfStep(msg, m); // File Shelf on: a shaken drag here (off: this one check)
+@@ -561,6 +562,8 @@ namespace MacShare
+             }
+             else if (msg == Native.WM_MOUSEWHEEL || msg == Native.WM_MOUSEHWHEEL)
+             {
++                CancelTap();
++                FlushHotkey(); // Ctrl-wheel zoom, after filtering touchpad gestures
+                 double notches = (short)((m.mouseData >> 16) & 0xFFFF) / 120.0;
+                 Dictionary<string, object> k = K("k.wh");
+                 k["dx"] = msg == Native.WM_MOUSEHWHEEL ? notches : 0.0;
+@@ -597,12 +600,29 @@ namespace MacShare
              // over: Right Alt does, and the other side's layout makes that AltGr (Option on a Mac); sent,
              // it was a Ctrl there too (Cmd on a Mac: AltGr+E was Cmd+Option+E, not €). With Right Alt as
              // the hotkey it doesn't break the double-tap, and it never counts for a Ctrl hotkey.
@@ -43,11 +87,10 @@ index 36cba92..5e1b38c 100644
              if (CheckEmergency(k.vkCode, code, down)) return (IntPtr)1;
              if (emergencyVks.Contains(k.vkCode)) { if (!down) emergencyVks.Remove(k.vkCode); return (IntPtr)1; } // the emergency key's repeats and release
 -            bool hotkey = !fakeCtrl && DetectHotkey(k.vkCode, down);
-+            bool hotkey = DetectHotkey(k.vkCode, down);
 
              // Still held from over there (#248): its auto-repeat presses stay here too, or Windows would
              // have the key down and never see it come up (its release is swallowed). A press after 1.5 s
-@@ -614,43 +633,39 @@ namespace MacShare
+@@ -614,72 +634,91 @@ namespace MacShare
                  swallowVks.Remove(k.vkCode); swallowSeen.Remove(k.vkCode);
              }
              if (!down && swallowVks.Remove(k.vkCode)) { swallowSeen.Remove(k.vkCode); return (IntPtr)1; }
@@ -57,6 +100,7 @@ index 36cba92..5e1b38c 100644
 -            if (ctrl && down && capturing && (k.flags & Native.LLKHF_INJECTED) != 0 && pad != null && pad.Pinching) { padCtrl.Add(k.vkCode); return (IntPtr)1; }
 
 -            bool isHk = HotkeyVks.Contains(k.vkCode);
++            bool hotkey = DetectHotkey(k.vkCode, down, repeat);
              if (capturing && capKeys)
              {
 -                if (fakeCtrl) return (IntPtr)1;
@@ -76,26 +120,35 @@ index 36cba92..5e1b38c 100644
 +                    if (hotkey) FireHotkey();
 +                    return Native.CallNextHookEx(keyHook, nCode, wParam, lParam);
 +                }
-+                // Both sides of a double-tap key can be down. Even an unsent
-+                // tap belongs to capture and must not leak an up on return.
-+                if (down) heldVks.Add(k.vkCode); else heldVks.Remove(k.vkCode);
-+                if (HotkeyVks.Contains(k.vkCode))
++                // Even unsent taps belong to capture: Stop must swallow their ups.
++                if (down)
 +                {
-+                    if (down)
++                    if (heldVks.Add(k.vkCode) && HotkeyVks.Contains(k.vkCode))
                      {
-                         if (!hkRemote.Contains(k.vkCode)) { hkPending = k.vkCode; hkPendingCode = code; } // wait: a shortcut sends it
+-                        if (!hkRemote.Contains(k.vkCode)) { hkPending = k.vkCode; hkPendingCode = code; } // wait: a shortcut sends it
++                        hkHeld.Add(k.vkCode, code);
++                        hkPending.Add(k.vkCode);
                      }
-                     else if (hkRemote.Remove(k.vkCode))
+-                    else if (hkRemote.Remove(k.vkCode))
++                    if (hkHeld.ContainsKey(k.vkCode)) return (IntPtr)1; // including repeats
++                    FlushHotkey();
++                }
++                else
++                {
++                    heldVks.Remove(k.vkCode);
++                    string original;
++                    if (hkHeld.TryGetValue(k.vkCode, out original))
                      {
 -                        heldVks.Remove(k.vkCode);
-                         if (code != null) { Dictionary<string, object> e = K("k.ku"); e["code"] = code; Forward(e); }
+-                        if (code != null) { Dictionary<string, object> e = K("k.ku"); e["code"] = code; Forward(e); }
++                        hkHeld.Remove(k.vkCode);
++                        code = hkPending.Remove(k.vkCode) ? null : original;
                      }
-                     else if (hkPending == k.vkCode) hkPending = 0; // a plain tap: never sent
-                     if (hotkey) FireHotkey();
+-                    else if (hkPending == k.vkCode) hkPending = 0; // a plain tap: never sent
+-                    if (hotkey) FireHotkey();
 -                    return r == IntPtr.Zero ? Native.CallNextHookEx(keyHook, nCode, wParam, lParam) : r;
-+                    return (IntPtr)1;
                  }
-                 if (down) FlushHotkey();
+-                if (down) FlushHotkey();
 -                if (down) heldVks.Add(k.vkCode); else heldVks.Remove(k.vkCode);
                  if (code != null) { Dictionary<string, object> e = K(down ? "k.kd" : "k.ku"); e["code"] = code; Forward(e); }
                  if (hotkey) FireHotkey();
@@ -105,16 +158,95 @@ index 36cba92..5e1b38c 100644
              if (hotkey) FireHotkey();
              return Native.CallNextHookEx(keyHook, nCode, wParam, lParam);
          }
-@@ -662,7 +677,6 @@ namespace MacShare
-             hkPending = 0;
-             if (vk == 0 || !capturing || !capKeys || hkPendingCode == null) return;
-             hkRemote.Add(vk);
+
+-        // The held hotkey turned out to be part of a shortcut: send its press now, before the key.
++        void ResetHotkeys()
++        {
++            hkHeld.Clear();
++            hkPending.Clear();
++            CancelTap();
++        }
++
++        // Emit each held side just once, before the other key or mouse button.
+         void FlushHotkey()
+         {
+-            uint vk = hkPending;
+-            hkPending = 0;
+-            if (vk == 0 || !capturing || !capKeys || hkPendingCode == null) return;
+-            hkRemote.Add(vk);
 -            heldVks.Add(vk);
-             Dictionary<string, object> e = K("k.kd");
-             e["code"] = hkPendingCode;
-             Forward(e);
+-            Dictionary<string, object> e = K("k.kd");
+-            e["code"] = hkPendingCode;
+-            Forward(e);
++            if (hkPending.Count == 0 || !capturing || !capKeys) return;
++            foreach (uint vk in hkPending)
++            {
++                string code = hkHeld[vk];
++                if (code == null) continue;
++                Dictionary<string, object> e = K("k.kd");
++                e["code"] = code;
++                Forward(e);
++            }
++            hkPending.Clear();
++        }
++
++        void CancelTap()
++        {
++            tapKey = 0;
++            lastTapUp = DateTime.MinValue;
+         }
+
+-        // Two clean taps (down+up, no other key between) within DoubleTapMs, in every mode.
+-        bool DetectHotkey(uint vk, bool down)
++        // Two clean taps can alternate sides, but overlapping presses or
++        // a shortcut cannot start or complete a double tap.
++        bool DetectHotkey(uint vk, bool down, bool repeat)
+         {
+-            DateTime now = DateTime.UtcNow;
+-            if (!HotkeyVks.Contains(vk))
++            if (down)
+             {
+-                if (down) lastTapUp = DateTime.MinValue;
++                if (!HotkeyVks.Contains(vk)) { CancelTap(); return false; }
++                if (repeat) return false;
++                foreach (uint other in modDown)
++                    if (other != vk && HotkeyVks.Contains(other)) { CancelTap(); return false; }
++                tapKey = vk;
+                 return false;
+             }
+-            if (down) { hkDown = true; return false; }
+-            if (!hkDown) return false;
+-            hkDown = false;
++            if (tapKey != vk || !HotkeyVks.Contains(vk)) return false;
++            tapKey = 0;
++            DateTime now = DateTime.UtcNow;
+             if (lastTapUp != DateTime.MinValue && (now - lastTapUp).TotalMilliseconds <= DoubleTapMs)
+             {
+                 lastTapUp = DateTime.MinValue;
+diff --git a/windows-helper/src/CaptureMulti.cs b/windows-helper/src/CaptureMulti.cs
+index ea88932..7edf3ac 100644
+--- a/windows-helper/src/CaptureMulti.cs
++++ b/windows-helper/src/CaptureMulti.cs
+@@ -54,7 +54,7 @@ namespace MacShare
+             capturing = true; capMouse = mouse; capKeys = keys;
+             CrossingReset();
+             heldVks.Clear(); heldButtons.Clear();
+-            hkPending = 0; hkRemote.Clear();
++            ResetHotkeys();
+             Touch();
+             if (mouse)
+             {
+@@ -99,7 +99,7 @@ namespace MacShare
+             foreach (uint vk in heldVks) { swallowVks.Add(vk); swallowSeen[vk] = stopAt; }
+             foreach (int b in heldButtons) swallowButtons.Add(b);
+             heldVks.Clear(); heldButtons.Clear();
+-            hkPending = 0; hkRemote.Clear(); // a sent hotkey's release is in swallowVks (heldVks) now
++            ResetHotkeys();
+             if (capMouse)
+             {
+                 parkPad.Uncover();
 diff --git a/windows-helper/src/Inject.cs b/windows-helper/src/Inject.cs
-index 142d04d..a88506e 100644
+index 142d04d..fa8006c 100644
 --- a/windows-helper/src/Inject.cs
 +++ b/windows-helper/src/Inject.cs
 @@ -49,12 +49,12 @@ namespace MacShare
@@ -132,7 +264,101 @@ index 142d04d..a88506e 100644
              }
          }
 
-@@ -382,8 +382,21 @@ namespace MacShare
+@@ -153,12 +153,18 @@ namespace MacShare
+         void WatchSilence()
+         {
+             int quiet = unchecked(Environment.TickCount - heard);
+-            if (quiet < SilentMs) return;
+-            List<int> down = new List<int>();
+-            foreach (int b in heldButtons) if (!(b == 0 && captionHeld)) down.Add(b); // a held-back caption click was never pressed
+-            if (down.Count == 0) return;
+-            foreach (int b in down) Button(b, false);
+-            if (LetGo != null) LetGo(down, quiet);
++            if (quiet < SilentMs || heldButtons.Count == 0) return;
++            List<int> released = ReleaseButtons();
++            if (released.Count != 0 && LetGo != null) LetGo(released, quiet);
++        }
++
++        // Snapshot before issuing ups. A rejected release stays held for the
++        // next watchdog tick or releaseAll and is not reported as delivered.
++        internal List<int> ReleaseButtons()
++        {
++            List<int> released = new List<int>(heldButtons);
++            released.RemoveAll(b => !SendButton(b, false));
++            return released;
+         }
+
+         [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+@@ -198,41 +204,51 @@ namespace MacShare
+
+         public void Button(int b, bool down)
+         {
+-            uint flags, data = 0;
+-            switch (b)
+-            {
+-                case 0: flags = down ? Native.MOUSEEVENTF_LEFTDOWN : Native.MOUSEEVENTF_LEFTUP; break;
+-                case 1: flags = down ? Native.MOUSEEVENTF_RIGHTDOWN : Native.MOUSEEVENTF_RIGHTUP; break;
+-                case 2: flags = down ? Native.MOUSEEVENTF_MIDDLEDOWN : Native.MOUSEEVENTF_MIDDLEUP; break;
+-                case 3: flags = down ? Native.MOUSEEVENTF_XDOWN : Native.MOUSEEVENTF_XUP; data = Native.XBUTTON1; break;
+-                case 4: flags = down ? Native.MOUSEEVENTF_XDOWN : Native.MOUSEEVENTF_XUP; data = Native.XBUTTON2; break;
+-                default: return;
+-            }
+-            if (b == 0 && down && OnOwnCaptionButton())
++            if (b == 0 && down && captionHeld) return;
++            if (b == 0 && down && !heldButtons.Contains(b) && OnOwnCaptionButton())
+             {
+                 // Held back until the release (#209): Windows' caption-button loop would stall our app's
+                 // main thread, which is the one that has to bring us that release.
+                 Native.GetCursorPos(out heldCaption);
+                 captionHeld = true;
+-                heldButtons.Add(b);
+                 return;
+             }
+             if (b == 0 && !down && captionHeld)
+             {
+                 captionHeld = false;
+-                heldButtons.Remove(b);
+                 Native.POINT now;
+                 Native.GetCursorPos(out now);
+                 bool moved = now.x != heldCaption.x || now.y != heldCaption.y;
+                 if (moved) MoveTo(heldCaption.x, heldCaption.y);
+-                Send(Mouse(0, 0, 0, Native.MOUSEEVENTF_LEFTDOWN));
++                bool pressed = SendButton(0, true);
+                 if (moved) MoveTo(now.x, now.y); // released off the button: Windows cancels it, as with a real mouse
+-                Send(Mouse(0, 0, 0, Native.MOUSEEVENTF_LEFTUP));
++                if (pressed) SendButton(0, false);
+                 return;
+             }
++            if (down && (b == 0 || b == 1)) WatchClick();
++            SendButton(b, down);
++        }
++
++        // Only accepted presses need cleanup. Preserve explicit ups across
++        // agent changes, but retry only when this injector owns the press.
++        internal bool SendButton(int b, bool down)
++        {
++            uint flags, data = 0;
++            switch (b)
++            {
++                case 0: flags = down ? Native.MOUSEEVENTF_LEFTDOWN : Native.MOUSEEVENTF_LEFTUP; break;
++                case 1: flags = down ? Native.MOUSEEVENTF_RIGHTDOWN : Native.MOUSEEVENTF_RIGHTUP; break;
++                case 2: flags = down ? Native.MOUSEEVENTF_MIDDLEDOWN : Native.MOUSEEVENTF_MIDDLEUP; break;
++                case 3: flags = down ? Native.MOUSEEVENTF_XDOWN : Native.MOUSEEVENTF_XUP; data = Native.XBUTTON1; break;
++                case 4: flags = down ? Native.MOUSEEVENTF_XDOWN : Native.MOUSEEVENTF_XUP; data = Native.XBUTTON2; break;
++                default: return false;
++            }
++            Native.INPUT input = Mouse(0, 0, data, flags);
++            bool accepted = Send(input);
++            if (!accepted && !down && heldButtons.Contains(b)) accepted = Send(input);
++            if (!accepted) return false;
+             if (down) heldButtons.Add(b); else heldButtons.Remove(b);
+-            if (down && b <= 1) WatchClick();
+-            Send(Mouse(0, 0, data, flags));
++            return true;
+         }
+
+         // A click over a window run as administrator goes nowhere, and nothing says so: the moves land
+@@ -382,8 +398,21 @@ namespace MacShare
              else if (down) modsOnly = false;
              int scan = Keys.Scan(code);
              if (scan < 0) return;
@@ -156,7 +382,7 @@ index 142d04d..a88506e 100644
          }
 
          // A modifier down here that isn't down where the keys are typed lost its key-up on the way: let go,
-@@ -406,17 +419,17 @@ namespace MacShare
+@@ -406,17 +435,17 @@ namespace MacShare
                  for (int j = 0; j < 2; j++)
                  {
                      int scan = Keys.Scan(ModCodes[k][j]);
@@ -177,7 +403,7 @@ index 142d04d..a88506e 100644
          {
              Native.INPUT i = new Native.INPUT();
              i.type = Native.INPUT_KEYBOARD;
-@@ -430,7 +443,7 @@ namespace MacShare
+@@ -430,7 +459,7 @@ namespace MacShare
                  i.u.ki.dwFlags = Native.KEYEVENTF_EXTENDEDKEY | (down ? 0 : Native.KEYEVENTF_KEYUP);
              }
              i.u.ki.dwExtraInfo = Native.MARK;
@@ -186,7 +412,7 @@ index 142d04d..a88506e 100644
          }
 
          static string Kind(string code)
-@@ -491,8 +504,7 @@ namespace MacShare
+@@ -491,13 +520,11 @@ namespace MacShare
          public void ReleaseAll()
          {
              CursorShow.Reset(); // the drive ended: the next one checks the pointer again
@@ -195,7 +421,14 @@ index 142d04d..a88506e 100644
 +            foreach (int s in new List<int>(heldScans)) ReleaseScan(s);
              tapDown.Clear();
              modsOnly = swallowSpace = false;
-             if (captionHeld) { captionHeld = false; heldButtons.Remove(0); } // never pressed here: nothing to release
+-            if (captionHeld) { captionHeld = false; heldButtons.Remove(0); } // never pressed here: nothing to release
+-            foreach (int b in new List<int>(heldButtons)) Button(b, false);
+-            heldButtons.Clear();
++            captionHeld = false; // a deferred caption press has not been sent
++            if (heldButtons.Count != 0) ReleaseButtons();
+             wheelRem = hwheelRem = 0;
+         }
+
 diff --git a/windows/fullkvm/service/Service.cs b/windows/fullkvm/service/Service.cs
 index 10fc33c..c800ad3 100644
 --- a/windows/fullkvm/service/Service.cs
