@@ -3,7 +3,7 @@
 > **对应代码** — `crates/desktop/`、`crates/runtime/`、`scripts/build-helper.*`、`scripts/package-windows.ps1`、`scripts/package-linux.sh`、`.github/workflows/mobile.yml`
 >
 > **维护提示** — 派生来源、默认共享行为、平台范围、构建入口或交付状态变化时更新本文
-> **最后验证** — 2026-12-20（0.1.3 正式版已公开，九份附件已核对 SHA-256，多机实测待完成）
+> **最后验证** — 2026-12-27（0.1.4 正式版已公开，九份附件已核对 SHA-256，多机实测待完成）
 
 本项目是开源项目 [TwinDesk](https://github.com/InukaAsith/TwinDesk.git) 的 Rust 重写与衍生版本：上游版本 3.3.5，固定提交 `3f1671592f6dd94fff7ad9b9904aca481a447766`，本项目与其派生的上游部分均按 GNU GPL v3 授权，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
@@ -101,7 +101,7 @@ Windows x64 与 ARM64 安装包均内置 Full KVM 组件：
 
 ## 四、下载与安装
 
-[0.1.3 正式版与移动端下载](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.3) · [首次连接](docs/02-getting-started/01-first-connection.md) · [平板协作与 USB](docs/04-modules/02-link.md)
+[0.1.4 正式版与移动端下载](https://github.com/xjfyt/TwinDesk/releases/tag/v0.1.4) · [首次连接](docs/02-getting-started/01-first-connection.md) · [平板协作与 USB](docs/04-modules/02-link.md)
 
 [![桌面构建](https://github.com/xjfyt/TwinDesk/actions/workflows/desktop.yml/badge.svg?branch=rust)](https://github.com/xjfyt/TwinDesk/actions/workflows/desktop.yml)
 
