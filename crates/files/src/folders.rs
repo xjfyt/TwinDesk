@@ -49,6 +49,9 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(90);
 const FULL_INTERVAL: Duration = Duration::from_secs(300);
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(90);
+const INDEX_RETRY: Duration = Duration::from_secs(5);
+const INDEX_BLOCKED: &str = "无法保存同步索引，已暂停双向同步，稍后自动重试";
+const INDEX_UNSAVED: &str = "上次同步索引未保存，请检查目录权限和可用空间";
 
 fn token() -> String {
     Uuid::new_v4().to_string()
@@ -162,6 +165,7 @@ pub struct View {
     pub reused_bytes: u64,
     pub watching: bool,
     pub scanning: bool,
+    pub index_blocked: bool,
     pub sync_entries: usize,
     pub sync_limit: usize,
     pub empty_dirs: bool,
@@ -279,6 +283,7 @@ struct Session {
     share: Listing,
     sync: Listing,
     index: Option<Index>,
+    index_retry: Option<Instant>,
     watch: Option<Watch>,
     next_scan: Option<Instant>,
     last_scan: Option<Instant>,
@@ -297,6 +302,13 @@ struct Session {
 }
 
 impl Session {
+    fn snapshot_view(&self) -> View {
+        View {
+            index_blocked: self.index_retry.is_some(),
+            ..self.view.clone()
+        }
+    }
+
     fn root(&self, sync: bool) -> Option<&Path> {
         (self.settings.peer == self.view.peer_id && !self.view.paused)
             .then(|| self.settings.directory(sync))
@@ -313,19 +325,10 @@ impl Session {
         self.dirty = true;
     }
 
-    fn reset(&mut self) {
-        self.read = None;
-        self.mount = None;
-        self.view.mounted = false;
-        self.view.reused_bytes = 0;
+    fn clear_sync_work(&mut self) {
         self.view.sync_entries = 0;
-        self.view.sync_limit = 0;
-        self.view.empty_dirs = false;
-        self.view.follow_dir_removals = false;
         self.full_only = false;
-        self.share = Listing::default();
         self.sync = Listing::default();
-        self.index = None;
         self.watch = None;
         self.view.watching = false;
         self.view.scanning = false;
@@ -337,13 +340,38 @@ impl Session {
         self.directories.clear();
         self.retire_dirs.clear();
         self.archive.clear();
+        self.skipped = 0;
+    }
+
+    fn reset(&mut self) {
+        self.read = None;
+        self.mount = None;
+        self.view.mounted = false;
+        self.view.reused_bytes = 0;
+        self.view.sync_limit = 0;
+        self.view.empty_dirs = false;
+        self.view.follow_dir_removals = false;
+        self.share = Listing::default();
+        self.clear_sync_work();
         self.up = None;
         self.down = None;
         self.view.entries = Arc::default();
         self.view.notice.clear();
         self.view.busy = false;
-        self.skipped = 0;
-        self.dirty = true;
+        self.status("");
+
+        // A pause may temporarily hide the peer's directory. Check the local
+        // grant before any write and keep the original deadline across Hellos.
+        let retry = self.index_retry.take();
+        if let Some(mut index) = self.index.take()
+            && self.settings.peer == self.view.peer_id
+            && index.belongs_to(&self.settings, self.remote_sync.as_deref())
+            && (retry.is_some() || index.flush().is_err())
+        {
+            self.status(INDEX_UNSAVED);
+            self.index = Some(index);
+            self.index_retry = Some(retry.unwrap_or_else(|| Instant::now() + INDEX_RETRY));
+        }
     }
 
     fn advertise(&mut self) {
@@ -377,7 +405,6 @@ impl Session {
             && self.remote_sync.is_some()
             && self.settings.follow_removals
             && self.remote_removals;
-        self.status("");
         if self.view.paused {
             self.notify("本次连接已暂停共享、下载和同步");
             return;
@@ -391,9 +418,13 @@ impl Session {
                 self.view.empty_dirs = self.caps.empty_dirs;
                 self.view.follow_dir_removals =
                     self.view.follow_removals && self.caps.empty_dirs && self.caps.dir_removals;
-                self.next_scan = Some(Instant::now());
-                self.status("正在比对两端文件…");
-            } else {
+                if self.index_retry.is_some() {
+                    self.status(INDEX_BLOCKED);
+                } else {
+                    self.next_scan = Some(Instant::now());
+                    self.status("正在比对两端文件…");
+                }
+            } else if self.index_retry.is_none() {
                 self.status("等待对方选择同步目录");
             }
         }
@@ -433,6 +464,12 @@ impl Session {
                 self.notify("已启动本机只读访问，正在请求系统打开共享目录");
             }
             Action::Pause(paused) => {
+                if self.view.paused
+                    && !paused
+                    && let Some(retry) = &mut self.index_retry
+                {
+                    *retry = Instant::now();
+                }
                 self.view.paused = paused;
                 self.advertise();
                 self.start();
@@ -447,7 +484,11 @@ impl Session {
                 }
                 if self.root(true).is_some() && self.remote_sync.is_some() {
                     self.last_full = None;
-                    self.next_scan = Some(Instant::now());
+                    if let Some(retry) = &mut self.index_retry {
+                        *retry = Instant::now();
+                    } else {
+                        self.next_scan = Some(Instant::now());
+                    }
                 }
             }
             Action::Download { path, directory } => {
@@ -566,6 +607,17 @@ impl Session {
                 {
                     return Ok(());
                 }
+                if sync && self.index_retry.is_some() {
+                    // Release the peer's outstanding request and pagination
+                    // cursor so it can answer our fresh inventory on recovery.
+                    if offset == 0 {
+                        self.wire.push_back(Message::Unavailable {
+                            epoch: self.epoch.clone(),
+                            sync: true,
+                        });
+                    }
+                    return Ok(());
+                }
                 let listing = if sync {
                     &mut self.sync
                 } else {
@@ -682,11 +734,13 @@ impl Session {
                 }
             }
             Message::Unavailable { epoch, sync } if epoch == self.remote => {
-                if sync {
+                if sync && self.index_retry.is_none() {
                     self.sync.requested = false;
+                    self.sync.next_page = None;
+                    self.sync.partial.clear();
                     self.snapshot = None;
-                    self.status("对方暂时无法读取同步目录");
-                } else {
+                    self.status("对方暂时无法提供同步清单");
+                } else if !sync {
                     self.share.requested = false;
                     self.view.entries = Arc::default();
                     self.notify("对方暂时无法读取共享目录，或目录超过限制");
@@ -874,6 +928,9 @@ impl Session {
     }
 
     fn compare(&mut self, remote: BTreeMap<String, Entry>) {
+        // Only a new inventory comparison starts a round. A refresh or an
+        // incoming page must not re-enable reuse for the current queue.
+        self.full_only = false;
         let index = self.index.as_mut().unwrap();
         let mut bytes = self
             .sync
@@ -1049,6 +1106,50 @@ impl Session {
         }
     }
 
+    // An unsaved baseline must not drive more changes. Discard the old
+    // comparison, but keep serving the independently granted read-only root.
+    fn save_index(&mut self, now: Instant) {
+        let Some(index) = &mut self.index else { return };
+        if let Some(at) = self.index_retry {
+            if self.view.paused || self.remote_sync.is_none() || now < at {
+                return;
+            }
+            if index.flush().is_err() {
+                self.index_retry = Some(now.max(Instant::now()) + INDEX_RETRY);
+                return;
+            }
+            self.index_retry = None;
+            self.next_scan = Some(now);
+            self.status("正在比对两端文件…");
+            return;
+        }
+
+        // A large directory batch updates only this local baseline. Coalesce
+        // its writes instead of rewriting the full index every 32 removals.
+        if !self.retire_dirs.is_empty() || index.flush_due().is_ok() {
+            return;
+        }
+        self.index_retry = Some(now.max(Instant::now()) + INDEX_RETRY);
+        if self.up.as_ref().is_some_and(|up| up.sync) {
+            self.stop_upload(StopOrigin::Local);
+        }
+        if self.down.as_ref().is_some_and(|down| down.sync) {
+            self.failed(StopOrigin::Local);
+        }
+        self.clear_sync_work();
+        self.wire.retain(|msg| {
+            !matches!(
+                msg,
+                Message::Page { sync: true, .. } | Message::Next { sync: true, .. }
+            )
+        });
+        self.wire.push_back(Message::Unavailable {
+            epoch: self.epoch.clone(),
+            sync: true,
+        });
+        self.status(INDEX_BLOCKED);
+    }
+
     // Receiving a command or dropping the sender wakes us immediately.
     // Poll only local work that has no command (a scanner, WebDAV request
     // or transfer timeout) at the original interactive cadence.
@@ -1069,12 +1170,15 @@ impl Session {
             || self.down.is_some()
             || self.share.scan.is_some()
             || self.sync.scan.is_some()
-            || self.index.as_ref().is_some_and(Index::pending)
+            || self.index_retry.is_none() && self.index.as_ref().is_some_and(Index::pending)
         {
             return Duration::from_millis(40);
         }
         let idle = Duration::from_secs(1);
-        self.scan_deadline().map_or(idle, |at| {
+        let retry = self
+            .index_retry
+            .filter(|_| !self.view.paused && self.remote_sync.is_some());
+        retry.or_else(|| self.scan_deadline()).map_or(idle, |at| {
             at.saturating_duration_since(Instant::now()).min(idle)
         })
     }
@@ -1246,13 +1350,7 @@ impl Session {
                 self.dirty = true;
             }
         }
-        // A large directory batch updates only this local baseline. Coalesce
-        // its writes instead of rewriting the full index every 32 removals.
-        if let Some(index) = &mut self.index
-            && self.retire_dirs.is_empty()
-        {
-            index.flush_due()?;
-        }
+        self.save_index(now);
         if let Some(up) = &mut self.up
             && up.writable()
         {
@@ -1286,7 +1384,7 @@ pub fn run(
     s.advertise();
     s.start();
     while !commands.is_disconnected() && !outgoing.is_disconnected() {
-        if s.dirty && events.try_send(s.view.clone()).is_ok() {
+        if s.dirty && events.try_send(s.snapshot_view()).is_ok() {
             s.dirty = false;
         }
         if s.wire.len() > 64 {
@@ -1329,7 +1427,10 @@ pub fn run(
             s.notify(error.to_string());
         }
     }
-    if let Some(mut index) = s.index {
+    if !s.view.paused
+        && s.remote_sync.is_some()
+        && let Some(mut index) = s.index
+    {
         index.flush()?;
     }
     Ok(())

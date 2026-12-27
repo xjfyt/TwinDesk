@@ -1085,6 +1085,12 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         }
         "正在比对两端文件…" => "Comparing files on both computers…",
         "等待对方选择同步目录" => "Waiting for the peer to select a sync folder",
+        "无法保存同步索引，已暂停双向同步，稍后自动重试" => {
+            "Couldn’t save the sync index. Two-way sync is paused and will retry automatically."
+        }
+        "上次同步索引未保存，请检查目录权限和可用空间" => {
+            "The last sync index wasn’t saved. Check folder permissions and free space."
+        }
         "正在读取对方的共享目录…" => "Reading the shared folder…",
         "文件接收已关闭" => "Receiving files is off",
         "请等待当前文件接收完成" => "Wait for the current download to finish.",
@@ -1110,7 +1116,9 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "无法保存文件传输断点，请检查配置目录空间" => {
             "Could not save transfer progress. Check available space."
         }
-        "对方暂时无法读取同步目录" => "The peer cannot read its sync folder.",
+        "对方暂时无法提供同步清单" => {
+            "The peer cannot provide its sync inventory right now."
+        }
         "对方暂时无法读取共享目录，或目录超过限制" => {
             "The shared folder is unreadable or exceeds the limits."
         }
@@ -2543,6 +2551,12 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
             "Watching for changes · Recheck every 90 seconds"
         }
         "定时检查 · 每 20 秒一次" => "Checking every 20 seconds",
+        "索引保存失败 · 每 5 秒重试" => {
+            "Couldn’t save the index · Retrying every 5 seconds"
+        }
+        "请检查同步目录权限和可用空间。" => {
+            "Check sync folder permissions and free space."
+        }
         "立即比对" => "Check now",
         "无法确定当前用户的分享目录或程序路径" => {
             "Could not locate your user data directory or the app."

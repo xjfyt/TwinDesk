@@ -956,6 +956,13 @@ impl Index {
         })
     }
 
+    pub fn belongs_to(&self, settings: &Settings, remote: Option<&str>) -> bool {
+        settings.directory(true).is_some_and(|root| {
+            self.path == root.join(format!(".twindesk-{}.json", settings.sync_id))
+                && remote.is_none_or(|id| id == self.remote)
+        })
+    }
+
     pub fn matches(&self, entry: &Entry) -> bool {
         self.hashes.get(&entry.path) == Some(&entry.hash)
     }

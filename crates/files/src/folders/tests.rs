@@ -501,6 +501,54 @@ fn incremental_sync_preserves_versions_and_falls_back_without_overwriting() {
     assert_eq!(fs::read(&rhs).unwrap(), data);
 }
 
+#[test]
+fn incremental_fallback_ends_at_the_next_comparison_on_the_same_connection() {
+    use super::transfer::REGION;
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (l, r) = (left.path(), right.path());
+    let (a, b) = (grant("right", l, true), grant("left", r, true));
+    let mut data = vec![0x41; REGION + 1];
+    let files = ["a.bin", "b.bin"];
+    for name in files {
+        fs::write(l.join(name), &data).unwrap();
+        fs::write(r.join(name), &data).unwrap();
+    }
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|x, y| x.sync_status.contains("完成") && y.sync_status.contains("完成"));
+
+    // Only the first file offers reuse. Its retry and the second file must
+    // both transfer in full, even though both have an unchanged first block.
+    pair.corrupt_ref = true;
+    data[REGION] += 1;
+    for name in files {
+        fs::write(l.join(name), &data).unwrap();
+    }
+    pair.a.send(Command::Act(Action::SyncNow)).unwrap();
+    pair.b.send(Command::Act(Action::SyncNow)).unwrap();
+    pair.until(|_, y| {
+        !y.busy
+            && y.sync_status.contains("完成")
+            && files
+                .iter()
+                .all(|name| fs::read(r.join(name)).is_ok_and(|bytes| bytes == data))
+    });
+    assert_eq!((pair.gets, pair.reused), (3, 1));
+
+    let chunks = pair.chunks;
+    data[REGION] += 1;
+    fs::write(l.join("a.bin"), &data).unwrap();
+    pair.a.send(Command::Act(Action::SyncNow)).unwrap();
+    pair.b.send(Command::Act(Action::SyncNow)).unwrap();
+    pair.until(|_, y| {
+        !y.busy
+            && y.sync_status.contains("完成")
+            && fs::read(r.join("a.bin")).is_ok_and(|bytes| bytes == data)
+    });
+    assert_eq!((pair.gets, pair.reused), (4, 2));
+    assert_eq!(pair.chunks - chunks, 1);
+    pair.stop();
+}
+
 fn grant(peer: &str, dir: &Path, sync: bool) -> Settings {
     let mut s = Settings::default();
     s.select(peer, sync, dir.to_owned()).unwrap();
@@ -986,16 +1034,8 @@ fn idle_folder_worker_respects_deadlines_and_pending_work() {
     assert_eq!(session.wait(), Duration::ZERO);
 }
 
-#[test]
-fn pagination_defers_a_due_scan_only_while_the_peer_advances() {
-    let now = Instant::now();
-    let mut session = Session {
-        epoch: token(),
-        remote: token(),
-        next_scan: Some(now),
-        ..Default::default()
-    };
-    for n in 0..(2 * PAGE + 1) {
+fn populate_removals(session: &mut Session, count: usize) {
+    for n in 0..count {
         let path = format!("item-{n}");
         session.sync.removed.insert(
             path.clone(),
@@ -1009,6 +1049,18 @@ fn pagination_defers_a_due_scan_only_while_the_peer_advances() {
             },
         );
     }
+}
+
+#[test]
+fn pagination_defers_a_due_scan_only_while_the_peer_advances() {
+    let now = Instant::now();
+    let mut session = Session {
+        epoch: token(),
+        remote: token(),
+        next_scan: Some(now),
+        ..Default::default()
+    };
+    populate_removals(&mut session, 2 * PAGE + 1);
     let epoch = session.epoch.clone();
     let next = |offset| Message::Next {
         epoch: epoch.clone(),
@@ -1041,6 +1093,198 @@ fn scheduled_checks_merge_events_without_losing_manual_refresh() {
     session.next_scan = Some(now);
     session.scan_soon(now + MIN_INTERVAL);
     assert_eq!(session.next_scan, Some(now));
+}
+
+#[test]
+fn immediate_pause_checkpoints_both_peers_before_a_one_sided_deletion() {
+    let (left, right) = (tempdir().unwrap(), tempdir().unwrap());
+    let (l, r) = (left.path(), right.path());
+    let (mut a, mut b) = (grant("right", l, true), grant("left", r, true));
+    a.follow_removals = true;
+    b.follow_removals = true;
+    for dir in [l, r] {
+        fs::write(dir.join("gone"), "original").unwrap();
+        fs::write(dir.join("edited"), "original").unwrap();
+    }
+    let mut pair = Pair::start(&a, &b);
+    pair.until(|x, y| {
+        [x, y]
+            .iter()
+            .all(|v| v.follow_removals && v.sync_status.contains("完成"))
+    });
+    // No delay for the normal one-second batch. The left side resets on
+    // Pause, the right side resets on the new Hello without a sync grant.
+    pair.a.send(Command::Act(Action::Pause(true))).unwrap();
+    pair.until(|x, y| x.paused && y.sync_status.contains("等待"));
+    for (dir, id) in [(l, &a.sync_id), (r, &b.sync_id)] {
+        assert!(dir.join(format!(".twindesk-{id}.json")).is_file());
+    }
+    fs::remove_file(l.join("gone")).unwrap();
+    fs::write(l.join("edited"), "updated").unwrap();
+    pair.a.send(Command::Act(Action::Pause(false))).unwrap();
+    pair.until(|_, _| !r.join("gone").exists() || l.join("gone").exists());
+    pair.stop();
+    assert_eq!(contents(l), ["updated"]);
+    assert_eq!(contents(r), ["updated"]);
+}
+
+// Occupy the index destination with a directory. This reliably fails the
+// atomic persist, including on privileged test runners and Windows.
+fn blocked_checkpoint(root: &Path) -> (Session, PathBuf) {
+    let settings = grant("right", root, true).effective(true, true);
+    let remote_sync = token();
+    let mut index = Index::open(root, &settings.sync_id, &remote_sync).unwrap();
+    let path = root.join(format!(".twindesk-{}.json", settings.sync_id));
+    fs::create_dir(&path).unwrap();
+    for n in 0..32 {
+        index.record(&Entry {
+            path: format!("note-{n}"),
+            dir: false,
+            size: 1,
+            hash: format!("{n:064x}"),
+            changed: false,
+            removed: false,
+        });
+    }
+    let session = Session {
+        view: View {
+            peer_id: "right".into(),
+            ..View::default()
+        },
+        settings,
+        epoch: token(),
+        remote: token(),
+        remote_sync: Some(remote_sync),
+        index: Some(index),
+        ..Default::default()
+    };
+    (session, path)
+}
+
+#[test]
+fn checkpoint_failure_does_not_block_pause_or_follow_a_new_grant() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (mut s, target) = blocked_checkpoint(&root);
+    s.action(Action::Pause(true)).unwrap();
+    assert!(s.view.paused && s.root(true).is_none());
+    assert_eq!(s.view.sync_status, INDEX_UNSAVED);
+    assert!(s.index.as_ref().is_some_and(Index::pending));
+    fs::remove_dir(&target).unwrap();
+    // A new Hello while paused must not retry a failed checkpoint.
+    s.start();
+    s.save_index(Instant::now() + TIMEOUT);
+    assert!(!target.exists());
+    s.action(Action::Pause(false)).unwrap();
+    s.save_index(Instant::now());
+    assert!(target.is_file() && s.index_retry.is_none());
+    assert!(s.next_scan.is_some());
+
+    let (mut s, target) = blocked_checkpoint(&root);
+    s.action(Action::Pause(true)).unwrap();
+    fs::remove_dir(&target).unwrap();
+    s.settings.revoke(true);
+    s.start();
+    assert!(s.index.is_none() && s.index_retry.is_none() && !target.exists());
+    s.settings.select("right", true, root.clone()).unwrap();
+    s.action(Action::Pause(false)).unwrap();
+    assert!(s.index.is_none() && !target.exists());
+    assert!(
+        !root
+            .join(format!(".twindesk-{}.json", s.settings.sync_id))
+            .exists()
+    );
+}
+
+#[test]
+fn blocked_sync_releases_the_peers_pending_inventory_before_recovery() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (mut s, target) = blocked_checkpoint(&root);
+    s.save_index(Instant::now());
+    let retry = s.index_retry.unwrap();
+    s.wire.clear();
+    fs::remove_dir(&target).unwrap();
+    s.start();
+    assert!(!target.exists() && s.index_retry == Some(retry));
+    let mut peer = Session {
+        remote: s.epoch.clone(),
+        epoch: s.remote.clone(),
+        settings: grant("left", &root, true).effective(true, true),
+        view: View {
+            peer_id: "left".into(),
+            ..Default::default()
+        },
+        remote_sync: Some(s.settings.sync_id.clone()),
+        remote_events: true,
+        ..Default::default()
+    };
+    peer.sync.requested = true;
+    populate_removals(&mut peer, PAGE + 1);
+    peer.send_page(true, 0);
+    assert!(peer.sync.next_page.is_some());
+    s.receive(peer.wire.pop_front().unwrap()).unwrap();
+    peer.receive(s.wire.pop_front().unwrap()).unwrap();
+    assert!(!peer.sync.requested && peer.sync.next_page.is_none());
+    assert!(s.snapshot.is_none() && s.next_scan.is_none());
+    s.action(Action::SyncNow).unwrap();
+    s.save_index(Instant::now());
+    assert!(target.is_file() && s.next_scan.is_some());
+    s.send_page(true, 0);
+    peer.receive(s.wire.pop_front().unwrap()).unwrap();
+    assert!(peer.snapshot.is_some() && peer.next_scan.is_some());
+}
+
+#[test]
+fn failed_index_write_backs_off_without_stalling_a_read_only_upload() {
+    let (sync, share) = (tempdir().unwrap(), tempdir().unwrap());
+    let root = share.path().canonicalize().unwrap();
+    let (mut s, target) = blocked_checkpoint(&sync.path().canonicalize().unwrap());
+    s.settings.select("right", false, root.clone()).unwrap();
+    fs::write(root.join("file"), vec![1; transfer::REGION]).unwrap();
+    let scan = Scan::start(root.clone(), None, None, false).unwrap();
+    let items = loop {
+        if let Some(result) = scan.poll() {
+            break result.unwrap().0;
+        }
+        thread::yield_now();
+    };
+    let id = token();
+    s.up = Some(Upload::new(id.clone(), &root, &items["file"], false).unwrap());
+    let now = Instant::now();
+    s.step(now).unwrap();
+    assert_eq!(s.view.sync_status, INDEX_BLOCKED);
+    assert!(s.snapshot_view().index_blocked);
+    assert!(matches!(
+        s.wire.pop_front(),
+        Some(Message::Unavailable { sync: true, .. })
+    ));
+    assert!(
+        matches!(s.wire.pop_front(), Some(Message::Chunk { id: sent, seq: 0, .. }) if sent == id)
+    );
+    let retry = s.index_retry.unwrap();
+    s.dirty = false;
+    s.step(retry).unwrap();
+    assert!(!s.dirty && s.index_retry.unwrap() > retry);
+    assert!(matches!(
+        s.wire.pop_front(),
+        Some(Message::Chunk { seq: 1, .. })
+    ));
+    fs::remove_dir(&target).unwrap();
+    s.step(retry + Duration::from_millis(1)).unwrap();
+    assert!(!target.exists());
+    assert!(matches!(
+        s.wire.pop_front(),
+        Some(Message::Chunk { seq: 2, .. })
+    ));
+    s.step(s.index_retry.unwrap()).unwrap();
+    assert!(target.is_file() && s.index_retry.is_none());
+    assert!(!s.snapshot_view().index_blocked);
+    assert!(s.next_scan.is_some() && s.last_full.is_none());
+    assert!(matches!(
+        s.wire.pop_front(),
+        Some(Message::Chunk { seq: 3, .. })
+    ));
 }
 
 #[test]

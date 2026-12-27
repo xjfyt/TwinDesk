@@ -619,7 +619,9 @@ impl Desktop {
                     (false, true) => "文件和空目录 · 空目录仅合并，不跟随删除",
                     (false, false) => "仅文件 · 对方暂不支持空目录同步",
                 };
-                let schedule = if v.scanning {
+                let schedule = if v.index_blocked {
+                    "索引保存失败 · 每 5 秒重试"
+                } else if v.scanning {
                     "正在扫描本机同步目录…"
                 } else if v.watching {
                     "监听文件变化 · 每 90 秒复查"
@@ -632,7 +634,11 @@ impl Desktop {
                             .child(literal_details(
                                 dark,
                                 tr(schedule),
-                                format!("{} / {} · {summary}", v.sync_entries, v.sync_limit),
+                                if v.index_blocked {
+                                    tr("请检查同步目录权限和可用空间。").to_owned()
+                                } else {
+                                    format!("{} / {} · {summary}", v.sync_entries, v.sync_limit)
+                                },
                             ))
                             .child(
                                 button("folder-check-sync", "立即比对")
