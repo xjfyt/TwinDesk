@@ -3,7 +3,7 @@
 > **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/inno/`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`.github/workflows/mobile-build.yml`、`mobile/verify.py`、`mobile/prepare_android.py`、`mobile/check_release.py`、`mobile/patches/`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-27（TD-197 在 macOS ARM64 核对 Android 源码归档并构建未签名完整版，未真机安装。既往验证见[迭代台账](../08-progress/04-iteration-ledger.md)）
+> **最后验证** — 2026-12-27（TD-202、TD-206 在 macOS ARM64 上验证 Android 完整版 54 项单元测试和 9 项发布检查。既往验证见[迭代台账](../08-progress/04-iteration-ledger.md)）
 
 ## 一、环境
 
@@ -114,6 +114,8 @@ sh scripts/package-linux.sh
 
 六个桌面目标与移动构建全部成功后，发布任务检查 EXE 文件头、ZIP 完整性、包内 Mach-O 和 ELF 架构及 Linux 可执行权限，生成 `SHA256SUMS.txt`。九份文件和校验清单全部上传草稿后，Beta 通道才公开一条 [TwinDesk Beta 预发布](https://github.com/xjfyt/TwinDesk/releases)，标签指向构建提交。根据发布说明中的完整构建链接识别 `github.run_id`：已发布则跳过，同一轮同一提交的草稿可重新上传。若只重跑失败任务而旧版本已被其他轮次使用，请检查草稿并重跑全部任务以重新分配版本。安装、启动和双机交互仍需单独验收。
 
+TD-206　桌面与移动端统一发布流程在上传后再次读取草稿。目标提交、正式或预发布标记必须与本次构建一致。包括校验清单在内的所有文件都需上传完成，名称、字节数和 GitHub 记录的 SHA-256 必须与本地产物一致。若出现遗漏、残留文件或摘要不符，流程会停止，保留草稿供排查。通过检查后，正式版仍须复核再公开。
+
 ## 七、维护命令
 
 文档核对、格式化、静态检查和测试分开记录。以下为命令参考，不代表已执行。
@@ -125,7 +127,7 @@ cargo clippy --locked --workspace -- -D warnings
 cargo test --locked --workspace
 ```
 
-## 八、移动端构建（TD-051、TD-123、TD-128、TD-155、TD-156、TD-163、TD-167、TD-197）
+## 八、移动端构建（TD-051、TD-123、TD-128、TD-155、TD-156、TD-163、TD-167、TD-197、TD-202）
 
 TD-197　[120 补丁](../../mobile/patches/120-tile-height.patch)引入[上游 Android 快捷方式布局修复](https://github.com/InukaAsith/TwinDesk/commit/b9ad9b63d21b6282d84ddb73c43707fbe5390edc)。每行至少留出图标、间距和两行文字的高度，随系统字体缩放。四列宽度和已保存的排列保持不变。
 
@@ -137,13 +139,17 @@ TD-197　[120 补丁](../../mobile/patches/120-tile-height.patch)引入[上游 A
 
 [准备脚本](../../mobile/prepare_android.py) 仅在固定版本的临时检出目录中调整 Gradle 发行配置，并按文件名顺序应用 [Android 补丁](../../mobile/patches/)。构建前按 Git 跟踪文件生成源码归档，逐个核对修改和新增的源码以及 Gradle 设置。归档保留原许可和上游基线记录。iOS 也从应用补丁后的目录读取共享网页资源。使用发布中的源码归档编译时无需重复打补丁。
 
-- Android 在 Ubuntu 24.04 使用 JDK 21、Android SDK 37 和上游 Gradle Wrapper。在源码的 `android/` 执行 `./gradlew --no-daemon assembleFullRelease`。依赖解析失败时切换到 Google 托管的 Maven Central 镜像重试一次。用 apksigner 和 aapt 检查签名、包名、版本、无障碍输入与通知服务、短信权限声明。
+- Android 在 Ubuntu 24.04 使用 JDK 21、Android SDK 37 和上游 Gradle Wrapper。在源码的 `android/` 执行 `./gradlew --no-daemon :app:testFullDebugUnitTest :app:assembleFullRelease`。固定版本仅提供完整版 Debug 的 JVM 单元测试，交付的 APK 仍取自 Release 变体。依赖解析失败时切换到 Google 托管的 Maven Central 镜像重试一次。用 apksigner 和 aapt 检查签名、包名、版本、无障碍输入与通知服务、短信权限声明。
 - Android 仅提供一个完整包 `com.twindesk.android`。Gradle 只生成未签名的 `app-full-release-unsigned.apk`。独立的签名任务生成 `Android-full.apk` 并核对证书、应用标识、版本号和源码。
 - iOS 在 macOS 26 使用 Xcode、XcodeGen。在上游根目录执行 `BUILD_NUMBER=1 bash ios/build.sh` 即可本地编译，CI 将构建号换成工作流运行序号。保留 Android 工程下的共享网页资源，不能只取 `ios/`。所得 `ios/dist/TwinDesk.ipa` 包含 Broadcast 与 Share 两项扩展，需自行签名后安装。
 
 两端均成功后，[校验脚本](../../mobile/verify.py)检查 ZIP 完整性、资源、应用与扩展版本、构建号、标识与可执行文件，核对源码许可与构建入口。合并发布的 `SHA256SUMS.txt` 列出九份文件。手动单独发布为 `mobile-v3.3.5-build.<运行序号>`，清单只包含 APK、未签名 IPA 和移动源码。
 
-### 2、Android 原地升级（TD-128）
+### 2、Android 原地升级（TD-128、TD-202）
+
+TD-202　[130 补丁](../../mobile/patches/130-install-consent.patch)在下载校验后、提交给系统安装器前分别复核自动安装开关、连接状态和候选 APK。电脑或手机已连接、正在连接或配对时，自动安装延后 10 分钟再检查。关闭开关或候选包变化会取消待重试任务。下载完成的当前版本仍可手动安装。提交前取消会放弃临时安装会话，系统已接收的请求无法保证撤回。
+
+在已应用补丁的 `android/` 下运行 `./gradlew :app:testFullDebugUnitTest --tests com.twindesk.android.UpdateInstallTest` 检查安装决策和清理行为。系统确认界面、下载期间切换开关和真实连接变化还需在设备上验证。
 
 Android 安装更新会[核对应用签名证书](https://developer.android.com/studio/publish/app-signing#considerations)。0.1.2 及以前的工作流随运行器生成临时调试签名，原私钥若未保留，就无法用新密钥覆盖旧安装。首次迁移前请备份需要保留的数据。证书不匹配时，需卸载旧版、安装固定签名版并重新配对和授权。以后使用同一签名和更高版本号在原安装上更新即可，个别系统可能仍要求确认敏感权限。
 

@@ -33,6 +33,7 @@ def apply_patches(src):
     kotlin = main / "java/com/twindesk/android"
     for path, marker in (
         (kotlin / "Updates.kt", 'REPO = "xjfyt/TwinDesk"'),
+        (kotlin / "Updates.kt", "withApproval(d, asked) { s.commit(back.intentSender) }"),
         (kotlin / "Input.kt", "tabletPolicy"),
         (kotlin / "Core.kt", "switchBusy()"),
         (kotlin / "Core.kt", "qr = nonce.isNotEmpty()"),

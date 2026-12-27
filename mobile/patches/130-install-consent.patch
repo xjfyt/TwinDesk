@@ -1,0 +1,446 @@
+diff --git a/android/app/src/main/java/com/twindesk/android/Updates.kt b/android/app/src/main/java/com/twindesk/android/Updates.kt
+index e8e9859f..e7ba0126 100644
+--- a/android/app/src/main/java/com/twindesk/android/Updates.kt
++++ b/android/app/src/main/java/com/twindesk/android/Updates.kt
+@@ -25,13 +25,14 @@ import okhttp3.OkHttpClient
+ import okhttp3.Request
+ import org.json.JSONObject
++import java.util.concurrent.Executor
+ import java.util.concurrent.ScheduledFuture
+ import java.util.concurrent.TimeUnit
+
+ class Updates(private val core: Core) {
+-    data class Apk(val name: String, val url: String, val size: Long = 0, val digest: String = "")
++    data class Apk(val name: String, val url: String, val size: Long, val digest: String, val versionCode: Int)
+
+     @Volatile var checking = false; private set
+     @Volatile var latest = ""; private set
+-    @Volatile var available = false; private set
++    val available: Boolean get() = download != null
+     @Volatile var download: Apk? = null; private set
+     @Volatile var releaseUrl = RELEASES; private set
+@@ -43,6 +44,25 @@ class Updates(private val core: Core) {
+     @Volatile var progress = 0f; private set
+     @Volatile var installError = ""; private set
+-    private var file: File? = null
+-    private var fileFor = ""
++    @Volatile private var file: File? = null
++    @Volatile private var fileFor: Apk? = null
++
++    // The updater uses a two-thread executor. Serialize downloads, but keep
++    // changes to consent and release selection independent of network/file IO.
++    private val policy = Any()
++    private var retry: ScheduledFuture<*>? = null
++    private val installs = InstallQueue(core.bg, ::installInPlace)
++
++    private fun cancelRetry() {
++        retry?.cancel(false)
++        retry = null
++    }
++
++    private fun select(next: Apk?) = synchronized(policy) {
++        if (download != next) {
++            cancelRetry()
++            download = next
++            if (stage == "ready") stage = ""
++        }
++    }
+
+     val current: String get() = BuildConfig.VERSION_NAME + " · " + BuildConfig.VERSION_CODE
+@@ -54,5 +74,12 @@ class Updates(private val core: Core) {
+     var install: Boolean
+         get() = core.store.flag("updates.install", false)
+-        set(on) { core.store.setFlag("updates.install", on); if (on && available) core.bg.execute { autoInstall() }; core.changed() }
++        set(on) {
++            synchronized(policy) {
++                core.store.setFlag("updates.install", on)
++                if (!on) cancelRetry()
++            }
++            if (on) enqueueInstall(asked = false)
++            core.changed()
++        }
+
+     private val http by lazy { OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build() }
+@@ -69,6 +96,8 @@ class Updates(private val core: Core) {
+
+     private fun check(manual: Boolean) {
+-        if (checking) return
+-        checking = true
++        synchronized(policy) {
++            if (checking) return
++            checking = true
++        }
+         error = ""
+         core.changed()
+@@ -80,5 +109,6 @@ class Updates(private val core: Core) {
+             http.newCall(req).execute().use { res ->
+                 if (res.code == 404) {
+-                    latest = ""; available = false; download = null; releaseUrl = RELEASES; noReleases = true
++                    select(null)
++                    latest = ""; releaseUrl = RELEASES; noReleases = true
+                     checkedAt = System.currentTimeMillis()
+                     return
+@@ -91,15 +121,13 @@ class Updates(private val core: Core) {
+                 val code = Regex("""(?m)^Android versionCode: ([1-9][0-9]{0,9})\s*$""")
+                     .find(r.optString("body"))?.groupValues?.get(1)?.toIntOrNull()
+-                val apk = pickApk(r.optJSONArray("assets"), BuildConfig.NOTIF_LISTENER)
++                val apk = pickApk(r.optJSONArray("assets"), BuildConfig.NOTIF_LISTENER, code ?: 0)
+                 val version = apk?.name?.removePrefix("TwinDesk-")?.removeSuffix("-Android-full.apk")
+                 latest = if (version != null && code != null) "$version · $code" else tag
+-                download = apk
+-                available = code != null && code > BuildConfig.VERSION_CODE && apk != null
++                select(apk?.takeIf { it.versionCode > BuildConfig.VERSION_CODE })
+                 releaseUrl = r.optString("html_url").ifEmpty { RELEASES }
+                 noReleases = false
+                 checkedAt = System.currentTimeMillis()
+             }
+-            if (stage == "ready" && download?.url != fileFor) { stage = ""; file = null } // a newer release than the download
+-            if (available && install) core.bg.execute { autoInstall() }
++            if (install) enqueueInstall(asked = false)
+             if (available && core.store.prefsString("updates.notified", "") != latest) {
+                 core.store.setPrefsString("updates.notified", latest)
+@@ -115,5 +143,5 @@ class Updates(private val core: Core) {
+
+     // The URL for Download: this build's APK, else the release page.
+-    val url: String get() = download?.takeIf { available }?.url ?: releaseUrl
++    val url: String get() = download?.url ?: releaseUrl
+
+     fun open() {
+@@ -124,17 +152,24 @@ class Updates(private val core: Core) {
+
+     // Update: downloaded (or the download reused) and installed over this TwinDesk.
+-    fun installNow() { if (BuildConfig.UPDATER) core.bg.execute { installInPlace(asked = true) } }
++    fun installNow() = enqueueInstall(asked = true)
++
++    private fun enqueueInstall(asked: Boolean, selected: Apk? = download) {
++        if (!BuildConfig.UPDATER || selected == null) return
++        synchronized(policy) {
++            if (selected == download && (asked || install)) installs.offer(selected, asked)
++        }
++    }
+
+     private fun allowed(): Boolean = core.ctx.packageManager.canRequestPackageInstalls()
+
+-    @Synchronized
+-    private fun installInPlace(asked: Boolean) {
+-        val d = download?.takeIf { available } ?: return
++    private fun installInPlace(d: Apk, asked: Boolean) {
++        if (d != download || (!asked && !install)) return
+         if (stage == "downloading" || stage == "installing") return
+         if (!allowed()) {
++            if (!asked) return
+             // Android's "Install unknown apps" for TwinDesk, once: then Update again.
+             installError = tr("Allow TwinDesk to install apps, then tap Install now again")
+             core.changed()
+-            if (asked) runCatching {
++            runCatching {
+                 core.ctx.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + core.ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+             }
+@@ -143,15 +178,54 @@ class Updates(private val core: Core) {
+         try {
+             val f = fetch(d)
+-            stage = "installing"; installError = ""; core.changed()
+-            commit(f)
++            val approved = withApproval(d, asked) { stage = "installing" }
++            if (approved) {
++                installError = ""
++                core.changed()
++                if (commit(f, d, asked)) return
++            }
+         } catch (e: Exception) {
+-            stage = if (file != null) "ready" else ""
+             installError = e.message ?: tr("The update didn’t install")
+-            core.changed()
+         }
++        restoreStage()
++    }
++
++    // Re-read the live policy after downloading AND just before handing the
++    // session to Android. Never hold the policy lock while copying the APK.
++    private fun withApproval(d: Apk, asked: Boolean, proceed: () -> Unit): Boolean {
++        if (!allowed()) return false
++        return synchronized(policy) {
++            val peer = core.peer
++            val busy = updateLinkBusy(core.link.state, core.link.pair?.phase) ||
++                updateLinkBusy(peer.link.state, peer.link.pair?.phase,
++                    peerConnected = peer.connected, peerPairing = peer.pairing != null,
++                    waitingForPeer = peer.waitingFor.isNotEmpty())
++            when (installDecision(d, download, asked, install, busy)) {
++                InstallDecision.CANCEL -> false
++                InstallDecision.DEFER -> {
++                    cancelRetry()
++                    retry = core.bg.schedule({ enqueueInstall(asked = false, selected = d) }, 10, TimeUnit.MINUTES)
++                    false
++                }
++                InstallDecision.PROCEED -> {
++                    cancelRetry()
++                    proceed()
++                    true
++                }
++            }
++        }
++    }
++
++    private fun restoreStage() {
++        val present = file?.isFile == true
++        synchronized(policy) {
++            stage = if (present && fileFor != null && fileFor == download) "ready" else ""
++        }
++        core.changed()
+     }
+
+     private fun fetch(d: Apk): File {
+-        file?.takeIf { stage == "ready" && fileFor == d.url && it.exists() }?.let { return it }
++        file?.takeIf { stage == "ready" && fileFor == d && it.isFile }?.let { return it }
++        file = null
++        fileFor = null
+         val dir = File(core.ctx.cacheDir, "updates").apply { mkdirs() }
+         dir.listFiles()?.forEach { it.delete() } // one update's file at a time
+@@ -183,11 +257,11 @@ class Updates(private val core: Core) {
+             throw Exception(tr("The download didn’t match the release’s file"))
+         }
+-        part.renameTo(out)
+-        file = out; fileFor = d.url; stage = "ready"; progress = 1f; core.changed()
++        if (!part.renameTo(out)) throw Exception(tr("The update didn’t install"))
++        file = out; fileFor = d; stage = "ready"; progress = 1f; core.changed()
+         return out
+     }
+
+     // The APK goes to Android's installer; its answer comes to UpdateReceiver.
+-    private fun commit(f: File) {
++    private fun commit(f: File, d: Apk, asked: Boolean): Boolean {
+         val pi = core.ctx.packageManager.packageInstaller
+         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+@@ -197,5 +271,5 @@ class Updates(private val core: Core) {
+         }
+         val id = pi.createSession(params)
+-        pi.openSession(id).use { s ->
++        return submitSession({ pi.openSession(id) }, { pi.abandonSession(id) }) { s ->
+             s.openWrite("base.apk", 0, f.length()).use { o ->
+                 f.inputStream().use { it.copyTo(o) }
+@@ -204,5 +278,5 @@ class Updates(private val core: Core) {
+             val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+             val back = PendingIntent.getBroadcast(core.ctx, 51, Intent(core.ctx, UpdateReceiver::class.java).setPackage(core.ctx.packageName), flags)
+-            s.commit(back.intentSender)
++            withApproval(d, asked) { s.commit(back.intentSender) }
+         }
+     }
+@@ -211,17 +285,6 @@ class Updates(private val core: Core) {
+     fun installAnswer(ok: Boolean, waiting: Boolean, message: String) {
+         if (waiting) return
+-        stage = if (file?.exists() == true) "ready" else ""
+         installError = if (ok) "" else message.ifEmpty { tr("The update didn’t install") }
+-        core.changed()
+-    }
+-
+-    // Install automatically: downloaded now, installed when no computer is connected (checked every
+-    // 10 minutes until then). Android may still ask to confirm; then a notification says so.
+-    private fun autoInstall() {
+-        if (!install || !available || stage.isNotEmpty() && stage != "ready") return
+-        if (!allowed()) return
+-        try { fetch(download ?: return) } catch (e: Exception) { stage = ""; installError = e.message ?: ""; core.changed(); return }
+-        if (core.host != null) { core.bg.schedule({ autoInstall() }, 10, TimeUnit.MINUTES); return }
+-        installInPlace(asked = false)
++        restoreStage()
+     }
+
+@@ -256,5 +319,5 @@ class Updates(private val core: Core) {
+
+         // Install only the full APK from this fork, with a GitHub SHA-256 digest.
+-        private fun pickApk(assets: org.json.JSONArray?, full: Boolean): Apk? {
++        private fun pickApk(assets: org.json.JSONArray?, full: Boolean, code: Int): Apk? {
+             if (assets == null) return null
+             for (i in 0 until assets.length()) {
+@@ -265,5 +328,5 @@ class Updates(private val core: Core) {
+                 if (!url.startsWith("$RELEASES/download/") || !url.endsWith("/$name")) continue
+                 val digest = a.optString("digest")
+-                if (Regex("sha256:[a-fA-F0-9]{64}").matches(digest)) return Apk(name, url, a.optLong("size"), digest)
++                if (Regex("sha256:[a-fA-F0-9]{64}").matches(digest)) return Apk(name, url, a.optLong("size"), digest, code)
+             }
+             return null
+@@ -272,4 +335,67 @@ class Updates(private val core: Core) {
+ }
+
++// At most one worker and one pending request. Never occupy another core.bg
++// thread waiting for a download. A manual tap is specific to its own APK.
++internal class InstallQueue(
++    private val executor: Executor,
++    private val install: (Updates.Apk, Boolean) -> Unit
++) : Runnable {
++    private data class Request(val apk: Updates.Apk, val asked: Boolean)
++    private var pending: Request? = null
++    private var scheduled = false
++
++    @Synchronized
++    fun offer(apk: Updates.Apk, asked: Boolean) {
++        if (pending?.apk != apk || asked) pending = Request(apk, asked)
++        if (!scheduled) {
++            scheduled = true
++            executor.execute(this)
++        }
++    }
++
++    override fun run() {
++        val request = synchronized(this) { checkNotNull(pending).also { pending = null } }
++        try {
++            install(request.apk, request.asked)
++        } finally {
++            synchronized(this) {
++                if (pending == null) scheduled = false else executor.execute(this)
++            }
++        }
++    }
++}
++
++internal fun updateLinkBusy(
++    state: String, pairPhase: String?, peerConnected: Boolean = false,
++    peerPairing: Boolean = false, waitingForPeer: Boolean = false
++): Boolean = state == "connecting" || state == "connected" ||
++    (pairPhase != null && pairPhase != "failed") || peerConnected || peerPairing || waitingForPeer
++
++internal enum class InstallDecision { CANCEL, DEFER, PROCEED }
++
++internal fun installDecision(
++    selected: Updates.Apk, current: Updates.Apk?, asked: Boolean, enabled: Boolean, busy: Boolean
++): InstallDecision = when {
++    selected != current -> InstallDecision.CANCEL
++    asked -> InstallDecision.PROCEED
++    !enabled -> InstallDecision.CANCEL
++    busy -> InstallDecision.DEFER
++    else -> InstallDecision.PROCEED
++}
++
++// Closing an uncommitted PackageInstaller.Session alone does not discard it.
++// Abandon by ID even when opening the new session itself failed.
++internal fun <S : AutoCloseable> submitSession(
++    open: () -> S, abandon: () -> Unit, submit: (S) -> Boolean
++): Boolean {
++    var committed = false
++    try {
++        open().use { committed = submit(it) }
++        return committed
++    } finally {
++        if (!committed) runCatching { abandon() }
++    }
++}
++
+ // Android's installer answers an update (Updates.commit): it needs the person's OK (shown now when
+ // TwinDesk is on screen, else as a notification), it failed, or it's done (this process is replaced).
+diff --git a/android/app/src/test/java/com/twindesk/android/UpdateInstallTest.kt b/android/app/src/test/java/com/twindesk/android/UpdateInstallTest.kt
+new file mode 100644
+index 00000000..81685d37
+--- /dev/null
++++ b/android/app/src/test/java/com/twindesk/android/UpdateInstallTest.kt
+@@ -0,0 +1,112 @@
++// TwinDesk — GPL-3.0, see LICENSE.
++package com.twindesk.android
++
++import java.util.concurrent.Executor
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertSame
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class UpdateInstallTest {
++    private val apk = Updates.Apk("full.apk", "https://example.invalid/full.apk", 100L, "sha256:a", 42)
++
++    @Test
++    fun computerAndPhoneLinksBlockOnlyDuringActiveWork() {
++        assertFalse(updateLinkBusy("idle", null))
++        assertFalse(updateLinkBusy("failed", "failed"))
++        assertTrue(updateLinkBusy("connecting", null))
++        assertTrue(updateLinkBusy("connected", null))
++        for (phase in listOf("connecting", "starting", "code", "waiting")) {
++            assertTrue(updateLinkBusy("idle", phase))
++        }
++        assertTrue(updateLinkBusy("idle", null, peerConnected = true))
++        assertTrue(updateLinkBusy("idle", null, peerPairing = true))
++        assertTrue(updateLinkBusy("idle", null, waitingForPeer = true))
++    }
++
++    @Test
++    fun duplicateRequestsUseOneWorkerAndPreserveAnExplicitTapOnlyForItsApk() {
++        val jobs = ArrayDeque<Runnable>()
++        val installed = mutableListOf<Pair<Int, Boolean>>()
++        val newer = apk.copy(versionCode = 43)
++        lateinit var queue: InstallQueue
++        queue = InstallQueue(Executor { jobs.addLast(it) }) { target, asked ->
++            installed.add(target.versionCode to asked)
++            if (installed.size == 1) {
++                queue.offer(apk, true)
++                repeat(100) { queue.offer(apk, false) }
++                assertTrue(jobs.isEmpty())
++            }
++        }
++        queue.offer(apk, false)
++        jobs.removeFirst().run()
++        assertEquals(1, jobs.size)
++        jobs.removeFirst().run()
++        queue.offer(apk, true)
++        queue.offer(newer, false)
++        assertEquals(1, jobs.size)
++        jobs.removeFirst().run()
++        assertEquals(listOf(42 to false, 42 to true, 43 to false), installed)
++        assertTrue(jobs.isEmpty())
++    }
++
++    @Test
++    fun automaticInstallRechecksConsentAndConnection() {
++        assertEquals(InstallDecision.PROCEED, installDecision(apk, apk, false, enabled = true, busy = false))
++        assertEquals(InstallDecision.DEFER, installDecision(apk, apk, false, enabled = true, busy = true))
++        for (busy in listOf(false, true)) {
++            assertEquals(InstallDecision.CANCEL, installDecision(apk, apk, false, enabled = false, busy = busy))
++            assertEquals(InstallDecision.PROCEED, installDecision(apk, apk, true, enabled = false, busy = busy))
++        }
++    }
++
++    @Test
++    fun neitherPathCanInstallAReplacedDownload() {
++        for (current in listOf(null, apk.copy(versionCode = 43), apk.copy(digest = "sha256:b"))) {
++            for (asked in listOf(false, true)) {
++                assertEquals(InstallDecision.CANCEL, installDecision(apk, current, asked, enabled = true, busy = false))
++            }
++        }
++    }
++
++    @Test
++    fun changingConsentDuringTheCopyDiscardsOnlyUncommittedSessions() {
++        for (enabledAtCommit in listOf(false, true)) {
++            val events = mutableListOf<String>()
++            val committed = submitSession({ AutoCloseable { events.add("close") } }, { events.add("abandon") }) {
++                events.add("copy")
++                if (installDecision(apk, apk, false, enabledAtCommit, false) != InstallDecision.PROCEED) {
++                    false
++                } else {
++                    events.add("commit")
++                    true
++                }
++            }
++            if (enabledAtCommit) {
++                assertTrue(committed)
++                assertEquals(listOf("copy", "commit", "close"), events)
++            } else {
++                assertFalse(committed)
++                assertEquals(listOf("copy", "close", "abandon"), events)
++            }
++        }
++    }
++
++    @Test
++    fun openAndWriteFailuresAbandonWithoutHidingTheCause() {
++        for (failOpen in listOf(true, false)) {
++            val failure = IllegalStateException()
++            var abandoned = 0
++            val result = runCatching {
++                submitSession(
++                    open = { if (failOpen) throw failure else AutoCloseable {} },
++                    abandon = { abandoned++; error("cleanup failed") },
++                    submit = { throw failure }
++                )
++            }
++            assertSame(failure, result.exceptionOrNull())
++            assertEquals(1, abandoned)
++        }
++    }
++}
