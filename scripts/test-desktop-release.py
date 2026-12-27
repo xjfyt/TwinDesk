@@ -37,7 +37,8 @@ class ReleaseTests(unittest.TestCase):
         self.cli = self.enterContext(patch.object(desktop.subprocess, "run"))
 
     @patch.object(desktop, "verify_packages", return_value=["example.exe"])
-    def test_default_beta_and_next_patch(self, verify):
+    @patch.object(desktop, "verify_upload")
+    def test_default_beta_and_next_patch(self, uploaded, verify):
         del os.environ["TWINDESK_CHANNEL"]
         desktop.main("version")
         self.assertIn("version=0.1.0-beta.8\n", Path("outputs").read_text())
@@ -45,21 +46,48 @@ class ReleaseTests(unittest.TestCase):
         os.environ["VERSION"] = "0.1.0-beta.8"
         desktop.main("publish")
         verify.assert_called_once_with("0.1.0-beta.8")
+        uploaded.assert_called_once_with("v0.1.0-beta.8", "a" * 40, ["example.exe"], False)
         self.assertIn("--prerelease", self.cli.call_args.args[0])
         self.assertIn("--draft=false", self.cli.call_args.args[0])
         self.assertIn("--latest=false", self.cli.call_args.args[0])
 
     @patch.object(desktop, "verify_packages", return_value=["example.exe"])
-    def test_stable_only_stages_a_draft(self, verify):
+    @patch.object(desktop, "verify_upload")
+    def test_stable_only_stages_a_draft(self, uploaded, verify):
         desktop.main("version")
         self.assertEqual(Path("outputs").read_text().splitlines(),
                          ["version=0.1.0", "published=false", "toolchain=1.100.1"])
         desktop.main("publish")
         verify.assert_called_once_with("0.1.0")
+        uploaded.assert_called_once_with("v0.1.0", "a" * 40, ["example.exe"], True)
         create, upload = [call.args[0] for call in self.cli.call_args_list]
         self.assertIn("--draft", create)
         self.assertNotIn("--prerelease", create)
         self.assertEqual(upload, ["gh", "release", "upload", "v0.1.0", "example.exe"])
+
+    @patch.object(desktop.time, "sleep")
+    def test_draft_must_match_every_uploaded_file_before_publication(self, sleep):
+        manifest = Path("SHA256SUMS.txt")
+        manifest.write_bytes(b"abc")
+        asset = {"name": manifest.name, "size": 3, "state": "uploaded",
+                 "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+        draft = {"tag_name": "v0.1.0", "target_commitish": "a" * 40, "draft": True,
+                 "prerelease": False, "assets": [asset]}
+        args = ("v0.1.0", "a" * 40, [manifest], True)
+        with patch.object(desktop, "list_items", side_effect=[[], [draft]]):
+            desktop.verify_upload(*args)
+        sleep.assert_called_once()
+        for changes in ({"target_commitish": "b" * 40}, {"prerelease": True}, {"draft": False},
+                        {"assets": []}, {"assets": [asset, dict(asset, name="leftover.apk")]},
+                        {"assets": [dict(asset, digest=None)]}, {"assets": [dict(asset, size=4)]},
+                        {"assets": [dict(asset, state="starter")]}):
+            self.items["releases"] = [dict(draft, **changes)]
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                desktop.verify_upload(*args)
+
+        with self.assertRaises(ValueError):
+            desktop.stage("v0.1.0-beta.1", "a" * 40, "notes", [manifest], None, False)
+        self.assertEqual([c.args[0][2] for c in self.cli.call_args_list], ["create", "upload"])
 
     def test_mobile_assets_and_desktop_share_a_single_flat_manifest(self):
         os.chdir("packages")

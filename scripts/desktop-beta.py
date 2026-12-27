@@ -1,5 +1,6 @@
 """Publish all-platform betas or stage a complete stable draft for manual review."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
 import tomllib
 import zipfile
 
@@ -90,6 +92,32 @@ def verify_packages(version):
     return [*packages, checksums(Path("."), packages)]
 
 
+def verify_upload(tag, sha, assets, stable):
+    # A retried upload replaces matching names but leaves any other files in
+    # the draft. Compare the entire remote set, including the manifest itself.
+    expected = {}
+    for path in assets:
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        expected[path.name] = (path.stat().st_size, f"sha256:{digest}")
+    for attempt in range(4):
+        if attempt:
+            time.sleep(2 ** attempt)
+        drafts = [r for r in list_items("releases") if r["tag_name"] == tag]
+        if not drafts:
+            continue
+        draft = drafts[0]
+        if (len(drafts) != 1 or not draft["draft"] or draft["target_commitish"] != sha
+                or draft["prerelease"] == stable):
+            raise ValueError(f"Unexpected release target or channel for {tag}")
+        remote = draft["assets"]
+        uploaded = {a["name"]: (a["size"], a.get("digest"))
+                    for a in remote if a["state"] == "uploaded"}
+        if len(remote) == len(expected) == len(assets) and uploaded == expected:
+            return
+    raise ValueError(f"Check the uploaded names, sizes and SHA-256 digests in the {tag} draft")
+
+
 def stage(tag, sha, notes, assets, previous, stable):
     if not previous:
         flags = [] if stable else ["--prerelease"]
@@ -98,6 +126,7 @@ def stage(tag, sha, notes, assets, previous, stable):
     # Only retries of this run can replace files in its own unpublished draft.
     flags = ["--clobber"] if previous else []
     subprocess.run(["gh", "release", "upload", tag, *assets, *flags], check=True)
+    verify_upload(tag, sha, assets, stable)
     if stable:
         print(f"{tag} staged for review at {sha}. Verify the checksums before publishing.")
         return
@@ -156,13 +185,13 @@ def main(command):
         raise ValueError(f"{tag} is already taken. Check for drafts and re-run all jobs.")
     os.chdir("packages")
     assets = verify_packages(version)
-    notes = f"""## 多设备协作
+    notes = f"""## 本版变化
 
-- 在「多设备」中拖动在线设备调整方位。可共用一条边，按上下或左右半区进入不同设备。启用触边、互切和快速穿屏后，松开按键，快速推过返回边的中间三分之一可直达另一台远端。慢推返回本机。
-- 剪贴板自动发送可选主设备、平板、两者或暂停。切换后请重新复制。跨系统复制文件需在两端启用「同步系统剪贴板中的文件」并核对方向，等接收完成后再粘贴。平板文件请用普通传输。
-- 文件可以拖到「共享方向」里的设备行，传输可按设备暂停、继续和取消。多台设备同时发来同名文件时，接收端会尝试另存为带编号的文件。
-- 平板使用键鼠位置时，额外电脑可保留独立文件连接。在「文件共享 → 传输」还可选中刚收到的文件，核对目标后手动转发。
-- 改进鼠标拖动和弱网下的传输调度，补充 macOS 权限检查、设备搜索及平板无障碍引导。实际延迟和跨平台兼容性仍需在你的设备上验证。
+- **跨屏键鼠**　修复 Windows 和 Mac 切屏后部分按键无法正常松开的问题。Windows 支持左右修饰键交错使用和 Ctrl 加滚轮缩放。鼠标松开失败时会重试，切回本机后可在「诊断」检查按键状态。
+- **共享文件夹**　同步完成后立即暂停也会保存比对结果。索引保存失败时，独立的只读共享仍可上传。增量传输出错后，下一轮比对可重新复用文件块。
+- **连接诊断**　在「多设备 → 共享方向」按设备查看心跳延迟、收发速度和文件权限。主连接诊断区分本机键鼠排队与心跳延迟，标出超过 5 秒未更新的读数。
+- **设置搜索**　输入 `#` 只查设置，输入 `/` 只查页面。两种前缀都能搭配关键词使用。
+- **Android**　快捷方式会随字体大小调整行高。自动安装更新会在下载后和提交前重新检查开关与版本，连接或配对期间延后安装。
 
 ## 下载和升级
 
@@ -171,7 +200,7 @@ def main(command):
 - **Windows**　选择 x64 或 ARM64 的 EXE。ARM64 需要 Windows 11 和 .NET Framework 4.8.1。安装包未做发行签名。同目录交互升级会暂时中断键鼠共享，保留授权和配对。
 - **macOS 13+**　Apple Silicon 选 arm64，Intel 选 x64。解压后将 TwinDesk.app 放入「应用程序」。使用临时签名，未公证。如果升级后无法穿屏，请在系统设置中复核「辅助功能」与「输入监控」，然后重启 TwinDesk。
 - **Linux**　Ubuntu 24.04 实验性支持。解压对应的 tar.gz，保留 helpers 目录，以普通用户运行 `./TwinDesk/TwinDesk`。建议使用 X11。
-- **Android 10+**　仅提供一个 Android-full.apk 完整包。本版开始使用固定发行证书。0.1.2 和更早版本使用临时证书，首次迁移可能需要备份后卸载旧版，这会清除本地数据，需要重新配对和授权。已安装同一固定证书测试版的设备请先尝试覆盖升级。
+- **Android 10+**　仅提供一个 Android-full.apk 完整包。自 0.1.3 起使用固定发行证书，已安装同一证书版本的设备可尝试覆盖升级。0.1.2 和更早版本使用临时证书，首次迁移可能需要备份后卸载旧版，这会清除本地数据，需要重新配对和授权。
 - **iPhone 和 iPad**　需要 iOS/iPadOS 16+。IPA 未签名，需要自行签名安装。请从本仓库的发布页获取更新，iOS 内置链接仍指向上游。
 
 ## 首次连接
