@@ -4,8 +4,12 @@ Control artwork, protocol definitions and portions of the sharing logic
 adapted from TwinDesk 3.3.5, Copyright (C) 2026 inukaasith, Erdoğan Yeşil
 and contributors, https://github.com/InukaAsith/TwinDesk
 revision 3f1671592f6dd94fff7ad9b9904aca481a447766.
-Separate mobile prereleases build the native Android and iOS clients
-from this same upstream revision. Each includes a source archive with
+Selected later changes from the same GPL-3.0-only project include
+macOS key release routing and tests by Rishabh Sharma (6d5505a1),
+desktop search filters adapted from shared/ui-search.js (673dcdc4),
+and Android shortcut tile sizing by berce (b9ad9b63).
+Mobile builds use the pinned 3.3.5 clients with local patches.
+Each includes a source archive with
 the upstream LICENSE, THIRD_PARTY_NOTICES and licenses directory.
 The upstream native input helpers include adaptations from Beamer,
 Copyright (C) Kalkman Code, GPL-3.0. See the helpers' source notices.

@@ -1,9 +1,9 @@
 # 键鼠与跨屏拖放
 
-> **对应代码** — `crates/input/src/`、`crates/session/src/link/lane.rs`、`crates/session/src/link/lane/order.rs`、`crates/core/src/crossing.rs`、`crates/drag/src/`、`crates/runtime/src/active.rs`、`crates/runtime/src/active/ahead.rs`、`crates/desktop/src/view/control.rs`、`crates/desktop/src/view/companion.rs`、`crates/desktop/src/shortcuts.rs`、`crates/desktop/src/integration/windows.rs`、`scripts/windows-keyboard.patch`
+> **对应代码** — `crates/input/src/`、`crates/session/src/link/lane.rs`、`crates/session/src/link/lane/order.rs`、`crates/core/src/crossing.rs`、`crates/drag/src/`、`crates/runtime/src/active.rs`、`crates/runtime/src/active/ahead.rs`、`crates/desktop/src/view/control.rs`、`crates/desktop/src/view/companion.rs`、`crates/desktop/src/shortcuts.rs`、`crates/desktop/src/integration/windows.rs`、`scripts/windows-keyboard.patch`、`scripts/mac-keyboard.patch`
 >
 > **维护提示** — 输入接管、系统助手、拖动协议或平台差异变化时更新
-> **最后验证** — 2026-12-26（Windows x64 模拟 TD-193 修饰键检查、TD-189 队列满载和超时期间撤权，以及 TD-187 普通助手与登录节点助手的修饰键交接。未做双机和安全桌面实测。既往记录见[迭代台账](../08-progress/04-iteration-ledger.md)）
+> **最后验证** — 2026-12-27（TD-195 在 macOS ARM64 验证松键归属，未做双机实测。Windows 模拟结果见[迭代台账](../08-progress/04-iteration-ledger.md)）
 
 ## 一、输入归属
 
@@ -59,6 +59,8 @@ Windows 普通模式受 UIPI 限制，不能向管理员窗口可靠注入键鼠
 | 收回控制 | 被控时可用本机鼠标收回；控制对方时可左右摇动本机鼠标或触控板返回，Windows 另有三档力度。 |
 
 ### 2、键盘与快捷键（TD-007）
+
+**macOS 跨屏松键（TD-195）**　在 Mac 上按住键跨屏，如果重复按下事件已经发到对端，松开时也会通知对端。仅在本机按下的键仍在本机松开。等待系统会话处理的模拟按键沿用同一路径，避免松键早于按下到达。更新后需[重新构建原生助手](../06-build/02-native-helper.md)。
 
 **Windows 修饰键自检（TD-193）**。切回本机后，如果按字母仍像在用快捷键，先松开所有键，再用鼠标点「诊断 → 修饰键 → 检查修饰键」。也可以从「键盘 → 前往诊断」进入。若仍有键显示按下，单独按下再松开提示的那一侧，然后重新检查。「恢复默认修饰键映射」只重置映射设置。
 

@@ -1,7 +1,7 @@
 # 迭代条目台账
 
 > **维护提示** — 立项、交付范围、验证证据和发布状态变化时同步
-> **最后验证** — 2026-12-26（TD-194 在 Windows x64 验证本地部分克隆取源，尚未发布）
+> **最后验证** — 2026-12-27（TD-195 至 TD-197 本地验证，尚未发布）
 
 ## 一、事项
 
@@ -203,8 +203,17 @@
 | TD-192 | 按设备诊断共享状态 | 从在线设备行查看独立的网络读数、文件方向和键鼠声明，复制前重新检查目标，未发布 | [按设备诊断共享状态](../11-hosts/01-desktop/01-overview.md) |
 | TD-193 | Windows 修饰键自检 | 诊断页按次检查左右 Ctrl、Shift、Alt、Win，支持从键盘设置进入，未发布 | [Windows 修饰键自检](../04-modules/03-input.md) |
 | TD-194 | Windows 助手离线取源 | 本地构建只从固定提交读取助手和许可，避免从部分克隆递归拉取，未发布 | [Windows 助手离线取源](../06-build/02-native-helper.md) |
+| TD-195 | macOS 跨屏松键 | 已转发按下事件的按键在对端松开，未发布 | [键鼠](../04-modules/03-input.md) · [原生助手](../06-build/02-native-helper.md) |
+| TD-196 | 桌面搜索分类 | 支持仅查设置或页面，未发布 | [桌面操作](../11-hosts/01-desktop/01-overview.md) · [上游搜索](https://github.com/InukaAsith/TwinDesk/commit/673dcdc4521233c9b7f8cc23cb6ffb25de7f288d) |
+| TD-197 | Android 快捷方式行高 | 根据字体缩放为两行名称留出空间，未发布 | [移动端构建](../06-build/01-local-build.md) |
 
 ## 二、当前证据与差距
+
+TD-197　在固定上游副本按顺序应用 12 个补丁，核对源码归档和 Gradle 设置。在 macOS ARM64 用 JDK 17、Android SDK 37.0 和 Build Tools 36.0.0 构建未签名完整版。未在手机上验证窄屏及大字体显示。
+
+TD-196　在 macOS ARM64 验证中英文查询、单独前缀、空白字符和平台可见性。未在 Windows 和 Linux 上运行窗口测试。
+
+TD-195　在 macOS ARM64 编译 ARM64、x64 两种助手，运行本机、对端及延迟按键归属测试和上游模拟修饰键测试。未在 Intel Mac 运行或在两台电脑之间实测。
 
 TD-194　Windows PowerShell 5.1、Git 2.53 和 SDK 10.0.26100.0 禁用 Git 网络协议后从本地部分克隆完成 x64 构建，普通助手和登录节点模拟键盘用例通过。空仓库取源按预期失败，原助手校验值不变。未验证 ARM64。
 

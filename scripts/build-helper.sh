@@ -92,6 +92,12 @@ cp "$helper"/*.swift "$work/swift/"
 # Keep the upstream checkout untouched. Synchronize local/remote button-up
 # with the file-promise session and hide its source panel before releasing.
 git -C "$work/swift" apply --no-index "$root/scripts/mac-drag.patch"
+# Backport InukaAsith/TwinDesk#574 (6d5505a1) without changing the helper ABI.
+git -C "$work/swift" apply --no-index "$root/scripts/mac-keyboard.patch"
+# Run on the build host even when the helper targets a different architecture.
+xcrun --sdk macosx swiftc -swift-version 5 "$work/swift/SyntheticMods.swift" \
+    "$root/scripts/MacKeyboardTests.swift" -o "$work/keyboard-tests"
+"$work/keyboard-tests"
 sed -i '' 's|"TwinDesk/unlock"|"TwinDesk-Rust/unlock"|' "$work/swift/Unlock.swift"
 grep -q '"TwinDesk-Rust/unlock"' "$work/swift/Unlock.swift"
 plutil -replace CFBundleIdentifier -string org.twindesk.rust.helper "$work/Info.plist"

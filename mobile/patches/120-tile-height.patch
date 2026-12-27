@@ -1,0 +1,37 @@
+diff --git a/android/app/src/main/java/com/twindesk/android/Tiles.kt b/android/app/src/main/java/com/twindesk/android/Tiles.kt
+index 04b1be32..f269f9da 100644
+--- a/android/app/src/main/java/com/twindesk/android/Tiles.kt
++++ b/android/app/src/main/java/com/twindesk/android/Tiles.kt
+@@ -54,2 +54,3 @@ import androidx.compose.ui.graphics.vector.ImageVector
+ import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.platform.LocalDensity
+ import androidx.compose.ui.text.font.FontWeight
+@@ -223,2 +224,5 @@ fun TilesCard(core: Core) {
+             val cell = ((maxWidth - gap * 3) / 4).coerceAtMost(120.dp) // four across on a phone
++            // On a phone a small tile's icon and two-line name need more height than a square cell has: 61 dp
++            // and 15 sp a line. Converted per line, as Android scales larger sp values less.
++            val rowHeight = maxOf(cell, 61.dp + with(LocalDensity.current) { 15.sp.toDp() } * 2)
+             val placed = Tiles.pack(shown, layout.rows)
+@@ -227,3 +231,3 @@ fun TilesCard(core: Core) {
+             else Box(Modifier.horizontalScroll(rememberScrollState())) {
+-                Box(Modifier.width(cell * cols + gap * (cols - 1)).height(cell * layout.rows + gap * (layout.rows - 1))) {
++                Box(Modifier.width(cell * cols + gap * (cols - 1)).height(rowHeight * layout.rows + gap * (layout.rows - 1))) {
+                     for (p in placed) {
+@@ -231,3 +235,3 @@ fun TilesCard(core: Core) {
+                         TileView(
+-                            d, p, cell, gap, editing = editing, selected = sel == d.id, missing = !d.has(),
++                            d, p, cell, rowHeight, gap, editing = editing, selected = sel == d.id, missing = !d.has(),
+                             onTap = { if (editing) sel = if (sel == d.id) null else d.id else d.run() },
+@@ -296,3 +300,3 @@ fun TilesCard(core: Core) {
+ @Composable
+-private fun TileView(d: Def, p: Tiles.Placed, cell: Dp, gap: Dp, editing: Boolean, selected: Boolean, missing: Boolean, onTap: () -> Unit, onRemove: () -> Unit) {
++private fun TileView(d: Def, p: Tiles.Placed, cell: Dp, rowHeight: Dp, gap: Dp, editing: Boolean, selected: Boolean, missing: Boolean, onTap: () -> Unit, onRemove: () -> Unit) {
+     val dark = pal.text.luminance() > 0.5f
+@@ -303,5 +307,5 @@ private fun TileView(d: Def, p: Tiles.Placed, cell: Dp, gap: Dp, editing: Boolea
+     val w = cell * p.w + gap * (p.w - 1)
+-    val h = cell * p.h + gap * (p.h - 1)
++    val h = rowHeight * p.h + gap * (p.h - 1)
+     val state = d.state()
+-    Box(Modifier.offset(x = (cell + gap) * p.col, y = (cell + gap) * p.row).size(w, h)) {
++    Box(Modifier.offset(x = (cell + gap) * p.col, y = (rowHeight + gap) * p.row).size(w, h)) {
+         Box(

@@ -1,0 +1,116 @@
+--- a/Capture.swift
++++ b/Capture.swift
+@@ -744,10 +744,11 @@ final class Capture {
+       }
+       if down {
+         hkPending = kc // wait: a shortcut sends it, a tap doesn't
+-      } else if localDown.remove(kc) != nil {
+-        return false // pressed at home: release at home
+       } else if remoteDown.remove(kc) != nil {
++        localDown.remove(kc) // press reached the other machine: its release follows (#574)
+         ev(["t": "k.ku", "code": code])
++      } else if localDown.remove(kc) != nil {
++        return false // pressed at home: release at home
+       } else if hkPending == kc {
+         hkPending = nil
+       }
+@@ -769,7 +770,11 @@ final class Capture {
+     let down = flags & m.device != 0
+     if capturing && capKeyboard {
+       if down { syntheticMods.relinquishModifier(vk: kc, remoteDown: &remoteDown) }
+-      if !down && localDown.remove(kc) != nil { return false } // pressed at home: release at home
++      if !down && keyReleaseRoute(keyVK: kc, localDown: localDown, remoteDown: remoteDown) == .local {
++        localDown.remove(kc)
++        return false // pressed at home only: release at home
++      }
++      localDown.remove(kc) // the press is (or was) the other machine's now (#574)
+       if down { remoteDown.insert(kc) } else { remoteDown.remove(kc) }
+       ev(["t": down ? "k.kd" : "k.ku", "code": code])
+       return true
+@@ -836,6 +841,7 @@ final class Capture {
+     guard let kc = hkPending, capturing && capKeyboard, let code = KeyCodes.code(kc) else { hkPending = nil; return }
+     hkPending = nil
+     remoteDown.insert(kc)
++    localDown.remove(kc)
+     ev(["t": "k.kd", "code": code])
+   }
+
+@@ -850,12 +856,13 @@ final class Capture {
+         sourcePid: pid, ownPid: ownPid, flags: e.flags.rawValue, keyVK: keyVK, keyDom: code,
+         isAutorepeat: repeatFlag, remoteDown: remoteDown, localDown: localDown) {
+         for action in planned {
+-          if action.down { remoteDown.insert(action.vk) }
++          if action.down { remoteDown.insert(action.vk); localDown.remove(action.vk) }
+           ev(["t": action.down ? "k.kd" : "k.ku", "code": action.domCode])
+         }
+         return true
+       }
+       remoteDown.insert(keyVK)
++      localDown.remove(keyVK) // pressed at home, autorepeat crossed over: release follows (#574)
+       ev(["t": "k.kd", "code": code])
+     } else {
+       if let planned = syntheticMods.planKeyUp(
+@@ -902,7 +909,21 @@ final class Capture {
+     }
+     if down && swallowUps.contains(kc) { return true } // suppress autorepeat until the release
+     if capturing && capKeyboard {
+-      if !down && localDown.remove(kc) != nil { return false }
++      if !down {
++        // A press that reached the other machine (or is deferred to the session tap) owns
++        // its release, even if the key was first pressed at home — else it sticks (#574).
++        switch keyReleaseRoute(keyVK: kc, localDown: localDown, remoteDown: remoteDown, deferredKeys: deferredKeys) {
++        case .deferred:
++          localDown.remove(kc)
++          e.setIntegerValueField(.eventSourceUserData, value: deferredMark)
++          return false
++        case .local:
++          localDown.remove(kc)
++          return false
++        case .remote, nil:
++          localDown.remove(kc)
++        }
++      }
+       let pid = Int32(e.getIntegerValueField(.eventSourceUnixProcessID))
+       let userData = e.getIntegerValueField(.eventSourceUserData)
+       if down,
+@@ -914,10 +935,6 @@ final class Capture {
+         deferredKeys.insert(kc)
+         return false
+       }
+-      if !down, deferredKeys.contains(kc) {
+-        e.setIntegerValueField(.eventSourceUserData, value: deferredMark)
+-        return false
+-      }
+       return forwardCapturedKey(e, keyVK: kc, down: down)
+     }
+     if !down && swallowUps.remove(kc) != nil { return true } // pressed on the other machine
+--- a/SyntheticMods.swift
++++ b/SyntheticMods.swift
+@@ -44,6 +44,27 @@ func shouldDeferSyntheticKeyDown(
+   return !SyntheticModsFlags.hasStandardModifier(flags)
+ }
+
++/// Where a key release belongs. A key can sit in both sets: pressed at home, then capture
++/// starts and its autorepeat goes to the other machine. That release must follow the press
++/// to the other machine, or the key stays down there (#574) — remote wins over local.
++enum KeyReleaseRoute {
++  case local    // pressed at home only: release at home
++  case deferred // press deferred to the session tap: the release follows it there
++  case remote   // press went to the other machine: forward the release
++}
++
++func keyReleaseRoute(
++  keyVK: UInt16,
++  localDown: Set<UInt16>,
++  remoteDown: Set<UInt16>,
++  deferredKeys: Set<UInt16> = []
++) -> KeyReleaseRoute? {
++  if deferredKeys.contains(keyVK) { return .deferred }
++  if remoteDown.contains(keyVK) { return .remote }
++  if localDown.contains(keyVK) { return .local }
++  return nil
++}
++
+ struct SyntheticMods {
+   private enum Kind: Int, CaseIterable {
+     case shift, control, alternate, command

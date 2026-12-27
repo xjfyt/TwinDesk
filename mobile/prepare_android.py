@@ -45,6 +45,7 @@ def apply_patches(src):
         (kotlin / "TabletChat.kt", "td.chat.hello"),
         (kotlin / "TabletChat.kt", "core.sync.tabletHost == route.id"),
         (kotlin / "TabletChat.kt", "td.chat.ack"),
+        (kotlin / "Tiles.kt", "rowHeight * layout.rows"),
         (kotlin / "Link.kt", 'tabletSession = m.optInt("tdTablet") == 1'),
         (kotlin / "MainActivity.kt", "TabletSetup(core, host, v)"),
         (kotlin / "Setup.kt", '"tabletInput" -> core.input.openSettings()'),

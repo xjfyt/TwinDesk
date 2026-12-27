@@ -3,7 +3,7 @@
 > **对应代码** — `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`scripts/package-windows.ps1`、`scripts/windows-tools.ps1`、`scripts/windows.iss`、`scripts/inno/`、`scripts/UpgradeServices.cs`、`scripts/package-macos.sh`、`scripts/package-linux.sh`、`scripts/desktop-beta.py`、`.github/workflows/desktop.yml`、`.github/workflows/mobile.yml`、`.github/workflows/mobile-build.yml`、`mobile/verify.py`、`mobile/prepare_android.py`、`mobile/check_release.py`、`mobile/patches/`、`crates/desktop/build.rs`、`crates/desktop/assets/`、`crates/desktop/src/taskbar.rs`
 >
 > **维护提示** — 依赖、Rust 版本、构建目录、图标资源或助手查找规则变化时更新
-> **最后验证** — 2026-12-19（TD-155、TD-156 在 macOS ARM64 核对 Android 源码归档并构建未签名完整版。TD-128 核对 Android 补丁、源码归档、模拟升级校验与工作流语法，未使用发行密钥，未真机安装。TD-123 合并构建脚本和模拟附件校验。TD-076、TD-080 文件模块新增直接依赖并核对锁文件。TD-054 核对 Inno Setup 6.3 至 6.7 四个版本的语言文件生成与编码，未运行安装包）
+> **最后验证** — 2026-12-27（TD-197 在 macOS ARM64 核对 Android 源码归档并构建未签名完整版，未真机安装。既往验证见[迭代台账](../08-progress/04-iteration-ledger.md)）
 
 ## 一、环境
 
@@ -125,7 +125,9 @@ cargo clippy --locked --workspace -- -D warnings
 cargo test --locked --workspace
 ```
 
-## 八、移动端构建（TD-051、TD-123、TD-128、TD-155、TD-156、TD-163、TD-167）
+## 八、移动端构建（TD-051、TD-123、TD-128、TD-155、TD-156、TD-163、TD-167、TD-197）
+
+TD-197　[120 补丁](../../mobile/patches/120-tile-height.patch)引入[上游 Android 快捷方式布局修复](https://github.com/InukaAsith/TwinDesk/commit/b9ad9b63d21b6282d84ddb73c43707fbe5390edc)。每行至少留出图标、间距和两行文字的高度，随系统字体缩放。四列宽度和已保存的排列保持不变。
 
 `mobile/prepare_android.py` 在固定上游检出中按文件名顺序应用补丁，并核对关键标记及归档字节。080 使仅含地址的二维码走双端确认流程，090 增加平板「媒体」页的本次授权和播放器控制。100 增加只读预览和系统录屏授权，110 增加独立平板随手发。所有补丁随同一份 Android 完整版和移动源码包交付。只编译 Kotlin 可运行 `./gradlew :app:compileFullReleaseKotlin`，验证未签名包使用 `./gradlew :app:assembleFullRelease`。以上命令在经准备脚本处理的临时检出的 `android/` 下执行。
 

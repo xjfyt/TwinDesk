@@ -3,13 +3,14 @@
 > **对应代码**
 > - `scripts/Media.cs`、`scripts/Media.swift` — Windows 和 macOS 普通桌面的独立影音助手，构建细节与权限见[影音共享](../04-modules/08-media.md)
 > - `scripts/build-helper.sh` — 编译 macOS 单设备 Swift 助手或 Linux 单设备 C 助手
+> - `scripts/mac-keyboard.patch`、`scripts/MacKeyboardTests.swift` — macOS 跨屏松键处理与回归测试
 > - `scripts/build-helper.ps1`、`scripts/windows-tools.ps1`、`scripts/Enrollment.cs` — Windows 工具链、单设备助手、登录服务、Agent 和凭据提供程序
 > - `scripts/windows-keyboard.patch`、`scripts/WindowsKeyboardTests.cs` — Windows 修饰键交接、注入释放和隔离测试
 > - `scripts/windows-device.patch`、`crates/runtime/src/device/native.rs` — Windows 设备助手的启动参数与命令范围
 > - `crates/desktop/assets/TwinDesk.icns`、`crates/desktop/assets/TwinDesk.ico`、`crates/desktop/build.rs` — macOS 应用图标、Windows 安装器与桌面可执行文件图标（浅色彩色版）
 >
 > **维护提示** — 上游提交、编译参数、SDK 要求、产物路径、图标来源或标准流协议变化时更新本文档
-> **最后验证** — 2026-12-26（TD-194 在 Windows x64 使用 Windows PowerShell 5.1 和 SDK 10.0.26100.0，禁止网络取源后从部分克隆重建两种助手。TD-187、TD-188 已验证模拟键盘交接和设备模式，未验证 ARM64）
+> **最后验证** — 2026-12-27（TD-195 在 macOS ARM64 运行松键测试并编译 ARM64、x64 助手，未做双机实测。Windows 验证见[迭代台账](../08-progress/04-iteration-ledger.md)）
 
 TD-116　macOS 包将仓库浅色 ICNS 作为 `TwinDeskLight.icns` 写入 Resources，并以 `CFBundleIconFile` 指定。桌面启动后在 AppKit 主线程直接读取该资源，将图像设为非模板并设置运行中的 Dock 图标。未修改菜单栏模板图标、系统外观或用户的 Dock 偏好。
 
@@ -33,6 +34,8 @@ TD-118　构建时仅在临时副本应用 `scripts/mac-drag.patch`，并在 Win
 仅需执行所在平台的命令。脚本按自身位置确定输出目录，重新构建会替换同名文件，`target/` 由 Git 忽略且会被 `cargo clean` 清除。
 
 ### 1、macOS
+
+TD-195　在已有拖放补丁后应用[上游松键修复](https://github.com/InukaAsith/TwinDesk/commit/6d5505a153680a1216ed07e48a108f3585e6cd62)。脚本在构建机上用临时副本的 `SyntheticMods.swift` 运行 [Swift 测试](../../scripts/MacKeyboardTests.swift)，覆盖本机、对端和延迟事件的松键顺序。测试不监听或注入系统按键。补丁或测试失败时停止构建。
 
 安装带有 `swiftc` 和 macOS SDK 的 Xcode 或 Command Line Tools。默认使用 `uname -m` 返回的架构，部署目标为 macOS 13.0。脚本在临时目录复制 `Info.plist`，修改为独立标识 `org.twindesk.rust.helper` 后嵌入助手。
 

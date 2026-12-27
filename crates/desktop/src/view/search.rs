@@ -132,7 +132,15 @@ impl Hit {
 }
 
 fn matches(query: &str) -> Vec<Hit> {
-    let query = query.trim().to_lowercase();
+    let query = query.trim();
+    // Empty input lists pages. A lone # or / browses just that category.
+    let include_pages = !query.starts_with('#');
+    let include_settings = !query.is_empty() && !query.starts_with('/');
+    let query = query
+        .strip_prefix(['#', '/'])
+        .unwrap_or(query)
+        .trim_start()
+        .to_lowercase();
     let mut hits = Vec::new();
     for (tab, (page, name, ..)) in TABS.into_iter().enumerate() {
         if !visible_page(page) {
@@ -165,12 +173,14 @@ fn matches(query: &str) -> Vec<Hit> {
                 ));
             }
         };
-        let aliases = SETTINGS
-            .iter()
-            .find(|s| s.0 == page && s.1 == name)
-            .map_or("", |s| s.3);
-        add(name, "", aliases);
-        if !query.is_empty() {
+        if include_pages {
+            let aliases = SETTINGS
+                .iter()
+                .find(|s| s.0 == page && s.1 == name)
+                .map_or("", |s| s.3);
+            add(name, "", aliases);
+        }
+        if include_settings {
             for &(_, label, section, terms) in
                 SETTINGS.iter().filter(|s| s.0 == page && s.1 != name)
             {
@@ -283,9 +293,9 @@ impl Desktop {
         } else {
             let previous = window.focused(cx);
             let label = if self.state.settings.language == 1 {
-                "Search settings and pages"
+                "Search   ·   # settings   / pages"
             } else {
-                "搜索设置和页面"
+                "搜索   ·   # 设置   / 页面"
             };
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -490,6 +500,32 @@ mod tests {
             cfg!(any(target_os = "macos", windows))
         );
         assert!(matches("no such setting 76543210").is_empty());
+    }
+
+    #[test]
+    fn prefixes_filter_pages_and_settings_before_matching() {
+        let pages = matches(" / ");
+        assert_eq!(pages.len(), matches("").len());
+        assert!(
+            pages
+                .iter()
+                .all(|h| visible_page(h.page()) && h.label == TABS[h.tab].1)
+        );
+        let settings = matches("#");
+        assert!(!settings.is_empty());
+        assert!(
+            settings
+                .iter()
+                .all(|h| visible_page(h.page()) && h.label != TABS[h.tab].1)
+        );
+
+        assert_eq!(matches("/clipboard").len(), 1);
+        assert_eq!(matches(" / 剪贴板 ")[0].label, "剪贴板");
+        assert_eq!(matches("#同步图片")[0].label, "同步图片");
+        assert_eq!(matches(" # DARK mode ")[0].section, "外观");
+        assert!(matches("/dark mode").is_empty());
+        assert_eq!(!matches("/UAC").is_empty(), cfg!(windows));
+        assert_eq!(!matches("#xinput").is_empty(), cfg!(windows));
     }
 
     #[test]
