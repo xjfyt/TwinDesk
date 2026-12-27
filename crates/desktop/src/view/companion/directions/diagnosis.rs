@@ -2,6 +2,7 @@
 //! health from the primary link, or a grant from a compatibility default.
 use super::*;
 use crate::delivery::PeerSlot;
+use crate::view::diagnostics::{can_copy, sample_hint, sample_summary};
 use twindesk_runtime::{ReportedInput as Input, transfer_size};
 use twindesk_session::link::Stats;
 
@@ -105,17 +106,6 @@ impl Report<'_> {
         self.stats.sampled_at.map(|at| at.elapsed().as_secs())
     }
 
-    fn network_hint(&self) -> Option<&'static str> {
-        // A busy event queue may skip samples. Never present a previous
-        // congestion reading as current, or infer that a link disconnected.
-        match (self.age()?, self.stats.pressure) {
-            (5.., _) => Some("网络采样暂未更新，显示的是上次读数。"),
-            (_, 1) => Some("这台设备的网络有波动，传输速度可能暂时下降。"),
-            (_, 2) => Some("这台设备的网络拥塞。可暂停大文件传输再观察。"),
-            _ => None,
-        }
-    }
-
     fn summary(&self) -> String {
         // No names, addresses, paths, worker strings, peer IDs or content.
         let s = self.stats;
@@ -140,16 +130,25 @@ impl Report<'_> {
             };
             text.push_str(&format!(" · tablet: {reason}"));
         }
-        if let Some(age) = self.age() {
-            let rtt = s.rtt_ms.map_or_else(|| "-".into(), |ms| ms.to_string());
-            text.push_str(&format!(
-                "\nSample age (s): {age} · RTT (ms): {rtt} · pressure: {} · tx/rx (B/s): {}/{}",
-                s.pressure, s.tx_bps, s.rx_bps
-            ));
-        } else {
-            text.push_str("\nNo network sample");
-        }
+        text.push_str(&sample_summary(s, self.input.is_some()));
         text
+    }
+
+    fn readings(&self) -> Option<String> {
+        let s = self.stats;
+        s.sampled_at?;
+        let jitter = s
+            .jitter_ms
+            .map_or_else(|| "—".into(), |ms| format!("{ms} ms"));
+        let mut line = format!("{} · {jitter}", tr("心跳抖动"));
+        if self.input.is_some() {
+            line.push_str(&format!(
+                "    {} · {}/64",
+                tr("本机键鼠队列峰值"),
+                s.input_peak
+            ));
+        }
+        Some(line)
     }
 
     fn panel(&self, dark: bool, copy: Button) -> Div {
@@ -191,7 +190,8 @@ impl Report<'_> {
                     ))
                     .child(copy),
             )
-            .when_some(self.network_hint(), |el, text| el.child(hint(dark, text)));
+            .when_some(self.readings(), |el, line| el.child(line))
+            .when_some(sample_hint(s), |el, text| el.child(hint(dark, text)));
         if let Some((local, remote)) = self.input {
             panel = panel.child(format!(
                 "{} · {}    {} · {}",
@@ -234,15 +234,6 @@ impl Report<'_> {
     }
 }
 
-fn local(v: &View) -> bool {
-    v.mode == Mode::Home
-        && !v.alternate_input
-        && !v.controls.direct.exclusive()
-        && !v.professional.busy
-        && v.code.is_none()
-        && v.presentation_until.is_none()
-}
-
 // Link updates normally redraw the age themselves. While the selected row
 // is visible, age the last sample even if no further events arrive.
 pub(super) fn refresh_age(window: &mut Window, cx: &mut Context<Desktop>) {
@@ -270,7 +261,7 @@ pub(super) fn refresh_age(window: &mut Window, cx: &mut Context<Desktop>) {
 }
 
 fn current(main: &View, to: &Recipient, slot: Option<PeerSlot<'_>>) -> Option<String> {
-    if !local(main) {
+    if !can_copy(main) {
         return None;
     }
     let role = match to {
@@ -284,7 +275,7 @@ fn current(main: &View, to: &Recipient, slot: Option<PeerSlot<'_>>) -> Option<St
             let (view, channel, revision) = slot?;
             if to.file_session(channel, revision) != Some(view.session)
                 || view.peer.is_none()
-                || !local(view)
+                || !can_copy(view)
                 || (view.tablet
                     && (matches!(to, Recipient::SecondaryPc(..))
                         || !main.tablet_connected
@@ -333,8 +324,8 @@ pub(super) fn inspector(
     let copy = button((id, 11usize), "复制诊断摘要")
         .disabled(
             cx.has_active_drag()
-                || !local(&app.state)
-                || matches!(role, Role::Extra(peer) if !local(peer)),
+                || !can_copy(&app.state)
+                || matches!(role, Role::Extra(peer) if !can_copy(peer)),
         )
         .on_click(cx.listener(move |app, _, window, cx| {
             if !window.is_window_active()
@@ -364,7 +355,8 @@ pub(super) fn inspector(
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, Device, Duration, Input, Instant, Mode, Recipient, Role, Stats, View, current, inspect,
+        Arc, Device, Duration, Input, Instant, Mode, Recipient, Role, Stats, View, current,
+        inspect, sample_hint,
     };
 
     fn connected(rtt: u64) -> View {
@@ -411,6 +403,7 @@ mod tests {
         assert_eq!(computer.files, [true, false]);
         let phone = inspect(&main, Role::Phone, false);
         assert!(phone.input.is_none());
+        assert!(phone.readings().is_none());
         assert!(phone.summary().contains("No network sample"));
         assert!(!phone.summary().contains("RTT"));
         main.phone.stats = Stats {
@@ -421,6 +414,8 @@ mod tests {
         let phone = inspect(&main, Role::Phone, false);
         assert!(phone.age().unwrap() >= 11);
         assert!(phone.summary().contains("RTT (ms): 83"));
+        assert!(!phone.summary().contains("queue"));
+        assert!(!phone.readings().unwrap().contains("/64"));
         for r in [
             inspect(&main, Role::Primary, false),
             inspect(&main, Role::Extra(&extra), true),
@@ -434,17 +429,23 @@ mod tests {
     fn old_or_missing_samples_do_not_claim_current_congestion() {
         let mut main = connected(5);
         main.stats.pressure = 2;
+        main.stats.input_peak = 32;
+        main.stats.jitter_ms = Some(7);
         let live = inspect(&main, Role::Primary, false);
-        assert!(live.network_hint().unwrap().contains("拥塞"));
+        let readings = live.readings().unwrap();
+        assert!(readings.contains("7 ms") && readings.contains("32/64"));
+        assert!(sample_hint(live.stats).unwrap().contains("本机键鼠队列"));
+        assert!(live.summary().contains("local queue peak: 32/64"));
+        main.stats.input_peak = 0;
+        assert_eq!(sample_hint(&main.stats), Some("传输仍在限速"));
+        main.stats.heartbeat_pressure = 2;
+        assert!(sample_hint(&main.stats).unwrap().contains("心跳"));
         main.stats.sampled_at = Some(Instant::now() - Duration::from_secs(9));
         let stale = inspect(&main, Role::Primary, false);
-        assert!(stale.network_hint().unwrap().contains("上次读数"));
+        assert!(sample_hint(stale.stats).unwrap().contains("上次读数"));
+        assert!(stale.summary().contains("(stale)"));
         main.stats.sampled_at = None;
-        assert!(
-            inspect(&main, Role::Primary, false)
-                .network_hint()
-                .is_none()
-        );
+        assert!(sample_hint(&main.stats).is_none());
     }
 
     #[test]

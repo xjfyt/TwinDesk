@@ -735,13 +735,22 @@ impl Desktop {
     ) -> Sections {
         let state = &self.state;
         let mut sections = Vec::new();
+        let tablet = extra.is_some_and(|v| v.tablet);
+        let show_controls =
+            state.port != 0 && (state.code.is_none() || state.phone.active || tablet);
+        if !show_controls && self.page != Page::Devices {
+            return sections;
+        }
+        // Share the same per-worker views across the matrix and cards in
+        // this frame. Click handlers still validate the live sessions.
+        let secondary = self.secondary_pc.as_ref().map(|r| r.snapshot());
         if self.page == Page::Devices
-            && let Some(matrix) = self.sharing_directions(dark, extra, window, cx)
+            && let Some(matrix) =
+                self.sharing_directions(dark, extra, secondary.as_ref(), window, cx)
         {
             sections.push(("共享方向", matrix));
         }
-        let tablet = extra.is_some_and(|v| v.tablet);
-        if state.port != 0 && (state.code.is_none() || state.phone.active || tablet) {
+        if show_controls {
             let busy = state.phone.active
                 || state.tablet_active
                 || extra.is_some()
@@ -763,7 +772,7 @@ impl Desktop {
             }
             if state.settings.multi_device || busy {
                 let mobile = if tablet {
-                    let panel = self.companion(dark, false, cx);
+                    let panel = self.companion(dark, false, extra, cx);
                     if state.tablet_connected || state.phone.active {
                         stack()
                             .child(panel)
@@ -782,10 +791,8 @@ impl Desktop {
                 if self.page == Page::Devices && (tablet || extra.is_none()) {
                     sections.push(("平板共享范围", self.tablet_sharing(dark, extra, cx)));
                 }
-                sections.push((
-                    "额外设备",
-                    self.companion(dark, tablet || self.secondary_pc.is_some(), cx),
-                ));
+                let (parked, pc) = companion::pc_slot(extra, secondary.as_ref());
+                sections.push(("额外设备", self.companion(dark, parked, pc, cx)));
             }
         }
         sections

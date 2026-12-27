@@ -48,6 +48,19 @@ fn extra_title(peer: &View) -> &'static str {
     }
 }
 
+// The tablet owns the input slot, even before pairing. Its presence alone
+// is enough to move the PC invitation to the file-only slot.
+pub(super) fn pc_slot<'a>(
+    extra: Option<&'a View>,
+    secondary: Option<&'a View>,
+) -> (bool, Option<&'a View>) {
+    if secondary.is_some() || extra.is_some_and(|peer| peer.tablet) {
+        (true, secondary)
+    } else {
+        (false, extra)
+    }
+}
+
 fn show_invite(peer: &View) -> bool {
     peer.tablet
         && !peer.tablet_usb
@@ -817,11 +830,17 @@ impl Desktop {
         body
     }
 
-    pub(super) fn companion(&self, dark: bool, secondary: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn companion(
+        &self,
+        dark: bool,
+        secondary: bool,
+        peer: Option<&View>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let disabled =
             self.state.mode != Mode::Home || self.state.port == 0 || self.state.professional.busy;
         let mut body = card(dark);
-        let Some(runtime) = self.extra_slot(secondary) else {
+        let Some((runtime, peer)) = self.extra_slot(secondary).zip(peer) else {
             body = body.child(
                 line()
                     .py(px(12.))
@@ -895,15 +914,14 @@ impl Desktop {
             }
             return body;
         };
-        let peer = runtime.snapshot();
         let epoch = peer.session;
         let title = if secondary {
             "额外电脑 · 仅发送文件"
         } else {
-            extra_title(&peer)
+            extra_title(peer)
         };
         let connected = peer.peer.is_some();
-        let slot = pc::Slot::new(self, secondary, runtime, &peer);
+        let slot = pc::Slot::new(self, secondary, runtime, peer);
         let key = |s: &'static str| (s, usize::from(secondary));
         body = body.child(
             line()
@@ -934,12 +952,12 @@ impl Desktop {
                     )
                 }),
         );
-        let awaiting_invite = show_invite(&peer);
+        let awaiting_invite = show_invite(peer);
         if !peer.tablet || peer.code.is_some() || connected || awaiting_invite {
             body = body.child(divider(dark));
         }
         let disabled = disabled || peer.port == 0;
-        if let Some((name, code)) = peer.code {
+        if let Some((name, code)) = peer.code.clone() {
             body = body.child(
                 line()
                     .child(div().flex_1().min_w_0().truncate().child(name))
@@ -1047,12 +1065,12 @@ impl Desktop {
             if !peer.tablet {
                 body = body
                     .child(divider(dark))
-                    .child(slot.role_row(self, &peer, dark, cx));
+                    .child(slot.role_row(self, peer, dark, cx));
             }
             if !secondary {
                 body = body
                     .child(divider(dark))
-                    .child(self.companion_controls(dark, &peer, cx));
+                    .child(self.companion_controls(dark, peer, cx));
             }
         } else if peer.tablet {
             if awaiting_invite {
@@ -1094,10 +1112,16 @@ impl Desktop {
                         },
                     )),
             );
-            if let Some(saved) = peer.paired {
+            if let Some(saved) = &peer.paired {
                 body = body.child(
                     line()
-                        .child(div().flex_1().min_w_0().truncate().child(saved.name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(saved.name.clone()),
+                        )
                         .when_some(saved.address, |el, addr| {
                             el.child(slot.on(
                                 button("peer-redial", "重新连接").disabled(disabled),
@@ -1116,7 +1140,7 @@ impl Desktop {
             }
         }
         if !peer.warning.is_empty() {
-            body = body.child(note(peer.warning, true).mb(px(10.)));
+            body = body.child(note(peer.warning.clone(), true).mb(px(10.)));
         }
         body
     }
@@ -1125,6 +1149,28 @@ impl Desktop {
 #[cfg(test)]
 mod layout_tests {
     use super::{Layout, Side, View, edge_blocker, opposite, switch_blocker, through_blocker};
+
+    #[test]
+    fn pc_card_uses_the_selected_slots_view_even_while_pairing() {
+        let pc = View {
+            session: 7,
+            ..Default::default()
+        };
+        let tablet = View {
+            session: 9,
+            tablet: true,
+            ..Default::default()
+        };
+        let select = |extra, secondary| {
+            let (parked, peer) = super::pc_slot(extra, secondary);
+            (parked, peer.map(|v| v.session))
+        };
+        assert_eq!(select(None, None), (false, None));
+        assert_eq!(select(Some(&pc), None), (false, Some(7)));
+        assert_eq!(select(Some(&tablet), None), (true, None));
+        assert_eq!(select(Some(&tablet), Some(&pc)), (true, Some(7)));
+        assert_eq!(select(None, Some(&pc)), (true, Some(7)));
+    }
 
     #[test]
     fn remembered_tablet_edge_requires_both_current_pair_generations() {

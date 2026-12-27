@@ -536,12 +536,20 @@ impl Desktop {
         let state = &self.state;
         let p = &state.settings;
         let has_focus = focus.is_focused(window) && window.last_input_was_keyboard();
+        let limited =
+            state.peer.is_some() && state.stats.pressure >= 2 && diagnostics::fresh(&state.stats);
+        if state.peer.is_some()
+            && (state.stats.pressure != 0
+                || matches!(self.page, Page::Overview | Page::Diagnostics))
+        {
+            diagnostics::refresh_on_expiry(&state.stats, window, cx);
+        }
         let status = if state.code.is_some() {
             "请核对配对码"
         } else if state.presentation_until.is_some() {
             "演示勿扰"
-        } else if state.peer.is_some() && state.stats.pressure >= 2 {
-            "已连接 · 网络拥塞"
+        } else if limited {
+            "已连接 · 传输限速"
         } else if state.peer.is_some() {
             "已连接"
         } else if !state.connection.is_empty() && state.connection != "等待连接" {
@@ -549,7 +557,7 @@ impl Desktop {
         } else {
             "未连接"
         };
-        let color = if state.code.is_some() || state.port == 0 || state.stats.pressure >= 2 {
+        let color = if state.code.is_some() || state.port == 0 || limited {
             rgb(0xffb340)
         } else if state.peer.is_some() {
             good(dark)

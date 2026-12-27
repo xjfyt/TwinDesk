@@ -520,21 +520,21 @@ impl Desktop {
         {
             let help = if level == 2 {
                 lang.text(
-                    "连接拥塞，发送画面暂限 360p · 3 fps，优先处理键鼠和剪贴板。",
-                    "Congested link. Video is capped at 360p at 3 fps to prioritize input and clipboard.",
+                    "发送画面暂限 360p · 3 fps，优先处理键鼠和剪贴板。",
+                    "Video is capped at 360p at 3 fps to prioritize input and clipboard.",
                 )
             } else {
                 lang.text(
-                    "连接波动，发送画面暂限 540p · 6 fps。稳定后逐档恢复。",
-                    "Unstable link. Video is capped at 540p at 6 fps and will recover in stages.",
+                    "发送画面暂限 540p · 6 fps。负载缓解后逐档恢复。",
+                    "Video is capped at 540p at 6 fps and will recover in stages as load eases.",
                 )
             };
             body = body.child(note(help, true));
         } else if media.streams.iter().any(|s| s.live && s.pressure != 0) {
             body = body.child(note(
                 lang.text(
-                    "连接不稳。若共享不流畅，可在发送端切到省流档。",
-                    "Unstable link. If playback stutters, select Saver on the sender.",
+                    "传输暂时限速。若共享不流畅，可在发送端切到省流档。",
+                    "Transfers are temporarily limited. If playback stutters, select Saver on the sender.",
                 ),
                 true,
             ));

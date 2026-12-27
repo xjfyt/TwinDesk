@@ -1716,12 +1716,7 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "网络采样暂未更新，显示的是上次读数。" => {
             "No recent network sample. Showing the last reading."
         }
-        "这台设备的网络有波动，传输速度可能暂时下降。" => {
-            "This device’s network is fluctuating. Transfers may slow down."
-        }
-        "这台设备的网络拥塞。可暂停大文件传输再观察。" => {
-            "This device’s network is congested. Try pausing large transfers."
-        }
+        "等待新采样" => "Waiting for a fresh sample",
         "本机控制设置" => "Local controls",
         "对方接收能力" => "Peer accepts",
         "本机文件权限" => "Local file permissions",
@@ -2312,7 +2307,7 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         }
         "键鼠 UDP 往返 P50 / P95" => "Input UDP RTT P50 / P95",
         "本机累计合并的鼠标移动" => "Mouse moves merged locally",
-        "键鼠队列峰值 · 当前 / 近 60 秒" => "Input queue peak · latest / 60 s",
+        "键鼠队列峰值 · 采样时 / 近 60 秒" => "Input queue peak · sample / 60 s",
         "本机监听尚未就绪" => "Local listener not ready",
         "若持续未就绪，请检查是否已有 TwinDesk 正在运行。" => {
             "If this continues, check whether another copy of TwinDesk is running."
@@ -2742,16 +2737,31 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "剪贴板发送超时" => "Clipboard transfer timed out.",
         "剪贴板图片分片无效或已过期" => "Invalid or expired clipboard image chunk.",
         "本机剪贴板已更新，已跳过旧内容" => "A newer local copy replaced this one.",
-        "网络波动 · 优先保障键鼠" => "Unstable network · Input prioritized",
-        "网络拥塞 · 优先保障键鼠" => "Congestion · Input prioritized",
+        "心跳响应波动 · 优先保障键鼠" => "Heartbeat delays · Input prioritized",
+        "心跳响应较慢 · 优先保障键鼠" => "Slow heartbeat replies · Input prioritized",
+        "本机键鼠队列积压 · 传输降速" => "Local input backlog · Transfers slowed",
+        "心跳延迟且本机键鼠排队 · 传输降速" => {
+            "Heartbeat delays and local input backlog · Transfers slowed"
+        }
+        "传输仍在限速" => "Transfers still limited",
+        "请观察键鼠队列峰值。队列积压时会优先处理键鼠输入。" => {
+            "Check the input queue peak. Keyboard and mouse events take priority while queued."
+        }
+        "可暂停大文件发送，对比心跳延迟和键鼠队列峰值。" => {
+            "Try pausing large uploads and compare heartbeat delays and input queue peaks."
+        }
+        "等待更多心跳回复，确认负载缓解后逐步提速。" => {
+            "Speed will recover gradually once more heartbeat replies confirm that load has eased."
+        }
         "文件和文件夹传输会适当降速，连接稳定后自动逐步提速。" => {
             "File and folder transfers slow down and gradually speed up again when the connection stabilizes."
         }
-        "文件和文件夹传输会进一步降速，网络恢复后自动提速。若拥塞持续，可暂停大文件发送。" => {
-            "File and folder transfers slow down further and speed up automatically as the network recovers. If congestion persists, try pausing large uploads."
+        "文件和文件夹传输已降速。若心跳持续延迟，可暂停大文件发送再观察。" => {
+            "File and folder transfers have slowed. If heartbeat delays persist, try pausing large uploads."
         }
         "当前未限速" => "No active speed limit",
         "心跳抖动" => "RTT jitter",
+        "本机键鼠队列峰值" => "Local input queue peak",
         "未回心跳等待" => "Oldest pending",
         "累计受限时间" => "Time limited",
         "演示勿扰" => "Presentation mode",
@@ -2771,7 +2781,7 @@ pub(crate) fn english(text: &str) -> Option<&'static str> {
         "演示勿扰期间仅在此窗口显示对方通知。" => {
             "In presentation mode, incoming notifications appear only in this window."
         }
-        "已连接 · 网络拥塞" => "Connected · Congested",
+        "已连接 · 传输限速" => "Connected · Transfers limited",
         " · 等待传输进度" => " · Waiting for progress",
         " · 正在校验和保存" => " · Verifying and saving",
         "为保障键鼠响应，已暂时降低发送速度。负载缓解后自动提速。" => {

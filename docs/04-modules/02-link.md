@@ -3,7 +3,7 @@
 > **对应代码** — `crates/session/src/discovery.rs`、`crates/session/src/link.rs`、`crates/session/src/link/`、`crates/runtime/src/tablet.rs`、`crates/runtime/src/tablet_usb.rs`、`crates/runtime/src/active/tablet_input.rs`、`crates/runtime/src/active/tablet_clip.rs`、`crates/runtime/src/phone.rs`、`crates/runtime/src/phone/gallery.rs`、`crates/runtime/src/phone/browser.rs`、`crates/runtime/src/phone/backup.rs`、`crates/runtime/src/phone/backup/ledger.rs`、`crates/desktop/src/view/phone/backup.rs`、`crates/desktop/src/view/phone.rs`、`crates/desktop/src/view/phone/browser.rs`
 >
 > **维护提示** — 端口、认证、凭据格式或断线策略变化时更新
-> **最后验证** — 2026-12-20（TD-179 至 TD-182 多设备接口与授权核对。TD-156 在 macOS ARM64 核对地址编码、图像留白和邀请隔离，手机扫码待测。TD-046、TD-057、TD-058、TD-063、TD-071、TD-081、TD-096、TD-108、TD-114、TD-115、TD-120 至 TD-122、TD-124、TD-134、TD-138、TD-142、TD-143，直连路由筛选、临时身份、回环 WSS、维护暂停与重拨、模拟相册和文件授权、翻页、多选请求及增量导入落盘回执。实际升级、UAC、换网和跨设备互通待验证）
+> **最后验证** — 2026-12-27（TD-203 心跳与本机排队指标代码复核，macOS ARM64 工作区测试通过。既往验证见[迭代台账](../08-progress/04-iteration-ledger.md)）
 
 ## 一、发现和连接
 
@@ -178,6 +178,8 @@ TD-021 为桌面端键鼠工作线程保留独立的 64 条发送队列。按键
 TD-134 对超过 32 MiB 的普通文件按次协商。仅当两端已有 `fx2`、`file.offer` 和 `file.accept` 均声明 `fx2Window:1` 且没有续传偏移，才可请求 `window=1`。每路以首个偏移和该路总长度匹配，按 1 MiB 轮转，末块取剩余字节。核对各路有序摘要与 `fx2Whole` 整文件摘要后，按原接口交付文件模块。旧端无需升级即可使用原有单流或 WSS。详见[文件传输](04-sharing.md)。
 
 ## 五、会话诊断
+
+**TD-203　区分限速原因**　诊断按本次采样分别判断心跳响应和本机键鼠排队。两项均达到阈值时同时提示。若最新读数均低于当前限速档位，则提示仍在等待恢复。连续 5 秒没有新采样时，界面和复制摘要会标出旧读数。仅调整本机诊断，沿用下表的调速阈值与原有传输协议。
 
 TD-142 的鼠标发出和接收间隔取自主会话输入出队与接收端按序交付位置。各方向最多保留最近 60 秒的 512 个间隔，交接时断开前后两个动作的计时，忽略至少 250 毫秒的停顿。少于 20 个样本时界面仅显示最大值，其余显示 P95、P99 和最大值。复用诊断刷新周期计算分布，不保存按键、坐标或剪贴板内容。
 

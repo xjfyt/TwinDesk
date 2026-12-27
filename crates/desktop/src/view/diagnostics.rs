@@ -5,8 +5,112 @@ mod modifiers;
 use super::*;
 use crate::i18n::tr;
 use assessment::Assessment;
-use twindesk_runtime::transfer_size;
+use twindesk_runtime::{View, transfer_size};
 use twindesk_session::link::{MotionGaps, Stats};
+
+const SAMPLE_LIFETIME: Duration = Duration::from_secs(5);
+
+pub(super) fn fresh(s: &Stats) -> bool {
+    s.sampled_at
+        .is_some_and(|at| at.elapsed() < SAMPLE_LIFETIME)
+}
+
+// A busy session may skip UI samples. Redraw once at expiry even if there
+// are no further events. A newer sample replaces the previous window task.
+pub(super) fn refresh_on_expiry(s: &Stats, window: &mut Window, cx: &mut Context<Desktop>) {
+    let Some(at) = s.sampled_at.filter(|_| window.is_window_active()) else {
+        return;
+    };
+    let deadline = at + SAMPLE_LIFETIME;
+    if deadline <= Instant::now() {
+        return;
+    }
+    let expiry = window.use_keyed_state::<Option<(Instant, Task<()>)>>(
+        "primary-sample-expiry",
+        cx,
+        |_, _| None,
+    );
+    if expiry
+        .read(cx)
+        .as_ref()
+        .is_some_and(|(last, _)| *last == at)
+    {
+        return;
+    }
+    expiry.update(cx, |value, cx| {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(deadline.saturating_duration_since(Instant::now()))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        });
+        *value = Some((at, task));
+    });
+}
+
+pub(super) fn sample_hint(s: &Stats) -> Option<&'static str> {
+    match Assessment::signal(s)? {
+        Assessment::Sampling => None,
+        Assessment::Stale => Some(Assessment::Stale.guidance().1),
+        signal => Some(signal.guidance().0),
+    }
+}
+
+pub(super) fn sample_summary(s: &Stats, include_input: bool) -> String {
+    let Some(at) = s.sampled_at else {
+        return "\nNo network sample".into();
+    };
+    let age = at.elapsed();
+    let state = if age >= SAMPLE_LIFETIME {
+        "stale"
+    } else {
+        "recent"
+    };
+    let ms = |value: Option<u64>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
+    let mut text = format!(
+        concat!(
+            "\nSample age (s): {} ({}) · RTT (ms): {} · tx/rx (B/s): {}/{}",
+            "\nPressure: {} · jitter (ms): {} · oldest pending (ms): {} · limited (s): {}"
+        ),
+        age.as_secs(),
+        state,
+        ms(s.rtt_ms),
+        s.tx_bps,
+        s.rx_bps,
+        s.pressure,
+        ms(s.jitter_ms),
+        ms(s.pending_ms),
+        s.pressure_secs,
+    );
+    if include_input {
+        text.push_str(&format!(
+            "\nObserved pressure, heartbeat/queue: {}/{} · local queue peak: {}/64",
+            s.heartbeat_pressure,
+            s.input_pressure(),
+            s.input_peak
+        ));
+    } else {
+        text.push_str(&format!("\nHeartbeat pressure: {}", s.heartbeat_pressure));
+    }
+    text
+}
+
+pub(super) fn can_copy(v: &View) -> bool {
+    v.mode == Mode::Home
+        && !v.alternate_input
+        && !v.controls.direct.exclusive()
+        && !v.professional.busy
+        && v.code.is_none()
+        && v.presentation_until.is_none()
+}
+
+fn primary_summary(rendered: (u64, bool), shown: &View, live: &View) -> Option<String> {
+    // A disconnect clears the peer without advancing the session counter.
+    [shown, live]
+        .into_iter()
+        .all(|v| can_copy(v) && (v.session, v.peer.is_some()) == rendered)
+        .then(|| assessment::summary(live))
+}
 
 fn motion_gaps(gaps: MotionGaps) -> String {
     if gaps.count == 0 {
@@ -45,14 +149,16 @@ pub(super) fn input_warning(reason: &'static str, access: &crate::permissions::A
 fn indicator(dark: bool, diagnosis: Assessment) -> Rgba {
     match diagnosis {
         Assessment::Normal => good(dark),
-        Assessment::Sampling | Assessment::Offline | Assessment::Pairing => muted(dark),
+        Assessment::Sampling | Assessment::Offline | Assessment::Pairing | Assessment::Stale => {
+            muted(dark)
+        }
         Assessment::Congested => rgb(if dark { 0xff6961 } else { 0xff3b30 }),
         _ => rgb(0xe8a10c),
     }
 }
 
 pub(super) fn network_status(dark: bool, stats: &Stats) -> Div {
-    let (title, color) = if let Some(active) = Assessment::active_limit(stats.pressure) {
+    let (title, color) = if let Some(active) = Assessment::signal(stats) {
         (active.guidance().0, indicator(dark, active))
     } else if stats.rtt_ms.is_none() {
         ("等待有效的心跳样本", muted(dark))
@@ -60,7 +166,9 @@ pub(super) fn network_status(dark: bool, stats: &Stats) -> Div {
         ("当前未限速", good(dark))
     };
     let mut label = div().v_flex().flex_1().min_w_0().child(tr(title));
-    if let Some(ms) = stats.rtt_ms {
+    if fresh(stats)
+        && let Some(ms) = stats.rtt_ms
+    {
         let timing = if let Some(jitter) = stats.jitter_ms {
             format!("RTT {ms} ms · {} {jitter} ms", tr("心跳抖动"))
         } else {
@@ -136,6 +244,7 @@ impl Desktop {
                     ),
             ));
         }
+        let rendered = (v.session, v.peer.is_some());
         let diagnosis = Assessment::check(v);
         let (title, advice) = diagnosis.guidance();
         let observation = line()
@@ -156,7 +265,10 @@ impl Desktop {
             rows(
                 dark,
                 std::iter::once(observation)
-                    .chain(v.peer.is_some().then(|| live_metrics(dark, &v.stats)))
+                    .chain(
+                        (v.peer.is_some() && v.stats.sampled_at.is_some())
+                            .then(|| live_metrics(dark, &v.stats)),
+                    )
                     .chain([line()
                         .child(
                             hint(
@@ -166,15 +278,29 @@ impl Desktop {
                             .min_w_0()
                             .flex_1(),
                         )
-                        .child(button("copy-summary", "复制诊断摘要").on_click(cx.listener(
-                            |app, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    assessment::summary(&app.state),
-                                ));
-                                app.message = tr("已复制诊断摘要").into();
-                                cx.notify();
-                            },
-                        )))]),
+                        .child(
+                            button("copy-summary", "复制诊断摘要")
+                                .disabled(!can_copy(v) || cx.has_active_drag())
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.page != Page::Diagnostics
+                                        || !window.is_window_active()
+                                        || cx.has_active_drag()
+                                    {
+                                        return;
+                                    }
+                                    if let Some(text) = primary_summary(
+                                        rendered,
+                                        &app.state,
+                                        &app.runtime.snapshot(),
+                                    ) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        app.message = tr("已复制诊断摘要").into();
+                                    } else {
+                                        app.message = tr("连接已改变，请重新操作").into();
+                                    }
+                                    cx.notify();
+                                })),
+                        )]),
             ),
         ));
         let access = &self.access;
@@ -323,7 +449,12 @@ impl Desktop {
         let mut metrics = card(dark);
         if v.peer.is_none() {
             metrics = metrics.child(row("连接后显示"));
+        } else if v.stats.sampled_at.is_none() {
+            metrics = metrics.child(row("等待采样"));
         } else {
+            if !fresh(&v.stats) {
+                metrics = metrics.child(hint(dark, Assessment::Stale.guidance().1));
+            }
             metrics = metrics.child(row("当前连接").child(i18n::transport(&v.transport)));
             let s = &v.stats;
             let fallback = if english {
@@ -375,7 +506,7 @@ impl Desktop {
                 ("鼠标接收间隔 P95 / P99 / 最大", motion_gaps(s.motion_in)),
                 ("本机累计合并的鼠标移动", s.moves_merged.to_string()),
                 (
-                    "键鼠队列峰值 · 当前 / 近 60 秒",
+                    "键鼠队列峰值 · 采样时 / 近 60 秒",
                     format!("{}/64 · {}/64", s.input_peak, s.input_peak_60s),
                 ),
                 ("发送速率", format!("{}/s", transfer_size(s.tx_bps))),
@@ -481,4 +612,38 @@ fn process_metrics(dark: bool, window: &mut Window, cx: &mut Context<Desktop>) -
             row("峰值工作集").child(transfer_size(s.peak as u64)),
         ],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Instant, Mode, View, primary_summary};
+
+    #[test]
+    fn copy_rechecks_session_and_control_then_uses_live_values() {
+        let mut shown = View::default();
+        let mut live = View::default();
+        assert!(primary_summary((0, false), &shown, &live).is_some());
+        shown.peer = Some("shown".into());
+        live.peer = Some("live".into());
+        live.stats.sampled_at = Some(Instant::now());
+        live.stats.rtt_ms = Some(73);
+        let rendered = (shown.session, true);
+        assert!(
+            primary_summary(rendered, &shown, &live)
+                .unwrap()
+                .contains("RTT (ms): 73")
+        );
+        assert!(primary_summary((shown.session, false), &shown, &live).is_none());
+        shown.mode = Mode::Driven;
+        assert!(primary_summary(rendered, &shown, &live).is_none());
+        shown.mode = Mode::Home;
+        live.presentation_until = Some(Instant::now());
+        assert!(primary_summary(rendered, &shown, &live).is_none());
+        live.presentation_until = None;
+        live.peer = None;
+        assert!(primary_summary(rendered, &shown, &live).is_none());
+        live.peer = Some("new".into());
+        live.session += 1;
+        assert!(primary_summary(rendered, &shown, &live).is_none());
+    }
 }

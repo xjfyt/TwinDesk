@@ -23,6 +23,8 @@ pub struct Stats {
     pub pending_ms: Option<u64>,
     /// Session-local congestion state: 0 unrestricted, 1 constrained, 2 congested.
     pub pressure: u8,
+    /// Heartbeat evidence in this interval, before input queue pressure and recovery.
+    pub heartbeat_pressure: u8,
     pub pressure_secs: u64,
     /// Nearest-rank quantiles of authenticated heartbeat replies in the last minute.
     pub rtt_p50_ms: Option<u64>,
@@ -50,6 +52,13 @@ pub struct Stats {
     /// Last file data path used in either direction, not just negotiated.
     pub file_channel: Option<&'static str>,
     pub file_fallback: bool,
+}
+
+impl Stats {
+    /// Current local input evidence only. A 60-second peak may already be resolved.
+    pub fn input_pressure(&self) -> u8 {
+        Pressure::queue_level(self.input_peak)
+    }
 }
 
 const WSS: u8 = 1;
@@ -193,7 +202,7 @@ impl Pressure {
         }
     }
 
-    fn sample(&mut self, beat: &Heartbeat, pending: u64, peak: usize, interval: Duration) {
+    fn sample(&mut self, beat: &Heartbeat, pending: u64, peak: usize, interval: Duration) -> u8 {
         if self.level != 0 {
             self.limited += interval;
         }
@@ -232,6 +241,7 @@ impl Pressure {
                 self.healthy = 0;
             }
         }
+        network
     }
 }
 
@@ -381,7 +391,7 @@ impl Sampler {
             .borrow()
             .front()
             .map(|(_, at)| (now - *at).as_millis() as u64);
-        self.pressure.sample(
+        let heartbeat_pressure = self.pressure.sample(
             beat,
             pending_ms.unwrap_or_default(),
             self.input_peak,
@@ -445,6 +455,7 @@ impl Sampler {
                 jitter_ms: beat.rtt().and(beat.jitter.get()),
                 pending_ms,
                 pressure: self.pressure.level,
+                heartbeat_pressure,
                 pressure_secs: self.pressure.limited.as_secs(),
                 tx_bps,
                 rx_bps,
@@ -570,6 +581,29 @@ mod tests {
             s.publish(&events, &traffic, &beat, None, None);
             assert_eq!(traffic.pressure(), expected);
         }
+    }
+
+    #[test]
+    fn samples_distinguish_local_pressure_from_heartbeat_and_recovery() {
+        let mut sampler = Sampler::new();
+        let traffic = Traffic::default();
+        let beat = Heartbeat::default();
+        let (events, rx) = flume::bounded(1);
+        let mut observe = |waiting, rtt| {
+            sampler.input_queue(&traffic, waiting);
+            beat.latest.set(Some((Instant::now(), rtt)));
+            sampler.publish(&events, &traffic, &beat, None, None);
+            let Event::Stats(s) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(traffic.pressure(), s.pressure);
+            (s.pressure, s.heartbeat_pressure, s.input_pressure())
+        };
+        assert_eq!(observe(11, 4), (1, 0, 1));
+        assert_eq!(observe(31, 4), (2, 0, 2));
+        assert_eq!(observe(0, 4), (2, 0, 0));
+        assert_eq!(observe(0, 500), (2, 2, 0));
+        assert_eq!(observe(31, 500), (2, 2, 2));
     }
 
     #[test]

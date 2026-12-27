@@ -381,14 +381,14 @@ impl Desktop {
         &self,
         dark: bool,
         extra: Option<&View>,
+        secondary: Option<&View>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let v = &self.state;
         let split = split_edge(v, extra);
-        let secondary = self.secondary_pc.as_ref().map(|r| r.snapshot());
         let expanded = window.use_keyed_state("device-diagnostics", cx, |_, _| None::<Recipient>);
-        let zones = file_drop::zones(self, extra, secondary.as_ref(), window, cx);
+        let zones = file_drop::zones(self, extra, secondary, window, cx);
         if expanded.read(cx).as_ref().is_some_and(|old| {
             !zones
                 .iter()

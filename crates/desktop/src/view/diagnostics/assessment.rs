@@ -1,6 +1,7 @@
 //! Local observations, not a bandwidth test. Never infer packet loss or
 //! end-to-end input lag from the authenticated WSS heartbeat.
 use twindesk_runtime::View;
+use twindesk_session::link::Stats;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Assessment {
@@ -10,6 +11,10 @@ pub(super) enum Assessment {
     Offline,
     Fluctuating,
     Congested,
+    InputBacklog,
+    MixedPressure,
+    Recovering,
+    Stale,
     InputQueue,
     InputSpikes,
     HighLatency,
@@ -21,12 +26,31 @@ pub(super) enum Assessment {
 }
 
 impl Assessment {
-    pub(super) fn active_limit(pressure: u8) -> Option<Self> {
-        match pressure {
-            1 => Some(Self::Fluctuating),
-            2 => Some(Self::Congested),
-            _ => None,
+    pub(super) fn signal(s: &Stats) -> Option<Self> {
+        if s.sampled_at.is_none() {
+            return Some(Self::Sampling);
         }
+        if !super::fresh(s) {
+            return Some(Self::Stale);
+        }
+        if s.pressure == 0 {
+            return None;
+        }
+        // The limiter waits for several healthy replies. During recovery its
+        // held level can exceed both observations in the latest interval.
+        let queue = s.input_pressure();
+        let beat = s.heartbeat_pressure;
+        Some(if s.pressure > beat.max(queue) {
+            Self::Recovering
+        } else if queue != 0 && beat != 0 {
+            Self::MixedPressure
+        } else if queue != 0 {
+            Self::InputBacklog
+        } else if beat >= 2 {
+            Self::Congested
+        } else {
+            Self::Fluctuating
+        })
     }
 
     pub(super) fn check(view: &View) -> Self {
@@ -45,7 +69,7 @@ impl Assessment {
         let s = &view.stats;
         // The transport already decides when to slow down and recover. Older
         // minute-wide peaks should never hide the current scheduling state.
-        if let Some(active) = Self::active_limit(s.pressure) {
+        if let Some(active) = Self::signal(s) {
             return active;
         }
         if s.input_peak_60s >= 48 {
@@ -96,13 +120,23 @@ impl Assessment {
             Self::Pairing => ("等待配对确认", "请在「连接」中核对两端的六位数字。"),
             Self::Offline => ("主设备未连接", "连接后会自动采集延迟、键鼠队列和传输速率。"),
             Self::Fluctuating => (
-                "网络波动 · 优先保障键鼠",
+                "心跳响应波动 · 优先保障键鼠",
                 "文件和文件夹传输会适当降速，连接稳定后自动逐步提速。",
             ),
             Self::Congested => (
-                "网络拥塞 · 优先保障键鼠",
-                "文件和文件夹传输会进一步降速，网络恢复后自动提速。若拥塞持续，可暂停大文件发送。",
+                "心跳响应较慢 · 优先保障键鼠",
+                "文件和文件夹传输已降速。若心跳持续延迟，可暂停大文件发送再观察。",
             ),
+            Self::InputBacklog => (
+                "本机键鼠队列积压 · 传输降速",
+                "请观察键鼠队列峰值。队列积压时会优先处理键鼠输入。",
+            ),
+            Self::MixedPressure => (
+                "心跳延迟且本机键鼠排队 · 传输降速",
+                "可暂停大文件发送，对比心跳延迟和键鼠队列峰值。",
+            ),
+            Self::Recovering => ("传输仍在限速", "等待更多心跳回复，确认负载缓解后逐步提速。"),
+            Self::Stale => ("等待新采样", "网络采样暂未更新，显示的是上次读数。"),
             Self::InputQueue => (
                 "键鼠队列曾接近满载",
                 "近一分钟内本机队列曾达到 75%。可暂停大文件发送，观察一分钟后峰值是否下降。",
@@ -143,21 +177,11 @@ impl Assessment {
 // Never append transport strings, logs or status/error messages to this report.
 pub(super) fn summary(v: &View) -> String {
     let s = &v.stats;
-    let channel = s
-        .file_channel
-        .filter(|name| matches!(*name, "fx" | "fx2" | "wss"))
-        .unwrap_or("-");
-    let latency = |ms: Option<u64>| ms.map_or_else(|| "-".to_owned(), |ms| ms.to_string());
-    format!(
+    let mut text = format!(
         concat!(
             "TwinDesk {} · {} {}\n",
             "Primary: {:?} · TCP ready: {} · discovery error: {} · local address count: {}\n",
-            "Helper installed: {} · helper ready: {} · connected: {} · service running: {} · service attached: {}\n",
-            "RTT (ms): {} · P50/P95 (60s): {}/{} (n={}) · input peak (current/60s, capacity 64): {}/{}\n",
-            "Input UDP RTT P50/P95 (ms): {}/{} (n={}) · moves merged locally: {}\n",
-            "Mouse gaps P95/P99/max, out: {} · in: {}\n",
-            "Pressure: {} · jitter (ms): {} · oldest pending (ms): {} · limited (s): {}\n",
-            "UDP: {} · input fallback: {} · file: {} · file fallback: {} · tx/rx (B/s): {}/{}"
+            "Helper installed: {} · helper ready: {} · connected: {} · service running: {} · service attached: {}"
         ),
         option_env!("TWINDESK_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
         std::env::consts::OS,
@@ -171,11 +195,29 @@ pub(super) fn summary(v: &View) -> String {
         v.peer.is_some(),
         v.professional.active,
         v.via_service,
-        latency(s.rtt_ms),
+    );
+    if v.peer.is_none() {
+        return text;
+    }
+    text.push_str(&super::sample_summary(s, true));
+    if s.sampled_at.is_none() {
+        return text;
+    }
+    let channel = s
+        .file_channel
+        .filter(|name| matches!(*name, "fx" | "fx2" | "wss"))
+        .unwrap_or("-");
+    let latency = |ms: Option<u64>| ms.map_or_else(|| "-".to_owned(), |ms| ms.to_string());
+    text.push_str(&format!(
+        concat!(
+            "\nRTT P50/P95 (60s): {}/{} (n={}) · input peak (60s, capacity 64): {}\n",
+            "Input UDP RTT P50/P95 (ms): {}/{} (n={}) · moves merged locally: {}\n",
+            "Mouse gaps P95/P99/max, out: {} · in: {}\n",
+            "UDP: {} · input fallback: {} · file: {} · file fallback: {}"
+        ),
         latency(s.rtt_p50_ms),
         latency(s.rtt_p95_ms),
         s.rtt_samples,
-        s.input_peak,
         s.input_peak_60s,
         latency(s.udp_p50_ms),
         latency(s.udp_p95_ms),
@@ -183,29 +225,25 @@ pub(super) fn summary(v: &View) -> String {
         s.moves_merged,
         super::motion_gaps(s.motion_out),
         super::motion_gaps(s.motion_in),
-        s.pressure,
-        latency(s.jitter_ms),
-        latency(s.pending_ms),
-        s.pressure_secs,
         s.input_udp,
         s.input_fallback,
         channel,
-        s.file_fallback,
-        s.tx_bps,
-        s.rx_bps
-    )
+        s.file_fallback
+    ));
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twindesk_session::link::Stats;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn input_spikes_require_an_active_lane_and_enough_samples() {
         let mut v = View {
             peer: Some("peer".into()),
             stats: Stats {
+                sampled_at: Some(Instant::now()),
                 input_udp: true,
                 udp_p50_ms: Some(7),
                 udp_p95_ms: Some(90),
@@ -228,6 +266,7 @@ mod tests {
         let mut v = View {
             peer: Some("peer".into()),
             stats: Stats {
+                sampled_at: Some(Instant::now()),
                 rtt_ms: Some(100),
                 rtt_p50_ms: Some(80),
                 rtt_p95_ms: Some(130),
@@ -255,7 +294,9 @@ mod tests {
             port: 1,
             peer: Some("peer".into()),
             stats: Stats {
+                sampled_at: Some(Instant::now()),
                 input_peak_60s: 63,
+                heartbeat_pressure: 2,
                 pressure: 2,
                 jitter_ms: Some(14),
                 pending_ms: Some(1200),
@@ -270,12 +311,43 @@ mod tests {
             "Pressure: 2 · jitter (ms): 14 · oldest pending (ms): 1200 · limited (s): 39"
         ));
         view.stats.pressure = 1;
+        view.stats.heartbeat_pressure = 1;
         assert_eq!(Assessment::check(&view), Assessment::Fluctuating);
         view.stats.pressure = 0;
         assert_eq!(Assessment::check(&view), Assessment::InputQueue);
         view.peer = None;
         view.stats.pressure = 2;
         assert_eq!(Assessment::check(&view), Assessment::Offline);
+    }
+
+    #[test]
+    fn current_evidence_differs_from_held_limits_and_stale_samples() {
+        let mut v = View {
+            peer: Some("peer".into()),
+            stats: Stats {
+                sampled_at: Some(Instant::now()),
+                input_peak: 32,
+                input_peak_60s: 60,
+                pressure: 2,
+                rtt_ms: Some(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(Assessment::check(&v), Assessment::InputBacklog);
+        assert!(summary(&v).contains("heartbeat/queue: 0/2"));
+        v.stats.heartbeat_pressure = 1;
+        assert_eq!(Assessment::check(&v), Assessment::MixedPressure);
+        v.stats.input_peak = 0;
+        assert_eq!(Assessment::check(&v), Assessment::Recovering);
+        v.stats.heartbeat_pressure = 0;
+        assert_eq!(Assessment::check(&v), Assessment::Recovering);
+        v.stats.sampled_at = Some(Instant::now() - Duration::from_secs(5));
+        assert_eq!(Assessment::check(&v), Assessment::Stale);
+        assert!(summary(&v).contains("stale"));
+        v.stats.sampled_at = None;
+        assert_eq!(Assessment::check(&v), Assessment::Sampling);
+        assert!(!summary(&v).contains("Pressure:"));
     }
 
     #[test]
@@ -290,6 +362,7 @@ mod tests {
             discovery_error: Some("private-error".into()),
             addresses: vec![[192, 0, 2, 1].into()],
             stats: Stats {
+                sampled_at: Some(Instant::now()),
                 file_channel: Some("private-channel"),
                 file_fallback: true,
                 ..Default::default()

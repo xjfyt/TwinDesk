@@ -76,7 +76,7 @@ fn transfer_advice(state: &twindesk_runtime::View) -> Option<&'static str> {
     if state.paused && state.sending {
         return Some("请核对接收端和下方传输状态，再点「继续发送」处理剩余项目。");
     }
-    if state.stats.pressure != 0 && state.sending {
+    if state.stats.pressure != 0 && state.sending && diagnostics::fresh(&state.stats) {
         return Some("为保障键鼠响应，已暂时降低发送速度。负载缓解后自动提速。");
     }
     if state
@@ -702,12 +702,7 @@ impl Desktop {
             .child(self.sharing_direction(dark, false, incoming));
         let extra = self.file_peer.as_ref().map(|r| r.snapshot());
         let secondary = self.secondary_pc.as_ref().map(|r| r.snapshot());
-        let pc_parked = secondary.is_some() || extra.as_ref().is_some_and(|v| v.tablet);
-        let pc = if pc_parked {
-            secondary.as_ref()
-        } else {
-            extra.as_ref()
-        };
+        let (pc_parked, pc) = companion::pc_slot(extra.as_ref(), secondary.as_ref());
         let targets = self.transfer_targets(extra.as_ref(), secondary.as_ref());
         let managing = line()
             .child(
@@ -745,7 +740,7 @@ impl Desktop {
             .when(
                 (state.settings.multi_device || pc.is_some())
                     && pc.is_none_or(|v| v.peer.is_none()),
-                |el| el.child(titled("额外设备", self.companion(dark, pc_parked, cx))),
+                |el| el.child(titled("额外设备", self.companion(dark, pc_parked, pc, cx))),
             )
             .child(self.file_clipboard(dark, cx))
             .child(directions)
@@ -770,7 +765,12 @@ mod tests {
         state.stats.pressure = 2;
         assert!(transfer_advice(&state).is_none());
         state.peer = Some("peer".into());
+        assert!(transfer_advice(&state).is_none());
+        state.stats.sampled_at = Some(std::time::Instant::now());
         assert!(transfer_advice(&state).unwrap().contains("键鼠"));
+        state.stats.sampled_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(6));
+        assert!(transfer_advice(&state).is_none());
         state.paused = true;
         assert!(transfer_advice(&state).unwrap().contains("继续发送"));
         state.sending = false;
